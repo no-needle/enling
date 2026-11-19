@@ -1,4 +1,12 @@
 .env
+.bianjie_session.json
+*.bianjie_session.json
+.bianjie_devices.json
+*.bianjie_devices.json
+.bianjie_chrome_profile/
+# 本地抓取/验证落盘（含业务数据，勿提交）
+root_key_list_out*.json
+verify_out.json
 .venv/
 venv/
 __pycache__/

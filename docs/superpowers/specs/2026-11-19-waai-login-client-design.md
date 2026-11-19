@@ -1,4 +1,4 @@
-# WAAI 登录客户端设计
+# 边界BI 登录客户端设计
 
 日期：2026-11-19  
 状态：待用户确认后进入实现计划
@@ -35,7 +35,7 @@ d:\spider\p1\
   .gitignore
   requirements.txt
   README.md
-  waai/
+  bianjie/
     __init__.py
     crypto.py
     client.py
@@ -46,16 +46,16 @@ d:\spider\p1\
 
 ## 模块职责
 
-### `waai/crypto.py`
+### `bianjie/crypto.py`
 
 - `encrypt_password(plain: str) -> str`  
   AES-128-ECB + PKCS7，密钥 `xishuiwangluoMDF`，输出 Base64。对应前端 WASM 不可用时的回退实现。
 - `build_access_referer(pathname: str = "/login") -> str`  
   明文形如 `BI-{pathname}-{ms}-{nonce}`，RSA 公钥加密后 Base64，再拼接 `XTTI{tabTraceId}`。
 
-### `waai/client.py`
+### `bianjie/client.py`
 
-- `WaaiClient`：持有 `requests.Session`、域名与 API 基址
+- `BianjieClient`：持有 `requests.Session`、域名与 API 基址
 - `login(username, password, device_id)`：  
   POST form：`userName`、`password`（加密）、`deviceId`、`domain=waai.ecbis.cn`、`agreementStatus=true`  
   请求头含 `Origin`、`Referer`、`X-Requested-With`、`access-referer`、`Content-Type: application/x-www-form-urlencoded`
@@ -63,9 +63,9 @@ d:\spider\p1\
   自动带 Cookie；每次请求重新生成 `access-referer`
 - 登录失败（`code != 0` 或 HTTP 异常）抛出明确异常，不静默吞掉
 
-### `waai/cli.py`
+### `bianjie/cli.py`
 
-- `python -m waai.cli` 读取环境变量并执行一次登录自检
+- `python -m bianjie.cli` 读取环境变量并执行一次登录自检
 - 打印精简结果（成功/失败、`code`、`domain`、`trace`），不打印完整 token 明文到日志（可只打印前后缀）
 
 ## 配置
@@ -73,11 +73,11 @@ d:\spider\p1\
 `.env` / `.env.example`：
 
 ```env
-WAAI_USERNAME=
-WAAI_PASSWORD=
-WAAI_DEVICE_ID=
-WAAI_DOMAIN=waai.ecbis.cn
-WAAI_API_BASE=https://biprodapi.ecbis.cn/prod
+BIANJIE_USERNAME=
+BIANJIE_PASSWORD=
+BIANJIE_DEVICE_ID=
+BIANJIE_DOMAIN=waai.ecbis.cn
+BIANJIE_API_BASE=https://biprodapi.ecbis.cn/prod
 ```
 
 `deviceId` 来自浏览器 `localStorage.__ignore_device_id` 或登录请求抓包值。
@@ -101,7 +101,7 @@ WAAI_API_BASE=https://biprodapi.ecbis.cn/prod
 
 ## 测试与验证
 
-- 人工：配置 `.env` 后运行 `python -m waai.cli`，确认登录成功
+- 人工：配置 `.env` 后运行 `python -m bianjie.cli`，确认登录成功
 - 可选：用固定明文验证 `encrypt_password` 输出与抓包 `password` 一致（一致则采用本地 AES；不一致时 CLI 支持直接提交抓包密文做兜底，作为后续增强，首版不做）
 
 ## 风险与约定

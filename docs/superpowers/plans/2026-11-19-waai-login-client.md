@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 落地可复用的 Python `WaaiClient`，用 `.env` 凭据完成登录并封装后续 API 请求。
+**Goal:** 落地可复用的 Python `BianjieClient`，用 `.env` 凭据完成登录并封装后续 API 请求。
 
 **Architecture:** `crypto.py` 负责 AES 密码加密与 RSA `access-referer`；`client.py` 持有 `requests.Session` 做登录与通用请求；`cli.py` 读环境变量做一次登录自检。凭据只存在 `.env`，不进仓库。
 
@@ -12,7 +12,7 @@
 
 - 不提交真实账号、密码、`deviceId`、token
 - 密码加密使用前端回退密钥 `xishuiwangluoMDF`，AES-128-ECB + PKCS7，输出 Base64
-- 登录 URL：`https://biprodapi.ecbis.cn/prod/auth/login`（可由 `WAAI_API_BASE` 覆盖基址）
+- 登录 URL：`https://biprodapi.ecbis.cn/prod/auth/login`（可由 `BIANJIE_API_BASE` 覆盖基址）
 - 表单字段：`userName`、`password`、`deviceId`、`domain`、`agreementStatus`
 - 仓库当前可能未初始化 git；仅在已有 git 且用户要求时执行 commit 步骤，否则跳过 commit
 
@@ -22,11 +22,11 @@
 
 | Path | Responsibility |
 |------|----------------|
-| `waai/__init__.py` | 导出 `WaaiClient`、`LoginError` |
-| `waai/crypto.py` | `encrypt_password`、`build_access_referer` |
-| `waai/client.py` | `WaaiClient`、`LoginError`、login/get/post |
-| `waai/cli.py` | `python -m waai.cli` 登录自检 |
-| `waai/__main__.py` | 转调 `cli.main` |
+| `bianjie/__init__.py` | 导出 `BianjieClient`、`LoginError` |
+| `bianjie/crypto.py` | `encrypt_password`、`build_access_referer` |
+| `bianjie/client.py` | `BianjieClient`、`LoginError`、login/get/post |
+| `bianjie/cli.py` | `python -m bianjie.cli` 登录自检 |
+| `bianjie/__main__.py` | 转调 `cli.main` |
 | `tests/test_crypto.py` | 加密与 referer 单测 |
 | `tests/test_client.py` | 登录与请求封装单测（mock HTTP） |
 | `requirements.txt` | 运行与测试依赖 |
@@ -42,12 +42,12 @@
 - Create: `requirements.txt`
 - Create: `.gitignore`
 - Create: `.env.example`
-- Create: `waai/__init__.py`
-- Create: `waai/__main__.py`
+- Create: `bianjie/__init__.py`
+- Create: `bianjie/__main__.py`
 
 **Interfaces:**
 - Consumes: 无
-- Produces: 可安装依赖；包入口 `python -m waai` 可解析到 `__main__`
+- Produces: 可安装依赖；包入口 `python -m bianjie` 可解析到 `__main__`
 
 - [ ] **Step 1: 写入依赖文件**
 
@@ -79,26 +79,26 @@ build/
 - [ ] **Step 3: 写入 `.env.example`**
 
 ```env
-WAAI_USERNAME=
-WAAI_PASSWORD=
-WAAI_DEVICE_ID=
-WAAI_DOMAIN=waai.ecbis.cn
-WAAI_API_BASE=https://biprodapi.ecbis.cn/prod
+BIANJIE_USERNAME=
+BIANJIE_PASSWORD=
+BIANJIE_DEVICE_ID=
+BIANJIE_DOMAIN=waai.ecbis.cn
+BIANJIE_API_BASE=https://biprodapi.ecbis.cn/prod
 ```
 
 - [ ] **Step 4: 创建最小包入口**
 
-`waai/__init__.py`:
+`bianjie/__init__.py`:
 
 ```python
 """WAAI API client package."""
 
-from .client import LoginError, WaaiClient
+from .client import LoginError, BianjieClient
 
-__all__ = ["LoginError", "WaaiClient"]
+__all__ = ["LoginError", "BianjieClient"]
 ```
 
-`waai/__main__.py`:
+`bianjie/__main__.py`:
 
 ```python
 from .cli import main
@@ -107,7 +107,7 @@ if __name__ == "__main__":
     raise SystemExit(main())
 ```
 
-（此时 `cli.py` 尚未实现；Task 4 补齐前 `python -m waai` 会 ImportError，属预期。）
+（此时 `cli.py` 尚未实现；Task 4 补齐前 `python -m bianjie` 会 ImportError，属预期。）
 
 - [ ] **Step 5: 安装依赖**
 
@@ -117,7 +117,7 @@ Expected: 安装成功，无报错
 - [ ] **Step 6: Commit（若已有 git 且用户要求）**
 
 ```bash
-git add requirements.txt .gitignore .env.example waai/__init__.py waai/__main__.py
+git add requirements.txt .gitignore .env.example bianjie/__init__.py bianjie/__main__.py
 git commit -m "chore: scaffold waai client package"
 ```
 
@@ -129,7 +129,7 @@ git commit -m "chore: scaffold waai client package"
 
 **Files:**
 - Create: `tests/test_crypto.py`
-- Create: `waai/crypto.py`
+- Create: `bianjie/crypto.py`
 
 **Interfaces:**
 - Consumes: 无
@@ -148,7 +148,7 @@ import re
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
-from waai.crypto import AES_KEY, RSA_PUBLIC_KEY_DER_B64, build_access_referer, encrypt_password
+from bianjie.crypto import AES_KEY, RSA_PUBLIC_KEY_DER_B64, build_access_referer, encrypt_password
 
 
 def test_encrypt_password_known_vector():
@@ -187,7 +187,7 @@ def test_build_access_referer_shape_and_decryptable():
 Run: `python -m pytest tests/test_crypto.py -v`  
 Expected: FAIL（`ModuleNotFoundError` 或 import 失败）
 
-- [ ] **Step 3: 实现 `waai/crypto.py`**
+- [ ] **Step 3: 实现 `bianjie/crypto.py`**
 
 ```python
 from __future__ import annotations
@@ -243,24 +243,24 @@ Expected: PASS
 - [ ] **Step 5: Commit（可选）**
 
 ```bash
-git add waai/crypto.py tests/test_crypto.py
+git add bianjie/crypto.py tests/test_crypto.py
 git commit -m "feat: add waai password and access-referer crypto"
 ```
 
 ---
 
-### Task 3: WaaiClient（TDD）
+### Task 3: BianjieClient（TDD）
 
 **Files:**
 - Create: `tests/test_client.py`
-- Create: `waai/client.py`
-- Modify: `waai/__init__.py`（若导出未就绪则确认）
+- Create: `bianjie/client.py`
+- Modify: `bianjie/__init__.py`（若导出未就绪则确认）
 
 **Interfaces:**
 - Consumes: `encrypt_password`、`build_access_referer`
 - Produces:
   - `class LoginError(Exception)` with attributes `code`, `content`, `trace`, `body`
-  - `class WaaiClient`
+  - `class BianjieClient`
     - `__init__(self, domain: str = "waai.ecbis.cn", api_base: str = "https://biprodapi.ecbis.cn/prod", timeout: float = 30)`
     - `login(self, username: str, password: str, device_id: str) -> dict`
     - `get(self, path: str, params: dict | None = None, **kwargs) -> requests.Response`
@@ -274,7 +274,7 @@ git commit -m "feat: add waai password and access-referer crypto"
 ```python
 import responses
 
-from waai.client import LoginError, WaaiClient
+from bianjie.client import LoginError, BianjieClient
 
 
 @responses.activate
@@ -295,7 +295,7 @@ def test_login_success_stores_cookies_and_token():
             "Set-Cookie": "BI-token=tok-abc; Domain=ecbis.cn; Path=/; HttpOnly",
         },
     )
-    client = WaaiClient()
+    client = BianjieClient()
     body = client.login("15500000000", "plain-pass", "DEVICE1,DEVICE2")
     assert body["code"] == 0
     assert client.token == "tok-abc"
@@ -315,7 +315,7 @@ def test_login_failure_raises():
         json={"success": False, "code": 1001, "content": "bad", "data": None, "trace": "t2"},
         status=200,
     )
-    client = WaaiClient()
+    client = BianjieClient()
     try:
         client.login("u", "p", "d")
         assert False, "expected LoginError"
@@ -339,7 +339,7 @@ def test_get_attaches_fresh_access_referer():
         json={"code": 0},
         status=200,
     )
-    client = WaaiClient()
+    client = BianjieClient()
     client.login("u", "p", "d")
     client.get("/auth/info")
     assert "access-referer" in responses.calls[1].request.headers
@@ -350,7 +350,7 @@ def test_get_attaches_fresh_access_referer():
 Run: `python -m pytest tests/test_client.py -v`  
 Expected: FAIL（缺少 `waai.client`）
 
-- [ ] **Step 3: 实现 `waai/client.py`**
+- [ ] **Step 3: 实现 `bianjie/client.py`**
 
 ```python
 from __future__ import annotations
@@ -372,7 +372,7 @@ class LoginError(Exception):
         self.body = body or {}
 
 
-class WaaiClient:
+class BianjieClient:
     def __init__(
         self,
         domain: str = "waai.ecbis.cn",
@@ -474,8 +474,8 @@ Expected: 全部 PASS
 - [ ] **Step 5: Commit（可选）**
 
 ```bash
-git add waai/client.py waai/__init__.py tests/test_client.py
-git commit -m "feat: add WaaiClient login and request helpers"
+git add bianjie/client.py bianjie/__init__.py tests/test_client.py
+git commit -m "feat: add BianjieClient login and request helpers"
 ```
 
 ---
@@ -483,14 +483,14 @@ git commit -m "feat: add WaaiClient login and request helpers"
 ### Task 4: CLI、README、端到端自检
 
 **Files:**
-- Create: `waai/cli.py`
+- Create: `bianjie/cli.py`
 - Create: `README.md`
 
 **Interfaces:**
-- Consumes: `WaaiClient`、`LoginError`；环境变量 `WAAI_USERNAME`、`WAAI_PASSWORD`、`WAAI_DEVICE_ID`、`WAAI_DOMAIN`、`WAAI_API_BASE`
-- Produces: `main() -> int`；`python -m waai` 可运行
+- Consumes: `BianjieClient`、`LoginError`；环境变量 `BIANJIE_USERNAME`、`BIANJIE_PASSWORD`、`BIANJIE_DEVICE_ID`、`BIANJIE_DOMAIN`、`BIANJIE_API_BASE`
+- Produces: `main() -> int`；`python -m bianjie` 可运行
 
-- [ ] **Step 1: 实现 `waai/cli.py`**
+- [ ] **Step 1: 实现 `bianjie/cli.py`**
 
 ```python
 from __future__ import annotations
@@ -500,7 +500,7 @@ import sys
 
 from dotenv import load_dotenv
 
-from .client import LoginError, WaaiClient
+from .client import LoginError, BianjieClient
 
 
 def _require_env(name: str) -> str:
@@ -520,13 +520,13 @@ def _mask_token(token: str | None) -> str:
 
 def main() -> int:
     load_dotenv()
-    username = _require_env("WAAI_USERNAME")
-    password = _require_env("WAAI_PASSWORD")
-    device_id = _require_env("WAAI_DEVICE_ID")
-    domain = os.getenv("WAAI_DOMAIN", "waai.ecbis.cn").strip() or "waai.ecbis.cn"
-    api_base = os.getenv("WAAI_API_BASE", "https://biprodapi.ecbis.cn/prod").strip()
+    username = _require_env("BIANJIE_USERNAME")
+    password = _require_env("BIANJIE_PASSWORD")
+    device_id = _require_env("BIANJIE_DEVICE_ID")
+    domain = os.getenv("BIANJIE_DOMAIN", "waai.ecbis.cn").strip() or "waai.ecbis.cn"
+    api_base = os.getenv("BIANJIE_API_BASE", "https://biprodapi.ecbis.cn/prod").strip()
 
-    client = WaaiClient(domain=domain, api_base=api_base)
+    client = BianjieClient(domain=domain, api_base=api_base)
     try:
         body = client.login(username, password, device_id)
     except LoginError as exc:
@@ -551,7 +551,7 @@ if __name__ == "__main__":
 - [ ] **Step 2: 写 `README.md`**
 
 ```markdown
-# WAAI Client
+# 边界BI（bianjie）Client
 
 Python 客户端：模拟 `waai.ecbis.cn` 登录，并复用 Cookie 请求业务接口。
 
@@ -564,22 +564,22 @@ cp .env.example .env
 
 在 `.env` 填入：
 
-- `WAAI_USERNAME` 账号
-- `WAAI_PASSWORD` 明文密码
-- `WAAI_DEVICE_ID` 浏览器 `localStorage.__ignore_device_id` 或抓包值
+- `BIANJIE_USERNAME` 账号
+- `BIANJIE_PASSWORD` 明文密码
+- `BIANJIE_DEVICE_ID` 浏览器 `localStorage.__ignore_device_id` 或抓包值
 
 ## 登录自检
 
 ```bash
-python -m waai
+python -m bianjie
 ```
 
 ## 代码调用
 
 ```python
-from waai import WaaiClient
+from bianjie import BianjieClient
 
-client = WaaiClient()
+client = BianjieClient()
 client.login(username, password, device_id)
 resp = client.get("/auth/info")
 print(resp.json())
@@ -593,13 +593,13 @@ Expected: 全部 PASS
 
 - [ ] **Step 4: 本地登录自检（需用户已配置 `.env`）**
 
-Run: `python -m waai`  
+Run: `python -m bianjie`  
 Expected: 打印 `login ok code=0 ...`；若未配置 `.env`，打印 `missing required env: ...` 并退出码非 0
 
 - [ ] **Step 5: Commit（可选）**
 
 ```bash
-git add waai/cli.py README.md
+git add bianjie/cli.py README.md
 git commit -m "feat: add waai login CLI and README"
 ```
 
@@ -621,5 +621,5 @@ git commit -m "feat: add waai login CLI and README"
 ## Self-Review Notes
 
 - 无 TBD/TODO 占位
-- 接口名在 Task 2/3/4 间一致：`encrypt_password`、`build_access_referer`、`WaaiClient.login/get/post`
+- 接口名在 Task 2/3/4 间一致：`encrypt_password`、`build_access_referer`、`BianjieClient.login/get/post`
 - 首版不做抓包密文兜底（与 spec「首版不做」一致）
