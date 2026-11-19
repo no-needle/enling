@@ -1,5 +1,8 @@
 """WAAI API client package."""
 
-from .client import LoginError, WaaiClient
+try:
+    from .client import LoginError, WaaiClient
 
-__all__ = ["LoginError", "WaaiClient"]
+    __all__ = ["LoginError", "WaaiClient"]
+except ImportError:
+    __all__: list[str] = []
