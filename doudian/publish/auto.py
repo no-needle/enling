@@ -1,0 +1,665 @@
+# -*- coding: utf-8 -*-
+"""无影刀抖店上架主循环（对照 process70 + process69 + process33）。
+
+编排（队列 loop，浏览器跨任务复用）
+--------------------------------
+1. 打开日常 Chrome → 进抖店首页
+2. 读 MySQL ``上架规格信息表``（可选随机编号去重；对齐 process70 循环前）
+3. 循环：
+   a. TaskHub 取任务
+   b. 用 ``record_id`` 查飞书 → 完整上架参数
+   c. 复用已开页面：是否进登录页 → ``ensure_login`` / 按 shop 切店
+   d. 下素材 → 创建页采签 → ``publish_product`` 接口上架
+   e. 本单收尾：飞书回写 → MySQL 写本单 → ack（**不关浏览器**）
+   f. 单笔异常只记日志/ack「数据异常」，**不退出循环**
+   g. 队列空：默认**不退出**，保持浏览器登录，按 ``wait_seconds`` 继续轮询
+4. 仅 ``max_tasks`` 达上限、或 ``exit_when_empty=True``、或进程被中断时关浏览器
+
+once 模式仍可单独 ``open/close`` 一扇窗；也可注入已有 ``browser``。
+
+说明：新版 Chrome 对默认 User Data 禁用 CDP 9222，上架不再 ``connect_over_cdp``。
+"""
+
+from __future__ import annotations
+
+# json：报告打印。
+import json
+
+# os：读渠道/店铺/消费者。
+import os
+
+# time：上架时间戳。
+import time
+
+# traceback：失败备注。
+import traceback
+
+# Path：素材目录。
+from pathlib import Path
+
+# typing：报告。
+from typing import Any
+
+from common.defaults import resolve_cdp_url
+from common.db import DbError
+from common.runlog import get_logger
+from common.taskhub import TaskHubClient, TaskHubError
+
+from ..browser.auth import ensure_login as doudian_ensure_login, switch_shop
+from ..browser.login import BrowserLoginError, resolve_home_url
+from ..browser.runtime import DoudianPublishBrowser
+from ..browser.shop_switch import resolve_shop_name
+from .feishu.assets import AssetError, prepare_product_assets
+from .feishu.load import (
+    DoudianFeishuLoader,
+    FeishuLoadError,
+    build_task_params_from_queue_task,
+)
+from .feishu.spec_db import (
+    collect_spec_rows_from_product,
+    load_spec_code_map,
+    write_one_published_to_db,
+)
+from .pipeline import publish_product
+from .risk import (
+    BrowserRiskError,
+    DoudianBrowserRiskSession,
+    make_execute_js,
+)
+
+
+class AutoPublishError(Exception):
+    """自动上架编排失败。"""
+
+
+def _env(name: str, default: str = "") -> str:
+    return (os.getenv(name, default) or "").strip()
+
+
+def _record_id_of(product: dict[str, Any]) -> str:
+    return str(
+        product.get("记录id")
+        or product.get("record_id")
+        or product.get("id")
+        or ""
+    ).strip()
+
+
+def _writeback_feishu(
+    report: dict[str, Any],
+    *,
+    loader: DoudianFeishuLoader | None,
+    record_id: str,
+    do_submit: bool,
+    update_feishu: bool,
+    log: Any,
+) -> dict[str, Any]:
+    """本单飞书回写（成功→已上架；block→数据异常）。"""
+    if not update_feishu or not record_id:
+        return report
+    try:
+        feishu = loader or DoudianFeishuLoader()
+    except FeishuLoadError as exc:
+        report.setdefault("warn", []).append(f"跳过飞书回写: {exc}")
+        return report
+
+    if report.get("block"):
+        try:
+            feishu.update_publish_status(
+                record_id,
+                status="数据异常",
+                remark="; ".join(str(x) for x in report["block"])[:500],
+            )
+            log.info("步骤:飞书回写 数据异常")
+        except FeishuLoadError:
+            pass
+        return report
+
+    if do_submit and report.get("商品ID"):
+        try:
+            feishu.update_publish_status(
+                record_id,
+                status="已上架",
+                product_id=str(report.get("商品ID")),
+                product_link=str(report.get("商品链接") or ""),
+                publish_time_ms=int(time.time() * 1000),
+            )
+            report.setdefault("ok", []).append("飞书已回写已上架")
+            log.info("步骤:飞书回写 已上架 商品ID=%s", report.get("商品ID"))
+        except FeishuLoadError as exc:
+            report.setdefault("warn", []).append(f"飞书回写失败: {exc}")
+            log.warning("步骤:飞书回写失败 %s", exc)
+    return report
+
+
+def publish_from_task_params(
+    task_params: dict[str, Any],
+    *,
+    loader: DoudianFeishuLoader | None = None,
+    cdp_url: str | None = None,
+    asset_dir: str | Path | None = None,
+    do_submit: bool = True,
+    enable_spec_code: bool = False,
+    use_spec_db: bool = False,
+    update_feishu: bool = True,
+    write_db: bool = True,
+    prefer_local_assets: bool = False,
+    ensure_login: bool = True,
+    shop: str | None = None,
+    browser: DoudianPublishBrowser | None = None,
+    close_browser: bool | None = None,
+) -> dict[str, Any]:
+    """用任务参数上架一单（对照 process47，用时补数）。
+
+    ``browser`` 复用
+    ---------------
+    - 不传：本函数自行 ``open``，默认结束时 ``close``（once 模式）
+    - 传入：复用已开首页；默认**不关**（loop 模式由外层统一关）
+
+    成功后立刻 ``write_one_published_to_db``（可用 ``write_db=False`` 跳过）。
+    队列 ``task_params`` **不必**预写本地路径 / 规格明细 / 上架属性。
+    """
+    log = get_logger("doudian.publish.auto")
+    if not isinstance(task_params, dict) or not task_params:
+        raise AutoPublishError("task_params 必须是非空对象")
+
+    product = dict(task_params)
+    record_id = _record_id_of(product)
+    target_shop = resolve_shop_name(shop, product.get("shop"), product)
+    log.info(
+        "步骤:开始上架 记录id=%s 链接编号=%s 上架状态=%s",
+        record_id or "-",
+        product.get("链接编号") or "-",
+        product.get("上架状态") or "-",
+    )
+
+    status = str(product.get("上架状态") or "")
+    if status == "已上架":
+        log.info("步骤:跳过 已上架")
+        return {
+            "ok": ["已上架，跳过"],
+            "warn": [],
+            "block": [],
+            "skipped": True,
+            "记录id": record_id,
+            "published_specs": [],
+        }
+
+    cdp = resolve_cdp_url(cdp_url, _env("DOUDIAN_CHROME_CDP"))
+    _ = cdp  # 兼容旧入参；主路径已改走日常 Chrome profile
+
+    own_browser = browser is None
+    publish_browser = browser
+    if close_browser is None:
+        close_browser = own_browser
+
+    asset_root: Path | None = None
+    report: dict[str, Any] = {"ok": [], "warn": [], "block": []}
+
+    try:
+        if publish_browser is None:
+            try:
+                publish_browser = DoudianPublishBrowser()
+                publish_browser.open()
+            except BrowserLoginError as exc:
+                raise AutoPublishError(str(exc)) from exc
+
+        assert publish_browser is not None
+
+        if ensure_login:
+            log.info(
+                "步骤:检查登录态/切店 profile=%s shop=%s",
+                publish_browser.user_data_dir,
+                target_shop or "-",
+            )
+            try:
+                # 看当前页是否进登录 → 登录相关操作；有 shop 则切店
+                login = doudian_ensure_login(
+                    publish_browser, shop=target_shop or None
+                )
+            except BrowserLoginError as exc:
+                raise AutoPublishError(str(exc)) from exc
+            log.info(
+                "步骤:登录就绪 final_url=%s cookies=%s shop_switch=%s",
+                login.get("final_url") or "-",
+                login.get("cookie_count") or 0,
+                (login.get("shop_switch") or {}).get("switched"),
+            )
+        elif target_shop:
+            log.info("步骤:按任务shop切店 shop=%s", target_shop)
+            try:
+                publish_browser.page.goto(
+                    resolve_home_url(),
+                    wait_until="domcontentloaded",
+                    timeout=60_000,
+                )
+                switch_shop(publish_browser.page, target_shop)
+            except BrowserLoginError as exc:
+                raise AutoPublishError(str(exc)) from exc
+
+        need_specs = not (
+            isinstance(product.get("规格模板_list"), dict)
+            and product.get("规格模板_list")
+        )
+        need_attrs = not (
+            isinstance(product.get("上架属性"), dict) and product.get("上架属性")
+        )
+        if need_specs or need_attrs:
+            log.info(
+                "步骤:补齐飞书字段 need_attrs=%s need_specs=%s",
+                need_attrs,
+                need_specs,
+            )
+            try:
+                feishu = loader or DoudianFeishuLoader()
+            except FeishuLoadError as exc:
+                raise AutoPublishError(str(exc)) from exc
+            cmap: dict[str, list[Any]] = {}
+            if use_spec_db and enable_spec_code:
+                try:
+                    cmap = load_spec_code_map()
+                except Exception as exc:  # noqa: BLE001
+                    raise AutoPublishError(f"读规格编号库失败: {exc}") from exc
+            try:
+                if need_attrs:
+                    product = feishu.ensure_product_attrs(product)
+                if need_specs:
+                    product = feishu.ensure_product_specs(
+                        product,
+                        spec_code_map=cmap,
+                        enable_code=enable_spec_code,
+                    )
+                loader = feishu
+            except FeishuLoadError as exc:
+                raise AutoPublishError(str(exc)) from exc
+
+        log.info("步骤:准备素材 prefer_local=%s", prefer_local_assets)
+        try:
+            asset_root = prepare_product_assets(
+                product,
+                work_dir=asset_dir,
+                prefer_local=prefer_local_assets,
+            )
+        except AssetError as exc:
+            raise AutoPublishError(str(exc)) from exc
+        log.info("步骤:素材就绪 root=%s", asset_root)
+
+        log.info("步骤:创建页采签（日常Chrome）")
+        risk = DoudianBrowserRiskSession.from_page(
+            publish_browser.page,
+            browser=publish_browser.context,
+        )
+        with risk:
+            try:
+                risk.sync_session_cookies()
+                signs = risk.harvest_risk_params()
+                log.info(
+                    "步骤:采签完成 has_msToken=%s has_a_bogus=%s",
+                    bool(signs.get("msToken")),
+                    bool(signs.get("a_bogus")),
+                )
+            except BrowserRiskError as exc:
+                raise AutoPublishError(str(exc)) from exc
+
+            log.info("步骤:publish_product do_submit=%s", do_submit)
+            report = publish_product(
+                product,
+                asset_dir=asset_root,
+                ms_token=signs.get("msToken"),
+                a_bogus=signs.get("a_bogus"),
+                execute_js=make_execute_js(risk),
+                do_submit=do_submit,
+                include_sku_pic=False,
+                report_dir=asset_root.parent,
+            )
+    finally:
+        if close_browser and publish_browser is not None:
+            publish_browser.close()
+
+    report["记录id"] = record_id
+    report["asset_root"] = str(asset_root) if asset_root else ""
+    report["published_specs"] = (
+        collect_spec_rows_from_product(product)
+        if report.get("商品ID") or (not do_submit and not report.get("block"))
+        else []
+    )
+    log.info(
+        "步骤:流水线结束 block=%s warn=%s 商品ID=%s",
+        len(report.get("block") or []),
+        len(report.get("warn") or []),
+        report.get("商品ID") or "-",
+    )
+
+    report = _writeback_feishu(
+        report,
+        loader=loader,
+        record_id=record_id,
+        do_submit=do_submit,
+        update_feishu=update_feishu,
+        log=log,
+    )
+
+    # 上架一个写一个：飞书回写成功且有商品ID 后立刻 upsert MySQL
+    if (
+        write_db
+        and do_submit
+        and report.get("商品ID")
+        and not report.get("block")
+    ):
+        try:
+            db_stats = write_one_published_to_db(
+                product,
+                product_link=str(report.get("商品链接") or ""),
+            )
+            report.setdefault("ok", []).append(
+                f"MySQL已写本单 products={db_stats.get('products')} "
+                f"specs={db_stats.get('specs')}"
+            )
+            log.info(
+                "步骤:本单写库完成 products=%s specs=%s 链接编号=%s",
+                db_stats.get("products"),
+                db_stats.get("specs"),
+                product.get("链接编号") or "-",
+            )
+        except DbError as exc:
+            report.setdefault("warn", []).append(f"本单写库失败: {exc}")
+            log.warning("步骤:本单写库失败（不阻断）: %s", exc)
+
+    return report
+
+
+def publish_one_record(
+    record_id: str,
+    *,
+    loader: DoudianFeishuLoader | None = None,
+    cdp_url: str | None = None,
+    asset_dir: str | Path | None = None,
+    do_submit: bool = True,
+    enable_spec_code: bool = False,
+    use_spec_db: bool = True,
+    ensure_login: bool = True,
+    shop: str | None = None,
+) -> dict[str, Any]:
+    """兼容：按飞书 record_id 拉「当前商品」再上架。"""
+    feishu = loader or DoudianFeishuLoader()
+    spec_code_map: dict[str, list[Any]] = {}
+    if use_spec_db:
+        try:
+            spec_code_map = load_spec_code_map()
+        except Exception as exc:  # noqa: BLE001
+            spec_code_map = {}
+            _ = exc
+
+    try:
+        product = feishu.load_product_for_publish(
+            record_id,
+            spec_code_map=spec_code_map,
+            enable_code=enable_spec_code,
+        )
+    except FeishuLoadError as exc:
+        raise AutoPublishError(str(exc)) from exc
+
+    return publish_from_task_params(
+        product,
+        loader=feishu,
+        cdp_url=cdp_url,
+        asset_dir=asset_dir,
+        do_submit=do_submit,
+        enable_spec_code=False,
+        use_spec_db=False,
+        update_feishu=True,
+        ensure_login=ensure_login,
+        shop=shop,
+    )
+
+
+def run_auto_publish_loop(
+    *,
+    channel: str | None = None,
+    shop: str | None = None,
+    consumer: str | None = None,
+    cdp_url: str | None = None,
+    asset_dir: str | Path | None = None,
+    wait_seconds: float = 5,
+    max_tasks: int = 0,
+    do_submit: bool = True,
+    enable_spec_code: bool = False,
+    ensure_login: bool = True,
+    write_db: bool = True,
+    exit_when_empty: bool = False,
+) -> list[dict[str, Any]]:
+    """循环取任务并上架。
+
+    - ``max_tasks=0``：不限制单数
+    - ``exit_when_empty=False``（默认）：队列空时保持浏览器登录，继续轮询
+    - ``exit_when_empty=True``：队列空则结束（旧行为）
+
+    浏览器在循环外打开/关闭；每单：飞书回写 → MySQL 写本单 → ack。
+    """
+    log = get_logger("doudian.publish.auto")
+    channel = (channel or _env("DOUDIAN_PUBLISH_CHANNEL") or "抖音").strip()
+    shop = (shop or _env("DOUDIAN_PUBLISH_SHOP")).strip()
+    consumer = (
+        consumer or _env("DOUDIAN_PUBLISH_CONSUMER") or "doudian-auto"
+    ).strip()
+    if not shop:
+        raise AutoPublishError("缺少店铺名 DOUDIAN_PUBLISH_SHOP")
+
+    cdp = resolve_cdp_url(cdp_url, _env("DOUDIAN_CHROME_CDP"))
+    _ = cdp
+    log.info(
+        "步骤:队列循环开始 channel=%s shop=%s consumer=%s exit_when_empty=%s wait=%ss",
+        channel,
+        shop,
+        consumer,
+        exit_when_empty,
+        wait_seconds,
+    )
+
+    hub = TaskHubClient()
+    loader = DoudianFeishuLoader()
+    reports: list[dict[str, Any]] = []
+    n = 0
+
+    # 循环前：读规格编号库（失败不阻断；enable_spec_code 时才真正用到）
+    spec_code_map: dict[str, list[Any]] = {}
+    try:
+        spec_code_map = load_spec_code_map()
+        log.info("步骤:已读上架规格信息表 templates=%s", len(spec_code_map))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("步骤:读上架规格信息表失败（继续）: %s", exc)
+
+    publish_browser: DoudianPublishBrowser | None = None
+    try:
+        log.info("步骤:打开抖店首页（浏览器跨任务复用）")
+        try:
+            publish_browser = DoudianPublishBrowser()
+            publish_browser.open()
+            publish_browser.page.goto(
+                resolve_home_url(),
+                wait_until="domcontentloaded",
+                timeout=60_000,
+            )
+        except BrowserLoginError as exc:
+            raise AutoPublishError(str(exc)) from exc
+        log.info("步骤:首页已打开 url=%s", publish_browser.page.url)
+
+        while True:
+            if max_tasks and n >= max_tasks:
+                break
+
+            # 整轮任务包在 try 里：单笔失败只记日志/ack，不退出循环
+            task: dict[str, Any] | None = None
+            record_id = ""
+            task_params: dict[str, Any] | None = None
+            report: dict[str, Any] | None = None
+            try:
+                try:
+                    task = hub.take_task(
+                        channel, shop, consumer, wait_seconds=wait_seconds
+                    )
+                except TaskHubError as exc:
+                    log.warning("步骤:取任务失败，稍后继续: %s", exc)
+                    continue
+
+                if not task:
+                    if exit_when_empty:
+                        log.info("步骤:队列空，结束 n=%s", n)
+                        break
+                    # 保持登录：take_task 已按 wait_seconds 阻塞等待；空则继续轮询
+                    log.info(
+                        "步骤:队列空，保持登录继续轮询 n=%s wait=%ss",
+                        n,
+                        wait_seconds,
+                    )
+                    continue
+
+                record_id = str(task.get("record_id") or "").strip()
+                if not record_id:
+                    log.warning(
+                        "步骤:取到任务但无 record_id，跳过并继续 task_id=%s",
+                        task.get("task_id") or "-",
+                    )
+                    try:
+                        hub.ack_task(task, ok=False, error="缺少 record_id")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    reports.append(
+                        {
+                            "ok": [],
+                            "warn": [],
+                            "block": ["缺少 record_id"],
+                            "记录id": "",
+                            "task_id": task.get("task_id"),
+                        }
+                    )
+                    continue
+
+                n += 1
+                log.info(
+                    "步骤:取到任务 n=%s task_id=%s link_no=%s record_id=%s",
+                    n,
+                    task.get("task_id") or "-",
+                    task.get("link_no") or "-",
+                    record_id,
+                )
+                log.info(
+                    "步骤:按 record_id 查飞书构建上架参数 record_id=%s",
+                    record_id,
+                )
+                task_params = build_task_params_from_queue_task(
+                    task,
+                    loader=loader,
+                    spec_code_map=spec_code_map,
+                    enable_code=enable_spec_code,
+                )
+                log.info(
+                    "步骤:飞书上架参数就绪 链接编号=%s 销售产品=%s 规格n=%s 属性n=%s 状态=%s",
+                    task_params.get("链接编号") or "-",
+                    task_params.get("销售产品") or "-",
+                    len(task_params.get("规格模板_list") or {})
+                    if isinstance(task_params.get("规格模板_list"), dict)
+                    else 0,
+                    len(task_params.get("上架属性") or {})
+                    if isinstance(task_params.get("上架属性"), dict)
+                    else 0,
+                    task_params.get("上架状态") or "-",
+                )
+
+                # 已上架：ack 成功并继续下一单（对齐 process70）
+                if str(task_params.get("上架状态") or "") == "已上架":
+                    try:
+                        hub.ack_task(task, ok=True, error="已上架")
+                    except Exception as ack_exc:  # noqa: BLE001
+                        log.warning("步骤:ack已上架失败: %s", ack_exc)
+                    reports.append(
+                        {
+                            "ok": ["已上架，跳过"],
+                            "warn": [],
+                            "block": [],
+                            "skipped": True,
+                            "记录id": record_id,
+                        }
+                    )
+                    continue
+
+                task_shop = resolve_shop_name(
+                    task.get("shop"),
+                    task_params.get("shop"),
+                    task_params.get("销售店铺"),
+                    shop,
+                )
+                report = publish_from_task_params(
+                    task_params,
+                    loader=loader,
+                    cdp_url=cdp,
+                    asset_dir=asset_dir,
+                    do_submit=do_submit,
+                    ensure_login=ensure_login,
+                    write_db=write_db,
+                    shop=task_shop or None,
+                    browser=publish_browser,
+                    close_browser=False,
+                )
+
+                ok = not report.get("block") and (
+                    report.get("skipped")
+                    or report.get("商品ID")
+                    or not do_submit
+                )
+                try:
+                    hub.ack_task(
+                        task,
+                        ok=bool(ok),
+                        error="; ".join(report.get("block") or [])
+                        if not ok
+                        else "",
+                    )
+                except Exception as ack_exc:  # noqa: BLE001
+                    log.warning("步骤:ack失败（不阻断循环）: %s", ack_exc)
+                    report.setdefault("warn", []).append(f"ack失败: {ack_exc}")
+                reports.append(report)
+            except Exception as exc:  # noqa: BLE001
+                err = traceback.format_exc()
+                log.exception(
+                    "步骤:本单异常，继续下一单 task_id=%s record_id=%s err=%s",
+                    (task or {}).get("task_id") if task else "-",
+                    record_id or "-",
+                    exc,
+                )
+                rid = record_id or _record_id_of(
+                    task_params if isinstance(task_params, dict) else {}
+                )
+                if rid:
+                    try:
+                        loader.update_publish_status(
+                            rid, status="数据异常", remark=str(exc)[:500]
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                if task:
+                    try:
+                        hub.ack_task(task, ok=False, error=str(exc)[:500])
+                    except Exception:  # noqa: BLE001
+                        pass
+                reports.append(
+                    {
+                        "ok": [],
+                        "warn": [],
+                        "block": [str(exc)],
+                        "记录id": rid,
+                        "task_id": (task or {}).get("task_id") if task else None,
+                        "traceback": err,
+                    }
+                )
+                continue
+    finally:
+        if publish_browser is not None:
+            log.info("步骤:关闭浏览器")
+            publish_browser.close()
+
+    return reports
+
+
+def dump_reports(reports: list[dict[str, Any]]) -> str:
+    return json.dumps(reports, ensure_ascii=False, indent=2)

@@ -1,143 +1,139 @@
-### Task 4: CLI、README、端到端自检
+﻿### Task 4: `connect_cdp` + `close` + 导出与文档
 
 **Files:**
-- Create: `bianjie/cli.py`
-- Create: `README.md`
+- Modify: `browser/listen.py`
+- Modify: `browser/__init__.py`
+- Modify: `browser/README.md`
+- Modify: `tests/test_browser_listen.py`（选页逻辑用纯函数测，避免真 CDP）
 
 **Interfaces:**
-- Consumes: `BianjieClient`、`LoginError`；环境变量 `BIANJIE_USERNAME`、`BIANJIE_PASSWORD`、`BIANJIE_DEVICE_ID`、`BIANJIE_DOMAIN`、`BIANJIE_API_BASE`
-- Produces: `main() -> int`；`python -m bianjie` 可运行
+- Produces:
+  - `def select_page(browser, *, url_contains: str | None = None) -> Any`（可测纯函数）
+  - `NetworkListener.connect_cdp(cdp_url, *, url_contains=None) -> NetworkListener`
+  - `NetworkListener.close() -> None`
+  - `__init__.py` 导出：`BrowserListenError`, `BrowserListenTimeout`, `CapturedRequest`, `CapturedResponse`, `NetworkListener`, `parse_query`
 
-- [ ] **Step 1: 实现 `bianjie/cli.py`**
+- [ ] **Step 1: 写选页单测**
 
 ```python
-from __future__ import annotations
-
-import os
-import sys
-
-from dotenv import load_dotenv
-
-from .client import LoginError, BianjieClient
+from browser.listen import BrowserListenError, select_page
 
 
-def _require_env(name: str) -> str:
-    value = os.getenv(name, "").strip()
-    if not value:
-        raise SystemExit(f"missing required env: {name}")
-    return value
+class _P:
+    def __init__(self, url):
+        self.url = url
 
 
-def _mask_token(token: str | None) -> str:
-    if not token:
-        return "(none)"
-    if len(token) <= 12:
-        return "***"
-    return f"{token[:6]}...{token[-6:]}"
+class _Ctx:
+    def __init__(self, pages):
+        self.pages = pages
 
 
-def main() -> int:
-    load_dotenv()
-    username = _require_env("BIANJIE_USERNAME")
-    password = _require_env("BIANJIE_PASSWORD")
-    device_id = _require_env("BIANJIE_DEVICE_ID")
-    domain = os.getenv("BIANJIE_DOMAIN", "waai.ecbis.cn").strip() or "waai.ecbis.cn"
-    api_base = os.getenv("BIANJIE_API_BASE", "https://biprodapi.ecbis.cn/prod").strip()
+class _Browser:
+    def __init__(self, contexts):
+        self.contexts = contexts
 
-    client = BianjieClient(domain=domain, api_base=api_base)
+
+def test_select_page_by_contains():
+    b = _Browser([_Ctx([_P("https://a.com/"), _P("https://b.com/app")])])
+    page = select_page(b, url_contains="b.com")
+    assert page.url == "https://b.com/app"
+
+
+def test_select_page_missing_raises():
+    b = _Browser([_Ctx([_P("https://a.com/")])])
+    with pytest.raises(BrowserListenError):
+        select_page(b, url_contains="nope")
+
+
+def test_select_page_default_first():
+    b = _Browser([_Ctx([_P("https://first/"), _P("https://second/")])])
+    assert select_page(b).url == "https://first/"
+```
+
+- [ ] **Step 2: 实现 `select_page` / `connect_cdp` / `close`**
+
+```python
+def select_page(browser: Any, *, url_contains: str | None = None) -> Any:
+    contexts = list(getattr(browser, "contexts", []) or [])
+    if not contexts:
+        raise BrowserListenError("CDP 浏览器没有可用 context，请先打开网页。")
+    if url_contains:
+        for ctx in contexts:
+            for page in list(ctx.pages):
+                if url_contains in (page.url or ""):
+                    return page
+        raise BrowserListenError(
+            f"未找到 url 含 {url_contains!r} 的 page；请先打开目标站点。"
+        )
+    pages = list(contexts[0].pages)
+    if not pages:
+        raise BrowserListenError("当前 context 没有 page；请先打开网页。")
+    return pages[0]
+
+
+@classmethod
+def connect_cdp(cls, cdp_url: str, *, url_contains: str | None = None) -> "NetworkListener":
+    url = (cdp_url or "").strip()
+    if not url:
+        raise BrowserListenError("未设置 CDP 地址（如 http://127.0.0.1:9222）")
     try:
-        body = client.login(username, password, device_id)
-    except LoginError as exc:
-        print(f"login failed code={exc.code} content={exc.content} trace={exc.trace}", file=sys.stderr)
-        return 1
-    except Exception as exc:  # noqa: BLE001
-        print(f"login error: {exc}", file=sys.stderr)
-        return 1
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise BrowserListenError("缺少 playwright。请执行: pip install playwright") from exc
+    pw = sync_playwright().start()
+    try:
+        browser = pw.chromium.connect_over_cdp(url)
+    except Exception as exc:
+        pw.stop()
+        raise BrowserListenError(f"无法连接 CDP {url!r}: {exc}") from exc
+    try:
+        page = select_page(browser, url_contains=url_contains)
+    except BrowserListenError:
+        browser.close()
+        pw.stop()
+        raise
+    lis = cls(page)
+    lis._owns_connection = True
+    lis._pw = pw
+    lis._browser = browser
+    return lis
 
-    print(
-        "login ok "
-        f"code={body.get('code')} domain={body.get('domain')} "
-        f"trace={body.get('trace')} token={_mask_token(client.token)}"
-    )
-    return 0
 
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+def close(self) -> None:
+    self.stop()
+    if self._owns_connection:
+        try:
+            if self._browser is not None:
+                self._browser.close()
+        finally:
+            if self._pw is not None:
+                self._pw.stop()
+        self._browser = None
+        self._pw = None
+        self._owns_connection = False
 ```
 
-- [ ] **Step 2: 写 `README.md`**
-
-```markdown
-# 边界BI（bianjie）Client
-
-Python 客户端：模拟 `waai.ecbis.cn` 登录，并复用 Cookie 请求业务接口。
-
-## 安装
-
-```bash
-python -m pip install -r requirements.txt
-cp .env.example .env
-```
-
-在 `.env` 填入：
-
-- `BIANJIE_USERNAME` 账号
-- `BIANJIE_PASSWORD` 明文密码
-- `BIANJIE_DEVICE_ID` 浏览器 `localStorage.__ignore_device_id` 或抓包值
-
-## 登录自检
-
-```bash
-python -m bianjie
-```
-
-## 代码调用
+- [ ] **Step 3: 更新 `__init__.py` 导出**
 
 ```python
-from bianjie import BianjieClient
+from .listen import (
+    BrowserListenError,
+    BrowserListenTimeout,
+    CapturedRequest,
+    CapturedResponse,
+    NetworkListener,
+    parse_query,
+)
 
-client = BianjieClient()
-client.login(username, password, device_id)
-resp = client.get("/auth/info")
-print(resp.json())
+# 并入 __all__
 ```
-```
 
-- [ ] **Step 3: 跑单元测试**
+- [ ] **Step 4: README 增加「网络监听」小节**（通用 example.com 示例，禁止抖店专用表述）
 
-Run: `python -m pytest -v`  
+- [ ] **Step 5: 全量单测**
+
+Run: `pytest tests/test_browser_listen.py -v`  
 Expected: 全部 PASS
 
-- [ ] **Step 4: 本地登录自检（需用户已配置 `.env`）**
-
-Run: `python -m bianjie`  
-Expected: 打印 `login ok code=0 ...`；若未配置 `.env`，打印 `missing required env: ...` 并退出码非 0
-
-- [ ] **Step 5: Commit（可选）**
-
-```bash
-git add bianjie/cli.py README.md
-git commit -m "feat: add waai login CLI and README"
-```
-
 ---
-
-## Spec Coverage Checklist
-
-| Spec 项 | Task |
-|---------|------|
-| AES 密码加密 | Task 2 |
-| RSA access-referer | Task 2 |
-| Session 登录 + Cookie | Task 3 |
-| get/post 封装 | Task 3 |
-| `.env` 配置 + CLI | Task 1 + 4 |
-| `.gitignore` / `.env.example` / README | Task 1 + 4 |
-| 不提交真实凭据 | Task 1 `.gitignore` |
-| LoginError | Task 3 |
-
-## Self-Review Notes
-
-- 无 TBD/TODO 占位
-- 接口名在 Task 2/3/4 间一致：`encrypt_password`、`build_access_referer`、`BianjieClient.login/get/post`
-- 首版不做抓包密文兜底（与 spec「首版不做」一致）

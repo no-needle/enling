@@ -15,7 +15,7 @@
 ----------------
 1. `BIANJIE_DEVICE_ID`：显式指定（最高优先级）
 2. 否则用 `BIANJIE_MACHINE`（默认主机名）+ `BIANJIE_BROWSER`（默认 chrome）
-   去 `.bianjie_devices.json` 查找
+   去 `bianjie/.bianjie_devices.json` 查找
 3. 找不到 → 提示先 `device collect`
 默认采集走本机 Google Chrome（Playwright channel=chrome），不下载 Chromium。
 
@@ -42,20 +42,20 @@ from typing import Any
 # Path：判断 Session 文件是否已存在，用于 login 风控提示。
 from pathlib import Path
 
-from dotenv import load_dotenv
+from common.envload import load_envs
 
 from .client import DEFAULT_SESSION_PATH, LoginError, SessionExpiredError, BianjieClient
 from .demand import DemandApiError
 from .verify import verify_dy_root_keywords
-from .device_collect import ensure_device_id
-from .device_store import (
+from .device.collect import ensure_device_id
+from .device.store import (
     DEFAULT_DEVICES_PATH,
     default_machine,
     list_devices,
     resolve_device_id,
     upsert_device,
 )
-from .session_import import (
+from .session.import_cookies import (
     SessionImportError,
     format_cdp_setup_help,
     import_browser_session,
@@ -443,7 +443,7 @@ def cmd_request(method: str, path: str, session_file: str, data_json: str | None
 
 def cmd_device_collect(browser: str, headless: bool) -> int:
     """打开 BI 站点同源页采集 deviceId（优先读 localStorage，与 DevTools 一致）。"""
-    from .device_collect import collect_device_id
+    from .device.collect import collect_device_id
 
     machine = _machine_from_env()
     try:
@@ -782,7 +782,7 @@ def cmd_session_import_browser(args: argparse.Namespace, session_file: str) -> i
 
 def main(argv: list[str] | None = None) -> int:
     """CLI 主入口。未给子命令时默认 login。"""
-    load_dotenv()
+    load_envs("bianjie")
     parser = build_parser()
     args = parser.parse_args(argv)
     session_file = args.session or _session_path()

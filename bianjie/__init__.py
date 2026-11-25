@@ -12,8 +12,8 @@
 
 from .client import LoginError, SessionExpiredError, BianjieClient
 from .demand import DemandApiError
-from .device_collect import ensure_device_id
-from .device_store import resolve_device_id
+from .device.collect import ensure_device_id
+from .device.store import resolve_device_id
 
 __all__ = [
     "DemandApiError",

@@ -2,12 +2,35 @@
 
 from __future__ import annotations
 
-from bianjie.verify import filter_roots_by_demand, normalize_root_list, verify_dy_root_keywords
+from bianjie.verify import (
+    filter_roots_by_demand,
+    group_roots_by_demand,
+    normalize_root_list,
+    verify_dy_root_keywords,
+)
 
 
 def test_normalize_root_list_from_key_word_vo_list():
     raw = {"keyWordVoList": [{"rootWord": "a", "demand": [1]}], "useAi": False}
     assert normalize_root_list(raw)[0]["rootWord"] == "a"
+
+
+def test_group_roots_by_demand():
+    raw = {
+        "keyWordVoList": [
+            {"rootWord": "牙胶", "demand": [0]},
+            {"rootWord": "婴儿", "demand": [1]},
+            {"rootWord": "专用", "demand": [3]},
+            {"rootWord": "世喜", "demand": [5]},
+            {"rootWord": "口欲期", "demand": [8]},
+        ]
+    }
+    grouped = group_roots_by_demand(raw)
+    assert grouped["品类需求"] == {"demand_id": 0, "rootWord": ["牙胶"]}
+    assert grouped["人群需求"]["rootWord"] == ["婴儿"]
+    assert grouped["功能需求"]["demand_id"] == 3
+    assert grouped["品牌需求"]["rootWord"] == ["世喜"]
+    assert grouped["其他需求"]["rootWord"] == ["口欲期"]
 
 
 def test_filter_roots_by_demand_id():

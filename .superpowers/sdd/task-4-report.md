@@ -1,83 +1,94 @@
-# Task 4 Report: CLI、README、端到端自检
+# Task 4 报告：`connect_cdp` + `close` + 导出与文档
 
-## Summary
+## 状态
 
-实现 `bianjie/cli.py` 与根目录 `README.md`，完成 `python -m bianjie` 登录自检入口及文档；运行单元测试与 CLI 冒烟验证。
+**完成**
 
-## Step 1: `bianjie/cli.py`
+## 提交
 
-- 自 `.env`（`dotenv.load_dotenv()`）读取 `BIANJIE_USERNAME`、`BIANJIE_PASSWORD`、`BIANJIE_DEVICE_ID`（必填）
-- 可选：`BIANJIE_DOMAIN`（默认 `waai.ecbis.cn`）、`BIANJIE_API_BASE`（默认 `https://biprodapi.ecbis.cn/prod`）
-- 调用 `BianjieClient.login`；`LoginError` 与其它异常写入 stderr，退出码 `1`
-- 成功时打印 `login ok`，token 经 `_mask_token` 脱敏
-- 缺失必填环境变量时 `SystemExit`，消息 `missing required env: <NAME>`
+无（按约束未执行 git commit）
 
-与 brief 代码块一致。
+## 实现摘要
 
-## Step 2: `README.md`
+### 1. `select_page(browser, *, url_contains=None)`
 
-- 安装：`pip install -r requirements.txt`、`cp .env.example .env`
-- 环境变量说明、登录自检命令、代码调用示例
+- 位置：`browser/listen.py`
+- 遍历 `browser.contexts` 与 `ctx.pages`
+- `url_contains` 有值时：子串匹配 `page.url`，未找到抛 `BrowserListenError`
+- 无 `url_contains`：取首 context 的首个 page
+- 空 context / 空 pages 均有明确中文错误信息
 
-与 brief 一致。
+### 2. `NetworkListener.connect_cdp(cdp_url, *, url_contains=None)`
 
-## Step 3: 单元测试
+- `@classmethod`，懒加载 `playwright.sync_api.sync_playwright`
+- 空 CDP URL、ImportError、`connect_over_cdp` 失败、选页失败均有清理（`browser.close` / `pw.stop`）并包装为 `BrowserListenError`
+- 成功时设置 `_owns_connection=True`、`_pw`、`_browser`
 
-```text
-python -m pytest -v
-```
+### 3. `NetworkListener.close()`
 
-| Result | Count |
-|--------|-------|
-| PASSED | 5 |
+- 先 `stop()` 摘除 page 钩子
+- 仅当 `_owns_connection` 时关闭 browser 并 `pw.stop()`，重置占位字段
+
+### 4. `browser/__init__.py`
+
+- 包 docstring 增补「网络监听」一句
+- 导出：`BrowserListenError`, `BrowserListenTimeout`, `CapturedRequest`, `CapturedResponse`, `NetworkListener`, `parse_query`
+- 原有 session/cookie/CDP 导出未改动
+
+### 5. `browser/README.md`
+
+- 新增「网络监听」小节：example.com / `/api/data` 示例
+- 无抖店、a_bogus、msToken 等业务表述
+- 模块表增加 `listen.py`
+
+## 测试
+
+命令：`python -m pytest tests/test_browser_listen.py -v`
+
+| 结果 | 数量 |
+|------|------|
+| PASSED | 12 |
 | FAILED | 0 |
 
-用例：`tests/test_client.py`（3）、`tests/test_crypto.py`（2）。
+新增用例：
 
-## Step 4: 本地登录自检
+- `test_select_page_by_contains`
+- `test_select_page_missing_raises`
+- `test_select_page_default_first`
 
-工作区无 `.env`（未配置真实凭据，符合安全要求）。
+`connect_cdp` / `close` 未做集成测（需真 CDP），逻辑与 brief 一致，选页路径已由单测覆盖。
 
-```text
-python -m bianjie
-missing required env: BIANJIE_USERNAME
-退出码: 1
-```
+## 变更文件
 
-行为符合 brief「未配置 `.env` 时打印 missing required env 并非零退出」。未执行真实网络登录。
+- `browser/listen.py` — `select_page`, `connect_cdp`, `close`
+- `browser/__init__.py` — 导出与 docstring
+- `browser/README.md` — 网络监听文档
+- `tests/test_browser_listen.py` — 选页单测
 
-## Step 5: Commit
+## 风险与后续
 
-| Field | Value |
-|-------|-------|
-| Hash | `b31ead4` |
-| Subject | `feat: add waai login CLI and README` |
-| Files | `bianjie/cli.py`, `README.md` |
-| Author | `waai-dev <dev@local>` |
+- `connect_cdp` 在 Windows 默认 Chrome 用户目录下可能仍无法连接（与现有 `cdp.py` 文档一致）；监听场景需非默认 `--user-data-dir` + 调试端口，或用户自行保证 9222 可用
+- 可考虑后续 Task 增加 `connect_cdp` 的 mock 单测（monkeypatch `sync_playwright`）
 
-## Spec Coverage (Task 4)
+## 验收对照 brief
 
-| 项 | 状态 |
+| 项 | 完成 |
 |----|------|
-| `.env` 配置 + CLI | ✅ |
-| README | ✅ |
-| 不打印完整 token | ✅（`_mask_token`） |
-| `python -m bianjie` 经 `__main__.py` 转调 `cli.main` | ✅ |
+| `select_page` + 单测 | ✓ |
+| `connect_cdp` / `close` | ✓ |
+| `__init__.py` 导出 | ✓ |
+| README 通用示例 | ✓ |
+| `pytest tests/test_browser_listen.py -v` 全绿 | ✓ |
 
-## Self-Review
+## Fix
 
-- 无 TBD/TODO 占位
-- 接口与 Task 2/3 一致：`BianjieClient`、`LoginError`、`login`
-- `.env` 未纳入版本库；`.gitignore` 已在 Task 1 配置
+文档澄清：`NetworkListener.close()` 在 `connect_cdp` 所有权下，Playwright `browser.close()` 仅断开 CDP 附着，不结束用户 Chrome 进程（与 `browser/cdp.py` 一致）。
 
-## Concerns
+**测试**（`python -m pytest tests/test_browser_listen.py -v`）：
 
-1. **无 `.env` 时仅能验证缺失变量路径**；真实 `login ok code=0` 需用户本地配置后自行复测。
-2. **`python -m bianjie` 导入链**：`bianjie` 包加载时 `__init__.py` 会导入 `client`；当前 `client` 已存在，无 Task 1 时期的 `ModuleNotFoundError`。
+| 结果 | 数量 |
+|------|------|
+| PASSED | 12 |
+| FAILED | 0 |
 
-## Files Touched
-
-| File | Action |
-|------|--------|
-| `bianjie/cli.py` | Created |
-| `README.md` | Created |
+变更：`browser/listen.py`（`close()` docstring + 行内注释）、`browser/README.md`（网络监听小节）。无行为改动；未 git commit。

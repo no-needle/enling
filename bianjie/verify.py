@@ -21,6 +21,19 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+# 前端 ProductMain 需求分类：{label, id}（全部需求 id=-1 不在此表）
+DEMAND_ID_TO_NAME: dict[int, str] = {
+    0: "品类需求",
+    1: "人群需求",
+    2: "属性需求",
+    3: "功能需求",
+    4: "场景需求",
+    5: "品牌需求",
+    6: "定制需求",
+    7: "风格需求",
+    8: "其他需求",
+}
+
 
 class _DemandClient(Protocol):
     def root_key_list_by_dy(self, **kwargs: Any) -> Any: ...
@@ -43,6 +56,52 @@ def normalize_root_list(payload: Any) -> list[dict[str, Any]]:
         if "rootWord" in payload or "root" in payload:
             return [payload]
     return []
+
+
+def group_roots_by_demand(payload: Any) -> dict[str, dict[str, Any]]:
+    """按 demand id 分组词根，键为中文需求分类名。
+
+    对齐前端标签：0 品类 … 8 其他。
+
+    返回示例::
+
+        {
+          "品类需求": {"demand_id": 0, "rootWord": ["牙胶", "磨牙棒"]},
+          "品牌需求": {"demand_id": 5, "rootWord": ["世喜"]},
+        }
+
+    多 id 的词根会进入多个组；同组 rootWord 按首次出现去重保序。
+    """
+    rows = normalize_root_list(payload)
+    buckets: dict[int, list[str]] = {}
+    seen: dict[int, set[str]] = {}
+
+    for row in rows:
+        word = root_word_of(row)
+        if not word:
+            continue
+        demand = row.get("demand") or row.get("demandIds") or []
+        if not isinstance(demand, list):
+            demand = [demand]
+        for did in demand:
+            if did is None:
+                continue
+            try:
+                did_i = int(did)
+            except (TypeError, ValueError):
+                continue
+            if did_i not in buckets:
+                buckets[did_i] = []
+                seen[did_i] = set()
+            if word not in seen[did_i]:
+                seen[did_i].add(word)
+                buckets[did_i].append(word)
+
+    out: dict[str, dict[str, Any]] = {}
+    for did_i in sorted(buckets.keys()):
+        name = DEMAND_ID_TO_NAME.get(did_i, f"需求{did_i}")
+        out[name] = {"demand_id": did_i, "rootWord": buckets[did_i]}
+    return out
 
 
 def _as_str_list(value: Any) -> list[str]:

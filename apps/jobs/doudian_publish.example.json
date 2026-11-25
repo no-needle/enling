@@ -1,0 +1,40 @@
+{
+  "job": "doudian_publish",
+  "env_packages": ["doudian"],
+  "payload": {
+    "do_submit": false,
+    "update_feishu": true,
+    "shop": "示例店铺",
+    "task_params": {
+      "链接编号": "LBLJ示例",
+      "销售渠道": "抖音",
+      "销售产品": "示例商品",
+      "销售店铺": "示例店铺",
+      "shop": "示例店铺",
+      "运费模版": "抖音运费模板【金豪炜0902】",
+      "属性模版名称": "示例属性模版",
+      "属性模版表": [
+        {
+          "link": "https://example.feishu.cn/base/APPTOKEN?table=TABLEID",
+          "text": "待产用品_抖音",
+          "type": "url"
+        }
+      ],
+      "规格模版名称": "示例规格模版",
+      "完整类目": "母婴用品>孕产妇用品>待产用品",
+      "品牌": "哇爱",
+      "链接长标题": "示例长标题",
+      "产品短标题": "示例短标题",
+      "上架状态": "待上架",
+      "记录id": "recXXXXXXXX",
+      "选择素材": [
+        {
+          "table_id": "tbleNuZSW2NPh5CL",
+          "record_ids": ["rec素材记录"],
+          "text": "示例素材",
+          "type": "text"
+        }
+      ]
+    }
+  }
+}

@@ -63,11 +63,12 @@ from dotenv import load_dotenv
 
 | 库 | 作用 |
 |----|------|
-| `requests` | HTTP；`Session` 管 Cookie |
+| `requests` | HTTP；`Session` 管 Cookie；`common.jfbym` 调云码识别 API |
 | `cryptography` | AES 密码、RSA `access-referer` |
 | `python-dotenv` | 加载 `.env` |
 | `pytest` | 单元测试 |
 | `responses` | mock HTTP，单测不打外网 |
+| `pymysql` | MySQL；公共 `common.db` 包 |
 
 ### 标准库
 
@@ -80,13 +81,16 @@ from dotenv import load_dotenv
 | `time` | 毫秒时间戳（对齐 `Date.now()`） |
 | `urllib.parse` | `urljoin` 拼 URL |
 | `typing` | 类型标注 |
+| `zipfile` | 解压飞书素材 zip |
+| `logging` | 应用运行日志（见 `common.runlog`） |
 
 新增库时：在**导入处注释** + **README 或本文件表格**至少更新一处。
 
 ## 安全与凭据
 
 - 禁止把真实账号、密码、`deviceId`、完整 token 提交进仓库
-- 凭据只放 `.env`（已被 gitignore）；仓库只保留 `.env.example`
+- 凭据分层：仓库根 `.env` **只写公共**（`FEISHU_*` 含 `FEISHU_WEBHOOK_*` / `MYSQL_*` / `JFBYM_*` / `TASKHUB_*`）；业务写到 `bianjie/.env`、`doudian/.env` 等。统一用 `common.envload.load_envs("包名")` 加载（先根后包）。禁止把真实 Webhook URL / 云码 token 提交进仓库。
+- 仓库只提交 `*.env.example`；各层 `.env` 均 gitignore
 - 日志/CLI 输出中的 token 必须脱敏（前后缀），禁止整段 JWT 打印
 
 ## 浏览器反调试（Paused in debugger）
@@ -101,16 +105,35 @@ from dotenv import load_dotenv
 ## 项目结构约定
 
 ```text
-bianjie/               # 边界BI 业务包（crypto/client/demand/verify/cli…）
-feishu/                # 公共飞书多维表（鉴权 + CRUD，多项目可复用）
-browser/               # 公共浏览器能力（Cookie/CDP→session 等，可扩展）
+bianjie/               # 业务库：边界BI（docs/ + session/ device/）
+doudian/               # 业务库：抖店（docs/；公共 browser.auth=ensure_login/switch_shop；上架 publish/）
+kwaixiaodian/          # 业务库：快手小店 SYT（docs/ + session/）
+tmall/                 # 业务库：天猫/千牛（docs/ + session/）
+apps/                  # 任务入口（JOB_NAME + run(payload)）
+common/                # 公共能力命名空间
+  feishu/              # 飞书鉴权 + 多维表 + 素材下载
+  browser/             # Cookie/CDP/网络监听
+  db/                  # MySQL
+  jfbym/               # 云码图像验证码识别（JFBYM_TOKEN）
+  sms/                 # 短信验证码接码轮询（MYSQL_* / SMS_*；多平台登录共用）
+  taskhub/             # 任务队列网关客户端
+scheduler/             # （后期）24h 常驻 → apps.run_job
 tests/
 docs/风控说明.md
-.bianjie_session.json  # 登录 Cookie，gitignore
-.bianjie_devices.json  # deviceId 设备库，gitignore
+bianjie/.bianjie_session.json          # 登录 Cookie，gitignore
+bianjie/.bianjie_devices.json          # deviceId 设备库，gitignore
+doudian/.doudian_session.json          # 抖店 Cookie，gitignore
+kwaixiaodian/.kwaixiaodian_session.json  # 快手小店 Cookie，gitignore
+tmall/.tmall_session.json              # 天猫 Cookie，gitignore
 ```
 
-- 本仓库可承载多个业务：边界 BI 用 `bianjie/`；飞书放 `feishu/`；浏览器通用能力放 `browser/`，其它项目直接 import
+- **分层**：业务库顶层；公共能力进 `common.*`；可调度任务进 `apps/`。任务**一键运行**约定：唯一入参为一个 JSON（`apps/jobs/*.json`），`python -m apps path/to/job.json`；调度器消费同形消息。
+- **CDP 默认**：任务未写 `cdp_url` 时用 `common.defaults.resolve_cdp_url`（`CHROME_CDP` → 各业务 `*_CHROME_CDP` → `http://127.0.0.1:9222`）。
+- **抖店上架顺序**：先同步日常 Chrome `Default` 登录态到 `.doudian_chrome_profile`，再 `DoudianPublishBrowser` 打开（Chrome 禁止默认目录 DevTools）→ 等人登录（若 Cookie 有效会很快过）→ 补属性/规格/素材 → 同窗采签提交。日常 Chrome 须先完全退出。可用 `ensure_login=false` / `--skip-login` 跳过登录等待。
+- **抖店上架入参**：`payload.task_params` = 队列商品字段；素材路径与 `规格模板_list` 用时从压缩包/飞书关联表补齐，不必预写。`record_id` 仅作兼容（从飞书拉单）。
+- **运行日志**：`apps.run_job` 自动 `common.runlog.ensure_run_log`；文件在 `logs/{job}/`，默认保留 48h（`APP_LOG_RETENTION_HOURS`）。写应用时关键步骤用 `get_logger(JOB_NAME).info("步骤:…")`，勿把 token/整包凭据打进日志。
+- **验证码识别**：图像类走公共包 `common.jfbym`（云码 https://www.jfbym.com，根 `.env` 的 `JFBYM_TOKEN`）；本包只返回识别结果，不自动拖滑块。抖店上架页滑块默认仍可 `human_gate` 等人；登录等场景由业务截图后调 `JfbymClient` 再自行拖动。
+- **短信接码**：登录发码后查库抽码走公共包 `common.sms`（`wait_sms_code` / `extract_sms_code`；根 `.env` 的 `MYSQL_*` + 可选 `SMS_*`）。各业务（抖店等）不要再各自复制轮询逻辑；`doudian.browser.sms_code` 仅为兼容再导出。
 - 登录接口字段、加密参数必须与前端/抓包对齐，不要擅自“优化”算法模式（例如把 ECB 改成 GCM）
 - deviceId 按 `(machine, browser)` 落库；解析顺序：`BIANJIE_DEVICE_ID` > 设备库 > **自动采集并落库**（`ensure_device_id`，登录前执行）
 - 改协议相关逻辑时，优先补/改单测，再改实现
@@ -121,4 +144,4 @@ docs/风控说明.md
 ## 沟通
 
 - 回复用户用简体中文，直接、简洁
-- 完成功能后说明怎么跑（安装、`.env`、`python -m bianjie`），不要只丢代码不给用法
+- 完成功能后说明怎么跑（安装、根 `.env` + 业务包 `.env`、`python -m bianjie`），不要只丢代码不给用法

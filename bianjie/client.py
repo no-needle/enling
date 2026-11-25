@@ -35,7 +35,7 @@ import time
 # typing：类型标注辅助。Any 表示不做细类型约束，运行时无额外开销。
 from typing import Any
 
-# Path：路径操作。session 文件默认写到项目根下的 `.bianjie_session.json`。
+# Path：路径操作。session 默认写在本包目录 `bianjie/.bianjie_session.json`。
 from pathlib import Path
 
 # urllib.parse：URL 解析/拼接工具集（标准库，不必装第三方）。
@@ -50,8 +50,9 @@ import requests
 from .crypto import build_access_referer, encrypt_password
 from .demand import DEFAULT_PLUGS_BASE, DemandApiError, DemandMixin
 
-# 默认会话文件：含 Cookie，等同“登录态”，必须进 .gitignore，不能提交。
-DEFAULT_SESSION_PATH = Path(".bianjie_session.json")
+# 默认会话文件：落在 bianjie/ 包目录（与业务包同级存放，勿提交）。
+_PACKAGE_DIR = Path(__file__).resolve().parent
+DEFAULT_SESSION_PATH = _PACKAGE_DIR / ".bianjie_session.json"
 
 # 前端 axios 拦截器里会把这些业务码当成“登录态失效”，触发重新登录/刷新。
 # 抓包 JSON 往往仍是 HTTP 200，所以不能只看 status_code，必须看 body.code。

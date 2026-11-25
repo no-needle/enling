@@ -1,12 +1,33 @@
+# 分层 .env：根公共 + 各业务包；只提交 *.example
 .env
+**/.env
+!**/.env.example
 .bianjie_session.json
 *.bianjie_session.json
 .bianjie_devices.json
 *.bianjie_devices.json
 .bianjie_chrome_profile/
+.chrome_debug_profile/
+.*_chrome_debug_profile/
+.doudian_chrome_profile/
+.doudian_session.json
+*.doudian_session.json
+.kwaixiaodian_session.json
+*.kwaixiaodian_session.json
+.tmall_session.json
+*.tmall_session.json
+.photo_list_probe.json
+.photo_list*.json
+.tmp/
+# 应用运行日志（默认保留 48h，勿提交）
+logs/
 # 本地抓取/验证落盘（含业务数据，勿提交）
 root_key_list_out*.json
+root_analysis_out.json
 verify_out.json
+# 本地一键任务入参（含店铺/record 等，勿提交）
+apps/jobs/*.local.json
+apps/jobs/local/
 .venv/
 venv/
 __pycache__/

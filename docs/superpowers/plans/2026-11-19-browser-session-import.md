@@ -23,7 +23,7 @@
 | `bianjie/session_import.py` | 过滤、payload、CDP、写文件 |
 | `bianjie/cli.py` | `session import-browser` |
 | `tests/test_session_import.py` | mock 单测 |
-| `bianjie/README.md` / `.env.example` | 用法 |
+| `bianjie/docs/README.md` / `.env.example` | 用法 |
 
 ## Task 1: 纯函数 + 单测
 

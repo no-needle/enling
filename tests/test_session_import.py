@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from bianjie.session_import import (
+from bianjie.session.import_cookies import (
     SessionImportError,
     cookies_to_session_payload,
     filter_ecbis_cookies,

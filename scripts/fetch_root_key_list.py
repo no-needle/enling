@@ -17,9 +17,8 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT))
 
-from dotenv import load_dotenv
-
-from bianjie.client import BianjieClient
+from common.envload import load_envs
+from bianjie.client import DEFAULT_SESSION_PATH, BianjieClient
 from bianjie.demand import DemandApiError
 
 # ----- 改这里切换单条测试类目 -----
@@ -39,10 +38,10 @@ DATES_TYPE = "month"
 
 
 def main() -> int:
-    load_dotenv(_ROOT / ".env")
+    load_envs("bianjie")
 
     client = BianjieClient()
-    client.load_session(_ROOT / ".bianjie_session.json")
+    client.load_session(DEFAULT_SESSION_PATH)
 
     print(
         f"platform={PLATFORM} cate_id={CATE_ID} first_cate_id={FIRST_CATE_ID} "

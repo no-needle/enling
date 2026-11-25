@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from bianjie.device_store import (
+from bianjie.device.store import (
     lookup_device_id,
     normalize_browser,
     resolve_device_id,
@@ -60,7 +60,7 @@ def test_upsert_lookup_and_resolve(tmp_path: Path):
 
 def test_ensure_device_id_auto_collects_when_missing(tmp_path: Path, monkeypatch):
     """库中无记录时，ensure_device_id 应自动采集并落库。"""
-    from bianjie import device_collect
+    from bianjie.device import collect as device_collect
 
     store = tmp_path / "devices.json"
     fake = "AUTO1111222233334444555566667777,AUTO88889999AAAABBBBCCCCDDDDEEEE"

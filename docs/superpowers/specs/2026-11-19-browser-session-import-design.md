@@ -48,7 +48,7 @@ chrome.exe --remote-debugging-port=9222 --user-data-dir="%LOCALAPPDATA%\Google\C
 bianjie/session_import.py   # CDP 读 Cookie、过滤、组装 payload、写文件
 bianjie/cli.py              # session import-browser
 tests/test_session_import.py
-bianjie/README.md
+bianjie/docs/README.md
 .env.example                # 旁注：导入后测试勿 login
 ```
 

@@ -6,8 +6,8 @@ import json
 
 import responses
 
-from feishu.auth import FeishuAuth, FeishuApiError
-from feishu.bitable import BitableClient
+from common.feishu.auth import FeishuAuth, FeishuApiError
+from common.feishu.bitable import BitableClient
 
 
 @responses.activate

@@ -1,61 +1,64 @@
-# Task 2 Report: crypto 模块（TDD）
+# Task 2 报告：数据类 + 过滤器 + 回调注册（假 Page）
 
-## Status
+## 状态
 
-**DONE**
+**完成** — `NetworkListener`、快照数据类、URL/谓词过滤与 `off` 注销已实现；未触及 `wait_for_*` / `connect_cdp` / `close`（留给 Task 3/4）。
 
-## TDD 证据
+## 变更文件
+
+| 文件 | 说明 |
+|------|------|
+| `browser/listen.py` | 追加 `CapturedRequest` / `CapturedResponse`、`NetworkListener`、`_match_url` / `_capture_*`；保留 Task 1 符号 |
+| `tests/test_browser_listen.py` | 追加 `FakePage` / `FakeRequest` / `FakeResponse` 与 3 个回调过滤用例 |
+
+## TDD
 
 ### RED（Step 2）
 
-```
-$env:PYTHONPATH="d:\spider\p1"; python -m pytest tests/test_crypto.py -v
-============================= test session starts =============================
-...
-E   ModuleNotFoundError: No module named 'waai.crypto'
-ERROR tests/test_crypto.py
+```text
+python -m pytest tests/test_browser_listen.py::test_on_request_url_contains_and_regex -v
 ```
 
-在创建 `bianjie/crypto.py` 之前，收集阶段因缺少 `waai.crypto` 失败，符合 brief 预期。
+```text
+ImportError: cannot import name 'CapturedRequest' from 'browser.listen'
+ERROR tests/test_browser_listen.py
+```
 
 ### GREEN（Step 4）
 
-```
-tests/test_crypto.py::test_encrypt_password_known_vector PASSED          [ 50%]
-tests/test_crypto.py::test_build_access_referer_shape_and_decryptable PASSED [100%]
-============================== 2 passed in 0.06s ==============================
+```text
+python -m pytest tests/test_browser_listen.py -v
 ```
 
-## 实现内容
+```text
+7 passed in 0.04s
+```
 
-1. **tests/test_crypto.py** — 与 brief Step 1 代码块一致：AES 往返解密断言、`build_access_referer` 形状与 RSA-1024 密文长度断言。
-2. **bianjie/crypto.py** — 与 brief Step 3 代码块一致：`AES_KEY`、`RSA_PUBLIC_KEY_DER_B64`、`encrypt_password`、`build_access_referer`。
-3. **bianjie/__init__.py**（Task 2 附属修复）— 对 `.client` 使用 `try/except ImportError`，在 Task 3 之前允许 `from bianjie.crypto import ...` 而不因缺失 `client` 在包初始化时失败。
+用例列表：
 
-未实现 `client` / `cli`。
+- Task 1：`test_parse_query_*`（3）、`test_timeout_is_listen_error`（1）
+- Task 2：`test_on_request_url_contains_and_regex`、`test_off_stops_callback`、`test_predicate_and_with_contains`
 
-## Git 提交
+## 设计要点
 
-- **Subject:** `feat: add waai password and access-referer crypto`
-- **纳入文件:** `bianjie/crypto.py`, `tests/test_crypto.py`, `bianjie/__init__.py`
+1. **不可变快照**：`frozen=True` dataclass，避免 Playwright 对象在异步回调中被改写。
+2. **过滤顺序**：先 `url_contains`，再 `url_regex`，最后可选 `predicate`；与 brief 一致。
+3. **假 Page 契约**：`page.on` / `remove_listener` + `emit_request` / `emit_response`，与 Playwright API 形状对齐，便于单测不装浏览器。
+4. **占位字段**：`NetworkListener` 内 `_owns_connection` / `_pw` / `_browser` 为后续 CDP 连接 Task 预留，本 Task 不使用。
 
-## 变更文件清单
+## 注释规范
 
-| 文件 | 操作 |
-|------|------|
-| `tests/test_crypto.py` | 新建 |
-| `bianjie/crypto.py` | 新建 |
-| `bianjie/__init__.py` | 修改（惰性 client 导入） |
+新增标准库导入（`dataclasses`、`re`、`uuid`、`typing`）均按 AGENTS.md 在 import 区写用途说明；关键路径（`start`/`stop`、事件入口）有简短中文 docstring。
 
-## 自检
+## Git
 
-- [x] 测试先于实现编写，RED 后再 GREEN
-- [x] 实现与 brief 代码块一致
-- [x] 2/2 测试通过（`PYTHONPATH=d:\spider\p1`）
-- [x] 范围外无 client/cli
-- [x] `__init__.py` 修复已记入本报告
+按约束：**未提交**。
 
-## Concerns
+## 风险 / 后续
 
-- 测试中 `from cryptography.hazmat.primitives.asymmetric import padding` 未使用（与 brief 一致，可保留至后续需要私钥解密测试时再删）。
-- Task 3 恢复 `client` 后，`__init__.py` 的 `except ImportError` 分支在正常安装下不再触发，可保留以兼容部分导入路径。
+- `stop()` 中 `remove_listener` 异常被吞掉，真 Playwright 若钩子不一致可能静默泄漏订阅（Task 3/4 可加强日志或严格校验）。
+- `wait_for_*` 尚未实现，订阅仅支持主动回调模式。
+
+## Commits
+
+无。

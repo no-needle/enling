@@ -1,0 +1,35 @@
+"""飞书素材下载：mock HTTP。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from common.feishu.auth import FeishuApiError
+from common.feishu.media import FeishuMediaClient
+
+
+def test_download_file_writes_bytes(tmp_path: Path):
+    client = FeishuMediaClient(app_id="id", app_secret="sec")
+    client.auth.get_tenant_access_token = MagicMock(return_value="tok")
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.headers = {"Content-Type": "application/zip"}
+    mock_resp.iter_content = MagicMock(return_value=[b"PK\x03\x04data"])
+    mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+    mock_resp.__exit__ = MagicMock(return_value=False)
+
+    with patch.object(client.session, "get", return_value=mock_resp) as get:
+        out = client.download_file("ftoken", tmp_path / "a.zip")
+    assert out.is_file()
+    assert out.read_bytes().startswith(b"PK")
+    assert "medias/ftoken/download" in get.call_args[0][0]
+
+
+def test_download_rejects_empty_token(tmp_path: Path):
+    client = FeishuMediaClient(app_id="id", app_secret="sec")
+    with pytest.raises(FeishuApiError, match="file_token"):
+        client.download_file("", tmp_path / "x.zip")

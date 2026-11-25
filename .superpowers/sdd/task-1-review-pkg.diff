@@ -1,0 +1,81 @@
+﻿# Review package Task 1 (working tree; no commits per user rule)
+BASE: edf7f74b3018857f91c0309bf2047c25c7477306 (pre-task HEAD; uncommitted)
+HEAD: working tree
+
+## Files
+?? browser/listen.py
+?? docs/superpowers/specs/2026-11-24-browser-network-listen-design.md
+?? tests/test_browser_listen.py
+
+## Diff
+
+
+--- /dev/null
++++ b/browser/listen.py
+
++# -*- coding: utf-8 -*-
++"""Playwright 页面网络请求/响应监听（业务无关公共能力）。
++
++职责
++----
++包装 page.on(\"request\"|\"response\"），提供过滤回调与 wait_for_*。
++不解析任何业务签名字段；调用方自行读 url/headers。
++
++知识点
++------
++- Playwright Request/Response 事件在发出/返回时触发
++- wait 用 threading.Event，便于单测注入假事件
++
++标准库 / 第三方
++--------------
++- dataclasses：不可变快照
++- re / threading / time / uuid / urllib.parse：过滤、等待、id、query
++- typing：回调与 Page 标注（Page 用 Any，避免强制安装 playwright 才能 import 本模块）
++"""
++
++from __future__ import annotations
++
++# urllib.parse：urlparse 取 query 段；parse_qs 拆 key=value，与前端 URLSearchParams 语义接近。
++from urllib.parse import parse_qs, urlparse
++
++
++class BrowserListenError(Exception):
++    """浏览器网络监听失败（连接、选页、未 start 等）。"""
++
++
++class BrowserListenTimeout(BrowserListenError):
++    """wait_for_request / wait_for_response 超时。"""
++
++
++def parse_query(url: str) -> dict[str, str]:
++    """解析 URL query；重复 key 取最后一个。与业务无关。"""
++    raw = parse_qs(urlparse(url).query, keep_blank_values=True)
++    return {k: (v[-1] if v else "") for k, v in raw.items()}
+
+--- /dev/null
++++ b/tests/test_browser_listen.py
+
++# -*- coding: utf-8 -*-
++"""browser.listen 单测（不连真 Chrome）。"""
++
++from __future__ import annotations
++
++import pytest
++
++from browser.listen import BrowserListenError, BrowserListenTimeout, parse_query
++
++
++def test_parse_query_basic():
++    assert parse_query("https://ex.com/a?x=1&y=2") == {"x": "1", "y": "2"}
++
++
++def test_parse_query_duplicate_key_last_wins():
++    assert parse_query("https://ex.com/?a=1&a=2") == {"a": "2"}
++
++
++def test_parse_query_empty():
++    assert parse_query("https://ex.com/path") == {}
++
++
++def test_timeout_is_listen_error():
++    assert issubclass(BrowserListenTimeout, BrowserListenError)

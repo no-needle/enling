@@ -1,0 +1,184 @@
+# -*- coding: utf-8 -*-
+"""抖店公共 ensure_login / switch_shop 入口（不连真浏览器）。"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from doudian.browser.auth import ensure_login, on_merchant_homepage, switch_shop
+from doudian.browser.login import BrowserLoginError
+
+
+def test_switch_shop_requires_name():
+    with pytest.raises(BrowserLoginError, match="shop"):
+        switch_shop(MagicMock(), "")
+
+
+def test_switch_shop_delegates(monkeypatch: pytest.MonkeyPatch):
+    called: dict = {}
+
+    def fake_ensure(page: object, shop: str) -> dict:
+        called["page"] = page
+        called["shop"] = shop
+        return {"ok": True, "switched": False, "shop": shop, "via": "already-on-target"}
+
+    monkeypatch.setattr("doudian.browser.auth.ensure_target_shop", fake_ensure)
+    page = MagicMock()
+    got = switch_shop(page, "哇爱昶安母婴专卖店")
+    assert got["ok"] is True
+    assert called["shop"] == "哇爱昶安母婴专卖店"
+    assert called["page"] is page
+
+
+def test_ensure_login_requires_page():
+    class _NoPage:
+        page = None
+
+    with pytest.raises(BrowserLoginError, match="page"):
+        ensure_login(_NoPage())
+
+
+def test_on_merchant_homepage_false_on_login_url():
+    page = MagicMock()
+    page.url = "https://fxg.jinritemai.com/login/common"
+    assert on_merchant_homepage(page, [{"name": "sessionid", "value": "x"}]) is False
+
+
+def test_on_merchant_homepage_true_by_marker():
+    page = MagicMock()
+    page.url = "https://fxg.jinritemai.com/ffa/mshop/homepage/index"
+    loc = MagicMock()
+    loc.is_visible.return_value = True
+    page.locator.return_value.first = loc
+    assert on_merchant_homepage(page, []) is True
+
+
+def test_ensure_login_picks_shop_modal_before_phone(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """打开后已在选店页：不走填手机号，直接 select_account_shop。"""
+    page = MagicMock()
+    page.url = "https://fxg.jinritemai.com/login/common"
+    calls: list[str] = []
+
+    class _Browser:
+        def __init__(self) -> None:
+            self.page = page
+            self.home_url = page.url
+            self.user_data_dir = "/tmp/p"
+            self._last_sync = None
+            self._n = 0
+
+        def collect_cookies(self):
+            self._n += 1
+            # 第二次起模拟选店后进主页
+            if self._n >= 2:
+                return [{"name": "sessionid", "value": "abc"}]
+            return []
+
+        def sync_session(self, session_path=None):
+            return {"cookies": self.collect_cookies(), "token": "abc"}
+
+    modal_checks = {"n": 0}
+
+    def fake_modal(*_a, **_k):
+        modal_checks["n"] += 1
+        # 第一次命中选店弹窗；选完后不再出现
+        return modal_checks["n"] == 1
+
+    def fake_select(page_obj, shop):
+        calls.append(shop)
+        return {
+            "ok": True,
+            "skipped": False,
+            "switched": True,
+            "mode": "process36",
+            "matched": shop,
+        }
+
+    monkeypatch.setattr(
+        "doudian.browser.auth.account_shop_modal_visible", fake_modal
+    )
+    monkeypatch.setattr("doudian.browser.auth.select_account_shop", fake_select)
+    monkeypatch.setattr(
+        "doudian.browser.auth.on_merchant_homepage",
+        lambda *a, **k: modal_checks["n"] >= 2,
+    )
+    monkeypatch.setattr(
+        "doudian.browser.auth.cookies_indicate_logged_in",
+        lambda c: bool(c),
+    )
+    monkeypatch.setattr(
+        "doudian.browser.auth.url_looks_like_login",
+        lambda u: "login" in (u or ""),
+    )
+    monkeypatch.setattr(
+        "doudian.browser.auth.switch_shop",
+        lambda _p, shop: {"ok": True, "switched": False, "shop": shop},
+    )
+
+    # 若误进短信登录会爆
+    def boom(*_a, **_k):
+        raise AssertionError("不应进入 ensure_phone_sms_login")
+
+    monkeypatch.setattr(
+        "doudian.browser.phone_login.ensure_phone_sms_login", boom
+    )
+
+    got = ensure_login(
+        _Browser(),
+        shop="哇爱昶安母婴专卖店",
+        navigate=False,
+        timeout_sec=8,
+        poll_sec=0.1,
+    )
+    assert calls == ["哇爱昶安母婴专卖店"]
+    assert got["ok"] is True
+    assert (got.get("phone_login") or {}).get("reason") == (
+        "already-on-account-shop-modal"
+    )
+
+
+def test_ensure_login_homepage_branch_switches(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """分支 2：已进主页 → 按任务 shop 切店。"""
+    page = MagicMock()
+    page.url = "https://fxg.jinritemai.com/ffa/mshop/homepage/index"
+
+    class _Browser:
+        def __init__(self) -> None:
+            self.page = page
+            self.home_url = page.url
+            self.user_data_dir = "/tmp/p"
+            self._last_sync = None
+
+        def collect_cookies(self):
+            return [{"name": "sessionid", "value": "abc"}]
+
+        def sync_session(self, session_path=None):
+            return {"cookies": self.collect_cookies(), "token": "abc"}
+
+    monkeypatch.setattr(
+        "doudian.browser.auth.on_merchant_homepage",
+        lambda *a, **k: True,
+    )
+    monkeypatch.setattr(
+        "doudian.browser.auth.switch_shop",
+        lambda _page, shop: {"ok": True, "switched": True, "shop": shop},
+    )
+    got = ensure_login(
+        _Browser(), shop="哇爱昶安母婴专卖店", navigate=False, timeout_sec=5
+    )
+    assert got["branch"] == "homepage"
+    assert got["shop_switch"]["switched"] is True
+
+
+def test_package_exports_auth_api():
+    import doudian
+
+    assert callable(doudian.ensure_login)
+    assert callable(doudian.switch_shop)
+    assert callable(doudian.on_merchant_homepage)

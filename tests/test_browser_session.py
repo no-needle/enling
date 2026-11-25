@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from browser import (
+from common.browser import (
     BrowserSessionError,
     build_session_payload,
     filter_cookies_by_domain,

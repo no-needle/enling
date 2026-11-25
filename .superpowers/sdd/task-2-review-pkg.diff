@@ -1,0 +1,364 @@
+﻿# Review package Task 2 (working tree; no commits)
+# Focus: CapturedRequest/Response, NetworkListener callbacks, FakePage tests
+# Task 1 symbols (BrowserListenError, parse_query) already approved — do not re-litigate.
+
+## git status
+?? browser/listen.py
+?? tests/test_browser_listen.py
+
+## browser/listen.py (full current)
+
++# -*- coding: utf-8 -*-
++"""Playwright 页面网络请求/响应监听（业务无关公共能力）。
++
++职责
++----
++包装 page.on(\"request\"|\"response\"），提供过滤回调与 wait_for_*。
++不解析任何业务签名字段；调用方自行读 url/headers。
++
++知识点
++------
++- Playwright Request/Response 事件在发出/返回时触发
++- wait 用 threading.Event，便于单测注入假事件
++
++标准库 / 第三方
++--------------
++- dataclasses：不可变快照
++- re / threading / time / uuid / urllib.parse：过滤、等待、id、query
++- typing：回调与 Page 标注（Page 用 Any，避免强制安装 playwright 才能 import 本模块）
++"""
++
++from __future__ import annotations
++
++# dataclasses：frozen 快照，回调里拿到的 Request/Response 字段不受后续 Playwright 对象变化影响。
++from dataclasses import dataclass
++
++# re：url_regex 过滤用 search，与 contains 可同时生效（先子串后正则）。
++import re
++
++# uuid：每条 on_request/on_response 订阅生成唯一 id，供 off() 注销。
++import uuid
++
++# typing：Page 用 Any，避免未装 playwright 时无法 import；回调与谓词类型标注。
++from typing import Any, Callable
++
++# urllib.parse：urlparse 取 query 段；parse_qs 拆 key=value，与前端 URLSearchParams 语义接近。
++from urllib.parse import parse_qs, urlparse
++
++
++class BrowserListenError(Exception):
++    """浏览器网络监听失败（连接、选页、未 start 等）。"""
++
++
++class BrowserListenTimeout(BrowserListenError):
++    """wait_for_request / wait_for_response 超时。"""
++
++
++def parse_query(url: str) -> dict[str, str]:
++    """解析 URL query；重复 key 取最后一个。与业务无关。"""
++    raw = parse_qs(urlparse(url).query, keep_blank_values=True)
++    return {k: (v[-1] if v else "") for k, v in raw.items()}
++
++
++@dataclass(frozen=True)
++class CapturedRequest:
++    """Playwright Request 的不可变快照，供过滤回调与 wait_for_*（后续 Task）共用。"""
++
++    url: str
++    method: str
++    headers: dict[str, str]
++    post_data: str | None
++    resource_type: str
++    frame_url: str | None
++
++
++@dataclass(frozen=True)
++class CapturedResponse:
++    """Playwright Response 快照；内嵌 CapturedRequest 便于读关联请求。"""
++
++    url: str
++    status: int
++    headers: dict[str, str]
++    request: CapturedRequest
++
++
++def _match_url(
++    url: str,
++    *,
++    url_contains: str | None,
++    url_regex: str | None,
++) -> bool:
++    """URL 过滤器：contains 与 regex 均指定时需同时满足。"""
++    if url_contains is not None and url_contains not in url:
++        return False
++    if url_regex is not None and re.search(url_regex, url) is None:
++        return False
++    return True
++
++
++def _capture_request(req: Any) -> CapturedRequest:
++    """从 Playwright Request（或单测 FakeRequest）抽取字段，缺省用空串/None。"""
++    frame = getattr(req, "frame", None)
++    frame_url = getattr(frame, "url", None) if frame is not None else None
++    headers = dict(getattr(req, "headers", {}) or {})
++    return CapturedRequest(
++        url=str(req.url),
++        method=str(getattr(req, "method", "") or ""),
++        headers=headers,
++        post_data=getattr(req, "post_data", None),
++        resource_type=str(getattr(req, "resource_type", "") or ""),
++        frame_url=frame_url,
++    )
++
++
++def _capture_response(resp: Any) -> CapturedResponse:
++    """从 Response 对象构建快照；request 子树同样走 _capture_request。"""
++    req = _capture_request(resp.request)
++    headers = dict(getattr(resp, "headers", {}) or {})
++    return CapturedResponse(
++        url=str(resp.url),
++        status=int(resp.status),
++        headers=headers,
++        request=req,
++    )
++
++
++class NetworkListener:
++    """在 Playwright Page 上注册 request/response 监听，并按 URL/谓词分发回调。"""
++
++    def __init__(self, page: Any) -> None:
++        if page is None:
++            raise BrowserListenError("page 不能为空")
++        self._page = page
++        self._started = False
++        self._owns_connection = False
++        self._pw = None
++        self._browser = None
++        self._req_hook = None
++        self._resp_hook = None
++        # id -> (kind, callback, filters)：kind 为 request|response
++        self._subs: dict[str, tuple[str, Callable, dict[str, Any]]] = {}
++
++    def start(self) -> None:
++        """向 page 注册底层钩子；重复调用幂等。"""
++        if self._started:
++            return
++        self._req_hook = self._on_pw_request
++        self._resp_hook = self._on_pw_response
++        self._page.on("request", self._req_hook)
++        self._page.on("response", self._resp_hook)
++        self._started = True
++
++    def stop(self) -> None:
++        """从 page 摘下钩子；remove_listener 失败时吞掉异常以免脏状态卡死。"""
++        if not self._started:
++            return
++        try:
++            self._page.remove_listener("request", self._req_hook)
++            self._page.remove_listener("response", self._resp_hook)
++        except Exception:
++            pass
++        self._req_hook = None
++        self._resp_hook = None
++        self._started = False
++
++    def on_request(
++        self,
++        callback: Callable[[CapturedRequest], Any],
++        *,
++        url_contains: str | None = None,
++        url_regex: str | None = None,
++        predicate: Callable[[CapturedRequest], bool] | None = None,
++    ) -> str:
++        return self._add_sub(
++            "request",
++            callback,
++            url_contains=url_contains,
++            url_regex=url_regex,
++            predicate=predicate,
++        )
++
++    def on_response(
++        self,
++        callback: Callable[[CapturedResponse], Any],
++        *,
++        url_contains: str | None = None,
++        url_regex: str | None = None,
++        predicate: Callable[[CapturedResponse], bool] | None = None,
++    ) -> str:
++        return self._add_sub(
++            "response",
++            callback,
++            url_contains=url_contains,
++            url_regex=url_regex,
++            predicate=predicate,
++        )
++
++    def off(self, listener_id: str) -> None:
++        """按 start 时返回的 id 移除订阅，不影响其它回调。"""
++        self._subs.pop(listener_id, None)
++
++    def _add_sub(self, kind: str, callback: Callable, **filters: Any) -> str:
++        lid = uuid.uuid4().hex
++        self._subs[lid] = (kind, callback, filters)
++        return lid
++
++    def _on_pw_request(self, req: Any) -> None:
++        """Playwright request 入口：快照后遍历 request 类订阅并过滤。"""
++        captured = _capture_request(req)
++        for kind, cb, filters in list(self._subs.values()):
++            if kind != "request":
++                continue
++            if not _match_url(
++                captured.url,
++                url_contains=filters.get("url_contains"),
++                url_regex=filters.get("url_regex"),
++            ):
++                continue
++            pred = filters.get("predicate")
++            if pred is not None and not pred(captured):
++                continue
++            cb(captured)
++
++    def _on_pw_response(self, resp: Any) -> None:
++        """Playwright response 入口，逻辑同 _on_pw_request。"""
++        captured = _capture_response(resp)
++        for kind, cb, filters in list(self._subs.values()):
++            if kind != "response":
++                continue
++            if not _match_url(
++                captured.url,
++                url_contains=filters.get("url_contains"),
++                url_regex=filters.get("url_regex"),
++            ):
++                continue
++            pred = filters.get("predicate")
++            if pred is not None and not pred(captured):
++                continue
++            cb(captured)
+
+## tests/test_browser_listen.py (full current)
+
++# -*- coding: utf-8 -*-
++"""browser.listen 单测（不连真 Chrome）。"""
++
++from __future__ import annotations
++
++import pytest
++
++from browser.listen import (
++    BrowserListenError,
++    BrowserListenTimeout,
++    CapturedRequest,
++    NetworkListener,
++    parse_query,
++)
++
++
++class FakePage:
++    def __init__(self):
++        self._handlers = {"request": [], "response": []}
++        self.url = "https://example.com/"
++
++    def on(self, event, handler):
++        self._handlers[event].append(handler)
++
++    def remove_listener(self, event, handler):
++        self._handlers[event].remove(handler)
++
++    def emit_request(self, req):
++        for h in list(self._handlers["request"]):
++            h(req)
++
++    def emit_response(self, resp):
++        for h in list(self._handlers["response"]):
++            h(resp)
++
++
++class FakeRequest:
++    def __init__(
++        self,
++        url,
++        method="GET",
++        headers=None,
++        post_data=None,
++        resource_type="xhr",
++        frame_url=None,
++    ):
++        self.url = url
++        self.method = method
++        self.headers = headers or {}
++        self.post_data = post_data
++        self.resource_type = resource_type
++        self.frame = (
++            type("F", (), {"url": frame_url})() if frame_url is not None else None
++        )
++
++
++class FakeResponse:
++    def __init__(self, url, status, headers, request):
++        self.url = url
++        self.status = status
++        self.headers = headers
++        self.request = request
++
++
++def test_parse_query_basic():
++    assert parse_query("https://ex.com/a?x=1&y=2") == {"x": "1", "y": "2"}
++
++
++def test_parse_query_duplicate_key_last_wins():
++    assert parse_query("https://ex.com/?a=1&a=2") == {"a": "2"}
++
++
++def test_parse_query_empty():
++    assert parse_query("https://ex.com/path") == {}
++
++
++def test_timeout_is_listen_error():
++    assert issubclass(BrowserListenTimeout, BrowserListenError)
++
++
++def test_on_request_url_contains_and_regex():
++    page = FakePage()
++    lis = NetworkListener(page)
++    lis.start()
++    hit = []
++    lis.on_request(
++        lambda r: hit.append(r.url),
++        url_contains="/api/",
++        url_regex=r"orders$",
++    )
++    page.emit_request(FakeRequest("https://ex.com/api/orders"))
++    page.emit_request(FakeRequest("https://ex.com/api/users"))
++    page.emit_request(FakeRequest("https://ex.com/other/orders"))
++    assert hit == ["https://ex.com/api/orders"]
++
++
++def test_off_stops_callback():
++    page = FakePage()
++    lis = NetworkListener(page)
++    lis.start()
++    hit = []
++    lid = lis.on_response(lambda r: hit.append(r.status), url_contains="/x")
++    req = FakeRequest("https://ex.com/x")
++    page.emit_response(FakeResponse("https://ex.com/x", 200, {}, req))
++    assert hit == [200]
++    lis.off(lid)
++    page.emit_response(FakeResponse("https://ex.com/x", 201, {}, req))
++    assert hit == [200]
++
++
++def test_predicate_and_with_contains():
++    page = FakePage()
++    lis = NetworkListener(page)
++    lis.start()
++    hit = []
++    lis.on_request(
++        lambda r: hit.append(r.method),
++        url_contains="/api/",
++        predicate=lambda r: r.method == "POST",
++    )
++    page.emit_request(FakeRequest("https://ex.com/api/a", method="GET"))
++    page.emit_request(FakeRequest("https://ex.com/api/a", method="POST"))
++    assert hit == ["POST"]

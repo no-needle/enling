@@ -1,0 +1,970 @@
+"""抖店商品上架流程（只编排业务步骤；Cookie/风控参数由影刀注入）。
+
+职责边界
+--------
+- **影刀**：浏览器登录、采集 Cookie、`msToken` / `a_bogus` /
+  `x-secsdk-csrf-token`（及可选 `__token`）；素材上传也可由影刀完成。
+- **本模块**：按发布页顺序调用商品接口，拼 ``publish_id`` / ``goods_category`` /
+  ``getSchema`` / ``addWithSchema`` 等。
+
+完整链路说明见同目录 ``PUBLISH_FLOW.md``。
+
+抓包对齐（ffa/g/create）
+------------------------
+- POST ``/product/img/batchupload``（发布页主图/详情图；multipart）
+- POST ``/product/tproduct/submitPredictTask``
+- POST ``/product/tproduct/getSchema``（需风控，否则常空包）
+- POST ``/product/tproduct/addWithSchema?check_status=``
+- POST ``/shopuser/material/upload_image``（素材中心备选；``_bid=ffa-material``）
+
+知识点
+------
+- publish_id：``{shop_id}{毫秒时间戳}``
+- schema.model 里价格在 ``sku_detail[].price`` / ``market_price``；
+  类目在 ``goods_category``；主图在 ``pic[{url}]``
+- 业务成败看 JSON ``code``/``st``；HTTP 200 空包 ≈ 缺 a_bogus
+- batchupload 成功时 ``data`` 为 CDN URL **字符串数组**
+- 单次 batchupload **最多 10 张**；本包 ``batch_upload_images`` 自动分批
+"""
+
+from __future__ import annotations
+
+# json：multipart 里的 extra 字段是 JSON 字符串。
+import json
+
+# mimetypes：按扩展名猜 Content-Type（jpg/png）。
+import mimetypes
+
+# random：前端临时规格 ID 后缀。
+import random
+
+# time：拼 publish_id / 临时规格 ID。
+import time
+
+# uuid：新建 SKU 临时 id（对齐前端 uuid 形）。
+import uuid
+
+# Path：本地图片上传。
+from pathlib import Path
+
+# typing：请求体 / 响应。
+from typing import Any
+
+from ..client import DoudianClient
+
+
+class ProductApiError(Exception):
+    """商品接口业务失败（HTTP 可能仍是 200）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: Any = None,
+        body: dict | None = None,
+        path: str | None = None,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.body = body or {}
+        self.path = path
+
+
+def make_publish_id(shop_id: str | int, *, ts_ms: int | None = None) -> str:
+    """生成 publish_id：``{shop_id}{毫秒时间戳}``（对齐发布页抓包）。"""
+    ms = ts_ms if ts_ms is not None else int(time.time() * 1000)
+    return f"{shop_id}{ms}"
+
+
+def shop_id_from_client(client: DoudianClient) -> str | None:
+    """从 Cookie ``ecom_gray_shop_id`` 读店铺 ID（同名多域时安全读取）。"""
+    return client.get_cookie("ecom_gray_shop_id")
+
+
+def build_goods_category_value(
+    *,
+    first_cid: int | str,
+    second_cid: int | str,
+    third_cid: int | str,
+    first_cname: str = "",
+    second_cname: str = "",
+    third_cname: str = "",
+    fourth_cid: int | str = 0,
+    fourth_cname: str = "",
+    category_leaf_id: int | str | None = None,
+) -> dict[str, Any]:
+    """组装 schema.model.goods_category 的 value（对齐前端 eL 结构）。"""
+    leaf = category_leaf_id
+    if leaf is None:
+        leaf = fourth_cid if int(fourth_cid or 0) else third_cid
+    return {
+        "first_cid": int(first_cid),
+        "second_cid": int(second_cid),
+        "third_cid": int(third_cid),
+        "fourth_cid": int(fourth_cid or 0),
+        "first_cname": first_cname,
+        "second_cname": second_cname,
+        "third_cname": third_cname,
+        "fourth_cname": fourth_cname or "",
+        "category_leaf_id": int(leaf),
+    }
+
+
+def goods_category_from_resolve(resolved: dict[str, Any]) -> dict[str, Any]:
+    """把 ``resolve_category_by_names`` 的结果转成 goods_category value。"""
+    path = resolved.get("path") or []
+    by_level: dict[int, dict[str, Any]] = {}
+    for node in path:
+        lv = node.get("level")
+        if lv is not None:
+            by_level[int(lv)] = node
+    # search 回退结果带 first_cid 等
+    raw = resolved.get("raw") or {}
+    first = by_level.get(1) or {}
+    second = by_level.get(2) or {}
+    third = by_level.get(3) or {}
+    fourth = by_level.get(4) or {}
+    return build_goods_category_value(
+        first_cid=raw.get("first_cid") or first.get("id") or 0,
+        second_cid=raw.get("second_cid") or second.get("id") or 0,
+        third_cid=raw.get("third_cid") or third.get("id") or resolved.get("category_id"),
+        fourth_cid=raw.get("fourth_cid") or fourth.get("id") or 0,
+        first_cname=str(raw.get("first_name") or first.get("name") or ""),
+        second_cname=str(raw.get("second_name") or second.get("name") or ""),
+        third_cname=str(raw.get("third_name") or third.get("name") or ""),
+        fourth_cname=str(raw.get("fourth_name") or fourth.get("name") or ""),
+        category_leaf_id=resolved.get("category_leaf_id") or resolved.get("category_id"),
+    )
+
+
+def _frontend_spec_id() -> str:
+    """前端生成的规格临时 ID（长数字串）；新建时服务端会落库换真 ID。"""
+    return str(int(time.time() * 1000) * 1000 + random.randint(100, 999))
+
+
+def build_spec_detail(
+    *,
+    spec_name: str = "规格",
+    values: list[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """构造新建用 ``spec_detail`` + 对应 ``spec_detail_ids`` 列表。
+
+    对齐 addWithSchema 抓包：一组业务规格 + 一组 ``is_default`` 默认规格。
+    返回 ``(spec_detail_value, [每个规格值的 id])``。
+    """
+    if not values:
+        raise ValueError("values 不能为空")
+    spec_id = _frontend_spec_id()
+    spec_values = [{"id": _frontend_spec_id(), "name": name} for name in values]
+    value_ids = [str(v["id"]) for v in spec_values]
+    spec_block = {
+        "id": spec_id,
+        "name": spec_name,
+        "spec_values": spec_values,
+        "invalid": False,
+    }
+    default_block = {
+        "is_default": True,
+        "id": _frontend_spec_id(),
+        "name": "默认",
+        "spec_values": [{"id": _frontend_spec_id(), "name": "默认"}],
+    }
+    return [spec_block, default_block], value_ids
+
+
+def build_sku_detail(
+    *,
+    price: str | float | int,
+    stock: int,
+    spec_detail_ids: list[str] | None = None,
+    sku_pic: list[str] | None = None,
+    for_create: bool = True,
+    extra: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """构造 ``sku_detail`` 列表（价格为元字符串，如 ``\"1\"``）。
+
+    - **新建**（``for_create=True``，对齐 addWithSchema）：
+      ``stock_info.stock_num`` + 前端临时 ``id`` + ``sku_status``。
+    - **简写**（``for_create=False``）：保留早期 ``price``+``stock`` 扁平字段。
+    - ``previewDetail`` 里价格是**分**；提交体是**元字符串**。
+    """
+    if for_create:
+        # uuid 形临时 id（抓包示例：35ac004c8d50-64bcc9-9d1d41ae2db7）
+        row: dict[str, Any] = {
+            "id": str(uuid.uuid4()),
+            "stock_info": {"stock_num": int(stock)},
+            "sku_status": True,
+            "confirm_no_barcode": False,
+            "price": str(price),
+        }
+        if spec_detail_ids is not None:
+            row["spec_detail_ids"] = list(spec_detail_ids)
+    else:
+        row = {
+            "price": str(price),
+            "stock": int(stock),
+        }
+        if spec_detail_ids is not None:
+            row["spec_detail_ids"] = list(spec_detail_ids)
+    if sku_pic is not None:
+        row["sku_pic"] = list(sku_pic)
+    if extra:
+        row.update(extra)
+    return [row]
+
+
+def yuan_to_fen(yuan: str | float | int) -> int:
+    """元 → 分（对齐 previewDetail 整数价）。``\"99.00\"`` → ``9900``。"""
+    return int(round(float(yuan) * 100))
+
+
+def fen_to_yuan(fen: int | str) -> str:
+    """分 → 元字符串。``5900`` → ``\"59.00\"``。"""
+    return f"{int(fen) / 100:.2f}"
+
+
+def build_pic_value(urls: list[str]) -> list[dict[str, str]]:
+    """图片列表内层：``[{url}]``（再交给 ``wrap_schema_field``）。"""
+    return [{"url": u} for u in urls if u]
+
+
+def wrap_schema_field(value: Any) -> dict[str, Any]:
+    """前端 schema 约定：每个表单项是 ``{ "value": ... }``，不是裸值。
+
+    抓包 ``editWithSchema`` 里 ``title`` / ``pic`` / ``freight_id`` 等皆如此。
+    若已经是带 ``value`` 键的对象则原样返回，避免二次包装。
+    """
+    if isinstance(value, dict) and "value" in value and len(value) == 1:
+        return value
+    return {"value": value}
+
+
+def wrap_schema_model(flat: dict[str, Any]) -> dict[str, Any]:
+    """把扁平 model 逐字段包成 ``{field: {value}}``（对齐提交体）。"""
+    return {key: wrap_schema_field(val) for key, val in flat.items()}
+
+
+def extract_schema_context(get_schema_body: dict[str, Any]) -> dict[str, Any]:
+    """从 getSchema 响应取出可塞进 addWithSchema 的 ``context``。"""
+    data = get_schema_body.get("data") or get_schema_body
+    ctx = data.get("context") if isinstance(data, dict) else None
+    if not isinstance(ctx, dict):
+        raise ProductApiError("getSchema 响应缺少 data.context", body=get_schema_body)
+    # 提交时顶层 context 用精简字段；gray_components 太大可丢掉
+    keep = (
+        "ability",
+        "biz_identity",
+        "business_code",
+        "capability_codes",
+        "category_id",
+        "fast_publish_type",
+        "feature",
+        "identity_extension",
+        "model_type",
+        "n_token",
+        "operation_list",
+        "operation_type",
+        "product_id",
+        "shop_id",
+        "token",
+        "version",
+    )
+    return {k: ctx[k] for k in keep if k in ctx}
+
+
+def list_category_property_defs(
+    get_schema_body: dict[str, Any],
+    *,
+    required_only: bool = False,
+) -> list[dict[str, Any]]:
+    """解析 getSchema 里 ``category_properties.items`` 为简明属性表。
+
+    每项含：``id`` / ``label`` / ``required`` / ``ui_type`` / ``options``
+    （options 为 ``[{value_id, value_name}]``）。
+    """
+    data = get_schema_body.get("data") or get_schema_body
+    model = (data.get("model") or {}) if isinstance(data, dict) else {}
+    props = model.get("category_properties") or {}
+    items = props.get("items") or []
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if required_only and not item.get("required"):
+            continue
+        additions = item.get("additions") or {}
+        options_raw = item.get("options") or []
+        options = [
+            {
+                "value_id": str(o.get("value_id", "")),
+                "value_name": str(o.get("value_name", "")),
+            }
+            for o in options_raw
+            if isinstance(o, dict)
+        ]
+        out.append(
+            {
+                "id": str(item.get("id", "")),
+                "label": str(item.get("label") or ""),
+                "required": bool(item.get("required")),
+                "ui_type": str(additions.get("ui_type") or ""),
+                "diy_type": additions.get("diy_type"),
+                "options": options,
+            }
+        )
+    return out
+
+
+def schema_default_values(get_schema_body: dict[str, Any]) -> dict[str, Any]:
+    """收集 getSchema ``model.*.value`` 非空默认值（已是裸 value，未再包一层）。"""
+    data = get_schema_body.get("data") or get_schema_body
+    model = (data.get("model") or {}) if isinstance(data, dict) else {}
+    defaults: dict[str, Any] = {}
+    for key, field in model.items():
+        if not isinstance(field, dict) or "value" not in field:
+            continue
+        val = field.get("value")
+        if val in (None, "", [], {}):
+            continue
+        defaults[key] = val
+    return defaults
+
+
+def build_description_html(image_urls: list[str]) -> str:
+    """详情图 → 简单 HTML（对齐抓包 description：一串 ``<img>``）。
+
+    完整装修会先走 ``formatPrettifyForProduct`` 得到 ``detail_prettify_uri``；
+    最小可用方案可直接塞这种 HTML。
+    """
+    parts = [
+        f'<img src="{u}" style="max-width:100%;"/>' for u in image_urls if u
+    ]
+    return "<p>" + "".join(parts) + "</p>"
+
+
+def build_publish_model(
+    *,
+    goods_category: dict[str, Any],
+    title: str,
+    pic_urls: list[str],
+    price: str | float | int,
+    stock: int,
+    freight_id: int | str,
+    market_price: str | float | int | None = None,
+    main_image_three_to_four_urls: list[str] | None = None,
+    white_background_pic_urls: list[str] | None = None,
+    description: str | None = None,
+    description_image_urls: list[str] | None = None,
+    detail_prettify_uri: str | None = None,
+    category_properties: dict[str, Any] | None = None,
+    spec_detail: list[dict[str, Any]] | None = None,
+    sku_detail: list[dict[str, Any]] | None = None,
+    short_product_name: str | None = None,
+    delivery_delay_day: str | int = "2",
+    reduce_type: str | int = "1",
+    pickup_method: str = "0",
+    start_sale_type: str | int = "0",
+    wrap_values: bool = True,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """组装 ``addWithSchema`` / ``editWithSchema`` 的 ``schema.model``。
+
+    抓包要点（2026-11 add/editWithSchema）
+    ------------------------------------
+    - 每个字段外层是 ``{ "value": ... }``（可用 ``wrap_values=True`` 自动包）
+    - ``freight_id`` / ``delivery_delay_day`` 等常为**字符串**
+    - ``sku_detail[].price`` 为元字符串；新建用 ``stock_info.stock_num``
+    - ``description`` 为 HTML；另可有 ``detail_prettify_uri``
+    - ``start_sale_type``：新建抓包为 ``\"0\"``，编辑曾见 ``\"1\"``
+    - ``category_properties`` / 规格 ID 因类目而异，宜从 getSchema 或同类目模板抄
+
+    ``wrap_values=False`` 时返回扁平 dict，便于单测或二次加工。
+    """
+    mp = market_price if market_price is not None else price
+    desc = description
+    if desc is None and description_image_urls:
+        desc = build_description_html(description_image_urls)
+
+    sku = sku_detail if sku_detail is not None else build_sku_detail(
+        price=price, stock=stock, for_create=True
+    )
+
+    flat: dict[str, Any] = {
+        "goods_category": goods_category,
+        "title": title,
+        "pic": build_pic_value(pic_urls),
+        "sku_detail": sku,
+        "market_price": str(mp),
+        "freight_id": str(freight_id),
+        "delivery_delay_day": str(delivery_delay_day),
+        "reduce_type": str(reduce_type),
+        "pickup_method": str(pickup_method),
+        "start_sale_type": str(start_sale_type),
+        "presell_type": "0",
+        "product_type": "0",
+    }
+    if short_product_name is not None:
+        flat["short_product_name"] = short_product_name
+    if main_image_three_to_four_urls:
+        flat["main_image_three_to_four"] = build_pic_value(
+            main_image_three_to_four_urls
+        )
+    if white_background_pic_urls:
+        flat["white_background_pic"] = build_pic_value(white_background_pic_urls)
+    if desc is not None:
+        flat["description"] = desc
+    if detail_prettify_uri:
+        flat["detail_prettify_uri"] = detail_prettify_uri
+    if category_properties is not None:
+        flat["category_properties"] = category_properties
+    if spec_detail is not None:
+        flat["spec_detail"] = spec_detail
+    if extra:
+        flat.update(extra)
+    return wrap_schema_model(flat) if wrap_values else flat
+
+
+class ProductPublisher:
+    """商品发布步骤封装；依赖已 ``load_session`` + 影刀 ``set_risk_params``。"""
+
+    def __init__(self, client: DoudianClient) -> None:
+        self.client = client
+        self.publish_id: str | None = None
+
+    def ensure_publish_id(self, shop_id: str | int | None = None) -> str:
+        """会话级 publish_id；未设置则按店铺 ID 生成。"""
+        if self.publish_id:
+            return self.publish_id
+        sid = shop_id or shop_id_from_client(self.client)
+        if not sid:
+            raise ValueError("无法生成 publish_id：缺少 shop_id / ecom_gray_shop_id")
+        self.publish_id = make_publish_id(sid)
+        return self.publish_id
+
+    @staticmethod
+    def _parse_body(resp: Any) -> dict[str, Any]:
+        if not getattr(resp, "content", None):
+            raise ProductApiError(
+                "响应体为空（常见原因：缺少影刀注入的 msToken/a_bogus）",
+                body={},
+            )
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise ProductApiError(
+                f"响应非 JSON: {(resp.text or '')[:200]}",
+                body={},
+            ) from exc
+        if not isinstance(data, dict):
+            raise ProductApiError("响应 JSON 不是对象", body={"_raw": data})
+        return data
+
+    @classmethod
+    def _ensure_ok(cls, resp: Any, *, path: str) -> dict[str, Any]:
+        body = cls._parse_body(resp)
+        code = body.get("code", body.get("st"))
+        if code is not None and str(code) not in {"0", "0.0"}:
+            msg = body.get("msg")
+            # 接口提示验证码：先阻塞等人在浏览器完成；本请求已失败，仍抛错由上层重跑
+            from .human_gate import looks_like_captcha_text, maybe_wait_on_error_text
+
+            if looks_like_captcha_text(msg, code, path):
+                maybe_wait_on_error_text(msg, code, path, stage=f"api:{path}")
+            raise ProductApiError(
+                f"{path} 失败: code={code} msg={msg}",
+                code=code,
+                body=body,
+                path=path,
+            )
+        return body
+
+    def _common_body_fields(self) -> dict[str, Any]:
+        """POST body 里再带一份公共字段（submitPredictTask 抓包如此）。"""
+        params = self.client.build_common_params()
+        return {
+            "appid": params.get("appid"),
+            "__token": params.get("__token"),
+            "_bid": params.get("_bid"),
+            "_lid": params.get("_lid"),
+        }
+
+    def get_category_detail(self, category_leaf_ids: str | int | list[int | str]) -> dict[str, Any]:
+        """``GET /product/tproduct/getCategoryDetail``（无需 a_bogus）。"""
+        if isinstance(category_leaf_ids, (list, tuple)):
+            ids = ",".join(str(x) for x in category_leaf_ids)
+        else:
+            ids = str(category_leaf_ids)
+        path = "/product/tproduct/getCategoryDetail"
+        resp = self.client.get(path, params={"category_leaf_ids": ids})
+        return self._ensure_ok(resp, path=path)
+
+    def can_create_good(self) -> dict[str, Any]:
+        """``GET /product/tproduct/canCreateGood``（无需 a_bogus；探活可用）。"""
+        path = "/product/tproduct/canCreateGood"
+        resp = self.client.get(path)
+        return self._ensure_ok(resp, path=path)
+
+    def list_products(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 10,
+        **extra_params: Any,
+    ) -> dict[str, Any]:
+        """``GET /product/tproduct/list``（无需 a_bogus）。
+
+        列表项含 ``product_id`` / 类目 / 价格，但**不含** ``freight_id``；
+        运费需再调 ``preview_detail``。
+        """
+        path = "/product/tproduct/list"
+        params = {"page": page, "pageSize": page_size, **extra_params}
+        resp = self.client.get(path, params=params)
+        return self._ensure_ok(resp, path=path)
+
+    def preview_detail(self, product_id: str | int) -> dict[str, Any]:
+        """``GET /product/tproduct/previewDetail``（无需 a_bogus）。
+
+        实探：返回里有 ``freight_id`` / ``freight_name`` / ``pic`` /
+        ``spec_prices``（价格单位为**分**）/ ``product_format`` 等，
+        可当「从已有商品抄运费模板」的数据源。
+        """
+        path = "/product/tproduct/previewDetail"
+        resp = self.client.get(path, params={"product_id": str(product_id)})
+        return self._ensure_ok(resp, path=path)
+
+    def resolve_freight_id(
+        self,
+        freight_id: int | str | None = None,
+        *,
+        from_product_id: str | int | None = None,
+    ) -> int:
+        """解析运费模板 ID。
+
+        优先级：显式 ``freight_id`` > 指定商品 ``previewDetail`` >
+        店铺商品列表第一条的 ``previewDetail``。
+
+        说明：发布页 JS 未暴露独立 ``/freightTemplate/list`` 路由（本域 404）；
+        开放平台有物流 API，但商家后台侧先用已有商品回退。
+        """
+        if freight_id is not None:
+            return int(freight_id)
+        pid = from_product_id
+        if pid is None:
+            listed = self.list_products(page=1, page_size=1)
+            rows = listed.get("data") or []
+            if not rows:
+                raise ProductApiError(
+                    "店铺暂无商品，无法从 previewDetail 回退 freight_id；请显式传入",
+                    body=listed,
+                    path="/product/tproduct/list",
+                )
+            pid = rows[0].get("product_id")
+        detail = self.preview_detail(pid)
+        data = detail.get("data") or {}
+        fid = data.get("freight_id")
+        if fid is None:
+            raise ProductApiError(
+                f"previewDetail 无 freight_id: product_id={pid}",
+                body=detail,
+                path="/product/tproduct/previewDetail",
+            )
+        return int(fid)
+
+    def submit_predict_task(
+        self,
+        *,
+        files: list[dict[str, str]],
+        publish_id: str | None = None,
+        shop_id: str | int | None = None,
+        scene: int = 5,
+    ) -> dict[str, Any]:
+        """主图/素材预测（需影刀风控参数）。"""
+        if not files:
+            raise ValueError("files 不能为空")
+        pid = publish_id or self.ensure_publish_id(shop_id)
+        self.publish_id = pid
+
+        path = "/product/tproduct/submitPredictTask"
+        payload = {
+            "publish_id": pid,
+            "scene": scene,
+            "files": files,
+            **self._common_body_fields(),
+        }
+        resp = self.client.post(path, json=payload)
+        body = self._ensure_ok(resp, path=path)
+        data = body.get("data")
+        if isinstance(data, dict):
+            data.setdefault("publish_id", pid)
+        elif data is None:
+            body["data"] = {"publish_id": pid}
+        return body
+
+    def get_schema(
+        self,
+        *,
+        category_leaf_id: int | str | None = None,
+        model: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+        publish_id: str | None = None,
+        title: str | None = None,
+        pic_urls: list[str] | None = None,
+        operation_type: str = "select_normal,normal",
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """拉取发布 schema（**需 msToken/a_bogus**）。
+
+        抓包对齐（切类目/图文智能发布后）
+        --------------------------------
+        body::
+
+            {
+              "context": {
+                "feature": {
+                  "session_publish_id": "...",
+                  "is_publish_by_pic": "false",
+                  "image_smart_publish_info": "[\\"https://...\\"]"  // 可选
+                },
+                "operation_type": "select_normal,normal",
+                "category_id": "1000005946",
+                "ability": []
+              },
+              "model": {
+                "pic": {"value": [{"url": "..."}]},
+                "title": {"value": "..."},
+                "goods_category_appeal": {"value": false}
+              },
+              "appid" / "__token" / "_bid" / "_lid"
+            }
+
+        成功 ``data`` 含：
+        - ``context.token`` / ``n_token``（提交 addWithSchema 要用）
+        - ``model.category_properties.items``（属性定义 + options + required）
+        - 各字段默认 ``value``（如 after_sale、delivery_delay_day）
+
+        响应头可能带 ``x-ms-token``：本方法会写回 client 的 msToken。
+        """
+        path = "/product/tproduct/getSchema"
+        pid = publish_id or self.ensure_publish_id()
+        ctx: dict[str, Any] = dict(context or {})
+        feature = ctx.setdefault("feature", {})
+        if not isinstance(feature, dict):
+            feature = {}
+            ctx["feature"] = feature
+        feature.setdefault("session_publish_id", pid)
+        feature.setdefault("is_publish_by_pic", "false")
+        if pic_urls and "image_smart_publish_info" not in feature:
+            feature["image_smart_publish_info"] = json.dumps(
+                list(pic_urls), ensure_ascii=False, separators=(",", ":")
+            )
+        ctx.setdefault("operation_type", operation_type)
+        ctx.setdefault("ability", [])
+        if category_leaf_id is not None:
+            ctx["category_id"] = str(category_leaf_id)
+
+        # model：请求里也是 {field:{value}}；允许传扁平再包装
+        mdl: dict[str, Any] = dict(model or {})
+        if title is not None and "title" not in mdl:
+            mdl["title"] = wrap_schema_field(title)
+        if pic_urls is not None and "pic" not in mdl:
+            mdl["pic"] = wrap_schema_field(build_pic_value(pic_urls))
+        mdl.setdefault("goods_category_appeal", wrap_schema_field(False))
+
+        payload: dict[str, Any] = {
+            "context": ctx,
+            "model": mdl,
+        }
+        payload.update(extra)
+        payload.update(self._common_body_fields())
+        resp = self.client.post(path, json=payload)
+        # 刷新 msToken（抓包响应头 x-ms-token）
+        new_ms = resp.headers.get("x-ms-token") or resp.headers.get("X-Ms-Token")
+        if new_ms:
+            self.client.set_risk_params(ms_token=new_ms)
+        return self._ensure_ok(resp, path=path)
+
+    def _build_schema_submit_payload(
+        self,
+        *,
+        model: dict[str, Any] | None = None,
+        schema: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+        category_id: int | str | None = None,
+        product_id: str | int | None = None,
+        check_status: int | str = 2,
+        request_extra: dict[str, Any] | None = None,
+        pass_through_extra: dict[str, Any] | None = None,
+        session: dict[str, Any] | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """拼 add/editWithSchema 公共 body（对齐 2026-11 编辑抓包）。
+
+        顶层字段：``schema`` / ``context`` / ``category_id`` / ``check_status`` /
+        ``request_extra`` / ``pass_through_extra`` / ``session`` + 公共
+        ``appid/__token/_bid/_lid``；编辑时多 ``product_id``。
+        """
+        if schema is None:
+            if model is None:
+                raise ValueError("必须提供 schema 或 model")
+            # model 可能已是 {field:{value}}；context 通常来自 getSchema
+            schema = {"model": model}
+            if context is not None:
+                schema["context"] = context
+        elif context is not None and "context" not in schema:
+            schema = {**schema, "context": context}
+
+        # 类目：顶层 category_id 与 schema.context.category_id 常同时出现
+        ctx = (schema.get("context") if isinstance(schema, dict) else None) or {}
+        cid = category_id or (ctx.get("category_id") if isinstance(ctx, dict) else None)
+        if cid is None and isinstance(schema.get("model"), dict):
+            gc = schema["model"].get("goods_category")
+            inner = gc.get("value") if isinstance(gc, dict) else None
+            if isinstance(inner, dict) and inner.get("category_leaf_id") is not None:
+                cid = inner["category_leaf_id"]
+
+        payload: dict[str, Any] = {
+            "schema": schema,
+            "check_status": int(check_status),
+            "pass_through_extra": pass_through_extra if pass_through_extra is not None else {},
+            "request_extra": request_extra if request_extra is not None else {},
+            "session": session if session is not None else {},
+        }
+        if cid is not None:
+            payload["category_id"] = str(cid)
+        # 顶层再带一份 context（编辑抓包如此；与 schema.context 同形精简版）
+        if context is not None:
+            payload["context"] = context
+        elif isinstance(schema, dict) and schema.get("context"):
+            # 去掉 gray_components 等超大列表，减小 body；保留关键身份字段
+            full_ctx = schema["context"]
+            if isinstance(full_ctx, dict):
+                slim = {
+                    k: full_ctx[k]
+                    for k in (
+                        "ability",
+                        "biz_identity",
+                        "business_code",
+                        "capability_codes",
+                        "category_id",
+                        "fast_publish_type",
+                        "feature",
+                        "identity_extension",
+                        "model_type",
+                        "n_token",
+                        "operation_list",
+                        "operation_type",
+                        "product_id",
+                        "shop_id",
+                        "token",
+                        "version",
+                    )
+                    if k in full_ctx
+                }
+                payload["context"] = slim
+        if product_id is not None:
+            payload["product_id"] = str(product_id)
+        payload.update(extra)
+        payload.update(self._common_body_fields())
+        return payload
+
+    def add_with_schema(
+        self,
+        *,
+        schema: dict[str, Any] | None = None,
+        model: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+        category_id: int | str | None = None,
+        check_status: int | str = 2,
+        request_extra: dict[str, Any] | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """新建商品：``POST /product/tproduct/addWithSchema?check_status=``。
+
+        body 与 ``editWithSchema`` 同形，但**没有** ``product_id``。
+        ``check_status=2`` 对齐实抓（提审/上架相关）。
+        """
+        path = "/product/tproduct/addWithSchema"
+        payload = self._build_schema_submit_payload(
+            model=model,
+            schema=schema,
+            context=context,
+            category_id=category_id,
+            check_status=check_status,
+            request_extra=request_extra,
+            **extra,
+        )
+        resp = self.client.post(
+            path,
+            params={"check_status": str(check_status)},
+            json=payload,
+        )
+        return self._ensure_ok(resp, path=path)
+
+    def edit_with_schema(
+        self,
+        *,
+        product_id: str | int,
+        schema: dict[str, Any] | None = None,
+        model: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+        category_id: int | str | None = None,
+        check_status: int | str = 2,
+        request_extra: dict[str, Any] | None = None,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """编辑已有商品：``POST /product/tproduct/editWithSchema?check_status=``。
+
+        抓包成功响应：``data.audit_pass == true``。
+        ``context.token`` / ``n_token`` / ``session_publish_id`` 一般来自页面
+        打开时的 getSchema，影刀联调时应整包带回。
+        """
+        path = "/product/tproduct/editWithSchema"
+        payload = self._build_schema_submit_payload(
+            model=model,
+            schema=schema,
+            context=context,
+            category_id=category_id,
+            product_id=product_id,
+            check_status=check_status,
+            request_extra=request_extra,
+            **extra,
+        )
+        resp = self.client.post(
+            path,
+            params={"check_status": str(check_status)},
+            json=payload,
+        )
+        return self._ensure_ok(resp, path=path)
+
+    # 发布页 batchupload 单次上限（超出会业务失败；详情图常 >10）
+    BATCH_UPLOAD_MAX = 10
+
+    def batch_upload_images(
+        self,
+        file_paths: list[str | Path] | str | Path,
+        *,
+        request_source: str = "pc",
+        extra: dict[str, Any] | None = None,
+        batch_size: int | None = None,
+    ) -> dict[str, Any]:
+        """发布页批量上传图片（**优先用这个**）。
+
+        抓包对齐
+        --------
+        - ``POST /product/img/batchupload``，``_bid=ffa_goods``
+        - multipart：``image[0]`` / ``image[1]`` …（binary）
+        - 另有表单字段 ``extra`` = ``{"request_source":"pc"}``
+        - 成功响应：``data: ["https://p3-aio.ecombdimg.com/obj/..."]``（字符串数组）
+        - **需要**影刀注入的 ``msToken`` / ``a_bogus``（及可选 CSRF）
+        - **单次最多 10 张**；超过则自动分批，合并 ``urls``
+
+        返回值在原 body 上额外塞 ``urls``，方便直接喂给 ``pic`` /
+        ``submit_predict_task``。
+        """
+        if isinstance(file_paths, (str, Path)):
+            paths = [Path(file_paths)]
+        else:
+            paths = [Path(p) for p in file_paths]
+        if not paths:
+            raise ValueError("file_paths 不能为空")
+        for p in paths:
+            if not p.is_file():
+                raise FileNotFoundError(p)
+
+        size = batch_size if batch_size is not None else self.BATCH_UPLOAD_MAX
+        size = max(1, min(int(size), self.BATCH_UPLOAD_MAX))
+
+        # 超过单次上限：分批请求，合并 CDN URL（详情切片常 >10）
+        if len(paths) > size:
+            all_urls: list[str] = []
+            last_body: dict[str, Any] = {}
+            for i in range(0, len(paths), size):
+                chunk = paths[i : i + size]
+                part = self.batch_upload_images(
+                    chunk,
+                    request_source=request_source,
+                    extra=extra,
+                    batch_size=size,
+                )
+                got = list(part.get("urls") or [])
+                if len(got) != len(chunk):
+                    raise ProductApiError(
+                        f"batchupload 分批结果数不匹配 "
+                        f"(batch {i // size + 1}): want={len(chunk)} got={len(got)}",
+                        body=part,
+                        path="/product/img/batchupload",
+                    )
+                all_urls.extend(got)
+                last_body = part
+            last_body = dict(last_body)
+            last_body["urls"] = all_urls
+            last_body["data"] = list(all_urls)
+            last_body["batch_count"] = (len(paths) + size - 1) // size
+            return last_body
+
+        # requests 的 files：字段名 image[0]…；第三元为 MIME。
+        # 知识点：multipart 里文件字段名必须带下标，对齐前端 FormData。
+        files: list[tuple[str, tuple[str, bytes, str]]] = []
+        for i, p in enumerate(paths):
+            mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+            files.append((f"image[{i}]", (p.name, p.read_bytes(), mime)))
+
+        extra_obj = dict(extra or {})
+        extra_obj.setdefault("request_source", request_source)
+        data = {"extra": json.dumps(extra_obj, ensure_ascii=False, separators=(",", ":"))}
+
+        path = "/product/img/batchupload"
+        # 走 client.post：自动拼 Cookie + __token + msToken/a_bogus；
+        # 不要传 json=，否则会覆盖 multipart。
+        resp = self.client.post(path, data=data, files=files)
+        # requests 设 files 时会自带 multipart Content-Type；若默认头带了
+        # application/json 可能干扰，client 层未强制 Content-Type 则无妨。
+        body = self._ensure_ok(resp, path=path)
+        raw = body.get("data")
+        urls: list[str] = []
+        if isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, str) and item:
+                    urls.append(item)
+                elif isinstance(item, dict):
+                    # 容错：若将来改成 {url: ...}
+                    u = item.get("url") or item.get("uri")
+                    if u:
+                        urls.append(str(u))
+        body["urls"] = urls
+        return body
+
+    def upload_image(
+        self,
+        file_path: str | Path,
+        *,
+        folder_id: str | None = None,
+        source: str = "1",
+        need_qualify_protect: bool = False,
+    ) -> dict[str, Any]:
+        """上传图片到素材中心（备选；发布页请优先 ``batch_upload_images``）。
+
+        对齐前端：``POST /shopuser/material/upload_image?_bid=ffa-material``，
+        multipart 字段 ``file`` / ``source`` / 可选 ``folder_id``。
+
+        说明：该接口对风控/权限敏感；失败时请改用影刀上传或 ``batch_upload_images``。
+        """
+        path = Path(file_path)
+        if not path.is_file():
+            raise FileNotFoundError(path)
+
+        # 素材模块 _bid 与商品不同
+        old_bid = self.client.bid
+        self.client.bid = "ffa_material"
+        try:
+            url = "/shopuser/material/upload_image"
+            files = {"file": (path.name, path.read_bytes())}
+            data: dict[str, str] = {"source": str(source)}
+            if folder_id:
+                data["folder_id"] = str(folder_id)
+            if need_qualify_protect:
+                data["need_qualify_protect"] = "true"
+            resp = self.client.post(url, data=data, files=files)
+            return self._ensure_ok(resp, path=url)
+        finally:
+            self.client.bid = old_bid
