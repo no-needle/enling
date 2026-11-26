@@ -5,6 +5,16 @@
     "do_submit": false,
     "update_feishu": true,
     "shop": "示例店铺",
+    "anti_risk": {
+      "enabled": true,
+      "interval_min_sec": 120,
+      "interval_max_sec": 240,
+      "post_upload_min_sec": 120,
+      "post_upload_max_sec": 240,
+      "browse_before_next": true,
+      "simulate_prefetch": true,
+      "block_on_risk": true
+    },
     "task_params": {
       "链接编号": "LBLJ示例",
       "销售渠道": "抖音",

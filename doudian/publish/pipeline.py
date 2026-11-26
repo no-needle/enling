@@ -6,9 +6,12 @@
 把飞书/影刀 ``当前商品`` + 素材目录编排成：
 
 1. 解析类目 / 运费
-2. ``batchupload`` 传图（自动分批 ≤10）
-3. ``getSchema`` → 填类目属性 → 拼 model
-4. ``addWithSchema`` 提交
+2. ``batchupload`` 传图（默认一张一张，张间随机间隔 5–10 秒）
+   - 每张上传后：``getBadWordHint`` 图片检测 + ``submitPredictTask``
+   - **首张电脑主图后**：标题敏感词 → AI 推荐类目 ``predictCategoryN``（软）
+     → **立刻 ``getSchema``**
+3. 其余图继续传完 → 随机等 2–4 分钟 → 填属性 / 拼 model → ``addWithSchema``
+4. （``getSchema`` 不再等全部传完；AI 推荐不覆盖飞书类目）
 
 签名策略
 --------
@@ -44,6 +47,13 @@ from .sign import (
     ExecuteJs,
     add_with_schema_via_browser,
     get_schema_via_browser,
+)
+from .anti_risk import (
+    AntiRiskConfig,
+    apply_risk_flags,
+    load_anti_risk_config,
+    simulate_manual_prefetch,
+    sleep_after_uploads,
 )
 from .feishu.product import (
     DEFAULT_FOLDERS,
@@ -145,15 +155,175 @@ def ensure_session_from_cookie(
     return path, payload, list(payload.get("cookies") or [])
 
 
+def _url_values(urls: list[str]) -> list[dict[str, str]]:
+    """飞书/schema 图字段 values：``[{"url": "..."}, ...]``。"""
+    return [{"url": u} for u in urls if u]
+
+
+def _guess_image_type(url: str) -> str:
+    low = str(url or "").lower()
+    for ext in ("png", "webp", "gif", "jpeg", "jpg"):
+        if f".{ext}" in low:
+            return "jpg" if ext == "jpeg" else ext
+    return "jpg"
+
+
+def _soft_image_checks(
+    pub: ProductPublisher,
+    *,
+    field: str,
+    urls_so_far: list[str],
+    latest_url: str,
+    category_leaf_id: Any,
+    report: dict[str, Any],
+) -> None:
+    """每张上传后：getBadWordHint 图片敏感词 + submitPredictTask 素材预测。
+
+    失败只记 warn，不阻断后续传图（对齐人手检测失败仍可继续填表）。
+    """
+    label = field or "pic"
+    try:
+        pub.get_bad_word_hint(
+            label,
+            category_leaf_id=category_leaf_id,
+            values=_url_values(urls_so_far),
+            value="",
+        )
+        report.setdefault("ok", []).append(f"图片检测 getBadWordHint({label})")
+    except Exception as exc:  # noqa: BLE001
+        report.setdefault("warn", []).append(
+            f"图片检测 getBadWordHint({label}) 失败: {exc}"
+        )
+    try:
+        pub.submit_predict_task(
+            files=[
+                {
+                    "type": _guess_image_type(latest_url),
+                    "url": latest_url,
+                }
+            ]
+        )
+        report.setdefault("ok", []).append("图片检测 submitPredictTask")
+    except Exception as exc:  # noqa: BLE001
+        report.setdefault("warn", []).append(
+            f"图片检测 submitPredictTask 失败: {exc}"
+        )
+
+
+def _soft_title_badword(
+    pub: ProductPublisher,
+    *,
+    title: str,
+    category_leaf_id: Any,
+    report: dict[str, Any],
+) -> None:
+    """首张主图上传后：标题敏感词检测（``_field=title`` / ``key=name``）。"""
+    text = str(title or "").strip()
+    if not text:
+        report.setdefault("warn", []).append("跳过标题敏感词：标题为空")
+        return
+    try:
+        pub.get_bad_word_hint(
+            "title",
+            category_leaf_id=category_leaf_id,
+            title=text,
+            value=text,
+        )
+        report.setdefault("ok", []).append("标题敏感词 getBadWordHint(title)")
+    except Exception as exc:  # noqa: BLE001
+        report.setdefault("warn", []).append(f"标题敏感词检测失败: {exc}")
+
+
+def _soft_ai_recommend_category(
+    pub: ProductPublisher,
+    *,
+    title: str,
+    pic_urls: list[str],
+    report: dict[str, Any],
+) -> None:
+    """首张主图 + 标题后：AI 推荐类目（``predictCategoryN`` + 轮询）。
+
+    抓包：首次常 ``async_task_status=running``，带 ``async_task_id`` 按
+    ``interval`` 再请求直至 ``success`` / ``candidate_category_details``。
+    只模拟人手触发；**不**用返回值覆盖飞书已选类目。失败记 warn。
+    """
+    text = str(title or "").strip()
+    if not text:
+        report.setdefault("warn", []).append("跳过 AI 推荐类目：标题为空")
+        return
+    if not pic_urls:
+        report.setdefault("warn", []).append("跳过 AI 推荐类目：首图 URL 为空")
+        return
+    try:
+        body = pub.predict_category_n_until_done(
+            title=text,
+            pic_urls=list(pic_urls),
+            poll=True,
+        )
+        data = body.get("data") if isinstance(body, dict) else None
+        data = data if isinstance(data, dict) else {}
+        cands = data.get("candidate_category_details") or []
+        if not isinstance(cands, list):
+            cands = []
+        leaf = ""
+        full_name = ""
+        if cands and isinstance(cands[0], dict):
+            schema_v = cands[0].get("schema_value") or {}
+            if isinstance(schema_v, dict):
+                leaf = str(schema_v.get("category_leaf_id") or "")
+            full_name = str(cands[0].get("category_full_name") or "")
+            if not leaf:
+                leaf = str(
+                    cands[0].get("third_cid")
+                    or cands[0].get("fourth_cid")
+                    or ""
+                )
+        async_id = str(data.get("async_task_id") or "")
+        status = str(data.get("async_task_status") or "")
+        report.setdefault("ok", []).append(
+            f"AI推荐类目 predictCategoryN status={status or '-'} "
+            f"n={len(cands)} leaf={leaf or '-'} {full_name or ''}".strip()
+        )
+        report["ai_category_predict"] = {
+            "code": body.get("code") if isinstance(body, dict) else None,
+            "async_task_status": status or None,
+            "async_task_id": async_id or None,
+            "detail_n": len(cands),
+            "category_leaf_id": leaf or None,
+            "category_full_name": full_name or None,
+            "select_category_limit": data.get("select_category_limit"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        report.setdefault("warn", []).append(
+            f"AI推荐类目 predictCategoryN 失败（可忽略）: {exc}"
+        )
+
+
 def _upload_paths(
     pub: ProductPublisher,
     paths: list[Path],
     label: str,
+    *,
+    on_each: Any | None = None,
 ) -> list[str]:
-    """batchupload；内部已按 ≤10 分批。"""
+    """batchupload；默认逐张上传，张间随机间隔 5–10 秒。
+
+    ``on_each(latest_url, urls_so_far)``：每张成功后回调（图检 / 标题检）。
+    """
     if not paths:
         return []
-    body = pub.batch_upload_images([str(p) for p in paths])
+    cum: list[str] = []
+
+    def _on_uploaded(chunk_urls: list[str]) -> None:
+        for u in chunk_urls:
+            cum.append(u)
+            if on_each is not None:
+                on_each(u, list(cum))
+
+    body = pub.batch_upload_images(
+        [str(p) for p in paths],
+        on_uploaded=_on_uploaded,
+    )
     urls = list(body.get("urls") or [])
     if len(urls) != len(paths):
         raise RuntimeError(
@@ -192,6 +362,7 @@ def publish_product(
     include_sku_pic: bool = False,
     report_dir: str | Path | None = None,
     limits: dict[str, int] | None = None,
+    anti_risk: AntiRiskConfig | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """完整上架；返回报告 dict（含 ok/warn/block）。
 
@@ -199,7 +370,15 @@ def publish_product(
     :param execute_js: 非空则 getSchema/提交走浏览器现签（推荐）
     :param include_sku_pic: True 才把规格图写入 sku_pic（易 10013，默认关）
     :param do_submit: False 只拼 model 不提交
+    :param anti_risk: 防风控配置；None 则读环境变量默认
     """
+    risk_cfg = (
+        anti_risk
+        if isinstance(anti_risk, AntiRiskConfig)
+        else load_anti_risk_config(
+            anti_risk if isinstance(anti_risk, dict) else None
+        )
+    )
     report: dict[str, Any] = {
         "ok": [],
         "warn": [],
@@ -376,26 +555,129 @@ def publish_product(
         except Exception as exc:  # noqa: BLE001
             report["warn"].append(f"刷新签名失败@{stage}: {exc}")
 
+    # 标题：首张主图后标题敏感词 + getSchema 共用
+    title = str(
+        product.get("链接长标题")
+        or product.get("title")
+        or product.get("销售产品")
+        or ""
+    ).strip()
+
+    def _make_image_hook(field: str):
+        def _hook(latest_url: str, urls_so_far: list[str]) -> None:
+            _soft_image_checks(
+                pub,
+                field=field,
+                urls_so_far=urls_so_far,
+                latest_url=latest_url,
+                category_leaf_id=leaf_id,
+                report=report,
+            )
+
+        return _hook
+
+    def _fetch_schema(pic_urls: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """首张主图就绪后拉 getSchema（对齐人手选首图后的请求时机）。"""
+        if execute_js is not None:
+            body = get_schema_via_browser(
+                pub,
+                execute_js,
+                category_leaf_id=leaf_id,
+                title=title,
+                pic_urls=pic_urls,
+            )
+            report["ok"].append("getSchema(浏览器现签) OK（首张主图后）")
+        else:
+            _maybe_refresh("getSchema")
+            body = pub.get_schema(
+                category_leaf_id=leaf_id,
+                title=title,
+                pic_urls=pic_urls,
+            )
+            report["ok"].append("getSchema(直连) OK（首张主图后）")
+        ctx = extract_schema_context(body)
+        report["schema_context"] = {
+            k: ctx[k]
+            for k in ("token", "n_token", "category_id", "shop_id", "version")
+            if k in ctx
+        }
+        return body, ctx
+
     uploaded: dict[str, Any] = {}
+    schema_body: dict[str, Any] | None = None
+    schema_ctx: dict[str, Any] | None = None
+    pc_limit = pc[: int(lim["pc"])]
     try:
         _maybe_refresh("upload")
-        uploaded["pic"] = _upload_paths(pub, pc[: int(lim["pc"])], "电脑主图")
+        # ---- 3a) 先传第一张电脑主图 → 标题敏感词 → getSchema ----
+        if not pc_limit:
+            raise RuntimeError("电脑主图为空，无法上传首图")
+        first_pic = _upload_paths(
+            pub,
+            [pc_limit[0]],
+            "电脑主图-首张",
+            on_each=_make_image_hook("pic"),
+        )
+        uploaded["pic"] = list(first_pic)
+        _soft_title_badword(
+            pub,
+            title=title,
+            category_leaf_id=leaf_id,
+            report=report,
+        )
+        # 对齐人手：首图 + 填标题后触发 AI 推荐类目（软调用，不改已选类目）
+        _soft_ai_recommend_category(
+            pub,
+            title=title,
+            pic_urls=list(first_pic),
+            report=report,
+        )
+        try:
+            schema_body, schema_ctx = _fetch_schema(list(first_pic))
+        except Exception as exc:  # noqa: BLE001
+            report["block"].append(f"getSchema: {exc}")
+            report["hint"] = (
+                "getSchema 在首张主图后触发；需浏览器现签或当次 a_bogus；"
+                "请确认发布页打开且传入 execute_js，或刷新签后直连"
+            )
+            dump_report(report, out_dir)
+            return report
+
+        # ---- 3b) 继续传剩余电脑主图及其它素材 ----
+        rest_pc = pc_limit[1:]
+        if rest_pc:
+            more = _upload_paths(
+                pub,
+                rest_pc,
+                "电脑主图-其余",
+                on_each=_make_image_hook("pic"),
+            )
+            uploaded["pic"].extend(more)
         report["ok"].append(f"电脑主图 {len(uploaded['pic'])}")
         if phone:
             uploaded["main_image_three_to_four"] = _upload_paths(
-                pub, phone[: int(lim["phone"])], "手机主图"
+                pub,
+                phone[: int(lim["phone"])],
+                "手机主图",
+                on_each=_make_image_hook("main_image_three_to_four"),
             )
             report["ok"].append(
                 f"手机主图 {len(uploaded['main_image_three_to_four'])}"
             )
         if white:
             uploaded["white_background_pic"] = _upload_paths(
-                pub, white[: int(lim["white"])], "白底图"
+                pub,
+                white[: int(lim["white"])],
+                "白底图",
+                on_each=_make_image_hook("white_background_pic"),
             )
             report["ok"].append("白底图 OK")
         if detail:
             uploaded["description"] = _upload_paths(
-                pub, detail[: int(lim["detail"])], "详情"
+                pub,
+                detail[: int(lim["detail"])],
+                "详情",
+                on_each=_make_image_hook("description"),
             )
             report["ok"].append(f"详情 {len(uploaded['description'])}")
 
@@ -404,7 +686,10 @@ def publish_product(
             sp = sku.get("_spec_path")
             if sp and Path(sp).is_file():
                 spec_urls[str(sku["name"])] = _upload_paths(
-                    pub, [Path(sp)], f"规格图-{sku['name']}"
+                    pub,
+                    [Path(sp)],
+                    f"规格图-{sku['name']}",
+                    on_each=_make_image_hook("pic"),
                 )[0]
         uploaded["spec_pics"] = spec_urls
         if spec_urls:
@@ -423,45 +708,15 @@ def publish_product(
         k: (len(v) if isinstance(v, list) else v) for k, v in uploaded.items()
     }
 
-    # ---- 4) getSchema ----
-    title = str(
-        product.get("链接长标题")
-        or product.get("title")
-        or product.get("销售产品")
-        or ""
-    )
-    try:
-        if execute_js is not None:
-            schema_body = get_schema_via_browser(
-                pub,
-                execute_js,
-                category_leaf_id=leaf_id,
-                title=title,
-                pic_urls=uploaded.get("pic"),
-            )
-            report["ok"].append("getSchema(浏览器现签) OK")
-        else:
-            _maybe_refresh("getSchema")
-            schema_body = pub.get_schema(
-                category_leaf_id=leaf_id,
-                title=title,
-                pic_urls=uploaded.get("pic"),
-            )
-            report["ok"].append("getSchema(直连) OK")
-        schema_ctx = extract_schema_context(schema_body)
-        report["schema_context"] = {
-            k: schema_ctx[k]
-            for k in ("token", "n_token", "category_id", "shop_id", "version")
-            if k in schema_ctx
-        }
-    except Exception as exc:  # noqa: BLE001
-        report["block"].append(f"getSchema: {exc}")
-        report["hint"] = (
-            "getSchema 需浏览器现签或当次 a_bogus；"
-            "请确认发布页打开且传入 execute_js，或刷新签后直连"
-        )
-        dump_report(report, out_dir)
-        return report
+    # ---- 3.5) 全部传图成功后随机等 2–4 分钟，再拼 model / addWithSchema ----
+    waited = sleep_after_uploads(risk_cfg, do_submit=do_submit)
+    if waited > 0:
+        report.setdefault("ok", []).append(f"传图后等待提交 {waited:.0f}s")
+
+    # ---- 3.6) 防风控：模拟人手打开创建页常见旁路请求 ----
+    simulate_manual_prefetch(pub, cfg=risk_cfg, report=report)
+
+    assert schema_body is not None and schema_ctx is not None
 
     # 类目属性：飞书「上架属性」或 PRODUCT.category_properties（已是 ID 映射）
     category_properties = product.get("category_properties")
@@ -594,6 +849,9 @@ def publish_product(
     except Exception as exc:  # noqa: BLE001
         report["block"].append(f"addWithSchema: {exc}")
         report["hint"] = "提交失败：检查类目必填属性；确认发布页仍打开 / 签未过期"
+
+    # 发品通道风控（如 10013 非官方）打标，供外层循环阻塞
+    apply_risk_flags(report)
 
     dump_report(report, out_dir)
     return report

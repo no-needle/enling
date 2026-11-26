@@ -24,7 +24,7 @@
   类目在 ``goods_category``；主图在 ``pic[{url}]``
 - 业务成败看 JSON ``code``/``st``；HTTP 200 空包 ≈ 缺 a_bogus
 - batchupload 成功时 ``data`` 为 CDN URL **字符串数组**
-- 单次 batchupload **最多 10 张**；本包 ``batch_upload_images`` 自动分批
+- 接口单次最多 10 张；本包默认**一张一张**上传，张间随机间隔 5–10 秒（防风控）
 """
 
 from __future__ import annotations
@@ -35,10 +35,13 @@ import json
 # mimetypes：按扩展名猜 Content-Type（jpg/png）。
 import mimetypes
 
-# random：前端临时规格 ID 后缀。
+# os：读 DOUDIAN_UPLOAD_INTERVAL_* 传图间隔。
+import os
+
+# random：前端临时规格 ID 后缀；传图张间抖动。
 import random
 
-# time：拼 publish_id / 临时规格 ID。
+# time：拼 publish_id / 临时规格 ID；传图间隔 sleep。
 import time
 
 # uuid：新建 SKU 临时 id（对齐前端 uuid 形）。
@@ -47,8 +50,8 @@ import uuid
 # Path：本地图片上传。
 from pathlib import Path
 
-# typing：请求体 / 响应。
-from typing import Any
+# typing：请求体 / 响应；上传回调。
+from typing import Any, Callable
 
 from ..client import DoudianClient
 
@@ -600,6 +603,211 @@ class ProductPublisher:
             body["data"] = {"publish_id": pid}
         return body
 
+    # getSchema 里 title/pic 等 async_check 用的空 context_str 模板（对齐抓包）
+    _BADWORD_CONTEXT_STR = (
+        '{"product_id":"","category_id":"","shop_id":"","version":"",'
+        '"biz_identity":"xiaodian","ability":[],"model_type":"",'
+        '"operation_type":"","operation_list":null,"gray_components":null,'
+        '"feature":null,"token":"","n_token":"","fast_publish_type":"",'
+        '"business_code":"","capability_codes":null,"identity_extension":""}'
+    )
+
+    # schema field id → getBadWordHint body.key
+    _BADWORD_FIELD_KEYS = {
+        "title": "name",
+        "pic": "pics",
+        "main_image_three_to_four": "main_image_three_to_four",
+        "white_background_pic": "white_background_pic",
+        "description": "description",
+    }
+
+    def get_bad_word_hint(
+        self,
+        field: str,
+        *,
+        category_leaf_id: int | str | None = None,
+        title: str | None = None,
+        value: str = "",
+        values: list[Any] | None = None,
+        key: str | None = None,
+        product_type: int | str = 0,
+        extra: Any = None,
+        context_str: str | None = None,
+    ) -> dict[str, Any]:
+        """标题/图片敏感词检测：``POST /product/tproduct/getBadWordHint``。
+
+        对齐发布页 schema ``async_check``（人手失焦/改图会触发）：
+        - 标题：``_field=title``，body ``key=name`` + ``title`` / ``value``
+        - 主图：``_field=pic``，body ``key=pics`` + ``values=[{url},…]``
+        - 主图3:4 / 白底图：``_field`` 与 ``key`` 同字段名
+        """
+        field_id = str(field or "").strip()
+        if not field_id:
+            raise ValueError("field 不能为空")
+        body_key = key or self._BADWORD_FIELD_KEYS.get(field_id, field_id)
+        payload: dict[str, Any] = {
+            "key": body_key,
+            "product_type": product_type,
+            "value": value if value is not None else "",
+            "context_str": context_str or self._BADWORD_CONTEXT_STR,
+            **self._common_body_fields(),
+        }
+        if category_leaf_id is not None and str(category_leaf_id).strip():
+            payload["category_leaf_id"] = str(category_leaf_id)
+        if field_id == "title" or title is not None:
+            # 标题检测：title 与 value 通常同为完整标题（prefix+正文+suffix）
+            full = str(title if title is not None else value or "")
+            payload["title"] = full
+            if not payload.get("value"):
+                payload["value"] = full
+        if values is not None:
+            payload["values"] = values
+        if extra is not None:
+            payload["extra"] = extra
+
+        path = "/product/tproduct/getBadWordHint"
+        # query ``_field`` 对齐前端（监控里可见 title / white_background_pic 等）
+        resp = self.client.post(path, params={"_field": field_id}, json=payload)
+        return self._ensure_ok(resp, path=path)
+
+    def predict_category_n(
+        self,
+        *,
+        title: str,
+        pic_urls: list[str] | None = None,
+        publish_id: str | None = None,
+        scene: str = "predict_by_title_and_img",
+        async_task_id: str | None = None,
+        is_auction_or_mass: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """AI 推荐类目单次请求：``POST /product/tproduct/predictCategoryN``。
+
+        抓包对齐（2026-11-26 发布页）
+        ------------------------------
+        body::
+
+            {
+              "scene": "predict_by_title_and_img",
+              "title": "...",
+              "pic": [{"url": "https://..."}],
+              "publish_id": "{shop_id}{ms}",
+              "is_auction_or_mass": false,
+              "async_task_id": "<轮询时带上>",  // 首次可省略
+              "appid" / "__token" / "_bid" / "_lid": 公共字段
+            }
+
+        首次常返回 ``async_task_status=running``；需带同一 ``async_task_id``
+        按 ``interval``（毫秒）轮询，直到 ``success`` 且
+        ``candidate_category_details`` 有结果。完整轮询见
+        ``predict_category_n_until_done``。
+        """
+        name = str(title or "").strip()
+        if not name:
+            raise ValueError("title 不能为空")
+        urls = [str(u).strip() for u in (pic_urls or []) if str(u).strip()]
+        if not urls:
+            raise ValueError("pic_urls 不能为空")
+        pid = publish_id or self.ensure_publish_id()
+        self.publish_id = pid
+        payload: dict[str, Any] = {
+            "scene": scene,
+            "title": name,
+            "pic": [{"url": u} for u in urls],
+            "publish_id": str(pid),
+            "is_auction_or_mass": bool(is_auction_or_mass),
+            **self._common_body_fields(),
+        }
+        # 轮询时必须带回；首次不要传空串（开放平台/抓包均忌空 async_task_id）
+        if async_task_id and str(async_task_id).strip():
+            payload["async_task_id"] = str(async_task_id).strip()
+        if extra:
+            payload.update(extra)
+        path = "/product/tproduct/predictCategoryN"
+        resp = self.client.post(path, json=payload)
+        return self._ensure_ok(resp, path=path)
+
+    def predict_category_n_until_done(
+        self,
+        *,
+        title: str,
+        pic_urls: list[str] | None = None,
+        publish_id: str | None = None,
+        scene: str = "predict_by_title_and_img",
+        is_auction_or_mass: bool = False,
+        poll: bool = True,
+        default_interval_ms: int = 1000,
+        default_timeout_ms: int = 32000,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """AI 推荐类目：首次请求 + 按需轮询至 ``success`` / 超时。
+
+        :return: 最后一次成功业务响应（含 ``candidate_category_details`` 时最有用）
+        :raises ProductApiError: 业务失败或轮询超时仍无结果
+        """
+        started = time.time()
+        deadline = started + max(1.0, default_timeout_ms / 1000.0)
+        body = self.predict_category_n(
+            title=title,
+            pic_urls=pic_urls,
+            publish_id=publish_id,
+            scene=scene,
+            is_auction_or_mass=is_auction_or_mass,
+            extra=extra,
+        )
+        if not poll:
+            return body
+
+        task_id = ""
+        interval_ms = default_interval_ms
+        while True:
+            data = body.get("data") if isinstance(body, dict) else None
+            data = data if isinstance(data, dict) else {}
+            status = str(data.get("async_task_status") or "").strip().lower()
+            task_id = str(data.get("async_task_id") or task_id or "").strip()
+            # 已有候选类目或明确 success → 结束
+            cands = data.get("candidate_category_details")
+            if status in {"success", "succeeded", "done"} or (
+                isinstance(cands, list) and cands
+            ):
+                return body
+            if status in {"failed", "fail", "error"}:
+                raise ProductApiError(
+                    f"predictCategoryN 异步失败: status={status}",
+                    body=body,
+                    path="/product/tproduct/predictCategoryN",
+                )
+            # 响应可下发 interval / timeout（毫秒）
+            try:
+                interval_ms = int(data.get("interval") or interval_ms)
+            except (TypeError, ValueError):
+                pass
+            try:
+                tout = data.get("timeout")
+                if tout is not None:
+                    deadline = started + max(1.0, float(tout) / 1000.0)
+            except (TypeError, ValueError):
+                pass
+            if time.time() >= deadline:
+                raise ProductApiError(
+                    "predictCategoryN 轮询超时仍无候选类目",
+                    body=body,
+                    path="/product/tproduct/predictCategoryN",
+                )
+            if not task_id:
+                # running 却无 task_id：无法轮询，直接返回当次结果
+                return body
+            time.sleep(max(0.2, interval_ms / 1000.0))
+            body = self.predict_category_n(
+                title=title,
+                pic_urls=pic_urls,
+                publish_id=publish_id or self.publish_id,
+                scene=scene,
+                async_task_id=task_id,
+                is_auction_or_mass=is_auction_or_mass,
+                extra=extra,
+            )
+
     def get_schema(
         self,
         *,
@@ -836,8 +1044,40 @@ class ProductPublisher:
         )
         return self._ensure_ok(resp, path=path)
 
-    # 发布页 batchupload 单次上限（超出会业务失败；详情图常 >10）
+    # 发布页 batchupload 单次上限（超出会业务失败）；默认改为每次 1 张
     BATCH_UPLOAD_MAX = 10
+    # 防风控默认：一张一张传（可用 batch_size 显式改回批量）
+    BATCH_UPLOAD_DEFAULT_SIZE = 1
+
+    @staticmethod
+    def _upload_interval_bounds() -> tuple[float, float]:
+        """张间间隔秒数上下限（环境变量可覆盖，默认 5–10）。"""
+
+        def _f(name: str, default: float) -> float:
+            raw = (os.getenv(name) or "").strip()
+            if not raw:
+                return default
+            try:
+                return float(raw)
+            except ValueError:
+                return default
+
+        lo = max(0.0, _f("DOUDIAN_UPLOAD_INTERVAL_MIN_SEC", 5.0))
+        hi = max(0.0, _f("DOUDIAN_UPLOAD_INTERVAL_MAX_SEC", 10.0))
+        if hi < lo:
+            lo, hi = hi, lo
+        return lo, hi
+
+    def _sleep_between_uploads(self, *, index: int, total: int) -> None:
+        """每张上传成功后、下一张之前随机等待（最后一张不再等）。"""
+        if index >= total - 1:
+            return
+        lo, hi = self._upload_interval_bounds()
+        if hi <= 0 and lo <= 0:
+            return
+        sec = random.uniform(lo, hi) if hi > lo else lo
+        # 讲解：连发多图易加重「非人手」特征；张间停顿对齐手动选图节奏
+        time.sleep(sec)
 
     def batch_upload_images(
         self,
@@ -846,8 +1086,9 @@ class ProductPublisher:
         request_source: str = "pc",
         extra: dict[str, Any] | None = None,
         batch_size: int | None = None,
+        on_uploaded: Callable[[list[str]], None] | None = None,
     ) -> dict[str, Any]:
-        """发布页批量上传图片（**优先用这个**）。
+        """发布页上传图片（默认**一张一张**，张间随机间隔）。
 
         抓包对齐
         --------
@@ -856,7 +1097,9 @@ class ProductPublisher:
         - 另有表单字段 ``extra`` = ``{"request_source":"pc"}``
         - 成功响应：``data: ["https://p3-aio.ecombdimg.com/obj/..."]``（字符串数组）
         - **需要**影刀注入的 ``msToken`` / ``a_bogus``（及可选 CSRF）
-        - **单次最多 10 张**；超过则自动分批，合并 ``urls``
+        - 默认 ``batch_size=1``：逐张上传，张间 ``DOUDIAN_UPLOAD_INTERVAL_*``（默认 5–10s）
+        - 接口硬上限仍为 10；显式传更大 ``batch_size`` 可恢复分批
+        - ``on_uploaded``：每批成功后回调本批 CDN URL 列表（用于图检 / 标题检）
 
         返回值在原 body 上额外塞 ``urls``，方便直接喂给 ``pic`` /
         ``submit_predict_task``。
@@ -871,35 +1114,47 @@ class ProductPublisher:
             if not p.is_file():
                 raise FileNotFoundError(p)
 
-        size = batch_size if batch_size is not None else self.BATCH_UPLOAD_MAX
+        size = (
+            batch_size
+            if batch_size is not None
+            else self.BATCH_UPLOAD_DEFAULT_SIZE
+        )
         size = max(1, min(int(size), self.BATCH_UPLOAD_MAX))
 
-        # 超过单次上限：分批请求，合并 CDN URL（详情切片常 >10）
+        # 多张且每批 size 张：循环上传，合并 CDN URL；批间（张间）休眠
         if len(paths) > size:
             all_urls: list[str] = []
             last_body: dict[str, Any] = {}
-            for i in range(0, len(paths), size):
-                chunk = paths[i : i + size]
+            chunks = [
+                paths[i : i + size] for i in range(0, len(paths), size)
+            ]
+            for bi, chunk in enumerate(chunks):
+                # 内层不再传 on_uploaded，避免单张叶子回调索引错乱；由本层统一触发
                 part = self.batch_upload_images(
                     chunk,
                     request_source=request_source,
                     extra=extra,
                     batch_size=size,
+                    on_uploaded=None,
                 )
                 got = list(part.get("urls") or [])
                 if len(got) != len(chunk):
                     raise ProductApiError(
                         f"batchupload 分批结果数不匹配 "
-                        f"(batch {i // size + 1}): want={len(chunk)} got={len(got)}",
+                        f"(batch {bi + 1}): want={len(chunk)} got={len(got)}",
                         body=part,
                         path="/product/img/batchupload",
                     )
                 all_urls.extend(got)
                 last_body = part
+                if on_uploaded is not None:
+                    on_uploaded(list(got))
+                # 批间间隔：默认 size=1 时即「每张上传完等 5–10 秒」
+                self._sleep_between_uploads(index=bi, total=len(chunks))
             last_body = dict(last_body)
             last_body["urls"] = all_urls
             last_body["data"] = list(all_urls)
-            last_body["batch_count"] = (len(paths) + size - 1) // size
+            last_body["batch_count"] = len(chunks)
             return last_body
 
         # requests 的 files：字段名 image[0]…；第三元为 MIME。
@@ -932,6 +1187,8 @@ class ProductPublisher:
                     if u:
                         urls.append(str(u))
         body["urls"] = urls
+        if on_uploaded is not None:
+            on_uploaded(list(urls))
         return body
 
     def upload_image(

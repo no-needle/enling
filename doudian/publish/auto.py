@@ -11,8 +11,10 @@
    c. 复用已开页面：是否进登录页 → ``ensure_login`` / 按 shop 切店
    d. 下素材 → 创建页采签 → ``publish_product`` 接口上架
    e. 本单收尾：飞书回写 → MySQL 写本单 → ack（**不关浏览器**）
-   f. 单笔异常只记日志/ack「数据异常」，**不退出循环**
-   g. 队列空：默认**不退出**，保持浏览器登录，按 ``wait_seconds`` 继续轮询
+   f. 防风控：传图后等 2–4 分钟再上架；命中通道风控阻塞等人 ``continue``；
+      单间再等 2–4 分钟，下一单上传前随机逛 ``/ffa/g/list`` 或刚上架详情
+   g. 单笔异常只记日志/ack「数据异常」，**不退出循环**
+   h. 队列空：默认**不退出**，保持浏览器登录，按 ``wait_seconds`` 继续轮询
 4. 仅 ``max_tasks`` 达上限、或 ``exit_when_empty=True``、或进程被中断时关浏览器
 
 once 模式仍可单独 ``open/close`` 一扇窗；也可注入已有 ``browser``。
@@ -59,6 +61,14 @@ from .feishu.spec_db import (
     collect_spec_rows_from_product,
     load_spec_code_map,
     write_one_published_to_db,
+)
+from .anti_risk import (
+    AntiRiskConfig,
+    apply_risk_flags,
+    browse_before_next_product,
+    load_anti_risk_config,
+    sleep_publish_interval,
+    wait_for_human_risk_unblock,
 )
 from .pipeline import publish_product
 from .risk import (
@@ -148,6 +158,7 @@ def publish_from_task_params(
     shop: str | None = None,
     browser: DoudianPublishBrowser | None = None,
     close_browser: bool | None = None,
+    anti_risk: AntiRiskConfig | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """用任务参数上架一单（对照 process47，用时补数）。
 
@@ -163,6 +174,13 @@ def publish_from_task_params(
     if not isinstance(task_params, dict) or not task_params:
         raise AutoPublishError("task_params 必须是非空对象")
 
+    risk_cfg = (
+        anti_risk
+        if isinstance(anti_risk, AntiRiskConfig)
+        else load_anti_risk_config(
+            anti_risk if isinstance(anti_risk, dict) else None
+        )
+    )
     product = dict(task_params)
     record_id = _record_id_of(product)
     target_shop = resolve_shop_name(shop, product.get("shop"), product)
@@ -311,6 +329,7 @@ def publish_from_task_params(
                 do_submit=do_submit,
                 include_sku_pic=False,
                 report_dir=asset_root.parent,
+                anti_risk=risk_cfg,
             )
     finally:
         if close_browser and publish_browser is not None:
@@ -365,6 +384,8 @@ def publish_from_task_params(
             report.setdefault("warn", []).append(f"本单写库失败: {exc}")
             log.warning("步骤:本单写库失败（不阻断）: %s", exc)
 
+    # once 模式也打标；阻塞等人由外层 loop 统一做（避免双重 wait）
+    apply_risk_flags(report)
     return report
 
 
@@ -427,16 +448,25 @@ def run_auto_publish_loop(
     ensure_login: bool = True,
     write_db: bool = True,
     exit_when_empty: bool = False,
+    anti_risk: AntiRiskConfig | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """循环取任务并上架。
 
     - ``max_tasks=0``：不限制单数
     - ``exit_when_empty=False``（默认）：队列空时保持浏览器登录，继续轮询
     - ``exit_when_empty=True``：队列空则结束（旧行为）
+    - 防风控：单间随机间隔；命中发品通道风控则阻塞等人 ``continue``
 
     浏览器在循环外打开/关闭；每单：飞书回写 → MySQL 写本单 → ack。
     """
     log = get_logger("doudian.publish.auto")
+    risk_cfg = (
+        anti_risk
+        if isinstance(anti_risk, AntiRiskConfig)
+        else load_anti_risk_config(
+            anti_risk if isinstance(anti_risk, dict) else None
+        )
+    )
     channel = (channel or _env("DOUDIAN_PUBLISH_CHANNEL") or "抖音").strip()
     shop = (shop or _env("DOUDIAN_PUBLISH_SHOP")).strip()
     consumer = (
@@ -448,12 +478,16 @@ def run_auto_publish_loop(
     cdp = resolve_cdp_url(cdp_url, _env("DOUDIAN_CHROME_CDP"))
     _ = cdp
     log.info(
-        "步骤:队列循环开始 channel=%s shop=%s consumer=%s exit_when_empty=%s wait=%ss",
+        "步骤:队列循环开始 channel=%s shop=%s consumer=%s exit_when_empty=%s "
+        "wait=%ss anti_risk=%s interval=%.0f–%.0fs",
         channel,
         shop,
         consumer,
         exit_when_empty,
         wait_seconds,
+        risk_cfg.enabled,
+        risk_cfg.interval_min_sec,
+        risk_cfg.interval_max_sec,
     )
 
     hub = TaskHubClient()
@@ -600,6 +634,7 @@ def run_auto_publish_loop(
                     shop=task_shop or None,
                     browser=publish_browser,
                     close_browser=False,
+                    anti_risk=risk_cfg,
                 )
 
                 ok = not report.get("block") and (
@@ -619,6 +654,32 @@ def run_auto_publish_loop(
                     log.warning("步骤:ack失败（不阻断循环）: %s", ack_exc)
                     report.setdefault("warn", []).append(f"ack失败: {ack_exc}")
                 reports.append(report)
+
+                # 发品通道风控：立即阻塞，等人 continue（不解阻不继续发）
+                if risk_cfg.enabled and risk_cfg.block_on_risk:
+                    apply_risk_flags(report)
+                    if report.get("risk_blocked"):
+                        wait_for_human_risk_unblock(
+                            reason=str(
+                                report.get("risk_reason")
+                                or "; ".join(report.get("block") or [])
+                            )
+                        )
+
+                # 单间随机间隔 2–4 分钟，再逛列表/刚上架详情，然后才下一单上传
+                sleep_publish_interval(
+                    risk_cfg, do_submit=do_submit, log=log
+                )
+                if publish_browser is not None:
+                    browse_before_next_product(
+                        publish_browser.page,
+                        cfg=risk_cfg,
+                        product_id=str(
+                            report.get("商品ID") or report.get("product_id") or ""
+                        )
+                        or None,
+                        log=log,
+                    )
             except Exception as exc:  # noqa: BLE001
                 err = traceback.format_exc()
                 log.exception(
@@ -642,16 +703,31 @@ def run_auto_publish_loop(
                         hub.ack_task(task, ok=False, error=str(exc)[:500])
                     except Exception:  # noqa: BLE001
                         pass
-                reports.append(
-                    {
-                        "ok": [],
-                        "warn": [],
-                        "block": [str(exc)],
-                        "记录id": rid,
-                        "task_id": (task or {}).get("task_id") if task else None,
-                        "traceback": err,
-                    }
+                fail_report = {
+                    "ok": [],
+                    "warn": [],
+                    "block": [str(exc)],
+                    "记录id": rid,
+                    "task_id": (task or {}).get("task_id") if task else None,
+                    "traceback": err,
+                }
+                reports.append(fail_report)
+                if risk_cfg.enabled and risk_cfg.block_on_risk:
+                    apply_risk_flags(fail_report)
+                    if fail_report.get("risk_blocked"):
+                        wait_for_human_risk_unblock(
+                            reason=str(fail_report.get("risk_reason") or exc)
+                        )
+                sleep_publish_interval(
+                    risk_cfg, do_submit=do_submit, log=log
                 )
+                if publish_browser is not None:
+                    browse_before_next_product(
+                        publish_browser.page,
+                        cfg=risk_cfg,
+                        product_id=None,
+                        log=log,
+                    )
                 continue
     finally:
         if publish_browser is not None:

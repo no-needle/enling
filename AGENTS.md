@@ -63,7 +63,7 @@ from dotenv import load_dotenv
 
 | 库 | 作用 |
 |----|------|
-| `requests` | HTTP；`Session` 管 Cookie；`common.jfbym` 调云码识别 API |
+| `requests` | HTTP；`Session` 管 Cookie；`common.jfbym` 调云码；`common.fnyunhao` 查短信 |
 | `cryptography` | AES 密码、RSA `access-referer` |
 | `python-dotenv` | 加载 `.env` |
 | `pytest` | 单元测试 |
@@ -89,7 +89,7 @@ from dotenv import load_dotenv
 ## 安全与凭据
 
 - 禁止把真实账号、密码、`deviceId`、完整 token 提交进仓库
-- 凭据分层：仓库根 `.env` **只写公共**（`FEISHU_*` 含 `FEISHU_WEBHOOK_*` / `MYSQL_*` / `JFBYM_*` / `TASKHUB_*`）；业务写到 `bianjie/.env`、`doudian/.env` 等。统一用 `common.envload.load_envs("包名")` 加载（先根后包）。禁止把真实 Webhook URL / 云码 token 提交进仓库。
+- 凭据分层：仓库根 `.env` **只写公共**（`FEISHU_*` 含 `FEISHU_WEBHOOK_*` / `MYSQL_*` / `JFBYM_*` / `FNYUNHAO_*` / `TASKHUB_*`）；业务写到 `bianjie/.env`、`doudian/.env` 等。统一用 `common.envload.load_envs("包名")` 加载（先根后包）。禁止把真实 Webhook URL / 云码 / 蜂鸟 token 提交进仓库。
 - 仓库只提交 `*.env.example`；各层 `.env` 均 gitignore
 - 日志/CLI 输出中的 token 必须脱敏（前后缀），禁止整段 JWT 打印
 
@@ -116,6 +116,7 @@ common/                # 公共能力命名空间
   db/                  # MySQL
   jfbym/               # 云码图像验证码识别（JFBYM_TOKEN）
   sms/                 # 短信验证码接码轮询（MYSQL_* / SMS_*；多平台登录共用）
+  fnyunhao/            # 蜂鸟云号 HTTP 接码（FNYUNHAO_TOKEN；只取最新一条短信）
   taskhub/             # 任务队列网关客户端
 scheduler/             # （后期）24h 常驻 → apps.run_job
 tests/
@@ -134,6 +135,7 @@ tmall/.tmall_session.json              # 天猫 Cookie，gitignore
 - **运行日志**：`apps.run_job` 自动 `common.runlog.ensure_run_log`；文件在 `logs/{job}/`，默认保留 48h（`APP_LOG_RETENTION_HOURS`）。写应用时关键步骤用 `get_logger(JOB_NAME).info("步骤:…")`，勿把 token/整包凭据打进日志。
 - **验证码识别**：图像类走公共包 `common.jfbym`（云码 https://www.jfbym.com，根 `.env` 的 `JFBYM_TOKEN`）；本包只返回识别结果，不自动拖滑块。抖店上架页滑块默认仍可 `human_gate` 等人；登录等场景由业务截图后调 `JfbymClient` 再自行拖动。
 - **短信接码**：登录发码后查库抽码走公共包 `common.sms`（`wait_sms_code` / `extract_sms_code`；根 `.env` 的 `MYSQL_*` + 可选 `SMS_*`）。各业务（抖店等）不要再各自复制轮询逻辑；`doudian.browser.sms_code` 仅为兼容再导出。
+- **蜂鸟云号接码**：HTTP 查短信走公共包 `common.fnyunhao`（`wait_sms_code` / `fetch_latest_sms`；根 `.env` 的 `FNYUNHAO_TOKEN` 或本地 `.fnyunhao_token`）；只取最新一条；抽码复用 `common.sms.extract_sms_code`。Token 失效（`50004`）用 `ensure_token()`：CDP 过腾讯验证码 → `common.sms` 抽登录短信（默认 `19179655345`）→ `web/login` 换票落盘。与 MySQL 业务接码并列，不替换默认登录接码源。
 - 登录接口字段、加密参数必须与前端/抓包对齐，不要擅自“优化”算法模式（例如把 ECB 改成 GCM）
 - deviceId 按 `(machine, browser)` 落库；解析顺序：`BIANJIE_DEVICE_ID` > 设备库 > **自动采集并落库**（`ensure_device_id`，登录前执行）
 - 改协议相关逻辑时，优先补/改单测，再改实现

@@ -210,18 +210,20 @@ def _fill_first_pic_paths(
     *,
     media: FeishuMediaClient | None = None,
 ) -> None:
-    """解压后按约定子目录填首图路径；缺 01.jpg 时从飞书附件字段补下。
+    """解压后按约定子目录填首图路径；缺文件时分别从飞书三字段补下。
 
     约定
     ----
-    - ``{根}/电脑端主图-其他素材/01.jpg`` → ``主图首图_电脑_路径``
-    - ``{根}/手机端主图-其他素材/01.jpg`` → ``主图首图_手机_路径``
-    - 详情首图默认复用电脑首图（影刀同款兜底）
+    - ``主图首图-电脑`` → ``{根}/电脑端主图-其他素材/01.jpg`` → ``主图首图_电脑_路径``
+    - ``主图首图-手机`` → ``{根}/手机端主图-其他素材/01.jpg`` → ``主图首图_手机_路径``
+    - ``详情页首图`` → ``{根}/详情页切片-其他素材/00_详情首图.jpg`` → ``详情首图_路径``
+      （若无详情页首图附件，路径回退电脑首图）
     """
     pc_first = root / DEFAULT_FOLDERS["pc"] / "01.jpg"
     phone_first = root / DEFAULT_FOLDERS["phone"] / "01.jpg"
+    detail_first = root / DEFAULT_FOLDERS["detail"] / "00_详情首图.jpg"
 
-    # zip 往往不含首图；有 media 时从商品表附件字段落成 01.jpg
+    # zip 往往不含首图；有 media 时按字段分别落盘
     if media is not None:
         if not pc_first.is_file():
             try:
@@ -237,31 +239,26 @@ def _fill_first_pic_paths(
                 )
             except FeishuApiError as exc:
                 raise AssetError(f"下载主图首图-手机失败: {exc}") from exc
-        # 详情首图：若附件与电脑首图不同，另存为详情页切片旁的 00_首图.jpg 供排查；
-        # 路径字段仍按影刀复用电脑首图。
-        detail_att = _attachment_item(product.get("详情页首图"))
-        pc_att = _attachment_item(product.get("主图首图-电脑"))
-        if detail_att and pc_att:
-            d_tok = str(detail_att.get("file_token") or detail_att.get("token") or "")
-            p_tok = str(pc_att.get("file_token") or pc_att.get("token") or "")
-            if d_tok and d_tok != p_tok:
-                detail_dest = (
-                    root / DEFAULT_FOLDERS["detail"] / "00_详情首图.jpg"
+        if not detail_first.is_file() and _attachment_item(
+            product.get("详情页首图")
+        ):
+            try:
+                _download_attachment_as(
+                    media, product.get("详情页首图"), detail_first
                 )
-                if not detail_dest.is_file():
-                    try:
-                        _download_attachment_as(
-                            media, product.get("详情页首图"), detail_dest
-                        )
-                    except FeishuApiError:
-                        pass
+            except FeishuApiError as exc:
+                raise AssetError(f"下载详情页首图失败: {exc}") from exc
 
     product["资料文件夹地址"] = str(root)
     product["主图首图_电脑_路径"] = str(pc_first) if pc_first.is_file() else ""
     product["主图首图_手机_路径"] = (
         str(phone_first) if phone_first.is_file() else ""
     )
-    product["详情首图_路径"] = product["主图首图_电脑_路径"]
+    if detail_first.is_file():
+        product["详情首图_路径"] = str(detail_first)
+    else:
+        # 无独立详情首图时回退电脑首图
+        product["详情首图_路径"] = product["主图首图_电脑_路径"]
 
 
 def _resolve_select_material_zip(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import patch
 
 import pytest
 import responses
@@ -237,6 +238,147 @@ def test_edit_with_schema_ok():
 
 
 @responses.activate
+def test_predict_category_n_poll_until_success():
+    """AI 推荐类目：对齐抓包 body，running → success 轮询。"""
+    client = DoudianClient()
+    client._fx_token = "tok"
+    client.session.cookies.set(
+        "ecom_gray_shop_id", "54172187", domain=".jinritemai.com", path="/"
+    )
+    client.set_risk_params(ms_token="ms", a_bogus="ab")
+
+    calls = {"n": 0}
+
+    def _callback(request):
+        body = json.loads(request.body.decode("utf-8"))
+        assert body["scene"] == "predict_by_title_and_img"
+        assert body["title"].startswith("哇爱")
+        assert body["pic"][0]["url"].startswith("https://")
+        assert body["is_auction_or_mass"] is False
+        assert body["publish_id"].startswith("54172187")
+        assert "name" not in body  # 抓包仅 title
+        assert "pics" not in body
+        idx = calls["n"]
+        calls["n"] += 1
+        if idx == 0:
+            assert "async_task_id" not in body
+            data = {
+                "async_task_id": "task-demo",
+                "async_task_status": "running",
+                "interval": 10,
+                "timeout": 5000,
+                "candidate_category_details": None,
+            }
+        else:
+            assert body["async_task_id"] == "task-demo"
+            data = {
+                "async_task_id": "task-demo",
+                "async_task_status": "success",
+                "interval": 1000,
+                "timeout": 32000,
+                "candidate_category_details": [
+                    {
+                        "category_full_name": "服装>内衣裤袜>儿童肚兜/肚围/护脐带",
+                        "schema_value": {"category_leaf_id": 1000009587},
+                        "third_cid": 1000009587,
+                    }
+                ],
+            }
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({"code": 0, "data": data}),
+        )
+
+    responses.add_callback(
+        responses.POST,
+        "https://fxg.jinritemai.com/product/tproduct/predictCategoryN",
+        callback=_callback,
+    )
+    pub = ProductPublisher(client)
+    with patch("doudian.publish.product.time.sleep"):
+        body = pub.predict_category_n_until_done(
+            title="哇爱婴儿一次性护脐带纱布材质可作为待产包中提前备好的护理用品",
+            pic_urls=["https://cdn.example/a.jpg"],
+            publish_id="54172187179565623681498",
+        )
+    assert calls["n"] == 2
+    assert body["data"]["async_task_status"] == "success"
+    assert (
+        body["data"]["candidate_category_details"][0]["schema_value"][
+            "category_leaf_id"
+        ]
+        == 1000009587
+    )
+
+
+@responses.activate
+def test_get_bad_word_hint_title():
+    """标题敏感词：query _field=title，body key=name。"""
+    client = DoudianClient()
+    client._fx_token = "tok"
+    client.set_risk_params(ms_token="ms", a_bogus="ab")
+
+    def _callback(request):
+        assert "_field=title" in request.url
+        body = json.loads(request.body.decode("utf-8"))
+        assert body["key"] == "name"
+        assert body["title"] == "测试标题商品名称足够长"
+        assert body["value"] == "测试标题商品名称足够长"
+        assert str(body.get("category_leaf_id")) == "1000005946"
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({"code": 0, "msg": "", "data": {}}),
+        )
+
+    responses.add_callback(
+        responses.POST,
+        "https://fxg.jinritemai.com/product/tproduct/getBadWordHint",
+        callback=_callback,
+    )
+    pub = ProductPublisher(client)
+    body = pub.get_bad_word_hint(
+        "title",
+        category_leaf_id=1000005946,
+        title="测试标题商品名称足够长",
+    )
+    assert body["code"] == 0
+
+
+@responses.activate
+def test_get_bad_word_hint_pic_values():
+    """主图检测：_field=pic，key=pics，values 为 url 列表。"""
+    client = DoudianClient()
+    client._fx_token = "tok"
+    client.set_risk_params(ms_token="ms", a_bogus="ab")
+
+    def _callback(request):
+        assert "_field=pic" in request.url
+        body = json.loads(request.body.decode("utf-8"))
+        assert body["key"] == "pics"
+        assert body["values"] == [{"url": "https://cdn.example/a.jpg"}]
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({"code": 0, "data": {}}),
+        )
+
+    responses.add_callback(
+        responses.POST,
+        "https://fxg.jinritemai.com/product/tproduct/getBadWordHint",
+        callback=_callback,
+    )
+    pub = ProductPublisher(client)
+    body = pub.get_bad_word_hint(
+        "pic",
+        category_leaf_id="1",
+        values=[{"url": "https://cdn.example/a.jpg"}],
+    )
+    assert body["code"] == 0
+
+
+@responses.activate
 def test_batch_upload_images_ok(tmp_path):
     """对齐抓包：image[0] + extra.request_source=pc；data 为 URL 字符串数组。"""
     img = tmp_path / "a.jpg"
@@ -280,8 +422,57 @@ def test_batch_upload_images_ok(tmp_path):
 
 
 @responses.activate
-def test_batch_upload_images_auto_chunk(tmp_path):
-    """超过 10 张时自动分批，合并 urls。"""
+def test_batch_upload_images_one_by_one(tmp_path, monkeypatch):
+    """默认一张一张上传，合并 urls；张间会 sleep。"""
+    monkeypatch.setenv("DOUDIAN_UPLOAD_INTERVAL_MIN_SEC", "0")
+    monkeypatch.setenv("DOUDIAN_UPLOAD_INTERVAL_MAX_SEC", "0")
+    imgs = []
+    for i in range(3):
+        p = tmp_path / f"{i:02d}.jpg"
+        p.write_bytes(b"\xff\xd8\xfffakejpeg")
+        imgs.append(p)
+
+    client = DoudianClient()
+    client._fx_token = "tok"
+    client.set_risk_params(ms_token="ms", a_bogus="ab")
+
+    call_n = {"n": 0}
+
+    def _callback(request):
+        idx = call_n["n"]
+        call_n["n"] += 1
+        # 默认 batch_size=1 → 每次只带 image[0]
+        raw = request.body
+        raw_b = raw if isinstance(raw, (bytes, bytearray)) else str(raw).encode()
+        assert b"image[0]" in raw_b or b'name="image[0]"' in raw_b
+        assert b"image[1]" not in raw_b and b'name="image[1]"' not in raw_b
+        url = f"https://p3-aio.ecombdimg.com/obj/ecom-shop-material/{idx}.jpg"
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps({"code": 0, "data": [url]}),
+        )
+
+    responses.add_callback(
+        responses.POST,
+        "https://fxg.jinritemai.com/product/img/batchupload",
+        callback=_callback,
+    )
+    pub = ProductPublisher(client)
+    with patch("doudian.publish.product.time.sleep") as sleep:
+        body = pub.batch_upload_images(imgs)
+    assert call_n["n"] == 3
+    assert body.get("batch_count") == 3
+    assert len(body["urls"]) == 3
+    # 最后一张不 sleep；前两张后各一次（间隔为 0 时仍调用）
+    assert sleep.call_count == 0  # min=max=0 → _sleep 直接 return
+
+
+@responses.activate
+def test_batch_upload_images_auto_chunk_explicit(tmp_path, monkeypatch):
+    """显式 batch_size=10 时仍可分批合并 urls。"""
+    monkeypatch.setenv("DOUDIAN_UPLOAD_INTERVAL_MIN_SEC", "0")
+    monkeypatch.setenv("DOUDIAN_UPLOAD_INTERVAL_MAX_SEC", "0")
     imgs = []
     for i in range(12):
         p = tmp_path / f"{i:02d}.jpg"
@@ -316,7 +507,7 @@ def test_batch_upload_images_auto_chunk(tmp_path):
         callback=_callback,
     )
     pub = ProductPublisher(client)
-    body = pub.batch_upload_images(imgs)
+    body = pub.batch_upload_images(imgs, batch_size=10)
     assert call_n["n"] == 2
     assert body.get("batch_count") == 2
     assert len(body["urls"]) == 12

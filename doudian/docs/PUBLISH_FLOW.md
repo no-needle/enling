@@ -54,7 +54,8 @@
 | `/shopuser/material/*` | 易 `602143009` / 无权限 | 备选；优先 batchupload |
 | `*/freightTemplate/list`（本域猜测路径） | 全 404 | 开放平台另议 |
 
-可忽略（非主路径）：`publishClickStat`、`mon.zijieapi.com` 监控、`getBadWordHint`。
+可忽略：`publishClickStat`、`mon.zijieapi.com` 监控。  
+上架流水线会主动打：`getBadWordHint`（标题/图片敏感词）与 `submitPredictTask`（每张上传后）。
 
 ## 运费模板怎么拿
 

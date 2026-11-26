@@ -16,6 +16,8 @@
 *.kwaixiaodian_session.json
 .tmall_session.json
 *.tmall_session.json
+.fnyunhao_token
+**/.fnyunhao_token
 .photo_list_probe.json
 .photo_list*.json
 .tmp/
