@@ -26,6 +26,25 @@ def test_resolve_freight_id_from_name_map():
     assert src.startswith("名称映射")
 
 
+def test_resolve_freight_id_fuzzy_and_config_fallback():
+    report: dict = {"warn": []}
+    fid, src = resolve_freight_id_safe(
+        {"运费模版": "金豪炜0902"},
+        report=report,
+    )
+    assert fid == 471868194
+    assert "映射" in src
+
+    report2: dict = {"warn": []}
+    fid2, src2 = resolve_freight_id_safe(
+        {"运费模版": ""},
+        config={"freight_id": 471868194},
+        report=report2,
+    )
+    assert fid2 == 471868194
+    assert src2 == "配置.freight_id"
+
+
 def test_fill_category_properties_matches_label():
     defs = [
         {

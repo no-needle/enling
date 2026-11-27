@@ -57,6 +57,7 @@ from .feishu.load import (
     FeishuLoadError,
     build_task_params_from_queue_task,
 )
+from .feishu.product import load_freight_config
 from .feishu.spec_db import (
     collect_spec_rows_from_product,
     load_spec_code_map,
@@ -159,6 +160,7 @@ def publish_from_task_params(
     browser: DoudianPublishBrowser | None = None,
     close_browser: bool | None = None,
     anti_risk: AntiRiskConfig | dict[str, Any] | None = None,
+    freight_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """用任务参数上架一单（对照 process47，用时补数）。
 
@@ -319,7 +321,13 @@ def publish_from_task_params(
             except BrowserRiskError as exc:
                 raise AutoPublishError(str(exc)) from exc
 
-            log.info("步骤:publish_product do_submit=%s", do_submit)
+            freight_cfg = load_freight_config(freight_config)
+            log.info(
+                "步骤:publish_product do_submit=%s freight_id=%s map_n=%s",
+                do_submit,
+                freight_cfg.get("freight_id") or "-",
+                len(freight_cfg.get("运费模版映射") or {}),
+            )
             report = publish_product(
                 product,
                 asset_dir=asset_root,
@@ -330,6 +338,7 @@ def publish_from_task_params(
                 include_sku_pic=False,
                 report_dir=asset_root.parent,
                 anti_risk=risk_cfg,
+                config=freight_cfg,
             )
     finally:
         if close_browser and publish_browser is not None:
@@ -400,6 +409,7 @@ def publish_one_record(
     use_spec_db: bool = True,
     ensure_login: bool = True,
     shop: str | None = None,
+    freight_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """兼容：按飞书 record_id 拉「当前商品」再上架。"""
     feishu = loader or DoudianFeishuLoader()
@@ -431,6 +441,7 @@ def publish_one_record(
         update_feishu=True,
         ensure_login=ensure_login,
         shop=shop,
+        freight_config=freight_config,
     )
 
 
@@ -449,6 +460,7 @@ def run_auto_publish_loop(
     write_db: bool = True,
     exit_when_empty: bool = False,
     anti_risk: AntiRiskConfig | dict[str, Any] | None = None,
+    freight_config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """循环取任务并上架。
 
@@ -635,6 +647,7 @@ def run_auto_publish_loop(
                     browser=publish_browser,
                     close_browser=False,
                     anti_risk=risk_cfg,
+                    freight_config=freight_config,
                 )
 
                 ok = not report.get("block") and (

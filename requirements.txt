@@ -11,6 +11,10 @@ python-dotenv>=1.0.0
 # playwright: 驱动本机 Chrome 采集 FingerprintJS deviceId（channel=chrome，无需下载 Chromium）。
 playwright>=1.40.0
 
+# numpy / opencv-python-headless: 本地双缺口滑块匹配（common.captcha，不接打码平台）。
+numpy>=1.26.0
+opencv-python-headless>=4.8.0
+
 # pymysql: 纯 Python MySQL 驱动；公共 db/ 包读写业务库（上架规格等）。
 pymysql>=1.1.0
 

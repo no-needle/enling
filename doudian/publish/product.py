@@ -14,6 +14,8 @@
 - POST ``/product/img/batchupload``（发布页主图/详情图；multipart）
 - POST ``/product/tproduct/submitPredictTask``
 - POST ``/product/tproduct/getSchema``（需风控，否则常空包）
+- POST ``/product/tproduct/asyncRefetchSchema?action=``（尺码图 AI 等）
+- GET/POST ``/product/tproduct/getAsyncRefetchSchema?action=&task_id=``（轮询）
 - POST ``/product/tproduct/addWithSchema?check_status=``
 - POST ``/shopuser/material/upload_image``（素材中心备选；``_bid=ffa-material``）
 
@@ -890,6 +892,184 @@ class ProductPublisher:
         if new_ms:
             self.client.set_risk_params(ms_token=new_ms)
         return self._ensure_ok(resp, path=path)
+
+    def async_refetch_schema(
+        self,
+        *,
+        action: str,
+        context: dict[str, Any],
+        model: dict[str, Any],
+        trigger: Any = None,
+        trigger_type: str = "manual",
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """``POST /product/tproduct/asyncRefetchSchema?action=``（需风控）。
+
+        抓包对齐（尺码图 AI ``size_info_template_id_upload_refresh``）
+        ----------------------------------------------------------
+        - query：``action`` + 公共 ``appid/__token/_bid/...`` + msToken/a_bogus
+        - body：``trigger`` / ``trigger_type`` / ``context`` / ``model`` + 公共字段
+        - ``context.feature.size_info_template_img`` = 尺码图 CDN
+        - 成功 ``data.async_options``：``{url, interval, timeout}``，再轮询
+          ``getAsyncRefetchSchema``
+        """
+        act = str(action or "").strip()
+        if not act:
+            raise ValueError("action 不能为空")
+        path = "/product/tproduct/asyncRefetchSchema"
+        payload: dict[str, Any] = {
+            "trigger": [] if trigger is None else trigger,
+            "trigger_type": trigger_type,
+            "context": context,
+            "model": model,
+        }
+        payload.update(extra)
+        payload.update(self._common_body_fields())
+        resp = self.client.post(path, json=payload, params={"action": act})
+        new_ms = resp.headers.get("x-ms-token") or resp.headers.get("X-Ms-Token")
+        if new_ms:
+            self.client.set_risk_params(ms_token=new_ms)
+        return self._ensure_ok(resp, path=path)
+
+    def get_async_refetch_schema(
+        self,
+        *,
+        action: str,
+        task_id: str,
+        context: dict[str, Any] | None = None,
+        model: dict[str, Any] | None = None,
+        trigger: Any = None,
+        trigger_type: str = "manual",
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """轮询 ``POST /product/tproduct/getAsyncRefetchSchema?action=&task_id=``。
+
+        前端 ``async_options.url`` 只带 query；实际仍走 schema refetch（带
+        context/model 快照）。成功时 ``data.status=success`` 且 ``data.model``
+        含待回填字段。
+        """
+        act = str(action or "").strip()
+        tid = str(task_id or "").strip()
+        if not act or not tid:
+            raise ValueError("action / task_id 不能为空")
+        path = "/product/tproduct/getAsyncRefetchSchema"
+        payload: dict[str, Any] = {
+            "trigger": [] if trigger is None else trigger,
+            "trigger_type": trigger_type,
+            "context": context if context is not None else {},
+            "model": model if model is not None else {},
+        }
+        payload.update(extra)
+        payload.update(self._common_body_fields())
+        resp = self.client.post(
+            path,
+            json=payload,
+            params={"action": act, "task_id": tid},
+        )
+        new_ms = resp.headers.get("x-ms-token") or resp.headers.get("X-Ms-Token")
+        if new_ms:
+            self.client.set_risk_params(ms_token=new_ms)
+        return self._ensure_ok(resp, path=path)
+
+    def poll_async_refetch_until_done(
+        self,
+        start_body: dict[str, Any],
+        *,
+        context: dict[str, Any],
+        model: dict[str, Any],
+        default_interval_ms: int = 2000,
+        default_timeout_ms: int = 40000,
+        trigger: Any = None,
+        trigger_type: str = "manual",
+    ) -> dict[str, Any]:
+        """消费 ``async_options``：按 interval 轮询至 success / 失败 / 超时。
+
+        若首次响应没有 ``async_options``（同步完成），直接返回 ``start_body``。
+        """
+        # 延迟导入：避免 product ↔ size_ai 循环依赖（解析 URL / sleep）
+        from .size_ai import parse_async_options_url, sleep_ms
+
+        data = start_body.get("data") if isinstance(start_body, dict) else None
+        data = data if isinstance(data, dict) else {}
+        opts = data.get("async_options") if isinstance(data.get("async_options"), dict) else {}
+        url = str(opts.get("url") or "").strip()
+        if not url:
+            # 同步回填：可能已有 model
+            return start_body
+
+        parsed = parse_async_options_url(url)
+        action = str(parsed.get("action") or "").strip()
+        task_id = str(parsed.get("task_id") or "").strip()
+        if not action or not task_id:
+            raise ProductApiError(
+                f"async_options.url 缺少 action/task_id: {url}",
+                body=start_body,
+                path="/product/tproduct/asyncRefetchSchema",
+            )
+
+        started = time.time()
+        try:
+            interval_ms = int(opts.get("interval") or default_interval_ms)
+        except (TypeError, ValueError):
+            interval_ms = default_interval_ms
+        try:
+            timeout_ms = int(opts.get("timeout") or default_timeout_ms)
+        except (TypeError, ValueError):
+            timeout_ms = default_timeout_ms
+        deadline = started + max(1.0, timeout_ms / 1000.0)
+
+        body = start_body
+        while True:
+            if time.time() >= deadline:
+                raise ProductApiError(
+                    f"getAsyncRefetchSchema 轮询超时 action={action} task_id={task_id}",
+                    body=body,
+                    path="/product/tproduct/getAsyncRefetchSchema",
+                )
+            sleep_ms(interval_ms)
+            body = self.get_async_refetch_schema(
+                action=action,
+                task_id=task_id,
+                context=context,
+                model=model,
+                trigger=trigger,
+                trigger_type=trigger_type,
+            )
+            data = body.get("data") if isinstance(body.get("data"), dict) else {}
+            status = str(data.get("status") or "").strip().lower()
+            if status in {"success", "succeeded", "done"}:
+                return body
+            if status in {"failed", "fail", "error", "terminated"}:
+                raise ProductApiError(
+                    f"getAsyncRefetchSchema 异步失败: status={status}",
+                    body=body,
+                    path="/product/tproduct/getAsyncRefetchSchema",
+                )
+            # 仍在跑：可能再次下发 async_options
+            more = data.get("async_options") if isinstance(data.get("async_options"), dict) else {}
+            if more.get("url"):
+                parsed2 = parse_async_options_url(str(more.get("url")))
+                action = str(parsed2.get("action") or action).strip()
+                task_id = str(parsed2.get("task_id") or task_id).strip()
+                try:
+                    interval_ms = int(more.get("interval") or interval_ms)
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    if more.get("timeout") is not None:
+                        deadline = started + max(
+                            1.0, float(more.get("timeout")) / 1000.0
+                        )
+                except (TypeError, ValueError):
+                    pass
+                continue
+            # 无 status 但已有 model 尺码字段 → 视为完成
+            mdl = data.get("model") if isinstance(data.get("model"), dict) else {}
+            if any(
+                k in mdl
+                for k in ("size_info_template_id", "size_info", "size_chart_form")
+            ):
+                return body
 
     def _build_schema_submit_payload(
         self,

@@ -46,6 +46,7 @@ from .category import resolve_category_by_names
 from .sign import (
     ExecuteJs,
     add_with_schema_via_browser,
+    analyze_size_info_from_image_via_browser,
     get_schema_via_browser,
 )
 from .anti_risk import (
@@ -66,6 +67,7 @@ from .feishu.product import (
     resolve_freight_id_safe,
 )
 from .product import (
+    ProductApiError,
     ProductPublisher,
     build_publish_model,
     build_sku_detail,
@@ -73,6 +75,16 @@ from .product import (
     extract_schema_context,
     goods_category_from_resolve,
     list_category_property_defs,
+)
+from .size_ai import (
+    analyze_size_info_from_image,
+    ensure_size_fields_or_raise,
+    extract_size_fields_from_refetch,
+    merge_size_fields_into_model,
+    needs_size_info_ai,
+    resolve_size_image_paths,
+    resolve_size_image_url,
+    size_info_already_filled,
 )
 
 # 可选：提交前刷新签名的回调 ``() -> {"msToken","a_bogus"}``
@@ -496,8 +508,12 @@ def publish_product(
         except (TypeError, ValueError):
             pass
     if freight_id is None:
+        freight_name = str(product.get("运费模版") or "").strip() or "（空）"
         report["block"].append(
-            "无法解析 freight_id。请写 freight_id 或运费模版映射；"
+            "无法解析 freight_id。"
+            f"当前运费模版={freight_name!r}。"
+            "请在飞书写对「运费模版」名称，或在任务/环境配置 "
+            "freight_id / 运费模版映射 / DOUDIAN_FREIGHT_ID；"
             "不要依赖 previewDetail（易风控）。"
         )
         dump_report(report, out_dir)
@@ -699,6 +715,24 @@ def publish_product(
                     "默认不写入 sku_pic（避免部分类目 code=10013）；"
                     "需要时传 include_sku_pic=True"
                 )
+
+        # 尺码图：仅本地有图且尚无结构化尺码时上传（CDN 可直接复用）
+        size_cdn = resolve_size_image_url(product)
+        size_paths = resolve_size_image_paths(product, asset)
+        if (
+            not size_cdn
+            and size_paths
+            and needs_size_info_ai(product, size_image_paths=size_paths)
+        ):
+            size_cdn = _upload_paths(
+                pub,
+                size_paths[:1],
+                "尺码图",
+                on_each=_make_image_hook("size_info"),
+            )[0]
+            report["ok"].append("尺码图已上传")
+        if size_cdn:
+            uploaded["size_info_template_img"] = size_cdn
     except Exception as exc:  # noqa: BLE001
         report["block"].append(f"上传失败: {type(exc).__name__}: {exc}")
         report["hint"] = "刷新 msToken/a_bogus 后重试；确认 Cookie 仍有效"
@@ -757,6 +791,36 @@ def publish_product(
         )
 
     market_price = max(float(s["price"]) for s in skus)
+    model_extra: dict[str, Any] = {
+        "after_sale": {
+            "quality_problem_return": {
+                "option_id": None,
+                "selected": True,
+            },
+            "supply_day_return_selector": {
+                "option_id": "7-1",
+                "selected": True,
+            },
+        },
+        "presell_type": "0",
+        "title_prefix": "",
+        "title_suffix": "",
+        "title_use_brand_name": False,
+        "alli_promotion_plan_switch": False,
+        "reference_price_enable": False,
+        "area_stock_switcher": False,
+        "goods_category_appeal": False,
+    }
+    # 飞书已给结构化尺码：直接写入 model，不再调 AI
+    if size_info_already_filled(product):
+        if product.get("size_info_template_id") or product.get("尺码模板ID"):
+            model_extra["size_info_template_id"] = str(
+                product.get("size_info_template_id")
+                or product.get("尺码模板ID")
+            )
+        if isinstance(product.get("size_info"), dict):
+            model_extra["size_info"] = product["size_info"]
+
     model = build_publish_model(
         goods_category=goods_cat,
         title=title,
@@ -780,27 +844,62 @@ def publish_product(
             or "1"
         ),
         wrap_values=True,
-        extra={
-            "after_sale": {
-                "quality_problem_return": {
-                    "option_id": None,
-                    "selected": True,
-                },
-                "supply_day_return_selector": {
-                    "option_id": "7-1",
-                    "selected": True,
-                },
-            },
-            "presell_type": "0",
-            "title_prefix": "",
-            "title_suffix": "",
-            "title_use_brand_name": False,
-            "alli_promotion_plan_switch": False,
-            "reference_price_enable": False,
-            "area_stock_switcher": False,
-            "goods_category_appeal": False,
-        },
+        extra=model_extra,
     )
+
+    # ---- 5.5) 仅尺码图 → AI 图析回填 size_info* ----
+    size_img = uploaded.get("size_info_template_img") or resolve_size_image_url(
+        product
+    )
+    if needs_size_info_ai(product, size_image_url=size_img if isinstance(size_img, str) else None):
+        if not size_img:
+            report["warn"].append(
+                "类目可能需要尺码表，但未找到尺码图"
+                "（素材目录「尺码图」/「尺码表」或字段 size_info_template_img）"
+            )
+        else:
+            try:
+                # context 需可写 feature；用 schema_ctx 浅拷贝
+                size_ctx = dict(schema_ctx)
+                if execute_js is not None:
+                    size_body = analyze_size_info_from_image_via_browser(
+                        pub,
+                        execute_js,
+                        image_url=str(size_img),
+                        context=size_ctx,
+                        model=model,
+                    )
+                    tag = "浏览器现签"
+                else:
+                    _maybe_refresh("asyncRefetchSchema:size_info")
+                    size_body = analyze_size_info_from_image(
+                        pub,
+                        image_url=str(size_img),
+                        context=size_ctx,
+                        model=model,
+                    )
+                    tag = "直连"
+                size_fields = ensure_size_fields_or_raise(
+                    extract_size_fields_from_refetch(size_body)
+                )
+                merge_size_fields_into_model(model, size_fields)
+                tid = size_fields.get("size_info_template_id", {}).get("value")
+                report["ok"].append(
+                    f"尺码AI图析({tag}) OK template_id={tid or '-'}"
+                )
+                report["size_info_ai"] = {
+                    "template_id": tid,
+                    "fields": list(size_fields.keys()),
+                }
+            except (ProductApiError, RuntimeError, ValueError) as exc:
+                report["block"].append(f"尺码AI图析失败: {exc}")
+                report["hint"] = (
+                    "确认尺码图可识别；或手填 size_info_template_id / size_info；"
+                    "接口需当次 a_bogus（浏览器现签更稳）"
+                )
+                dump_report(report, out_dir)
+                return report
+
     model_path = out_dir / "publish_model_yingdao.json"
     model_path.write_text(
         json.dumps(model, ensure_ascii=False, indent=2), encoding="utf-8"

@@ -59,6 +59,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     - ``ensure_login``：默认 True；上架前先开浏览器并等待登录
     - ``shop``：目标店铺（任务 ``shop`` / 商品 ``销售店铺``）；登录后按此切店
     - ``anti_risk``：防风控（间隔/阻塞/旁路）；也可用 ``doudian/.env`` 的 ``DOUDIAN_ANTI_RISK*``
+    - ``freight_id`` / ``运费模版映射``：运费模板（也可用 ``DOUDIAN_FREIGHT_ID``）
     """
     ensure_run_log(JOB_NAME)
     log = get_logger(JOB_NAME)
@@ -73,6 +74,14 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     asset_dir = data.get("asset_dir")
     shop = str(data.get("shop") or "").strip() or None
     anti_risk = data.get("anti_risk")
+    # 任务级运费配置（与环境变量合并在 load_freight_config）
+    freight_config: dict[str, Any] = {}
+    if data.get("freight_id") not in (None, ""):
+        freight_config["freight_id"] = data.get("freight_id")
+    if isinstance(data.get("运费模版映射"), dict):
+        freight_config["运费模版映射"] = data["运费模版映射"]
+    elif isinstance(data.get("freight_name_map"), dict):
+        freight_config["运费模版映射"] = data["freight_name_map"]
 
     task_params = data.get("task_params")
     record_id = str(data.get("record_id") or "").strip()
@@ -106,6 +115,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
                 ensure_login=ensure_login,
                 shop=shop,
                 anti_risk=anti_risk if isinstance(anti_risk, dict) else None,
+                freight_config=freight_config or None,
             )
         elif record_id:
             log.info("步骤:record_id上架 record_id=%s", record_id)
@@ -163,6 +173,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         write_db=write_db,
         exit_when_empty=exit_when_empty,
         anti_risk=anti_risk if isinstance(anti_risk, dict) else None,
+        freight_config=freight_config or None,
     )
     log.info("步骤:队列循环结束 count=%s", len(reports))
     return {

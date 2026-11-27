@@ -69,6 +69,7 @@ from dotenv import load_dotenv
 | `pytest` | 单元测试 |
 | `responses` | mock HTTP，单测不打外网 |
 | `pymysql` | MySQL；公共 `common.db` 包 |
+| `numpy` / `opencv-python-headless` | 本地双缺口滑块图像匹配（`common.captcha`） |
 
 ### 标准库
 
@@ -102,6 +103,17 @@ from dotenv import load_dotenv
 - Python 客户端调 API **不受**该反调试影响；仅浏览器抓包/看脚本时需要处理。
 - Agent 若用浏览器自动化打开该站，默认带上 `debug=off`，避免会话卡在 debugger。
 
+## 公共方法：先搜复用，增改须征得同意
+
+适用范围：`common/` 下任意模块，以及业务包内被多处复用的公共层（例如 `doudian/publish/product.py`、`doudian/publish/sign.py`、`*/browser/auth.py` 等「可被 apps / 其它模块直接 import」的 API）。纯任务编排、单次脚本、仅本文件私有的 `_` 辅助函数不在此列。
+
+1. **开发应用 / 新功能前**：先检索是否已有同职责公共方法（按包名、关键词、调用方搜），能复用则复用；禁止再写一套功能相近的平行实现。
+2. **新增或修改公共方法前**：必须先征得用户同意，再动手改代码。提案时说清楚：
+   - 要动哪些文件 / 函数（新增 vs 修改）
+   - 为什么现有公共能力不够用（已搜过什么、差在哪）
+   - 拟议签名与调用方影响（谁会 import、是否破坏兼容）
+3. **未获同意**：只在业务 / `apps` 侧做局部实现，或停下来等回复；不得擅自扩大公共 API 面。
+
 ## 项目结构约定
 
 ```text
@@ -115,6 +127,7 @@ common/                # 公共能力命名空间
   browser/             # Cookie/CDP/网络监听
   db/                  # MySQL
   jfbym/               # 云码图像验证码识别（JFBYM_TOKEN）
+  captcha/             # 本地图形验证码（双缺口滑块；OpenCV，不接打码）
   sms/                 # 短信验证码接码轮询（MYSQL_* / SMS_*；多平台登录共用）
   fnyunhao/            # 蜂鸟云号 HTTP 接码（FNYUNHAO_TOKEN；只取最新一条短信）
   taskhub/             # 任务队列网关客户端
@@ -128,7 +141,7 @@ kwaixiaodian/.kwaixiaodian_session.json  # 快手小店 Cookie，gitignore
 tmall/.tmall_session.json              # 天猫 Cookie，gitignore
 ```
 
-- **分层**：业务库顶层；公共能力进 `common.*`；可调度任务进 `apps/`。任务**一键运行**约定：唯一入参为一个 JSON（`apps/jobs/*.json`），`python -m apps path/to/job.json`；调度器消费同形消息。
+- **分层**：业务库顶层；公共能力进 `common.*`；可调度任务进 `apps/`。任务**一键运行**约定：唯一入参为一个 JSON（`apps/jobs/*.json`），`python -m apps path/to/job.json`；调度器消费同形消息。公共 API 增改见上文「公共方法」节。
 - **CDP 默认**：任务未写 `cdp_url` 时用 `common.defaults.resolve_cdp_url`（`CHROME_CDP` → 各业务 `*_CHROME_CDP` → `http://127.0.0.1:9222`）。
 - **抖店上架顺序**：先同步日常 Chrome `Default` 登录态到 `.doudian_chrome_profile`，再 `DoudianPublishBrowser` 打开（Chrome 禁止默认目录 DevTools）→ 等人登录（若 Cookie 有效会很快过）→ 补属性/规格/素材 → 同窗采签提交。日常 Chrome 须先完全退出。可用 `ensure_login=false` / `--skip-login` 跳过登录等待。
 - **抖店上架入参**：`payload.task_params` = 队列商品字段；素材路径与 `规格模板_list` 用时从压缩包/飞书关联表补齐，不必预写。`record_id` 仅作兼容（从飞书拉单）。

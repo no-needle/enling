@@ -35,6 +35,51 @@ def _names_equal(a: str, b: str) -> bool:
     return _norm_name(a) == _norm_name(b)
 
 
+def _name_segments(name: str) -> list[str]:
+    """类目名按 ``/`` 切开（抖店常见「儿童肚兜/肚围/护脐带」）。"""
+    return [p.strip() for p in _norm_name(name).split("/") if p.strip()]
+
+
+def _names_match(query: str, platform: str) -> bool:
+    """查询名是否命中平台名。
+
+    优先级在 ``_pick_by_name`` 里用打分体现；这里只做「能否算同一类」：
+    - 全等
+    - 平台名用 ``/`` 分段后任一段等于查询名（``儿童肚兜`` ↔ ``儿童肚兜/肚围/护脐带``）
+    - 平台名以 ``查询名/`` 开头
+    """
+    q = _norm_name(query)
+    p = _norm_name(platform)
+    if not q or not p:
+        return False
+    if q == p:
+        return True
+    segs = _name_segments(p)
+    if q in segs:
+        return True
+    if p.startswith(q + "/"):
+        return True
+    # 反向：飞书偶发写成全名，平台列表是短名
+    if p in _name_segments(q) or q.startswith(p + "/"):
+        return True
+    return False
+
+
+def _match_score(query: str, platform: str) -> int:
+    """越大越优先：全等 > 分段精确 > 前缀。"""
+    q = _norm_name(query)
+    p = _norm_name(platform)
+    if not q or not p:
+        return 0
+    if q == p:
+        return 100
+    if q in _name_segments(p) or p in _name_segments(q):
+        return 80
+    if p.startswith(q + "/") or q.startswith(p + "/"):
+        return 60
+    return 0
+
+
 def _is_usable(node: dict[str, Any]) -> bool:
     """对齐前端过滤：enable 且 industry_status 不是 2/3。"""
     enable = node.get("enable")
@@ -111,15 +156,31 @@ def _pick_by_name(
     *,
     level_label: str,
 ) -> dict[str, Any]:
+    """在子节点里按名称选取；支持 ``短名`` 命中 ``短名/别名/…``。"""
     usable = [n for n in nodes if _is_usable(n)]
     pool = usable or nodes
+    scored: list[tuple[int, dict[str, Any]]] = []
     for node in pool:
-        if _names_equal(str(node.get("name") or ""), name):
-            return node
-    names = [str(n.get("name") or "") for n in pool[:20]]
-    raise ProductApiError(
-        f"未找到{level_label}类目「{_norm_name(name)}」。可选示例: {names}"
-    )
+        pname = str(node.get("name") or "")
+        sc = _match_score(name, pname)
+        if sc > 0:
+            scored.append((sc, node))
+    if not scored:
+        names = [str(n.get("name") or "") for n in pool[:20]]
+        raise ProductApiError(
+            f"未找到{level_label}类目「{_norm_name(name)}」。可选示例: {names}"
+        )
+    scored.sort(key=lambda t: t[0], reverse=True)
+    best_score = scored[0][0]
+    tops = [n for sc, n in scored if sc == best_score]
+    if len(tops) > 1:
+        # 同分歧义：仍无法唯一确定
+        names = [str(n.get("name") or "") for n in tops[:10]]
+        raise ProductApiError(
+            f"{level_label}类目「{_norm_name(name)}」匹配到多项，请写全名。"
+            f"候选: {names}"
+        )
+    return tops[0]
 
 
 def resolve_category_by_names(
@@ -234,20 +295,40 @@ def _resolve_by_search(
     if not hits:
         raise ProductApiError(f"搜索无结果: key={keyword}")
 
-    matched: dict[str, Any] | None = None
+    scored: list[tuple[int, dict[str, Any]]] = []
     for hit in hits:
-        if not _names_equal(str(hit.get("first_name") or ""), l1):
+        if not _names_match(l1, str(hit.get("first_name") or "")):
             continue
-        if not _names_equal(str(hit.get("second_name") or ""), l2):
+        if not _names_match(l2, str(hit.get("second_name") or "")):
             continue
-        if not _names_equal(str(hit.get("third_name") or hit.get("name") or ""), l3):
+        third = str(hit.get("third_name") or hit.get("name") or "")
+        if not _names_match(l3, third):
             continue
-        if l4 and not _names_equal(str(hit.get("fourth_name") or ""), l4):
+        if l4 and not _names_match(l4, str(hit.get("fourth_name") or "")):
             continue
         if hit.get("is_leaf") not in {1, True, "1"}:
             continue
-        matched = hit
-        break
+        # 用三级（及可选四级）匹配分排序；全等优先
+        sc = _match_score(l3, third)
+        if l4:
+            sc += _match_score(l4, str(hit.get("fourth_name") or ""))
+        scored.append((sc, hit))
+
+    matched: dict[str, Any] | None = None
+    if scored:
+        scored.sort(key=lambda t: t[0], reverse=True)
+        best = scored[0][0]
+        tops = [h for sc, h in scored if sc == best]
+        if len(tops) == 1:
+            matched = tops[0]
+        else:
+            sample = [
+                f"{h.get('first_name')}>{h.get('second_name')}>{h.get('third_name')}"
+                for h in tops[:5]
+            ]
+            raise ProductApiError(
+                f"搜索命中多项路径，请写全名。候选: {sample}"
+            )
 
     if matched is None:
         sample = [

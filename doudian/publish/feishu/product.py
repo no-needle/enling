@@ -13,12 +13,18 @@
 --------
 ``资料文件夹地址`` 下约定子目录：
 电脑端主图-其他素材 / 手机端主图-其他素材 / 白底图 /
-详情页切片-其他素材 / 规格图
+详情页切片-其他素材 / 规格图 / 尺码图（仅图时可走 AI 图析）
 """
 
 from __future__ import annotations
 
-# re：完整类目按 > 分割。
+# json：解析 DOUDIAN_FREIGHT_NAME_MAP。
+import json
+
+# os：读 DOUDIAN_FREIGHT_ID / NAME_MAP。
+import os
+
+# re：完整类目按 > 分割；运费名【】截取。
 import re
 
 # Path：素材路径。
@@ -29,8 +35,10 @@ from typing import Any
 
 
 # 本店常用运费名 → ID（previewDetail 易风控时的兜底；可被配置覆盖）
+# 含短别名，飞书「运费模版」可写全名或【】内短名
 DEFAULT_FREIGHT_NAME_MAP: dict[str, int] = {
     "抖音运费模板【金豪炜0902】": 471868194,
+    "金豪炜0902": 471868194,
 }
 
 DEFAULT_FOLDERS: dict[str, str] = {
@@ -39,6 +47,8 @@ DEFAULT_FOLDERS: dict[str, str] = {
     "white": "白底图",
     "detail": "详情页切片-其他素材",
     "spec": "规格图",
+    # 仅有尺码图、无结构化尺码表时：上传后调 size_info AI 图析
+    "size": "尺码图",
 }
 
 
@@ -214,6 +224,99 @@ def fill_category_properties(
     return result, warn
 
 
+def _merge_freight_name_map(
+    *,
+    freight_name_map: dict[str, int] | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, int]:
+    """默认映射 ∪ 入参 ∪ 配置.运费模版映射。"""
+    name_map = dict(DEFAULT_FREIGHT_NAME_MAP)
+    if freight_name_map:
+        for k, v in freight_name_map.items():
+            try:
+                name_map[str(k).strip()] = int(v)
+            except (TypeError, ValueError):
+                continue
+    extra = (config or {}).get("运费模版映射")
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            try:
+                name_map[str(k).strip()] = int(v)
+            except (TypeError, ValueError):
+                continue
+    return {k: v for k, v in name_map.items() if k}
+
+
+def _lookup_freight_by_name(
+    name: str, name_map: dict[str, int]
+) -> tuple[int, str] | None:
+    """按运费模版名取 ID：全等优先，其次唯一模糊包含。"""
+    q = (name or "").strip()
+    if not q or not name_map:
+        return None
+    if q in name_map:
+        return int(name_map[q]), f"名称映射:{q}"
+
+    hits: list[tuple[str, int]] = []
+    for k, v in name_map.items():
+        if not k:
+            continue
+        if q in k or k in q:
+            hits.append((k, int(v)))
+            continue
+        # 「抖音运费模板【金豪炜0902】」↔「金豪炜0902」
+        if "【" in k and "】" in k:
+            inner = k[k.find("【") + 1 : k.find("】")].strip()
+            if inner and (inner == q or inner in q or q in inner):
+                hits.append((k, int(v)))
+
+    if not hits:
+        return None
+    ids = {v for _k, v in hits}
+    if len(ids) == 1:
+        k0, v0 = hits[0]
+        return v0, f"名称模糊映射:{q}->{k0}"
+    return None
+
+
+def load_freight_config(
+    override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """组装运费配置：payload 覆盖 ∪ 环境变量。
+
+    环境变量
+    --------
+    - ``DOUDIAN_FREIGHT_ID``：店默认运费模板 ID（飞书未填模版名时兜底）
+    - ``DOUDIAN_FREIGHT_NAME_MAP``：JSON 对象，``{"模版名": 123}``
+    """
+    cfg: dict[str, Any] = {}
+    if isinstance(override, dict):
+        cfg.update(override)
+
+    env_id = (os.getenv("DOUDIAN_FREIGHT_ID") or "").strip()
+    if env_id and cfg.get("freight_id") in (None, ""):
+        try:
+            cfg["freight_id"] = int(env_id)
+        except ValueError:
+            pass
+
+    env_map = (os.getenv("DOUDIAN_FREIGHT_NAME_MAP") or "").strip()
+    if env_map:
+        try:
+            parsed = json.loads(env_map)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            merged = dict(cfg.get("运费模版映射") or {})
+            for k, v in parsed.items():
+                try:
+                    merged[str(k)] = int(v)
+                except (TypeError, ValueError):
+                    continue
+            cfg["运费模版映射"] = merged
+    return cfg
+
+
 def resolve_freight_id_safe(
     product: dict[str, Any],
     *,
@@ -222,7 +325,7 @@ def resolve_freight_id_safe(
     preview_fallback: Any = None,
     report: dict[str, Any] | None = None,
 ) -> tuple[int | None, str]:
-    """解析运费 ID：显式字段 > 配置 > 名称映射 > previewDetail 回调。
+    """解析运费 ID：显式字段 > 配置 > 名称映射（含模糊）> previewDetail 回调。
 
     ``preview_fallback``：可调用对象 ``() -> int``，失败时只记 warn。
     """
@@ -239,27 +342,27 @@ def resolve_freight_id_safe(
                     f"当前商品.{key} 无法转 int: {raw!r}"
                 )
 
+    name = str(product.get("运费模版") or "").strip()
+    name_map = _merge_freight_name_map(
+        freight_name_map=freight_name_map, config=cfg
+    )
+    hit = _lookup_freight_by_name(name, name_map)
+    if hit is not None:
+        return hit
+
+    # 名称未命中时再用店默认 ID（避免空「运费模版」直接失败）
     if cfg.get("freight_id") not in (None, ""):
         try:
-            return int(cfg["freight_id"]), "配置.freight_id"
+            fid = int(cfg["freight_id"])
+            if name:
+                rep.setdefault("warn", []).append(
+                    f"运费模版「{name}」未命中映射，回退配置.freight_id={fid}"
+                )
+            return fid, "配置.freight_id"
         except (TypeError, ValueError):
             rep.setdefault("warn", []).append(
                 f"配置.freight_id 无效: {cfg.get('freight_id')!r}"
             )
-
-    name = str(product.get("运费模版") or "").strip()
-    name_map = dict(DEFAULT_FREIGHT_NAME_MAP)
-    if freight_name_map:
-        name_map.update({str(k): int(v) for k, v in freight_name_map.items()})
-    extra = cfg.get("运费模版映射")
-    if isinstance(extra, dict):
-        for k, v in extra.items():
-            try:
-                name_map[str(k)] = int(v)
-            except (TypeError, ValueError):
-                continue
-    if name and name in name_map:
-        return int(name_map[name]), f"名称映射:{name}"
 
     if preview_fallback is not None:
         try:
@@ -273,4 +376,13 @@ def resolve_freight_id_safe(
                 rep["hint"] = (
                     "previewDetail 触发环境风控；请写 freight_id 或运费模版映射"
                 )
+
+    if name:
+        rep.setdefault("warn", []).append(
+            f"运费模版「{name}」无映射；已知名示例: {list(name_map.keys())[:8]}"
+        )
+    else:
+        rep.setdefault("warn", []).append(
+            "商品未填运费模版，且无配置.freight_id / 名称映射"
+        )
     return None, "failed"

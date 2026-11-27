@@ -57,7 +57,34 @@ __all__ = [
 
 GET_CODE_PATH = "/kuka-pro/common/getCode"
 LOGIN_PATH = "/kuka-pro/web/login"
-LOGIN_PAGE_PATH = "/system/login?debug=off"
+# 对齐影刀 process72：打开首页；若出现「短信登录」再切到短信登录表单。
+# 注意：蜂鸟登录页不要加 ?debug=off（那是 waai 站点约定）；加了会被重定向打断 goto。
+HOME_PAGE_PATH = "/home"
+LOGIN_PAGE_PATH = "/system/login"
+
+# 影刀选择器来源：
+# xbot_robot/selectorsV2.xml → group「fnyunhao.com/system/login」
+# 顺序必须：点「短信登录」→ 填手机号 → 点「获取验证码」→（滑块）→ 填短信码 → 登录
+SEL_SMS_LOGIN_TAB = 'div.formBox .tabs div.tab:has-text("短信登录")'
+# 影刀 XML 曾写 placeholder=请输入手机号；线上现为「请输入手机号码」
+SEL_MOBILE_INPUT = (
+    'form.el-form.right-form input.el-input__inner[type="tel"]'
+)
+SEL_MOBILE_INPUT_FALLBACKS = (
+    'input.el-input__inner[type="tel"][placeholder*="手机号"]',
+    'input.el-input__inner[placeholder="请输入手机号码"]',
+    'input.el-input__inner[placeholder="请输入手机号"]',
+)
+SEL_GET_CODE_BTN = "form.el-form.right-form button.code-btn"
+# 「输入框_el-input」= 短信验证码框；「登录_2」= 主登录按钮
+SEL_SMS_CODE_INPUT = (
+    'form.el-form.right-form input.el-input__inner'
+    '[placeholder="请输入验证码"]'
+)
+SEL_LOGIN_BTN = "form.el-form.right-form button.submit-btn.el-button--primary"
+# 腾讯滑块 iframe / 背景（影刀 块元素_slideBg / slideBg_1）
+SEL_TCAPTCHA_IFRAME = "#tcaptcha_iframe_dy"
+SEL_SLIDE_BG = "#slideBg"
 
 
 def _login_headers(base_url: str) -> dict[str, str]:
@@ -235,6 +262,8 @@ def capture_get_code_via_cdp(
         else (os.getenv("FNYUNHAO_CAPTCHA_TIMEOUT_SEC") or "180")
     )
     cfg = load_fnyunhao_config()
+    # 对齐影刀 process72：先开 /home；必要时再落到登录页。
+    home_url = f"{cfg['base_url']}{HOME_PAGE_PATH}"
     login_url = f"{cfg['base_url']}{LOGIN_PAGE_PATH}"
 
     try:
@@ -265,47 +294,163 @@ def capture_get_code_via_cdp(
         if not contexts:
             raise FnyunhaoError("CDP 浏览器无 context，请先打开任意标签页。")
         page = contexts[0].new_page()
-        page.goto(login_url, wait_until="domcontentloaded", timeout=60_000)
 
-        # 尽量预填手机号；失败则靠人工填写
-        filled = False
-        for sel in (
-            'input[type="tel"]',
-            'input[placeholder*="手机"]',
-            'input[placeholder*="手机号"]',
-            'input[maxlength="11"]',
-        ):
-            loc = page.locator(sel)
+        def _safe_goto(target: str) -> None:
+            """goto；若被站点二次导航打断，只要最终落到同站页面就继续。"""
             try:
-                if loc.count() > 0:
-                    loc.first.fill(phone, timeout=3000)
-                    filled = True
-                    break
+                page.goto(target, wait_until="domcontentloaded", timeout=60_000)
+            except Exception as exc:
+                cur = page.url or ""
+                if "fnyunhao.com" in cur:
+                    log.warning(
+                        "步骤:导航被重定向打断 target=%s current=%s err=%s",
+                        target,
+                        cur,
+                        exc,
+                    )
+                    try:
+                        page.wait_for_load_state("domcontentloaded", timeout=30_000)
+                    except Exception:
+                        pass
+                else:
+                    raise
+            # 等登录壳渲染出 tabs（Nuxt/Vue 水合后再点）
+            try:
+                page.wait_for_selector(SEL_SMS_LOGIN_TAB, timeout=20_000)
             except Exception:
-                continue
-        log.info(
-            "步骤:蜂鸟登录页已打开 filled_mobile=%s —— 请在浏览器完成腾讯验证码并触发获取验证码",
-            filled,
-        )
+                page.wait_for_timeout(1500)
 
-        # 尝试点「获取验证码」触发弹窗；没有按钮也不阻塞
-        try:
-            btn = page.get_by_text("获取验证码")
-            if btn.count() > 0:
-                btn.first.click(timeout=3000)
-        except Exception:
-            pass
+        def _click_sms_login_tab() -> bool:
+            """点「短信登录」Tab（影刀 selectorsV2「短信登录」= formBox.tabs.tab）。
+
+            只点 tabs 内元素，避免首页其它「短信登录」文案误点。
+            """
+            try:
+                tab = page.locator(SEL_SMS_LOGIN_TAB)
+                if tab.count() == 0:
+                    return False
+                tab.first.click(timeout=8000)
+                # 点完 Tab 后等手机号框出现（线上 placeholder=请输入手机号码）
+                try:
+                    page.wait_for_selector(
+                        'input[type="tel"]', state="visible", timeout=10_000
+                    )
+                except Exception:
+                    page.wait_for_timeout(1500)
+                return True
+            except Exception as exc:
+                log.warning("步骤:点击短信登录失败 err=%s", exc)
+            return False
+
+        def _fill_mobile() -> bool:
+            """填手机号（影刀「输入框_el-input__inner」；线上 placeholder=请输入手机号码）。
+
+            前缀图标 ``el-input__prefix`` / caret 常拦截 click，故用 force 点击或直接 fill。
+            """
+            last_err: Exception | None = None
+            for sel in (SEL_MOBILE_INPUT, *SEL_MOBILE_INPUT_FALLBACKS, 'input[type="tel"]'):
+                try:
+                    loc = page.locator(sel)
+                    if loc.count() == 0:
+                        continue
+                    inp = loc.first
+                    if not inp.is_visible():
+                        continue
+                    try:
+                        inp.click(timeout=2000, force=True)
+                    except Exception:
+                        pass
+                    inp.fill(phone, timeout=5000, force=True)
+                    log.info("步骤:已填手机号 selector=%s", sel)
+                    return True
+                except Exception as exc:  # noqa: BLE001 — 逐个回退选择器
+                    last_err = exc
+                    continue
+            log.warning("步骤:填写手机号失败 err=%s", last_err)
+            return False
+
+        def _click_get_code() -> bool:
+            """点「获取验证码」按钮（影刀 selector = button.code-btn）。"""
+            try:
+                btn = page.locator(SEL_GET_CODE_BTN)
+                if btn.count() == 0:
+                    btn = page.locator('button:has-text("获取验证码")')
+                if btn.count() > 0:
+                    btn.first.click(timeout=8000)
+                    return True
+            except Exception as exc:
+                log.warning("步骤:点击获取验证码失败 err=%s", exc)
+            return False
+
+        # 选择器采集页是 /system/login，优先直达（避免 /home 误点）。
+        _safe_goto(login_url)
+        page.wait_for_timeout(1000)
+        sms_tab_clicked = _click_sms_login_tab()
+        if not sms_tab_clicked:
+            _safe_goto(home_url)
+            page.wait_for_timeout(1000)
+            sms_tab_clicked = _click_sms_login_tab()
+            if sms_tab_clicked and page.locator(SEL_MOBILE_INPUT).count() == 0:
+                _safe_goto(login_url)
+                page.wait_for_timeout(1000)
+                sms_tab_clicked = _click_sms_login_tab()
+
+        if not sms_tab_clicked:
+            raise FnyunhaoError(
+                "未找到「短信登录」Tab。"
+                "请打开 https://fnyunhao.com/system/login"
+                "（对齐影刀 selectorsV2：div.formBox .tabs div.tab）。"
+            )
+
+        filled = _fill_mobile()
+        if not filled:
+            raise FnyunhaoError(
+                "已点「短信登录」但仍未找到手机号输入框"
+                "（线上 placeholder 多为「请输入手机号码」）。"
+            )
 
         def _is_get_code(resp: Any) -> bool:
             u = getattr(resp, "url", "") or ""
             return GET_CODE_PATH in u
 
+        # 必须先挂 expect_response，再点获取验证码/拖滑块，否则会漏掉已发出的 getCode
         try:
-            resp = page.wait_for_event(
-                "response",
-                predicate=_is_get_code,
-                timeout=max(1.0, wait_s) * 1000,
-            )
+            with page.expect_response(
+                _is_get_code, timeout=max(1.0, wait_s) * 1000
+            ) as resp_info:
+                get_code_clicked = _click_get_code()
+                log.info(
+                    "步骤:蜂鸟登录 UI sms_tab=%s filled_mobile=%s get_code=%s",
+                    sms_tab_clicked,
+                    filled,
+                    get_code_clicked,
+                )
+                if not get_code_clicked:
+                    log.warning("步骤:未自动点到获取验证码，请在浏览器手动点击")
+
+                # 本地图像处理过腾讯滑块；失败则等人手拖，仍由 expect 收 getCode
+                try:
+                    from common.captcha import (
+                        SliderCaptchaError,
+                        solve_tencent_double_slider,
+                    )
+
+                    slid = solve_tencent_double_slider(
+                        page,
+                        iframe_selector=SEL_TCAPTCHA_IFRAME,
+                        background_selector=SEL_SLIDE_BG,
+                        retry=5,
+                        wait_iframe_sec=10.0,
+                    )
+                    log.info("步骤:本地滑块已拖动 result=%s", slid)
+                except SliderCaptchaError as exc:
+                    log.warning(
+                        "步骤:本地滑块未自动通过，请人工拖动 err=%s", exc
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("步骤:本地滑块异常，请人工拖动 err=%s", exc)
+
+            resp = resp_info.value
         except Exception as exc:
             raise FnyunhaoError(
                 f"等待 getCode 超时（{wait_s}s）。请确认已过腾讯验证码并成功发码。"

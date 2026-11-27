@@ -211,3 +211,161 @@ def add_with_schema_via_browser(
     return signed_json_post(
         execute_js, "/product/tproduct/addWithSchema", payload, params
     )
+
+
+def async_refetch_schema_via_browser(
+    pub: ProductPublisher,
+    execute_js: ExecuteJs,
+    *,
+    action: str,
+    context: dict[str, Any],
+    model: dict[str, Any],
+    trigger: Any = None,
+    trigger_type: str = "manual",
+) -> dict[str, Any]:
+    """浏览器现签版 asyncRefetchSchema（尺码图 AI 等）。"""
+    payload: dict[str, Any] = {
+        "trigger": [] if trigger is None else trigger,
+        "trigger_type": trigger_type,
+        "context": context,
+        "model": model,
+    }
+    payload.update(pub._common_body_fields())
+    params = query_params_without_sign(pub.client)
+    params["action"] = str(action)
+    return signed_json_post(
+        execute_js, "/product/tproduct/asyncRefetchSchema", payload, params
+    )
+
+
+def get_async_refetch_schema_via_browser(
+    pub: ProductPublisher,
+    execute_js: ExecuteJs,
+    *,
+    action: str,
+    task_id: str,
+    context: dict[str, Any] | None = None,
+    model: dict[str, Any] | None = None,
+    trigger: Any = None,
+    trigger_type: str = "manual",
+) -> dict[str, Any]:
+    """浏览器现签版 getAsyncRefetchSchema 轮询。"""
+    payload: dict[str, Any] = {
+        "trigger": [] if trigger is None else trigger,
+        "trigger_type": trigger_type,
+        "context": context if context is not None else {},
+        "model": model if model is not None else {},
+    }
+    payload.update(pub._common_body_fields())
+    params = query_params_without_sign(pub.client)
+    params["action"] = str(action)
+    params["task_id"] = str(task_id)
+    return signed_json_post(
+        execute_js, "/product/tproduct/getAsyncRefetchSchema", payload, params
+    )
+
+
+def analyze_size_info_from_image_via_browser(
+    pub: ProductPublisher,
+    execute_js: ExecuteJs,
+    *,
+    image_url: str,
+    context: dict[str, Any],
+    model: dict[str, Any],
+    poll: bool = True,
+    default_interval_ms: int = 2000,
+    default_timeout_ms: int = 40000,
+) -> dict[str, Any]:
+    """页内现签：尺码图 AI（asyncRefetch + 轮询）。
+
+    与直连 ``size_ai.analyze_size_info_from_image`` 同语义；轮询每次重新现签，
+    因 ``a_bogus`` 绑定当次 URL。
+    """
+    # time：轮询间隔。
+    import time
+
+    from .size_ai import (
+        SIZE_AI_ACTION,
+        parse_async_options_url,
+    )
+
+    url = str(image_url or "").strip()
+    if not url:
+        raise ValueError("image_url 不能为空")
+    ctx = dict(context)
+    feature = dict(ctx.get("feature") or {})
+    feature["size_info_template_img"] = url
+    feature.setdefault("not_first_render", "1")
+    ctx["feature"] = feature
+
+    start = async_refetch_schema_via_browser(
+        pub,
+        execute_js,
+        action=SIZE_AI_ACTION,
+        context=ctx,
+        model=model,
+    )
+    if not poll:
+        return start
+
+    data = start.get("data") if isinstance(start.get("data"), dict) else {}
+    opts = data.get("async_options") if isinstance(data.get("async_options"), dict) else {}
+    opt_url = str(opts.get("url") or "").strip()
+    if not opt_url:
+        return start
+    parsed = parse_async_options_url(opt_url)
+    action = str(parsed.get("action") or SIZE_AI_ACTION).strip()
+    task_id = str(parsed.get("task_id") or "").strip()
+    if not task_id:
+        raise RuntimeError(f"async_options.url 无 task_id: {opt_url}")
+
+    started = time.time()
+    try:
+        interval_ms = int(opts.get("interval") or default_interval_ms)
+    except (TypeError, ValueError):
+        interval_ms = default_interval_ms
+    try:
+        timeout_ms = int(opts.get("timeout") or default_timeout_ms)
+    except (TypeError, ValueError):
+        timeout_ms = default_timeout_ms
+    deadline = started + max(1.0, timeout_ms / 1000.0)
+
+    body = start
+    while True:
+        if time.time() >= deadline:
+            raise RuntimeError(
+                f"getAsyncRefetchSchema(浏览器) 轮询超时 task_id={task_id}"
+            )
+        time.sleep(max(0.05, interval_ms / 1000.0))
+        body = get_async_refetch_schema_via_browser(
+            pub,
+            execute_js,
+            action=action,
+            task_id=task_id,
+            context=ctx,
+            model=model,
+        )
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        status = str(data.get("status") or "").strip().lower()
+        if status in {"success", "succeeded", "done"}:
+            return body
+        if status in {"failed", "fail", "error", "terminated"}:
+            raise RuntimeError(
+                f"getAsyncRefetchSchema(浏览器) 失败 status={status}"
+            )
+        more = data.get("async_options") if isinstance(data.get("async_options"), dict) else {}
+        if more.get("url"):
+            parsed2 = parse_async_options_url(str(more.get("url")))
+            action = str(parsed2.get("action") or action).strip()
+            task_id = str(parsed2.get("task_id") or task_id).strip()
+            try:
+                interval_ms = int(more.get("interval") or interval_ms)
+            except (TypeError, ValueError):
+                pass
+            continue
+        mdl = data.get("model") if isinstance(data.get("model"), dict) else {}
+        if any(
+            k in mdl
+            for k in ("size_info_template_id", "size_info", "size_chart_form")
+        ):
+            return body
