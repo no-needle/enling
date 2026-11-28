@@ -1,0 +1,254 @@
+# -*- coding: utf-8 -*-
+"""SQLite 连接与建表。
+
+知识点
+------
+- 标准库 ``sqlite3``：零依赖本地库，适合 MVP；WAL 提升并发读。
+- 路径默认 ``taskhub_server/data/hub.db``，可用环境变量 ``TASKHUB_DB_PATH`` 覆盖。
+"""
+
+from __future__ import annotations
+
+# os：读 TASKHUB_DB_PATH / TASKHUB_LEASE_SECONDS。
+import os
+
+# sqlite3：标准库嵌入式数据库。
+import sqlite3
+
+# threading：共享连接上串行化写（领取互斥）。
+import threading
+
+# Path：定位包内 data 目录。
+from pathlib import Path
+
+# contextlib：连接上下文。
+from contextlib import contextmanager
+
+# typing：生成器。
+from typing import Iterator
+
+# 包根：taskhub_server/
+_PKG_ROOT = Path(__file__).resolve().parents[1]
+_DEFAULT_DB = _PKG_ROOT / "data" / "hub.db"
+
+STATUS_QUEUED = "排队中"
+STATUS_RUNNING = "执行中"
+STATUS_OK = "成功"
+STATUS_FAIL = "失败"
+STATUS_SCHEDULED = "计划中"
+STATUS_PAUSED = "已暂停"
+
+ALL_STATUSES = (
+    STATUS_SCHEDULED,
+    STATUS_QUEUED,
+    STATUS_PAUSED,
+    STATUS_RUNNING,
+    STATUS_OK,
+    STATUS_FAIL,
+)
+
+# 领取租约默认秒数；超时未 ack 则回收为「排队中」。
+DEFAULT_LEASE_SECONDS = 600
+
+
+def lease_seconds() -> int:
+    raw = (os.getenv("TASKHUB_LEASE_SECONDS") or "").strip()
+    if not raw:
+        return DEFAULT_LEASE_SECONDS
+    try:
+        return max(30, int(float(raw)))
+    except ValueError:
+        return DEFAULT_LEASE_SECONDS
+
+
+def resolve_db_path(explicit: str | Path | None = None) -> Path:
+    """解析数据库文件路径。"""
+    if explicit is not None:
+        return Path(explicit)
+    env = (os.getenv("TASKHUB_DB_PATH") or "").strip()
+    if env:
+        return Path(env)
+    return _DEFAULT_DB
+
+
+def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+    """打开连接：Row 工厂 + 外键 + WAL。"""
+    path = resolve_db_path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    """建表（幂等）。
+
+    顺序必须是：建表 → 旧库补列 → 再建依赖新列的索引。
+    否则已有无 ``priority`` 的库会在 ``CREATE INDEX`` 时报 no such column。
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS product_tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL UNIQUE,
+            channel TEXT NOT NULL,
+            shop TEXT NOT NULL,
+            link_no TEXT NOT NULL DEFAULT '',
+            record_id TEXT NOT NULL DEFAULT '',
+            consumer TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            error TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            extra_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_product_queue
+            ON product_tasks(channel, shop, status, id);
+        CREATE INDEX IF NOT EXISTS idx_product_link
+            ON product_tasks(channel, shop, link_no);
+
+        CREATE TABLE IF NOT EXISTS dispatch_tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL UNIQUE,
+            device_id TEXT NOT NULL DEFAULT '',
+            job TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            env_packages_json TEXT NOT NULL DEFAULT '[]',
+            priority INTEGER NOT NULL DEFAULT 0,
+            schedule_type TEXT NOT NULL DEFAULT 'immediate',
+            schedule_expr TEXT NOT NULL DEFAULT '',
+            next_run_at TEXT,
+            consumer TEXT NOT NULL DEFAULT '',
+            leased_until TEXT,
+            status TEXT NOT NULL,
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS apps (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_name TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            env_packages_json TEXT NOT NULL DEFAULT '[]',
+            default_payload_json TEXT NOT NULL DEFAULT '{}',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_apps_enabled
+            ON apps(enabled, job_name);
+
+        CREATE TABLE IF NOT EXISTS devices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            device_id TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS shops (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            shop_key TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            channel TEXT NOT NULL DEFAULT '',
+            platform TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS shop_accounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            shop_id INTEGER NOT NULL,
+            account_name TEXT NOT NULL,
+            login_id TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(shop_id, account_name),
+            FOREIGN KEY(shop_id) REFERENCES shops(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_shop_accounts_shop
+            ON shop_accounts(shop_id, enabled);
+        """
+    )
+    _migrate_dispatch_columns(conn)
+    conn.executescript(
+        """
+        CREATE INDEX IF NOT EXISTS idx_dispatch_queue
+            ON dispatch_tasks(status, priority, id);
+        CREATE INDEX IF NOT EXISTS idx_dispatch_device
+            ON dispatch_tasks(device_id, status, priority);
+        CREATE INDEX IF NOT EXISTS idx_dispatch_next
+            ON dispatch_tasks(status, next_run_at);
+        CREATE INDEX IF NOT EXISTS idx_dispatch_lease
+            ON dispatch_tasks(status, leased_until);
+        """
+    )
+    conn.commit()
+
+
+def _migrate_dispatch_columns(conn: sqlite3.Connection) -> None:
+    """旧库补列（CREATE IF NOT EXISTS 不会改已有表结构）。"""
+    cols = {
+        str(r[1])
+        for r in conn.execute("PRAGMA table_info(dispatch_tasks)").fetchall()
+    }
+    if not cols:
+        return
+    alters: list[tuple[str, str]] = [
+        ("priority", "INTEGER NOT NULL DEFAULT 0"),
+        ("schedule_type", "TEXT NOT NULL DEFAULT 'immediate'"),
+        ("schedule_expr", "TEXT NOT NULL DEFAULT ''"),
+        ("next_run_at", "TEXT"),
+        ("consumer", "TEXT NOT NULL DEFAULT ''"),
+        ("leased_until", "TEXT"),
+        ("shop_key", "TEXT NOT NULL DEFAULT ''"),
+        ("account_name", "TEXT NOT NULL DEFAULT ''"),
+    ]
+    for name, decl in alters:
+        if name not in cols:
+            conn.execute(f"ALTER TABLE dispatch_tasks ADD COLUMN {name} {decl}")
+
+
+@contextmanager
+def session(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
+    """短事务上下文：成功 commit，异常 rollback。"""
+    conn = connect(db_path)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+class Database:
+    """进程内共享的 SQLite 句柄（FastAPI 依赖注入用）。
+
+    ``lock``：串行化领取/ack/晋级，配合 ``BEGIN IMMEDIATE`` 保证单消费者。
+    """
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.path = resolve_db_path(db_path)
+        self._conn = connect(self.path)
+        self.lock = threading.RLock()
+        init_schema(self._conn)
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        return self._conn
+
+    def close(self) -> None:
+        self._conn.close()

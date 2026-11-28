@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """任务注册表：job_name → run(payload)。
 
-后期 ``scheduler`` 常驻进程取到队列消息后：
+``scheduler`` 常驻进程取到调度消息后：
 ``run_job(message["job"], message.get("payload") or {})``。
 
 新增任务：在对应 ``apps/xxx.py`` 定义 ``JOB_NAME`` / ``run``，

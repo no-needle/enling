@@ -59,17 +59,57 @@ _SKIP_DIR_NAMES = {
 }
 
 
+# 全项目共用的自动化 Chrome 用户目录（中性名，不绑某个业务）
+DEFAULT_AUTOMATION_PROFILE_DIRNAME = ".chrome_automation_profile"
+
+# 历史目录名：存在且新目录尚无时尝试改名迁过去
+_LEGACY_AUTOMATION_PROFILE_DIRNAMES = (
+    ".doudian_chrome_profile",
+    ".fnyunhao_chrome_debug_profile",
+    ".chrome_debug_profile",
+    ".bianjie_chrome_profile",
+)
+
+
 def automation_user_data_dir() -> Path:
-    """上架用非默认 Chrome 目录（可开调试；默认同步自日常 Default）。"""
+    """全项目共用的非默认 Chrome 目录（可开调试；默认同步自日常 Default）。
+
+    解析顺序
+    --------
+    1. ``CHROME_USER_DATA_DIR`` / ``CHROME_AUTOMATION_USER_DATA_DIR``
+       （兼容旧名 ``DOUDIAN_CHROME_USER_DATA_DIR``）
+    2. 仓库根 ``.chrome_automation_profile``
+    3. 若仅有旧目录：未锁定则改名为统一目录；锁定则暂用旧路径
+    """
     raw = (
-        os.getenv("DOUDIAN_CHROME_USER_DATA_DIR")
-        or os.getenv("CHROME_USER_DATA_DIR")
+        os.getenv("CHROME_USER_DATA_DIR")
+        or os.getenv("CHROME_AUTOMATION_USER_DATA_DIR")
+        or os.getenv("DOUDIAN_CHROME_USER_DATA_DIR")
         or ""
     ).strip()
     if raw:
         return Path(raw)
+
     # 仓库根旁：common/browser/profile_sync.py → parents[2]
-    return Path(__file__).resolve().parents[2] / ".doudian_chrome_profile"
+    root = Path(__file__).resolve().parents[2]
+    preferred = root / DEFAULT_AUTOMATION_PROFILE_DIRNAME
+    if preferred.exists():
+        return preferred
+
+    for name in _LEGACY_AUTOMATION_PROFILE_DIRNAMES:
+        legacy = root / name
+        if not legacy.is_dir():
+            continue
+        # 正在被 Chrome 占用时不要 rename，否则会话会坏
+        if chrome_profile_locked(legacy):
+            return legacy
+        try:
+            legacy.rename(preferred)
+            return preferred
+        except OSError:
+            return legacy
+
+    return preferred
 
 
 def _ignore_heavy(_dir: str, names: list[str]) -> set[str]:

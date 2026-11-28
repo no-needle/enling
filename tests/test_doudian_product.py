@@ -511,3 +511,88 @@ def test_batch_upload_images_auto_chunk_explicit(tmp_path, monkeypatch):
     assert call_n["n"] == 2
     assert body.get("batch_count") == 2
     assert len(body["urls"]) == 12
+
+@responses.activate
+def test_refetch_schema_freight_template_options_load():
+    """同步 refetchSchema：freight_template_options_load。"""
+    client = DoudianClient(api_base="https://fxg.jinritemai.com")
+    client._fx_token = "tok"
+    client.set_risk_params(ms_token="ms", a_bogus="ab")
+    pub = ProductPublisher(client)
+
+    def _callback(request):
+        assert "action=freight_template_options_load" in request.url
+        body = json.loads(request.body.decode("utf-8"))
+        assert body["context"]["category_id"] == "1000005950"
+        assert "freight_id" in body["model"]
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "code": 0,
+                    "data": {
+                        "model": {
+                            "freight_id": {
+                                "options": [
+                                    {
+                                        "label": "【包邮模版】何云天20231026",
+                                        "value": "52287938",
+                                    },
+                                    {"label": "包邮", "value": "0"},
+                                ],
+                                "value": "52287938",
+                            }
+                        }
+                    },
+                }
+            ),
+        )
+
+    responses.add_callback(
+        responses.POST,
+        "https://fxg.jinritemai.com/product/tproduct/refetchSchema",
+        callback=_callback,
+    )
+    body = pub.refetch_schema(
+        action="freight_template_options_load",
+        context={"category_id": "1000005950", "feature": {}},
+        model={"freight_id": {"value": ""}, "title": {"value": "t"}},
+    )
+    assert body["code"] == 0
+    assert body["data"]["model"]["freight_id"]["value"] == "52287938"
+
+@responses.activate
+def test_get_freight_template_list_ok():
+    client = DoudianClient(api_base="https://fxg.jinritemai.com")
+    client._fx_token = "tok"
+    client.set_risk_params(ms_token="ms", a_bogus="ab")
+    pub = ProductPublisher(client)
+
+    def _callback(request):
+        assert "_a=1" in request.url
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {
+                    "code": 0,
+                    "data": {
+                        "list": [
+                            {
+                                "id": 52287938,
+                                "template_name": "【包邮模版】何云天20231026",
+                            }
+                        ]
+                    },
+                }
+            ),
+        )
+
+    responses.add_callback(
+        responses.GET,
+        "https://fxg.jinritemai.com/freight/template/getFreightTemplateList",
+        callback=_callback,
+    )
+    body = pub.get_freight_template_list()
+    assert body["data"]["list"][0]["id"] == 52287938

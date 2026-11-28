@@ -21,6 +21,7 @@ from .launch import (
     resolve_user_data_dir,
 )
 from .profile_sync import (
+    DEFAULT_AUTOMATION_PROFILE_DIRNAME,
     ProfileSyncError,
     automation_user_data_dir,
     sync_daily_default_profile,
@@ -48,6 +49,7 @@ __all__ = [
     "CapturedRequest",
     "CapturedResponse",
     "ChromeLaunchError",
+    "DEFAULT_AUTOMATION_PROFILE_DIRNAME",
     "NetworkListener",
     "ProfileSyncError",
     "automation_user_data_dir",

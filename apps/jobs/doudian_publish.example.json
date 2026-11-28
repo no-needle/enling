@@ -2,6 +2,7 @@
   "job": "doudian_publish",
   "env_packages": ["doudian"],
   "payload": {
+    "mode": "once",
     "do_submit": false,
     "update_feishu": true,
     "shop": "示例店铺",

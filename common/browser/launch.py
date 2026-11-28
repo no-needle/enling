@@ -10,7 +10,8 @@
 ----
 - 默认 ``user_data_dir`` = 系统日常目录（Windows：``%LOCALAPPDATA%\\Google\\Chrome\\User Data``）
 - 若日常 Chrome 已在跑且未开调试口：无法二次附着，会提示先完全退出后再由本模块带端口拉起
-- 仅当 ``DOUDIAN_CHROME_ISOLATED_PROFILE=1``（或显式传入孤立目录）才用仓库旁空白 profile
+- 仅当 ``CHROME_ISOLATED_PROFILE=1`` / ``DOUDIAN_CHROME_ISOLATED_PROFILE=1``
+  （或显式传入目录）才用仓库旁自动化 profile（``.chrome_automation_profile``）
 
 知识点
 ------
@@ -137,11 +138,22 @@ def find_chrome_executable(explicit: str | Path | None = None) -> Path | None:
 
 
 def isolated_debug_user_data_dir(package: str = "") -> Path:
-    """仓库旁空白调试目录（仅显式隔离模式使用，无过往登录态）。"""
-    root = Path(__file__).resolve().parents[2]
-    safe = re.sub(r"[^\w\-]+", "_", (package or "").strip())
-    name = f".{safe}_chrome_debug_profile" if safe else ".chrome_debug_profile"
-    return root / name
+    """仓库旁自动化 Chrome 目录（全项目共用，不再按业务拆分）。
+
+    ``package`` 参数保留兼容，**忽略**；统一走 ``automation_user_data_dir()``。
+    """
+    _ = package
+    # 延迟导入：避免 launch ↔ profile_sync 循环依赖在模块加载期炸开
+    from .profile_sync import automation_user_data_dir
+
+    return automation_user_data_dir()
+
+
+def _isolated_profile_enabled() -> bool:
+    for key in ("CHROME_ISOLATED_PROFILE", "DOUDIAN_CHROME_ISOLATED_PROFILE"):
+        if (os.getenv(key) or "").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+    return False
 
 
 def resolve_user_data_dir(
@@ -154,29 +166,25 @@ def resolve_user_data_dir(
     优先级
     ------
     1. 参数 ``explicit``
-    2. ``CHROME_USER_DATA_DIR`` / ``DOUDIAN_CHROME_USER_DATA_DIR``
+    2. ``CHROME_USER_DATA_DIR`` / ``CHROME_AUTOMATION_USER_DATA_DIR``
+       （兼容 ``DOUDIAN_CHROME_USER_DATA_DIR``）
     3. 日常默认 ``User Data``（保留人工登录 / 历史）——上架默认走这条
-    4. 仅当 ``prefer_default_profile=False`` 或
-       ``DOUDIAN_CHROME_ISOLATED_PROFILE=1`` 时用空白隔离目录
+    4. 仅当 ``prefer_default_profile=False`` 或隔离开关打开时，
+       用全项目共用的 ``.chrome_automation_profile``
     """
     if explicit is not None and str(explicit).strip():
         return Path(str(explicit).strip())
 
     raw = (
         os.getenv("CHROME_USER_DATA_DIR")
+        or os.getenv("CHROME_AUTOMATION_USER_DATA_DIR")
         or os.getenv("DOUDIAN_CHROME_USER_DATA_DIR")
         or ""
     ).strip()
     if raw:
         return Path(raw)
 
-    isolated = (os.getenv("DOUDIAN_CHROME_ISOLATED_PROFILE") or "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-    if prefer_default_profile and not isolated:
+    if prefer_default_profile and not _isolated_profile_enabled():
         daily = default_chrome_user_data_dir()
         if daily is not None:
             return daily

@@ -6,7 +6,7 @@
 - ``ensure_login``：打开入口后两条分支——未登录走短信；已进主页则按任务 ``shop`` 切店
 - ``switch_shop``：已登录主页按任务 ``shop`` 顶栏切店
 - ``on_merchant_homepage``：关键元素等判定是否已在账号主页
-- ``DoudianPublishBrowser``：日常 Chrome 登录态拷贝到 ``.doudian_chrome_profile``
+- ``DoudianPublishBrowser``：日常 Chrome 登录态拷贝到 ``.chrome_automation_profile``
 
 上架专用采签、页内现签在 ``doudian.publish.risk`` / ``sign``。
 """

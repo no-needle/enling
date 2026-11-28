@@ -6,7 +6,7 @@
 Chrome 136+ 对**默认 User Data** 禁用 DevTools（含 Playwright
 ``remote-debugging-pipe``），不能直接 ``launch_persistent_context`` 日常目录。
 
-做法：首次（或显式强制）把日常 ``Default`` 拷到 ``.doudian_chrome_profile``，
+做法：首次（或显式强制）把日常 ``Default`` 拷到 ``.chrome_automation_profile``，
 再用 Playwright 持久打开这份拷贝。登录态写在该目录里，**下次应复用**，
 不要每次强制从日常 Chrome 覆盖（否则会冲掉自动化窗口刚登好的 Cookie）。
 

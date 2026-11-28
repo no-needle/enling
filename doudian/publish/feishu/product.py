@@ -34,9 +34,16 @@ from pathlib import Path
 from typing import Any
 
 
-# 本店常用运费名 → ID（previewDetail 易风控时的兜底；可被配置覆盖）
+# refetchSchema 拉运费下拉的 action（2026-11 抓包）
+FREIGHT_TEMPLATE_OPTIONS_ACTION = "freight_template_options_load"
+
+# 本店常用运费名 → ID（接口失败时的兜底；可被配置覆盖）
 # 含短别名，飞书「运费模版」可写全名或【】内短名
 DEFAULT_FREIGHT_NAME_MAP: dict[str, int] = {
+    # 店 54172187 实抓 freight_template_options_load
+    "【包邮模版】何云天20231026": 52287938,
+    "何云天20231026": 52287938,
+    # 历史映射（其它店/旧模板；当前店可能无效）
     "抖音运费模板【金豪炜0902】": 471868194,
     "金豪炜0902": 471868194,
 }
@@ -247,36 +254,179 @@ def _merge_freight_name_map(
     return {k: v for k, v in name_map.items() if k}
 
 
-def _lookup_freight_by_name(
-    name: str, name_map: dict[str, int]
-) -> tuple[int, str] | None:
-    """按运费模版名取 ID：全等优先，其次唯一模糊包含。"""
+def _freight_name_fuzzy_hits(
+    name: str, candidates: dict[str, int]
+) -> list[tuple[str, int]]:
+    """名称全等 / 互相包含 / 【】内短名 命中列表。"""
     q = (name or "").strip()
-    if not q or not name_map:
-        return None
-    if q in name_map:
-        return int(name_map[q]), f"名称映射:{q}"
+    if not q or not candidates:
+        return []
+    if q in candidates:
+        return [(q, int(candidates[q]))]
 
     hits: list[tuple[str, int]] = []
-    for k, v in name_map.items():
+    for k, v in candidates.items():
         if not k:
             continue
         if q in k or k in q:
             hits.append((k, int(v)))
             continue
         # 「抖音运费模板【金豪炜0902】」↔「金豪炜0902」
+        # 「【包邮模版】何云天20231026」↔「何云天20231026」
         if "【" in k and "】" in k:
             inner = k[k.find("【") + 1 : k.find("】")].strip()
             if inner and (inner == q or inner in q or q in inner):
                 hits.append((k, int(v)))
+                continue
+        # 候选是短名、查询是带【】的全名
+        if "【" in q and "】" in q:
+            inner_q = q[q.find("【") + 1 : q.find("】")].strip()
+            if inner_q and (inner_q == k or inner_q in k or k in inner_q):
+                hits.append((k, int(v)))
+    return hits
 
+
+def _lookup_freight_by_name(
+    name: str, name_map: dict[str, int]
+) -> tuple[int, str] | None:
+    """按运费模版名取 ID：全等优先，其次唯一模糊包含。"""
+    hits = _freight_name_fuzzy_hits(name, name_map)
     if not hits:
         return None
+    q = (name or "").strip()
+    if len(hits) == 1 and hits[0][0] == q:
+        return hits[0][1], f"名称映射:{q}"
     ids = {v for _k, v in hits}
     if len(ids) == 1:
         k0, v0 = hits[0]
+        if k0 == q:
+            return v0, f"名称映射:{q}"
         return v0, f"名称模糊映射:{q}->{k0}"
     return None
+
+
+def parse_freight_template_list(
+    body: dict[str, Any],
+) -> list[dict[str, str]]:
+    """从 ``getFreightTemplateList`` 响应抽出 ``[{label, value}, ...]``。
+
+    ``label`` = ``template_name``，``value`` = ``id``（字符串，便于与 options 共用匹配）。
+    """
+    data = body.get("data") if isinstance(body.get("data"), dict) else body
+    if not isinstance(data, dict):
+        return []
+    rows = data.get("list") or []
+    options: list[dict[str, str]] = []
+    if not isinstance(rows, list):
+        return options
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("template_name") or item.get("name") or "").strip()
+        raw_id = item.get("id")
+        if raw_id is None or raw_id == "":
+            continue
+        options.append({"label": label, "value": str(raw_id)})
+    return options
+
+
+def parse_freight_template_options(
+    body: dict[str, Any],
+) -> tuple[list[dict[str, str]], str | None]:
+    """从 ``freight_template_options_load`` 响应抽出 options 与预填 value。
+
+    :return: ``([{label, value}, ...], preferred_value_or_None)``
+    """
+    data = body.get("data") if isinstance(body.get("data"), dict) else body
+    if not isinstance(data, dict):
+        return [], None
+    model = data.get("model") if isinstance(data.get("model"), dict) else {}
+    node = model.get("freight_id") if isinstance(model, dict) else None
+    if not isinstance(node, dict):
+        return [], None
+    raw_opts = node.get("options") or []
+    options: list[dict[str, str]] = []
+    if isinstance(raw_opts, list):
+        for item in raw_opts:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "").strip()
+            value = str(item.get("value") or "").strip()
+            if not value:
+                continue
+            options.append({"label": label, "value": value})
+    preferred = node.get("value")
+    pref = str(preferred).strip() if preferred not in (None, "") else None
+    return options, pref
+
+
+def match_freight_id_from_options(
+    name: str,
+    options: list[dict[str, str]],
+    *,
+    preferred_value: str | None = None,
+) -> tuple[int | None, str]:
+    """用飞书运费模版名匹配 options；无名时可用接口预填 value。
+
+    跳过 ``value=0``（抓包里的「包邮」占位，一般不能当正式模板提交）。
+    """
+    name_map: dict[str, int] = {}
+    for opt in options:
+        label = str(opt.get("label") or "").strip()
+        raw = str(opt.get("value") or "").strip()
+        if not label or not raw or raw == "0":
+            continue
+        try:
+            name_map[label] = int(raw)
+        except ValueError:
+            continue
+
+    hit = _lookup_freight_by_name(name, name_map)
+    if hit is not None:
+        fid, src = hit
+        return fid, f"options.{src}"
+
+    pref = (preferred_value or "").strip()
+    if pref and pref != "0":
+        try:
+            return int(pref), "options.预填value"
+        except ValueError:
+            pass
+
+    if len(name_map) == 1:
+        only_label, only_id = next(iter(name_map.items()))
+        return only_id, f"options.唯一模板:{only_label}"
+
+    return None, ""
+
+
+def build_freight_options_model(
+    *,
+    goods_category: dict[str, Any],
+    title: str,
+    pic_urls: list[str] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """拼 ``freight_template_options_load`` 用的最小 model（``{field:{value}}``）。"""
+    from ..product import build_pic_value, wrap_schema_field
+
+    model: dict[str, Any] = {
+        "freight_id": wrap_schema_field(""),
+        "goods_category": wrap_schema_field(goods_category),
+        "title": wrap_schema_field(title or ""),
+        "pic": wrap_schema_field(build_pic_value(list(pic_urls or []))),
+        "goods_category_appeal": wrap_schema_field(False),
+        "sku_detail": wrap_schema_field([]),
+        "delivery_delay_day": wrap_schema_field("1"),
+        "reduce_type": wrap_schema_field("1"),
+        "pickup_method": wrap_schema_field("0"),
+        "presell_type": wrap_schema_field("0"),
+        "product_type": wrap_schema_field("0"),
+        "start_sale_type": wrap_schema_field("0"),
+    }
+    if extra:
+        model.update(extra)
+    return model
 
 
 def load_freight_config(

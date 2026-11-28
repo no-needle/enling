@@ -11,6 +11,8 @@ TASKHUB_TOKEN=你的口令
 
 ## 正式用法（推荐）
 
+业务商品队列（channel + shop，如抖店 `mode=loop` 兼容路径）：
+
 ```python
 from common.taskhub import TaskHubClient
 
@@ -19,6 +21,21 @@ task = hub.take_task("抖音", "某店铺", consumer="robot-01", wait_seconds=5)
 if task:
     hub.ack_task(task, ok=True)
 ```
+
+设备调度队列（多脚本；需网关支持 `/dispatch/next`、`/dispatch/ack`）：
+
+```python
+from common.taskhub import TaskHubClient, normalize_dispatch_envelope
+
+hub = TaskHubClient()
+raw = hub.take_dispatch_task("waai004", wait_seconds=20)
+if raw:
+    env = normalize_dispatch_envelope(raw)
+    # env: task_id / job / device_id / payload / env_packages
+    hub.ack_dispatch_task(env["task_id"], ok=True)
+```
+
+常驻 Worker：`python -m scheduler`（读根 `.env` 的 `DEVICE_ID`）。
 
 ## 临时过渡（影刀同名过程式）
 

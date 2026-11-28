@@ -3,11 +3,16 @@
 
 协议
 ----
-- GET  /tasks/next          取任务（长轮询）
+业务商品队列（抖店上架等）
+- GET  /tasks/next          取商品任务（channel + shop + consumer）
 - POST /tasks/ack           确认完成/失败
 - GET  /task-statuses       只读查看
 - POST /task-status         直接置状态
 - POST /tasks/requeue       重新入队
+
+设备调度队列（多脚本 / 多平台）
+- GET  /dispatch/next       按 device_id 取调度消息（job + payload）
+- POST /dispatch/ack        确认调度任务完成/失败
 
 鉴权：请求头 ``X-Auth-Token``；来自 ``TASKHUB_TOKEN`` 或兼容 ``GATEWAY_TOKEN``。
 BASE_URL 不能带路径（写成 ``.../tasks`` 会导致后续 404）。
@@ -153,7 +158,10 @@ class TaskHubClient:
         *,
         wait_seconds: float = 20,
     ) -> dict[str, Any] | None:
-        """取一条任务；空队列返回 None。取走后服务端置「执行中」。"""
+        """取一条**业务商品**任务；空队列返回 None。取走后服务端置「执行中」。
+
+        设备级多脚本调度请用 ``take_dispatch_task``。
+        """
         r = self._call(
             "GET",
             "/tasks/next",
@@ -176,13 +184,70 @@ class TaskHubClient:
         ok: bool = True,
         error: str = "",
     ) -> dict[str, Any] | None:
-        """确认完成（ok=True）或异常（ok=False）。"""
+        """确认业务商品任务完成（ok=True）或异常（ok=False）。"""
         task_id = task.get("task_id") if isinstance(task, dict) else task
         if not task_id:
             raise TaskHubError("task 里没有 task_id")
         return self._call(
             "POST",
             "/tasks/ack",
+            body={"task_id": task_id, "ok": bool(ok), "error": error or ""},
+        )
+
+    def take_dispatch_task(
+        self,
+        device_id: str,
+        *,
+        wait_seconds: float = 20,
+    ) -> dict[str, Any] | None:
+        """按设备取一条**调度**任务；空队列返回 None。
+
+        期望响应（与 ``apps/jobs/*.json`` 同形，多 ``task_id`` / ``device_id``）::
+
+            {
+              "task_id": "...",
+              "job": "doudian_publish",
+              "device_id": "waai004",
+              "payload": { ... },
+              "env_packages": ["doudian"]
+            }
+
+        网关路径：``GET /dispatch/next?device_id=&timeout=``（需网关同步支持）。
+        """
+        did = (device_id or "").strip()
+        if not did:
+            raise TaskHubError("device_id 不能为空")
+        r = self._call(
+            "GET",
+            "/dispatch/next",
+            params={
+                "device_id": did,
+                "timeout": wait_seconds,
+            },
+            timeout=float(wait_seconds) + 15,
+        )
+        if r is not None:
+            r.setdefault("status", "执行中")
+            r.setdefault("device_id", did)
+        return r
+
+    def ack_dispatch_task(
+        self,
+        task: dict[str, Any] | str,
+        *,
+        ok: bool = True,
+        error: str = "",
+    ) -> dict[str, Any] | None:
+        """确认调度任务完成/失败。
+
+        网关路径：``POST /dispatch/ack``，body 同业务 ack（task_id / ok / error）。
+        """
+        task_id = task.get("task_id") if isinstance(task, dict) else task
+        if not task_id:
+            raise TaskHubError("dispatch task 里没有 task_id")
+        return self._call(
+            "POST",
+            "/dispatch/ack",
             body={"task_id": task_id, "ok": bool(ok), "error": error or ""},
         )
 
@@ -220,3 +285,60 @@ class TaskHubClient:
             "/tasks/requeue",
             body={"channel": channel, "shop": shop, "link_no": link_no},
         )
+
+
+def normalize_dispatch_envelope(raw: dict[str, Any]) -> dict[str, Any]:
+    """把网关原始调度消息规范成 ``{task_id, job, device_id, payload, env_packages}``。
+
+    兼容：顶层扁平字段（无 ``payload`` 键时，除保留字段外进 payload）。
+    """
+    if not isinstance(raw, dict):
+        raise TaskHubError("调度消息必须是 JSON 对象")
+
+    task_id = str(raw.get("task_id") or "").strip()
+    job = str(raw.get("job") or "").strip()
+    device_id = str(raw.get("device_id") or "").strip()
+    if not job:
+        raise TaskHubError("调度消息缺少 job")
+
+    reserved = frozenset(
+        {
+            "task_id",
+            "job",
+            "device_id",
+            "payload",
+            "env_packages",
+            "packages",
+            "status",
+        }
+    )
+    if "payload" in raw:
+        payload = raw.get("payload")
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise TaskHubError("调度消息 payload 必须是对象")
+        payload = dict(payload)
+    else:
+        payload = {k: v for k, v in raw.items() if k not in reserved}
+
+    env_packages: list[str] = []
+    for key in ("env_packages", "packages"):
+        val = raw.get(key)
+        if val is None:
+            continue
+        if isinstance(val, str) and val.strip():
+            env_packages = [val.strip()]
+        elif isinstance(val, list):
+            env_packages = [str(x).strip() for x in val if str(x).strip()]
+        else:
+            raise TaskHubError(f"{key} 须为字符串或字符串列表")
+        break
+
+    return {
+        "task_id": task_id,
+        "job": job,
+        "device_id": device_id,
+        "payload": payload,
+        "env_packages": env_packages,
+    }

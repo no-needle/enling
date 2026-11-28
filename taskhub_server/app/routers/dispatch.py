@@ -1,0 +1,68 @@
+# -*- coding: utf-8 -*-
+"""设备调度 API：对齐 ``take_dispatch_task`` / ``ack_dispatch_task``。"""
+
+from __future__ import annotations
+
+# asyncio：长轮询。
+import asyncio
+
+# time：deadline。
+import time
+
+# fastapi：
+from fastapi import APIRouter, Depends, Query, Request, Response
+
+from ..auth import require_token
+from ..models import AckBody
+from .. import store
+
+router = APIRouter(tags=["dispatch"], dependencies=[Depends(require_token)])
+
+
+def _db(request: Request):
+    return request.app.state.db
+
+
+@router.get("/dispatch/next")
+async def dispatch_next(
+    request: Request,
+    device_id: str = Query(...),
+    timeout: float = Query(20, ge=0, le=120),
+):
+    """按 device_id 取一条调度任务；空则长轮询，仍空 204。
+
+    领取带租约；同一 task 只会被一个消费者占坑。
+    """
+    db = _db(request)
+    deadline = time.monotonic() + float(timeout)
+    while True:
+        with db.lock:
+            task = store.take_dispatch_task(db.conn, device_id=device_id)
+        if task:
+            # 信封 device_id：指定设备用路由键；任意设备填领取方便于 Worker 侧日志
+            route_device = (task.get("device_id") or "").strip()
+            return {
+                "task_id": task["task_id"],
+                "job": task["job"],
+                "device_id": route_device or device_id,
+                "payload": task.get("payload") or {},
+                "env_packages": task.get("env_packages") or [],
+                "status": task.get("status") or "执行中",
+                "priority": int(task.get("priority") or 0),
+                "consumer": task.get("consumer") or device_id,
+                "leased_until": task.get("leased_until"),
+            }
+        if time.monotonic() >= deadline:
+            return Response(status_code=204)
+        await asyncio.sleep(0.4)
+
+
+@router.post("/dispatch/ack")
+def dispatch_ack(request: Request, body: AckBody):
+    """确认完成；终态重复 ack 幂等。"""
+    db = _db(request)
+    with db.lock:
+        row = store.ack_dispatch_task(
+            db.conn, body.task_id, ok=body.ok, error=body.error
+        )
+    return row or {"task_id": body.task_id, "ok": body.ok}

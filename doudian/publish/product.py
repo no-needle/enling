@@ -14,6 +14,8 @@
 - POST ``/product/img/batchupload``（发布页主图/详情图；multipart）
 - POST ``/product/tproduct/submitPredictTask``
 - POST ``/product/tproduct/getSchema``（需风控，否则常空包）
+- GET ``/freight/template/getFreightTemplateList``（店内运费模板列表）
+- POST ``/product/tproduct/refetchSchema?action=``（运费下拉等同步回填）
 - POST ``/product/tproduct/asyncRefetchSchema?action=``（尺码图 AI 等）
 - GET/POST ``/product/tproduct/getAsyncRefetchSchema?action=&task_id=``（轮询）
 - POST ``/product/tproduct/addWithSchema?check_status=``
@@ -537,6 +539,20 @@ class ProductPublisher:
         resp = self.client.get(path, params={"product_id": str(product_id)})
         return self._ensure_ok(resp, path=path)
 
+    def get_freight_template_list(self, **extra_params: Any) -> dict[str, Any]:
+        """``GET /freight/template/getFreightTemplateList``（店内运费模板）。
+
+        抓包对齐（ffa/g/list，2026-11）
+        ------------------------------
+        - query：``_a=1`` + 公共 ``appid/__token/_bid/_lid`` + 可选 msToken/a_bogus
+        - 成功 ``data.list[]``：``id`` / ``template_name`` / ``shop_id`` …
+        - ``id=0`` 且名为「包邮」是占位，提交时不要用
+        """
+        path = "/freight/template/getFreightTemplateList"
+        params = {"_a": "1", **extra_params}
+        resp = self.client.get(path, params=params)
+        return self._ensure_ok(resp, path=path)
+
     def resolve_freight_id(
         self,
         freight_id: int | str | None = None,
@@ -548,8 +564,8 @@ class ProductPublisher:
         优先级：显式 ``freight_id`` > 指定商品 ``previewDetail`` >
         店铺商品列表第一条的 ``previewDetail``。
 
-        说明：发布页 JS 未暴露独立 ``/freightTemplate/list`` 路由（本域 404）；
-        开放平台有物流 API，但商家后台侧先用已有商品回退。
+        按名称匹配请优先 ``get_freight_template_list``（见流水线）；
+        本方法仅作无名称时的数值回退。
         """
         if freight_id is not None:
             return int(freight_id)
@@ -888,6 +904,44 @@ class ProductPublisher:
         payload.update(self._common_body_fields())
         resp = self.client.post(path, json=payload)
         # 刷新 msToken（抓包响应头 x-ms-token）
+        new_ms = resp.headers.get("x-ms-token") or resp.headers.get("X-Ms-Token")
+        if new_ms:
+            self.client.set_risk_params(ms_token=new_ms)
+        return self._ensure_ok(resp, path=path)
+
+    def refetch_schema(
+        self,
+        *,
+        action: str,
+        context: dict[str, Any],
+        model: dict[str, Any],
+        trigger: Any = None,
+        trigger_type: str = "",
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """``POST /product/tproduct/refetchSchema?action=``（同步回填，需风控）。
+
+        与 ``asyncRefetchSchema`` 同形 body，但路径不同、当次直接返回
+        ``data.model`` 增量（无 ``async_options`` 轮询）。
+
+        抓包对齐（运费下拉 ``freight_template_options_load``）
+        ----------------------------------------------------
+        - 响应 ``data.model.freight_id.options``：``[{label, value}, ...]``
+        - 常带预填 ``data.model.freight_id.value``
+        """
+        act = str(action or "").strip()
+        if not act:
+            raise ValueError("action 不能为空")
+        path = "/product/tproduct/refetchSchema"
+        payload: dict[str, Any] = {
+            "trigger": [] if trigger is None else trigger,
+            "trigger_type": trigger_type,
+            "context": context,
+            "model": model,
+        }
+        payload.update(extra)
+        payload.update(self._common_body_fields())
+        resp = self.client.post(path, json=payload, params={"action": act})
         new_ms = resp.headers.get("x-ms-token") or resp.headers.get("X-Ms-Token")
         if new_ms:
             self.client.set_risk_params(ms_token=new_ms)

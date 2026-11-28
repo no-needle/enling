@@ -131,7 +131,9 @@ common/                # 公共能力命名空间
   sms/                 # 短信验证码接码轮询（MYSQL_* / SMS_*；多平台登录共用）
   fnyunhao/            # 蜂鸟云号 HTTP 接码（FNYUNHAO_TOKEN；只取最新一条短信）
   taskhub/             # 任务队列网关客户端
-scheduler/             # （后期）24h 常驻 → apps.run_job
+scheduler/             # 按 DEVICE_ID 取调度任务 → apps.run_job → ack
+taskhub_server/        # 本仓双队列网关 MVP（FastAPI+SQLite：/tasks + /dispatch）
+web/taskhub-admin/     # 调度管理前端（Vue3；开发代理到 taskhub_server）
 tests/
 docs/风控说明.md
 bianjie/.bianjie_session.json          # 登录 Cookie，gitignore
@@ -141,9 +143,11 @@ kwaixiaodian/.kwaixiaodian_session.json  # 快手小店 Cookie，gitignore
 tmall/.tmall_session.json              # 天猫 Cookie，gitignore
 ```
 
-- **分层**：业务库顶层；公共能力进 `common.*`；可调度任务进 `apps/`。任务**一键运行**约定：唯一入参为一个 JSON（`apps/jobs/*.json`），`python -m apps path/to/job.json`；调度器消费同形消息。公共 API 增改见上文「公共方法」节。
+- **分层**：业务库顶层；公共能力进 `common.*`；可调度任务进 `apps/`。任务**一键运行**约定：唯一入参为一个 JSON（`apps/jobs/*.json`），`python -m apps path/to/job.json`；调度器消费同形消息（多 `task_id` / `device_id`）。公共 API 增改见上文「公共方法」节。
+- **设备调度 vs 业务 once**：本机常驻用 `python -m scheduler`（根 `.env` 的 `DEVICE_ID` + `TASKHUB_*`），`GET /dispatch/next` 按设备拉 `{job,payload}` 再 `run_job`。业务脚本（如 `doudian_publish`）默认 `mode=once`；`mode=loop` 只兼容旧商品队列（channel+shop），勿当作多脚本调度。
 - **CDP 默认**：任务未写 `cdp_url` 时用 `common.defaults.resolve_cdp_url`（`CHROME_CDP` → 各业务 `*_CHROME_CDP` → `http://127.0.0.1:9222`）。
-- **抖店上架顺序**：先同步日常 Chrome `Default` 登录态到 `.doudian_chrome_profile`，再 `DoudianPublishBrowser` 打开（Chrome 禁止默认目录 DevTools）→ 等人登录（若 Cookie 有效会很快过）→ 补属性/规格/素材 → 同窗采签提交。日常 Chrome 须先完全退出。可用 `ensure_login=false` / `--skip-login` 跳过登录等待。
+- **自动化浏览器（单一 profile）**：全项目共用仓库根 `.chrome_automation_profile`（`common.browser.automation_user_data_dir`；可用 `CHROME_USER_DATA_DIR` 覆盖）。禁止再为抖店/蜂鸟等各开一套专属目录。旧名（如 `.doudian_chrome_profile`）若仍在且新目录不存在，启动时会尝试改名迁过去。
+- **抖店上架顺序**：先同步日常 Chrome `Default` 登录态到 `.chrome_automation_profile`，再 `DoudianPublishBrowser` 打开（Chrome 禁止默认目录 DevTools）→ 等人登录（若 Cookie 有效会很快过）→ 补属性/规格/素材 → 同窗采签提交。日常 Chrome 须先完全退出。可用 `ensure_login=false` / `--skip-login` 跳过登录等待。
 - **抖店上架入参**：`payload.task_params` = 队列商品字段；素材路径与 `规格模板_list` 用时从压缩包/飞书关联表补齐，不必预写。`record_id` 仅作兼容（从飞书拉单）。
 - **运行日志**：`apps.run_job` 自动 `common.runlog.ensure_run_log`；文件在 `logs/{job}/`，默认保留 48h（`APP_LOG_RETENTION_HOURS`）。写应用时关键步骤用 `get_logger(JOB_NAME).info("步骤:…")`，勿把 token/整包凭据打进日志。
 - **验证码识别**：图像类走公共包 `common.jfbym`（云码 https://www.jfbym.com，根 `.env` 的 `JFBYM_TOKEN`）；本包只返回识别结果，不自动拖滑块。抖店上架页滑块默认仍可 `human_gate` 等人；登录等场景由业务截图后调 `JfbymClient` 再自行拖动。

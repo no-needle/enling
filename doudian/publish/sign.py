@@ -213,6 +213,84 @@ def add_with_schema_via_browser(
     )
 
 
+def get_freight_template_list_via_browser(
+    pub: ProductPublisher,
+    execute_js: ExecuteJs,
+) -> dict[str, Any]:
+    """浏览器现签版运费模板列表（GET，空 body）。
+
+    抓包为 GET；同步 XHR 仍走页面 SDK 注入 a_bogus。
+    """
+    # 复用 POST 脚本骨架：method 改为 GET、不发 JSON body
+    import json as _json
+
+    params = query_params_without_sign(pub.client)
+    params["_a"] = "1"
+    path = "/freight/template/getFreightTemplateList"
+    q = {str(k): str(v) for k, v in params.items() if v is not None}
+    arg_json = _json.dumps({"path": path, "params": q}, ensure_ascii=False)
+    script = f"""
+() => {{
+  const arg = {arg_json};
+  const path = arg.path;
+  const params = arg.params || {{}};
+  const qs = Object.keys(params)
+    .map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(String(params[k])))
+    .join("&");
+  let url = path.startsWith("http") ? path : (window.location.origin + path);
+  if (qs) url += (url.indexOf("?") >= 0 ? "&" : "?") + qs;
+  try {{
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", url, false);
+    xhr.setRequestHeader("Accept", "application/json, text/plain, */*");
+    xhr.withCredentials = true;
+    xhr.send(null);
+    return {{
+      status: xhr.status,
+      text: xhr.responseText || "",
+      url: url,
+      finalUrl: xhr.responseURL || url,
+      len: (xhr.responseText || "").length,
+    }};
+  }} catch (e) {{
+    return {{
+      status: 0,
+      text: "",
+      error: String(e && e.message ? e.message : e),
+      url: url,
+      len: 0,
+    }};
+  }}
+}}
+"""
+    return _parse_signed_raw(execute_js(script), path=path)
+
+
+def refetch_schema_via_browser(
+    pub: ProductPublisher,
+    execute_js: ExecuteJs,
+    *,
+    action: str,
+    context: dict[str, Any],
+    model: dict[str, Any],
+    trigger: Any = None,
+    trigger_type: str = "",
+) -> dict[str, Any]:
+    """浏览器现签版 refetchSchema（运费下拉 ``freight_template_options_load`` 等）。"""
+    payload: dict[str, Any] = {
+        "trigger": [] if trigger is None else trigger,
+        "trigger_type": trigger_type,
+        "context": context,
+        "model": model,
+    }
+    payload.update(pub._common_body_fields())
+    params = query_params_without_sign(pub.client)
+    params["action"] = str(action)
+    return signed_json_post(
+        execute_js, "/product/tproduct/refetchSchema", payload, params
+    )
+
+
 def async_refetch_schema_via_browser(
     pub: ProductPublisher,
     execute_js: ExecuteJs,

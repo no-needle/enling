@@ -1,0 +1,16 @@
+{
+  "task_id": "dispatch-示例-勿提交真实 id",
+  "job": "doudian_publish",
+  "device_id": "waai004",
+  "env_packages": ["doudian"],
+  "payload": {
+    "mode": "once",
+    "do_submit": false,
+    "task_params": {
+      "链接编号": "LBLJ示例",
+      "销售渠道": "抖音",
+      "销售店铺": "示例店铺",
+      "shop": "示例店铺"
+    }
+  }
+}

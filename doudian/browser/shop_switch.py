@@ -8,7 +8,7 @@
    由 ``phone_login.ensure_phone_sms_login(shop=...)`` 调用。
 
 2. **已是登录态、但当前店不是任务目标店**（process44「抖音登录_登录指定店铺」）  
-   典型：打开 ``.doudian_chrome_profile`` 时 Cookie 有效，已进商家主页，
+   典型：打开 ``.chrome_automation_profile`` 时 Cookie 有效，已进商家主页，
    顶栏却是别的店 → 按任务参数 ``shop`` 顶栏切店：
    读顶栏店名 → 已匹配则跳过 → 否则点当前店入口 →「切换店铺」→
    列表点选（process35/36）。由 ``ensure_target_shop`` 调用。

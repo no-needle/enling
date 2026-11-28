@@ -23,7 +23,7 @@
 生成脚本定位（`bdms.js` / glue / mssdk）：见 [`SIGN_JS_LOCATE.md`](./SIGN_JS_LOCATE.md)。
 
 完整流水线（复刻影刀 module4）：[`../publish/pipeline.py`](../publish/pipeline.py) 的 `publish_product`。  
-无影刀编排：[`../publish/auto.py`](../publish/auto.py)（开首页 → 循环取任务 → 登录检查 → 下素材/采签上架 → 回写/ack → 循环后写 MySQL）。  
+无影刀编排：[`../publish/auto.py`](../publish/auto.py)（once：单条 `task_params`；`mode=loop` 兼容旧商品队列循环）。设备级多任务常驻请用仓库根 `python -m scheduler`。  
 影刀可复制模板：[`../scripts/yingdao_publish.py`](../scripts/yingdao_publish.py)、[`../scripts/yingdao_sync_session.py`](../scripts/yingdao_sync_session.py)。  
 页内现签：[`../publish/sign.py`](../publish/sign.py)；飞书字段适配：[`../publish/feishu/product.py`](../publish/feishu/product.py)。
 
@@ -51,21 +51,23 @@
 前置：
 - 根 `.env`：`FEISHU_APP_ID` / `FEISHU_APP_SECRET`（及可选 `MYSQL_*` / `TASKHUB_*` / Webhook）
 - `doudian/.env`（见 `doudian/.env.example`）：上架必填 `DOUDIAN_FEISHU_APP_TOKEN` / `DOUDIAN_FEISHU_PRODUCT_TABLE` / `DOUDIAN_FEISHU_SPEC_TABLE`，以及 `DOUDIAN_CHROME_CDP`
-- 上架编排会**先** `DoudianPublishBrowser`：打开 `.doudian_chrome_profile`（非默认目录，可调试）。默认仅在该目录尚无 `Default` 时从日常 Chrome 同步一次；登录态会留在自动化 profile 内，下次应复用。`DOUDIAN_CHROME_SYNC_PROFILE=1` 才会每次强制覆盖（会冲掉刚登好的 Cookie，一般不要开）。请先**完全退出**日常 Chrome 再做强制同步。默认 `DOUDIAN_CHROME_STEALTH=1`：去掉 `--enable-automation`、注入弱化 `navigator.webdriver`；**不加** `--disable-blink-features=AutomationControlled`（会触发顶栏「不受支持的命令行标记」黄条）。
+- 上架编排会**先** `DoudianPublishBrowser`：打开全项目共用的 `.chrome_automation_profile`（非默认目录，可调试；也可用 `CHROME_USER_DATA_DIR`）。默认仅在该目录尚无 `Default` 时从日常 Chrome 同步一次；登录态会留在自动化 profile 内，下次应复用。`DOUDIAN_CHROME_SYNC_PROFILE=1` 才会每次强制覆盖（会冲掉刚登好的 Cookie，一般不要开）。请先**完全退出**日常 Chrome 再做强制同步。默认 `DOUDIAN_CHROME_STEALTH=1`：去掉 `--enable-automation`、注入弱化 `navigator.webdriver`；**不加** `--disable-blink-features=AutomationControlled`（会触发顶栏「不受支持的命令行标记」黄条）。
 
 ```bash
-# 推荐（默认会开浏览器并等待登录）
+# 推荐 once：本地 JSON 或调度下发的 payload.task_params（默认会开浏览器并等待登录）
 python -m apps apps/jobs/doudian_publish.local.json
 python -m apps.doudian_publish --task-params-file path/to/task_params.json
 python -m apps.doudian_publish --record-id recXXXX
 
+# 设备常驻（任意 job，含本任务 once）：根 .env 写 DEVICE_ID + TASKHUB_*
+python -m scheduler
+
 # 已登录调试 Chrome 时可跳过等待
 python -m apps.doudian_publish --skip-login --task-params-file ...
 
-# 兼容旧 CLI（内部转调 apps）
+# 兼容旧 CLI（内部转调 apps）；mode=loop 仅兼容商品队列自循环
 python -m doudian publish-auto --record-id recXXXX
 ```
-
 ## Session
 
 ```bash

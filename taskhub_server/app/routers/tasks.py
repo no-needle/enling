@@ -1,0 +1,96 @@
+# -*- coding: utf-8 -*-
+"""商品队列 API：对齐 ``common.taskhub.TaskHubClient``。"""
+
+from __future__ import annotations
+
+# asyncio：长轮询 sleep。
+import asyncio
+
+# time：deadline。
+import time
+
+# fastapi：
+from fastapi import APIRouter, Depends, Query, Request, Response
+
+from ..auth import require_token
+from ..models import AckBody, ProductRequeueBody, ProductStatusBody
+from .. import store
+
+router = APIRouter(tags=["product-tasks"], dependencies=[Depends(require_token)])
+
+
+def _db(request: Request):
+    return request.app.state.db
+
+
+@router.get("/tasks/next")
+async def tasks_next(
+    request: Request,
+    channel: str = Query(...),
+    shop: str = Query(...),
+    consumer: str = Query(""),
+    timeout: float = Query(20, ge=0, le=120),
+):
+    """取一条排队中商品任务；空队列长轮询，仍空则 204。"""
+    db = _db(request)
+    deadline = time.monotonic() + float(timeout)
+    while True:
+        task = store.take_product_task(
+            db.conn, channel=channel, shop=shop, consumer=consumer
+        )
+        db.conn.commit()
+        if task:
+            return task
+        if time.monotonic() >= deadline:
+            return Response(status_code=204)
+        await asyncio.sleep(0.4)
+
+
+@router.post("/tasks/ack")
+def tasks_ack(request: Request, body: AckBody):
+    db = _db(request)
+    row = store.ack_product_task(
+        db.conn, body.task_id, ok=body.ok, error=body.error
+    )
+    db.conn.commit()
+    return row or {"task_id": body.task_id, "ok": body.ok}
+
+
+@router.get("/task-statuses")
+def task_statuses(
+    request: Request,
+    channel: str = Query(...),
+    shop: str = Query(...),
+    status: str | None = Query(None),
+    limit: int = Query(200, ge=1, le=1000),
+):
+    db = _db(request)
+    items = store.list_product_tasks(
+        db.conn, channel=channel, shop=shop, status=status, limit=limit
+    )
+    return {"items": items}
+
+
+@router.post("/task-status")
+def task_status(request: Request, body: ProductStatusBody):
+    db = _db(request)
+    row = store.set_product_status(
+        db.conn,
+        channel=body.channel,
+        shop=body.shop,
+        link_no=body.link_no,
+        status=body.status,
+        note=body.note,
+    )
+    db.conn.commit()
+    return row or {"ok": True}
+
+
+@router.post("/tasks/requeue")
+def tasks_requeue(request: Request, body: ProductRequeueBody):
+    db = _db(request)
+    row = store.requeue_product(
+        db.conn, channel=body.channel, shop=body.shop, link_no=body.link_no
+    )
+    db.conn.commit()
+    return row or {"ok": True}

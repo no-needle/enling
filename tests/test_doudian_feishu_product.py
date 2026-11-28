@@ -5,6 +5,9 @@ from __future__ import annotations
 from doudian.publish.feishu.product import (
     category_names_from_product,
     fill_category_properties,
+    match_freight_id_from_options,
+    parse_freight_template_list,
+    parse_freight_template_options,
     resolve_freight_id_safe,
 )
 from doudian.publish.pipeline import attach_product_identity, build_product_link
@@ -19,30 +22,79 @@ def test_category_names_from_full_path():
 def test_resolve_freight_id_from_name_map():
     report: dict = {"warn": []}
     fid, src = resolve_freight_id_safe(
-        {"运费模版": "抖音运费模板【金豪炜0902】"},
+        {"运费模版": "【包邮模版】何云天20231026"},
         report=report,
     )
-    assert fid == 471868194
+    assert fid == 52287938
     assert src.startswith("名称映射")
 
 
 def test_resolve_freight_id_fuzzy_and_config_fallback():
     report: dict = {"warn": []}
     fid, src = resolve_freight_id_safe(
-        {"运费模版": "金豪炜0902"},
+        {"运费模版": "何云天20231026"},
         report=report,
     )
-    assert fid == 471868194
+    assert fid == 52287938
     assert "映射" in src
 
     report2: dict = {"warn": []}
     fid2, src2 = resolve_freight_id_safe(
         {"运费模版": ""},
-        config={"freight_id": 471868194},
+        config={"freight_id": 52287938},
         report=report2,
     )
-    assert fid2 == 471868194
+    assert fid2 == 52287938
     assert src2 == "配置.freight_id"
+
+
+def test_parse_and_match_freight_template_options():
+    body = {
+        "code": 0,
+        "data": {
+            "model": {
+                "freight_id": {
+                    "options": [
+                        {"label": "【包邮模版】何云天20231026", "value": "52287938"},
+                        {"label": "包邮", "value": "0"},
+                    ],
+                    "value": "52287938",
+                }
+            }
+        },
+    }
+    opts, pref = parse_freight_template_options(body)
+    assert pref == "52287938"
+    assert len(opts) == 2
+    fid, src = match_freight_id_from_options("何云天20231026", opts, preferred_value=pref)
+    assert fid == 52287938
+    assert "options" in src
+
+
+def test_parse_and_match_freight_template_list():
+    body = {
+        "code": 0,
+        "data": {
+            "count": 2,
+            "list": [
+                {
+                    "id": 52287938,
+                    "template_name": "【包邮模版】何云天20231026",
+                    "shop_id": 54172187,
+                },
+                {
+                    "id": 0,
+                    "template_name": "包邮",
+                    "shop_id": 0,
+                },
+            ],
+        },
+    }
+    opts = parse_freight_template_list(body)
+    assert opts[0]["value"] == "52287938"
+    fid, src = match_freight_id_from_options("何云天20231026", opts)
+    assert fid == 52287938
+    assert "映射" in src or "options" in src
 
 
 def test_fill_category_properties_matches_label():

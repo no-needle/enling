@@ -4,6 +4,9 @@
 
 ```bash
 copy apps\jobs\doudian_publish.example.json apps\jobs\doudian_publish.local.json
+
+# 本地默认 once（填 payload.task_params）。设备常驻请用 python -m scheduler；
+# 调度信封形状见 dispatch.example.json（job + device_id + payload）。
 # 编辑 payload.task_params（完整当前商品）；cdp_url 可省略
 python -m apps apps/jobs/doudian_publish.local.json
 ```

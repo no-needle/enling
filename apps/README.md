@@ -14,7 +14,14 @@ python -m apps apps/jobs/doudian_publish.local.json
 不必预写本地素材路径或 `规格模板_list`：上传时下载压缩包；规格按模版名查飞书关联表。  
 `cdp_url` 可省略：`CHROME_CDP` → 各业务 `*_CHROME_CDP` → `http://127.0.0.1:9222`。
 
-与后期调度器一致：队列消息同形（`job` + `payload`）。
+与调度器一致：队列消息同形（`job` + `payload`），调度信封另含 `task_id` / `device_id`（见 `apps/jobs/dispatch.example.json`）。
+
+**两层职责**
+
+| 层 | 入口 | 做什么 |
+|----|------|--------|
+| 设备调度 | `python -m scheduler` | 按 `DEVICE_ID` 拉任意 job → `run_job` → ack |
+| 业务任务 | `doudian_publish` 等 | 默认 `mode=once` 执行单条；`loop` 仅兼容旧商品队列 |
 
 ## 约定
 
@@ -43,9 +50,18 @@ python -m apps.doudian_publish --record-id recXXX --dry-run
 
 ## 调度器
 
+设备常驻（多脚本 / 多平台）：
+
+```bash
+# 根 .env：TASKHUB_* + DEVICE_ID=waai004
+python -m scheduler
+python -m scheduler --device-id waai004 --max-tasks 1 --once-empty-exit
+```
+
+本地单次跑业务（与调度下发同形）：
+
 ```python
 from apps import run_job
-# 或与文件同形：
 from apps.jobfile import load_job_file
 spec = load_job_file("apps/jobs/xxx.local.json")
 run_job(spec["job"], spec["payload"])

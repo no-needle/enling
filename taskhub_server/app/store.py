@@ -1,0 +1,1004 @@
+# -*- coding: utf-8 -*-
+"""双队列业务逻辑（SQLite）。
+
+商品队列按 channel+shop 排队；设备调度按 device_id 排队。
+取任务用「最早一条排队中 → 执行中」；空队列由路由层长轮询。
+"""
+
+from __future__ import annotations
+
+# json：payload / env_packages / extra 序列化。
+import json
+
+# sqlite3：类型标注。
+import sqlite3
+
+# uuid：生成 task_id。
+import uuid
+
+# datetime：ISO 时间戳与租约。
+from datetime import datetime, timedelta, timezone
+
+# typing：
+from typing import Any
+
+from .db import (
+    STATUS_FAIL,
+    STATUS_OK,
+    STATUS_PAUSED,
+    STATUS_QUEUED,
+    STATUS_RUNNING,
+    STATUS_SCHEDULED,
+    lease_seconds,
+)
+from .schedule_util import (
+    format_iso,
+    next_cron_after,
+    resolve_initial_schedule,
+    utc_now,
+)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _new_task_id(prefix: str) -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:16]}"
+
+
+def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return dict(row)
+
+
+# ----- 商品队列 -----
+
+
+def create_product_task(
+    conn: sqlite3.Connection,
+    *,
+    channel: str,
+    shop: str,
+    link_no: str = "",
+    record_id: str = "",
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    tid = _new_task_id("prod")
+    now = _now()
+    conn.execute(
+        """
+        INSERT INTO product_tasks(
+            task_id, channel, shop, link_no, record_id, consumer,
+            status, error, note, extra_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, '', ?, '', '', ?, ?, ?)
+        """,
+        (
+            tid,
+            channel.strip(),
+            shop.strip(),
+            (link_no or "").strip(),
+            (record_id or "").strip(),
+            STATUS_QUEUED,
+            json.dumps(extra or {}, ensure_ascii=False),
+            now,
+            now,
+        ),
+    )
+    return get_product_by_id(conn, tid) or {"task_id": tid}
+
+
+def get_product_by_id(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM product_tasks WHERE task_id = ?", (task_id,)
+    ).fetchone()
+    return _product_public(_row_to_dict(row))
+
+
+def _product_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not d:
+        return None
+    extra = {}
+    try:
+        extra = json.loads(d.get("extra_json") or "{}")
+    except json.JSONDecodeError:
+        extra = {}
+    out = {
+        "task_id": d["task_id"],
+        "channel": d["channel"],
+        "shop": d["shop"],
+        "link_no": d.get("link_no") or "",
+        "record_id": d.get("record_id") or "",
+        "consumer": d.get("consumer") or "",
+        "status": d["status"],
+        "error": d.get("error") or "",
+        "note": d.get("note") or "",
+        "created_at": d.get("created_at"),
+        "updated_at": d.get("updated_at"),
+    }
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            out.setdefault(k, v)
+    return out
+
+
+def take_product_task(
+    conn: sqlite3.Connection,
+    *,
+    channel: str,
+    shop: str,
+    consumer: str,
+) -> dict[str, Any] | None:
+    """原子取一条排队中商品任务。"""
+    ch, sh = channel.strip(), shop.strip()
+    row = conn.execute(
+        """
+        SELECT * FROM product_tasks
+        WHERE channel = ? AND shop = ? AND status = ?
+        ORDER BY id ASC LIMIT 1
+        """,
+        (ch, sh, STATUS_QUEUED),
+    ).fetchone()
+    if row is None:
+        return None
+    tid = row["task_id"]
+    now = _now()
+    conn.execute(
+        """
+        UPDATE product_tasks
+        SET status = ?, consumer = ?, updated_at = ?
+        WHERE task_id = ? AND status = ?
+        """,
+        (STATUS_RUNNING, (consumer or "").strip(), now, tid, STATUS_QUEUED),
+    )
+    if conn.total_changes == 0:
+        return None
+    return get_product_by_id(conn, tid)
+
+
+def ack_product_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    ok: bool,
+    error: str = "",
+) -> dict[str, Any] | None:
+    now = _now()
+    status = STATUS_OK if ok else STATUS_FAIL
+    conn.execute(
+        """
+        UPDATE product_tasks
+        SET status = ?, error = ?, updated_at = ?
+        WHERE task_id = ?
+        """,
+        (status, error or "", now, task_id),
+    )
+    return get_product_by_id(conn, task_id)
+
+
+def list_product_tasks(
+    conn: sqlite3.Connection,
+    *,
+    channel: str | None = None,
+    shop: str | None = None,
+    status: str | None = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    args: list[Any] = []
+    if channel:
+        clauses.append("channel = ?")
+        args.append(channel.strip())
+    if shop:
+        clauses.append("shop = ?")
+        args.append(shop.strip())
+    if status:
+        clauses.append("status = ?")
+        args.append(status.strip())
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = conn.execute(
+        f"SELECT * FROM product_tasks{where} ORDER BY id DESC LIMIT ?",
+        (*args, int(limit)),
+    ).fetchall()
+    return [x for x in (_product_public(_row_to_dict(r)) for r in rows) if x]
+
+
+def set_product_status(
+    conn: sqlite3.Connection,
+    *,
+    channel: str,
+    shop: str,
+    link_no: str,
+    status: str,
+    note: str = "",
+) -> dict[str, Any] | None:
+    now = _now()
+    conn.execute(
+        """
+        UPDATE product_tasks
+        SET status = ?, note = ?, updated_at = ?
+        WHERE channel = ? AND shop = ? AND link_no = ?
+        """,
+        (
+            status.strip(),
+            note or "",
+            now,
+            channel.strip(),
+            shop.strip(),
+            link_no.strip(),
+        ),
+    )
+    row = conn.execute(
+        """
+        SELECT * FROM product_tasks
+        WHERE channel = ? AND shop = ? AND link_no = ?
+        ORDER BY id DESC LIMIT 1
+        """,
+        (channel.strip(), shop.strip(), link_no.strip()),
+    ).fetchone()
+    return _product_public(_row_to_dict(row))
+
+
+def requeue_product(
+    conn: sqlite3.Connection,
+    *,
+    channel: str,
+    shop: str,
+    link_no: str,
+) -> dict[str, Any] | None:
+    now = _now()
+    conn.execute(
+        """
+        UPDATE product_tasks
+        SET status = ?, consumer = '', error = '', updated_at = ?
+        WHERE channel = ? AND shop = ? AND link_no = ? AND status = ?
+        """,
+        (
+            STATUS_QUEUED,
+            now,
+            channel.strip(),
+            shop.strip(),
+            link_no.strip(),
+            STATUS_RUNNING,
+        ),
+    )
+    row = conn.execute(
+        """
+        SELECT * FROM product_tasks
+        WHERE channel = ? AND shop = ? AND link_no = ?
+        ORDER BY id DESC LIMIT 1
+        """,
+        (channel.strip(), shop.strip(), link_no.strip()),
+    ).fetchone()
+    return _product_public(_row_to_dict(row))
+
+
+def cancel_product(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
+    return ack_product_task(conn, task_id, ok=False, error="cancelled")
+
+
+def requeue_product_by_id(
+    conn: sqlite3.Connection, task_id: str
+) -> dict[str, Any] | None:
+    now = _now()
+    conn.execute(
+        """
+        UPDATE product_tasks
+        SET status = ?, consumer = '', error = '', updated_at = ?
+        WHERE task_id = ? AND status IN (?, ?)
+        """,
+        (STATUS_QUEUED, now, task_id, STATUS_RUNNING, STATUS_FAIL),
+    )
+    return get_product_by_id(conn, task_id)
+
+
+# ----- 设备调度 -----
+
+
+def create_dispatch_task(
+    conn: sqlite3.Connection,
+    *,
+    job: str,
+    payload: dict[str, Any] | None = None,
+    env_packages: list[str] | None = None,
+    device_id: str = "",
+    assign_device: bool | None = None,
+    priority: int = 0,
+    schedule_type: str = "immediate",
+    schedule_expr: str = "",
+    shop_key: str = "",
+    account_name: str = "",
+) -> dict[str, Any]:
+    """创建调度任务。
+
+    :param assign_device: True 必须指定 device_id；False/空 device 表示任意设备可领。
+    :param shop_key / account_name: 可选，写入任务并注入 payload 店铺字段。
+    :param priority: 越大越先被 take。
+    :param schedule_type: immediate | once_at | cron
+    """
+    from . import catalog
+
+    tid = _new_task_id("disp")
+    now = _now()
+    pkgs = [str(x).strip() for x in (env_packages or []) if str(x).strip()]
+    did = (device_id or "").strip()
+    if assign_device is True and not did:
+        raise ValueError("已勾选指定设备，但 device_id 为空")
+    if assign_device is False:
+        did = ""
+    sk = (shop_key or "").strip()
+    an = (account_name or "").strip()
+    body = dict(payload or {})
+    if sk:
+        shop = catalog.get_shop_by_key(conn, sk)
+        if not shop or not shop.get("enabled"):
+            raise ValueError(f"店铺不存在或未启用: {sk}")
+        body.setdefault("shop", shop["name"])
+        body.setdefault("销售店铺", shop["name"])
+        if shop.get("channel"):
+            body.setdefault("销售渠道", shop["channel"])
+        if an:
+            names = {a["account_name"] for a in shop.get("accounts") or []}
+            enabled = {
+                a["account_name"]
+                for a in (shop.get("accounts") or [])
+                if a.get("enabled")
+            }
+            if an not in names:
+                raise ValueError(f"子账号不属于该店铺: {an}")
+            if an not in enabled:
+                raise ValueError(f"子账号未启用: {an}")
+            body.setdefault("子账号", an)
+            body.setdefault("account_name", an)
+    elif an:
+        raise ValueError("指定子账号时必须同时选择店铺")
+
+    status, next_run = resolve_initial_schedule(schedule_type, schedule_expr)
+    kind = (schedule_type or "immediate").strip().lower()
+    if kind in ("immediate", "now", "立即"):
+        kind = "immediate"
+    elif kind in ("once_at", "at", "定点", "once"):
+        kind = "once_at"
+    elif kind in ("cron", "crontab"):
+        kind = "cron"
+    conn.execute(
+        """
+        INSERT INTO dispatch_tasks(
+            task_id, device_id, job, payload_json, env_packages_json,
+            priority, schedule_type, schedule_expr, next_run_at,
+            shop_key, account_name,
+            status, error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+        """,
+        (
+            tid,
+            did,
+            job.strip(),
+            json.dumps(body, ensure_ascii=False),
+            json.dumps(pkgs, ensure_ascii=False),
+            int(priority),
+            kind,
+            (schedule_expr or "").strip(),
+            next_run,
+            sk,
+            an,
+            status,
+            now,
+            now,
+        ),
+    )
+    return get_dispatch_by_id(conn, tid) or {"task_id": tid}
+
+
+def get_dispatch_by_id(
+    conn: sqlite3.Connection, task_id: str
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM dispatch_tasks WHERE task_id = ?", (task_id,)
+    ).fetchone()
+    return _dispatch_public(_row_to_dict(row))
+
+
+def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not d:
+        return None
+    try:
+        payload = json.loads(d.get("payload_json") or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    try:
+        pkgs = json.loads(d.get("env_packages_json") or "[]")
+    except json.JSONDecodeError:
+        pkgs = []
+    if not isinstance(payload, dict):
+        payload = {}
+    if not isinstance(pkgs, list):
+        pkgs = []
+    did = (d.get("device_id") or "").strip()
+    return {
+        "task_id": d["task_id"],
+        "device_id": did,
+        "assign_device": bool(did),
+        "job": d["job"],
+        "payload": payload,
+        "env_packages": pkgs,
+        "priority": int(d.get("priority") or 0),
+        "schedule_type": d.get("schedule_type") or "immediate",
+        "schedule_expr": d.get("schedule_expr") or "",
+        "next_run_at": d.get("next_run_at"),
+        "consumer": d.get("consumer") or "",
+        "leased_until": d.get("leased_until"),
+        "shop_key": d.get("shop_key") or "",
+        "account_name": d.get("account_name") or "",
+        "status": d["status"],
+        "error": d.get("error") or "",
+        "created_at": d.get("created_at"),
+        "updated_at": d.get("updated_at"),
+    }
+
+
+def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
+    """租约过期的「执行中」回收为「排队中」，供其它消费者领取。"""
+    now = _now()
+    cur = conn.execute(
+        """
+        UPDATE dispatch_tasks
+        SET status = ?, consumer = '', leased_until = NULL, error = '',
+            updated_at = ?
+        WHERE status = ?
+          AND leased_until IS NOT NULL
+          AND leased_until < ?
+        """,
+        (STATUS_QUEUED, now, STATUS_RUNNING, now),
+    )
+    return int(cur.rowcount or 0)
+
+
+def promote_due_dispatch(conn: sqlite3.Connection) -> int:
+    """把到期的「计划中」任务晋级为「排队中」。返回晋级数。"""
+    now = _now()
+    cur = conn.execute(
+        """
+        UPDATE dispatch_tasks
+        SET status = ?, updated_at = ?
+        WHERE status = ?
+          AND next_run_at IS NOT NULL
+          AND next_run_at <= ?
+        """,
+        (STATUS_QUEUED, now, STATUS_SCHEDULED, now),
+    )
+    return int(cur.rowcount or 0)
+
+
+def maintenance_dispatch(conn: sqlite3.Connection) -> dict[str, int]:
+    """后台维护：回收过期租约 + 晋级到期计划；自行事务。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        n_reclaim = reclaim_expired_leases(conn)
+        n_promote = promote_due_dispatch(conn)
+        conn.commit()
+        return {"reclaimed": n_reclaim, "promoted": n_promote}
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def take_dispatch_task(
+    conn: sqlite3.Connection,
+    *,
+    device_id: str,
+    lease_sec: int | None = None,
+) -> dict[str, Any] | None:
+    """原子领取：BEGIN IMMEDIATE + 仅当 status=排队中 时占坑。
+
+    同一 task 同一时刻只会被一个消费者拿到；失败争用则换下一条重试。
+    本函数自行 commit/rollback，调用方勿再包事务。
+    """
+    did = (device_id or "").strip()
+    if not did:
+        raise ValueError("device_id 不能为空")
+    secs = int(lease_sec if lease_sec is not None else lease_seconds())
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        reclaim_expired_leases(conn)
+        promote_due_dispatch(conn)
+        now = _now()
+        leased_until = format_iso(utc_now() + timedelta(seconds=secs))
+        # 争用时换下一条，最多试若干次
+        for _ in range(8):
+            row = conn.execute(
+                """
+                SELECT * FROM dispatch_tasks
+                WHERE status = ?
+                  AND (device_id = '' OR device_id = ?)
+                  AND (next_run_at IS NULL OR next_run_at <= ?)
+                ORDER BY priority DESC, id ASC
+                LIMIT 1
+                """,
+                (STATUS_QUEUED, did, now),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            tid = row["task_id"]
+            # 不改 device_id（路由键）：空=任意设备；指定设备保持原值。
+            # 实际领取方写在 consumer，避免回收后无法再被其它设备领取。
+            cur = conn.execute(
+                """
+                UPDATE dispatch_tasks
+                SET status = ?, consumer = ?,
+                    leased_until = ?, updated_at = ?
+                WHERE task_id = ? AND status = ?
+                """,
+                (
+                    STATUS_RUNNING,
+                    did,
+                    leased_until,
+                    now,
+                    tid,
+                    STATUS_QUEUED,
+                ),
+            )
+            if int(cur.rowcount or 0) == 1:
+                out = get_dispatch_by_id(conn, tid)
+                conn.commit()
+                return out
+        conn.commit()
+        return None
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def ack_dispatch_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    ok: bool,
+    error: str = "",
+) -> dict[str, Any] | None:
+    """确认完成；对终态幂等（重复 ack 不改 cron 下次时间）。
+
+    仅当当前为「执行中」才推进状态；自行 commit/rollback。
+    """
+    tid = (task_id or "").strip()
+    if not tid:
+        return None
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT * FROM dispatch_tasks WHERE task_id = ?", (tid,)
+        ).fetchone()
+        if row is None:
+            conn.commit()
+            return None
+
+        st = row["status"]
+        # 已不在执行中：幂等返回当前快照（含 cron 已回到计划中）
+        if st != STATUS_RUNNING:
+            out = _dispatch_public(_row_to_dict(row))
+            conn.commit()
+            return out
+
+        now = _now()
+        # cron：仅从执行中推进一次
+        if (row["schedule_type"] or "") == "cron" and (row["schedule_expr"] or "").strip():
+            try:
+                nxt = next_cron_after(row["schedule_expr"], utc_now())
+                cur = conn.execute(
+                    """
+                    UPDATE dispatch_tasks
+                    SET status = ?, error = ?, next_run_at = ?,
+                        consumer = '', leased_until = NULL, updated_at = ?
+                    WHERE task_id = ? AND status = ?
+                    """,
+                    (
+                        STATUS_SCHEDULED,
+                        "" if ok else (error or "fail"),
+                        format_iso(nxt),
+                        now,
+                        tid,
+                        STATUS_RUNNING,
+                    ),
+                )
+                if int(cur.rowcount or 0) == 0:
+                    out = get_dispatch_by_id(conn, tid)
+                    conn.commit()
+                    return out
+                out = get_dispatch_by_id(conn, tid)
+                conn.commit()
+                return out
+            except ValueError:
+                pass
+
+        status = STATUS_OK if ok else STATUS_FAIL
+        cur = conn.execute(
+            """
+            UPDATE dispatch_tasks
+            SET status = ?, error = ?, consumer = '', leased_until = NULL,
+                updated_at = ?
+            WHERE task_id = ? AND status = ?
+            """,
+            (status, error or "", now, tid, STATUS_RUNNING),
+        )
+        if int(cur.rowcount or 0) == 0:
+            out = get_dispatch_by_id(conn, tid)
+            conn.commit()
+            return out
+        out = get_dispatch_by_id(conn, tid)
+        conn.commit()
+        return out
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def list_dispatch_tasks(
+    conn: sqlite3.Connection,
+    *,
+    device_id: str | None = None,
+    status: str | None = None,
+    job: str | None = None,
+    q: str | None = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    args: list[Any] = []
+    if device_id:
+        clauses.append("device_id = ?")
+        args.append(device_id.strip())
+    if status:
+        clauses.append("status = ?")
+        args.append(status.strip())
+    if job:
+        clauses.append("job = ?")
+        args.append(job.strip())
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        clauses.append(
+            "(task_id LIKE ? OR job LIKE ? OR device_id LIKE ? OR error LIKE ?)"
+        )
+        args.extend([like, like, like, like])
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    rows = conn.execute(
+        f"SELECT * FROM dispatch_tasks{where} ORDER BY id DESC LIMIT ?",
+        (*args, int(limit)),
+    ).fetchall()
+    return [x for x in (_dispatch_public(_row_to_dict(r)) for r in rows) if x]
+
+
+def requeue_dispatch_by_id(
+    conn: sqlite3.Connection, task_id: str
+) -> dict[str, Any] | None:
+    """重启/恢复：暂停、失败、执行中、计划中 → 排队中；清租约。"""
+    now = _now()
+    conn.execute(
+        """
+        UPDATE dispatch_tasks
+        SET status = ?, error = '', next_run_at = ?,
+            consumer = '', leased_until = NULL, updated_at = ?
+        WHERE task_id = ? AND status IN (?, ?, ?, ?)
+        """,
+        (
+            STATUS_QUEUED,
+            now,
+            now,
+            task_id,
+            STATUS_RUNNING,
+            STATUS_FAIL,
+            STATUS_SCHEDULED,
+            STATUS_PAUSED,
+        ),
+    )
+    return get_dispatch_by_id(conn, task_id)
+
+
+def pause_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
+    """暂停：计划中 / 排队中 → 已暂停（不会被领取）。"""
+    now = _now()
+    conn.execute(
+        """
+        UPDATE dispatch_tasks
+        SET status = ?, consumer = '', leased_until = NULL, updated_at = ?
+        WHERE task_id = ? AND status IN (?, ?)
+        """,
+        (STATUS_PAUSED, now, task_id, STATUS_SCHEDULED, STATUS_QUEUED),
+    )
+    return get_dispatch_by_id(conn, task_id)
+
+
+def delete_dispatch(conn: sqlite3.Connection, task_id: str) -> bool:
+    cur = conn.execute(
+        "DELETE FROM dispatch_tasks WHERE task_id = ?", (task_id,)
+    )
+    return int(cur.rowcount or 0) > 0
+
+
+def cancel_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
+    """取消：计划中/排队中/执行中/已暂停 → 失败；清租约。"""
+    now = _now()
+    conn.execute(
+        """
+        UPDATE dispatch_tasks
+        SET status = ?, error = 'cancelled',
+            consumer = '', leased_until = NULL, updated_at = ?
+        WHERE task_id = ? AND status IN (?, ?, ?, ?)
+        """,
+        (
+            STATUS_FAIL,
+            now,
+            task_id,
+            STATUS_SCHEDULED,
+            STATUS_QUEUED,
+            STATUS_RUNNING,
+            STATUS_PAUSED,
+        ),
+    )
+    return get_dispatch_by_id(conn, task_id)
+
+
+def batch_dispatch(
+    conn: sqlite3.Connection,
+    *,
+    action: str,
+    task_ids: list[str],
+) -> dict[str, Any]:
+    """批量：pause / resume / cancel / delete。"""
+    act = (action or "").strip().lower()
+    ids = [str(x).strip() for x in task_ids if str(x).strip()]
+    if not ids:
+        raise ValueError("task_ids 不能为空")
+    ok_ids: list[str] = []
+    fail_ids: list[str] = []
+    for tid in ids:
+        try:
+            if act in ("pause", "暂停"):
+                row = pause_dispatch(conn, tid)
+                (ok_ids if row and row.get("status") == STATUS_PAUSED else fail_ids).append(
+                    tid
+                )
+            elif act in ("resume", "restart", "requeue", "恢复", "重启"):
+                row = requeue_dispatch_by_id(conn, tid)
+                (ok_ids if row and row.get("status") == STATUS_QUEUED else fail_ids).append(
+                    tid
+                )
+            elif act in ("cancel", "取消"):
+                row = cancel_dispatch(conn, tid)
+                (ok_ids if row and row.get("status") == STATUS_FAIL else fail_ids).append(
+                    tid
+                )
+            elif act in ("delete", "删除"):
+                (ok_ids if delete_dispatch(conn, tid) else fail_ids).append(tid)
+            else:
+                raise ValueError(
+                    f"未知 action={action!r}；支持 pause/resume/cancel/delete"
+                )
+        except ValueError:
+            raise
+        except Exception:  # noqa: BLE001
+            fail_ids.append(tid)
+    return {
+        "action": act,
+        "ok_count": len(ok_ids),
+        "fail_count": len(fail_ids),
+        "ok_ids": ok_ids,
+        "fail_ids": fail_ids,
+    }
+
+def stats(conn: sqlite3.Connection) -> dict[str, Any]:
+    """两套队列按状态计数。"""
+
+    def _count(table: str, statuses: tuple[str, ...]) -> dict[str, int]:
+        rows = conn.execute(
+            f"SELECT status, COUNT(*) AS n FROM {table} GROUP BY status"
+        ).fetchall()
+        out = {s: 0 for s in statuses}
+        for r in rows:
+            out[str(r["status"])] = int(r["n"])
+        out["total"] = sum(int(r["n"]) for r in rows)
+        return out
+
+    return {
+        "product": _count(
+            "product_tasks",
+            (STATUS_QUEUED, STATUS_RUNNING, STATUS_OK, STATUS_FAIL),
+        ),
+        "dispatch": _count(
+            "dispatch_tasks",
+            (
+                STATUS_SCHEDULED,
+                STATUS_QUEUED,
+                STATUS_PAUSED,
+                STATUS_RUNNING,
+                STATUS_OK,
+                STATUS_FAIL,
+            ),
+        ),
+        "apps": int(
+            conn.execute("SELECT COUNT(*) AS n FROM apps").fetchone()["n"]
+        ),
+    }
+
+
+# ----- 应用（可调度脚本目录） -----
+
+
+def _app_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not d:
+        return None
+    try:
+        pkgs = json.loads(d.get("env_packages_json") or "[]")
+    except json.JSONDecodeError:
+        pkgs = []
+    try:
+        payload = json.loads(d.get("default_payload_json") or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    if not isinstance(pkgs, list):
+        pkgs = []
+    if not isinstance(payload, dict):
+        payload = {}
+    return {
+        "id": d["id"],
+        "job_name": d["job_name"],
+        "display_name": d.get("display_name") or d["job_name"],
+        "description": d.get("description") or "",
+        "env_packages": pkgs,
+        "default_payload": payload,
+        "enabled": bool(d.get("enabled", 1)),
+        "created_at": d.get("created_at"),
+        "updated_at": d.get("updated_at"),
+    }
+
+
+def list_apps(
+    conn: sqlite3.Connection,
+    *,
+    enabled_only: bool = False,
+) -> list[dict[str, Any]]:
+    if enabled_only:
+        rows = conn.execute(
+            "SELECT * FROM apps WHERE enabled = 1 ORDER BY job_name ASC"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM apps ORDER BY job_name ASC"
+        ).fetchall()
+    return [x for x in (_app_public(_row_to_dict(r)) for r in rows) if x]
+
+
+def get_app_by_job(
+    conn: sqlite3.Connection, job_name: str
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM apps WHERE job_name = ?", ((job_name or "").strip(),)
+    ).fetchone()
+    return _app_public(_row_to_dict(row))
+
+
+def create_app(
+    conn: sqlite3.Connection,
+    *,
+    job_name: str,
+    display_name: str = "",
+    description: str = "",
+    env_packages: list[str] | None = None,
+    default_payload: dict[str, Any] | None = None,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    name = (job_name or "").strip()
+    if not name:
+        raise ValueError("job_name 不能为空")
+    if get_app_by_job(conn, name):
+        raise ValueError(f"应用已存在: {name}")
+    now = _now()
+    pkgs = [str(x).strip() for x in (env_packages or []) if str(x).strip()]
+    title = (display_name or "").strip() or name
+    conn.execute(
+        """
+        INSERT INTO apps(
+            job_name, display_name, description,
+            env_packages_json, default_payload_json,
+            enabled, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            name,
+            title,
+            (description or "").strip(),
+            json.dumps(pkgs, ensure_ascii=False),
+            json.dumps(default_payload or {}, ensure_ascii=False),
+            1 if enabled else 0,
+            now,
+            now,
+        ),
+    )
+    return get_app_by_job(conn, name) or {"job_name": name}
+
+
+def update_app(
+    conn: sqlite3.Connection,
+    job_name: str,
+    *,
+    display_name: str | None = None,
+    description: str | None = None,
+    env_packages: list[str] | None = None,
+    default_payload: dict[str, Any] | None = None,
+    enabled: bool | None = None,
+) -> dict[str, Any] | None:
+    cur = get_app_by_job(conn, job_name)
+    if not cur:
+        return None
+    now = _now()
+    title = (
+        (display_name.strip() if display_name is not None else cur["display_name"])
+        or cur["job_name"]
+    )
+    desc = (
+        description.strip()
+        if description is not None
+        else cur["description"]
+    )
+    pkgs = (
+        [str(x).strip() for x in env_packages if str(x).strip()]
+        if env_packages is not None
+        else list(cur["env_packages"])
+    )
+    payload = (
+        dict(default_payload)
+        if default_payload is not None
+        else dict(cur["default_payload"])
+    )
+    en = cur["enabled"] if enabled is None else bool(enabled)
+    conn.execute(
+        """
+        UPDATE apps SET
+            display_name = ?, description = ?,
+            env_packages_json = ?, default_payload_json = ?,
+            enabled = ?, updated_at = ?
+        WHERE job_name = ?
+        """,
+        (
+            title,
+            desc,
+            json.dumps(pkgs, ensure_ascii=False),
+            json.dumps(payload, ensure_ascii=False),
+            1 if en else 0,
+            now,
+            (job_name or "").strip(),
+        ),
+    )
+    return get_app_by_job(conn, job_name)
+
+
+def delete_app(conn: sqlite3.Connection, job_name: str) -> bool:
+    cur = conn.execute(
+        "DELETE FROM apps WHERE job_name = ?", ((job_name or "").strip(),)
+    )
+    return int(cur.rowcount or 0) > 0
+
+
+def ensure_default_apps(conn: sqlite3.Connection) -> None:
+    """若尚无应用，写入内置 doudian_publish（幂等）。"""
+    n = int(conn.execute("SELECT COUNT(*) AS n FROM apps").fetchone()["n"])
+    if n > 0:
+        return
+    create_app(
+        conn,
+        job_name="doudian_publish",
+        display_name="抖店上架",
+        description="抖店无影刀上架（apps.doudian_publish，mode=once）",
+        env_packages=["doudian"],
+        default_payload={
+            "mode": "once",
+            "do_submit": False,
+            "task_params": {
+                "链接编号": "DEMO",
+                "销售渠道": "抖音",
+                "销售店铺": "示例店铺",
+                "shop": "示例店铺",
+            },
+        },
+        enabled=True,
+    )

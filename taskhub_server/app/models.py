@@ -1,0 +1,162 @@
+# -*- coding: utf-8 -*-
+"""请求/响应 Pydantic 模型（管理 API + ack body）。"""
+
+from __future__ import annotations
+
+# typing：任意 JSON。
+from typing import Any
+
+# pydantic：FastAPI 请求体校验。
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class AckBody(BaseModel):
+    """商品 / 调度共用 ack 体。"""
+
+    task_id: str
+    ok: bool = True
+    error: str = ""
+
+
+class ProductStatusBody(BaseModel):
+    channel: str
+    shop: str
+    link_no: str
+    status: str
+    note: str = ""
+
+
+class ProductRequeueBody(BaseModel):
+    channel: str
+    shop: str
+    link_no: str
+
+
+class AdminCreateProduct(BaseModel):
+    channel: str
+    shop: str
+    link_no: str = ""
+    record_id: str = ""
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class AdminCreateDispatch(BaseModel):
+    """创建设备调度任务。
+
+    - ``job``：须对应已启用的「应用」``job_name``
+    - ``schedule_type``：immediate / once_at / cron
+    - ``schedule_expr``：once_at 为 ISO 时间；cron 为 5 段表达式
+    - ``assign_device``：是否指定设备；False 时任意 Worker 可领
+    - ``priority``：越大越优先
+    - ``payload``：任务参数（原样交给 run_job）
+    """
+
+    job: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    env_packages: list[str] = Field(default_factory=list)
+    device_id: str = ""
+    assign_device: bool = False
+    priority: int = 0
+    schedule_type: str = "immediate"
+    schedule_expr: str = ""
+    shop_key: str = ""
+    account_name: str = ""
+
+    @field_validator("job")
+    @classmethod
+    def _job_required(cls, v: str) -> str:
+        s = (v or "").strip()
+        if not s:
+            raise ValueError("job 不能为空")
+        return s
+
+    @model_validator(mode="after")
+    def _check_schedule_and_device(self) -> AdminCreateDispatch:
+        kind = (self.schedule_type or "immediate").strip().lower()
+        if kind in ("once_at", "at", "once", "定点") and not (
+            self.schedule_expr or ""
+        ).strip():
+            raise ValueError("once_at 需要 schedule_expr（ISO 时间）")
+        if kind in ("cron", "crontab") and not (self.schedule_expr or "").strip():
+            raise ValueError("cron 需要 schedule_expr（如 */5 * * * *）")
+        if self.assign_device and not (self.device_id or "").strip():
+            raise ValueError("指定设备时必须填写 device_id")
+        return self
+
+
+class AdminCreateApp(BaseModel):
+    """登记可调度应用（脚本）。"""
+
+    job_name: str
+    display_name: str = ""
+    description: str = ""
+    env_packages: list[str] = Field(default_factory=list)
+    default_payload: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+
+    @field_validator("job_name")
+    @classmethod
+    def _name_required(cls, v: str) -> str:
+        s = (v or "").strip()
+        if not s:
+            raise ValueError("job_name 不能为空")
+        return s
+
+
+class AdminUpdateApp(BaseModel):
+    display_name: str | None = None
+    description: str | None = None
+    env_packages: list[str] | None = None
+    default_payload: dict[str, Any] | None = None
+    enabled: bool | None = None
+
+
+class AdminBatchDispatch(BaseModel):
+    """批量任务操作：pause / resume / cancel / delete。"""
+
+    action: str
+    task_ids: list[str] = Field(default_factory=list)
+
+
+class AdminCreateDevice(BaseModel):
+    device_id: str
+    display_name: str = ""
+    note: str = ""
+    enabled: bool = True
+
+
+class AdminUpdateDevice(BaseModel):
+    display_name: str | None = None
+    note: str | None = None
+    enabled: bool | None = None
+
+
+class AdminCreateShop(BaseModel):
+    name: str
+    shop_key: str = ""
+    channel: str = ""
+    platform: str = ""
+    note: str = ""
+    enabled: bool = True
+
+
+class AdminUpdateShop(BaseModel):
+    name: str | None = None
+    channel: str | None = None
+    platform: str | None = None
+    note: str | None = None
+    enabled: bool | None = None
+
+
+class AdminCreateAccount(BaseModel):
+    account_name: str
+    login_id: str = ""
+    note: str = ""
+    enabled: bool = True
+
+
+class AdminUpdateAccount(BaseModel):
+    account_name: str | None = None
+    login_id: str | None = None
+    note: str | None = None
+    enabled: bool | None = None

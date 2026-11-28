@@ -1,0 +1,18 @@
+import { defineConfig } from 'vite'
+import vue from '@vitejs/plugin-vue'
+
+// 开发态把 /api、/tasks、/dispatch、/task-* 代理到本仓 FastAPI（默认 8088）
+export default defineConfig({
+  plugins: [vue()],
+  server: {
+    port: 5173,
+    proxy: {
+      '/api': { target: 'http://127.0.0.1:8088', changeOrigin: true },
+      '/tasks': { target: 'http://127.0.0.1:8088', changeOrigin: true },
+      '/dispatch': { target: 'http://127.0.0.1:8088', changeOrigin: true },
+      '/task-statuses': { target: 'http://127.0.0.1:8088', changeOrigin: true },
+      '/task-status': { target: 'http://127.0.0.1:8088', changeOrigin: true },
+      '/health': { target: 'http://127.0.0.1:8088', changeOrigin: true },
+    },
+  },
+})

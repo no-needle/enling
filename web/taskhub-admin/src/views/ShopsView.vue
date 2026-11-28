@@ -1,0 +1,306 @@
+<template>
+  <div>
+    <el-form :inline="true" class="toolbar">
+      <el-button type="success" @click="openCreateShop">添加店铺</el-button>
+      <el-button @click="load">刷新</el-button>
+    </el-form>
+
+    <el-table :data="rows" v-loading="loading" border stripe row-key="shop_key">
+      <el-table-column type="expand">
+        <template #default="{ row }">
+          <div class="accounts">
+            <div class="accounts-bar">
+              <strong>子账号</strong>
+              <el-button size="small" type="primary" @click="openCreateAccount(row)">
+                添加子账号
+              </el-button>
+            </div>
+            <el-table :data="row.accounts || []" border size="small">
+              <el-table-column prop="account_name" label="账号名" />
+              <el-table-column prop="login_id" label="登录标识" />
+              <el-table-column prop="note" label="备注" />
+              <el-table-column label="启用" width="70">
+                <template #default="{ row: a }">
+                  {{ a.enabled ? '是' : '否' }}
+                </template>
+              </el-table-column>
+              <el-table-column label="操作" width="160">
+                <template #default="{ row: a }">
+                  <el-button size="small" @click="openEditAccount(row, a)">编辑</el-button>
+                  <el-button size="small" type="danger" @click="onDeleteAccount(a)">
+                    删除
+                  </el-button>
+                </template>
+              </el-table-column>
+            </el-table>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column prop="shop_key" label="shop_key" width="140" />
+      <el-table-column prop="name" label="店铺名" min-width="140" />
+      <el-table-column prop="channel" label="渠道" width="90" />
+      <el-table-column prop="platform" label="平台" width="100" />
+      <el-table-column label="子账号数" width="90">
+        <template #default="{ row }">{{ (row.accounts || []).length }}</template>
+      </el-table-column>
+      <el-table-column label="启用" width="80">
+        <template #default="{ row }">
+          <el-tag :type="row.enabled ? 'success' : 'info'" size="small">
+            {{ row.enabled ? '是' : '否' }}
+          </el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="操作" width="180" fixed="right">
+        <template #default="{ row }">
+          <el-button size="small" @click="openEditShop(row)">编辑</el-button>
+          <el-button size="small" type="danger" @click="onDeleteShop(row)">删除</el-button>
+        </template>
+      </el-table-column>
+    </el-table>
+
+    <el-dialog v-model="shopShow" :title="shopEditing ? '编辑店铺' : '添加店铺'" width="520px">
+      <el-form label-width="100px">
+        <el-form-item label="店铺名" required>
+          <el-input v-model="shopForm.name" />
+        </el-form-item>
+        <el-form-item label="shop_key">
+          <el-input
+            v-model="shopForm.shop_key"
+            :disabled="shopEditing"
+            placeholder="可空，自动生成"
+          />
+        </el-form-item>
+        <el-form-item label="渠道">
+          <el-input v-model="shopForm.channel" placeholder="抖音" />
+        </el-form-item>
+        <el-form-item label="平台">
+          <el-input v-model="shopForm.platform" placeholder="doudian" />
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input v-model="shopForm.note" type="textarea" :rows="2" />
+        </el-form-item>
+        <el-form-item label="启用">
+          <el-switch v-model="shopForm.enabled" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="shopShow = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="onSaveShop">保存</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="accShow" :title="accEditing ? '编辑子账号' : '添加子账号'" width="480px">
+      <el-form label-width="100px">
+        <el-form-item label="店铺">
+          <el-input :model-value="accShopKey" disabled />
+        </el-form-item>
+        <el-form-item label="账号名" required>
+          <el-input v-model="accForm.account_name" />
+        </el-form-item>
+        <el-form-item label="登录标识">
+          <el-input v-model="accForm.login_id" placeholder="手机号/邮箱等" />
+        </el-form-item>
+        <el-form-item label="备注">
+          <el-input v-model="accForm.note" />
+        </el-form-item>
+        <el-form-item label="启用">
+          <el-switch v-model="accForm.enabled" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="accShow = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="onSaveAccount">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  createAccount,
+  createShop,
+  deleteAccount,
+  deleteShop,
+  listShops,
+  updateAccount,
+  updateShop,
+} from '../api'
+
+const loading = ref(false)
+const saving = ref(false)
+const rows = ref([])
+
+const shopShow = ref(false)
+const shopEditing = ref(false)
+const shopForm = reactive({
+  shop_key: '',
+  name: '',
+  channel: '抖音',
+  platform: 'doudian',
+  note: '',
+  enabled: true,
+})
+
+const accShow = ref(false)
+const accEditing = ref(false)
+const accShopKey = ref('')
+const accId = ref(null)
+const accForm = reactive({
+  account_name: '',
+  login_id: '',
+  note: '',
+  enabled: true,
+})
+
+async function load() {
+  loading.value = true
+  try {
+    rows.value = await listShops()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || e.message || '加载失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+function openCreateShop() {
+  shopEditing.value = false
+  shopForm.shop_key = ''
+  shopForm.name = ''
+  shopForm.channel = '抖音'
+  shopForm.platform = 'doudian'
+  shopForm.note = ''
+  shopForm.enabled = true
+  shopShow.value = true
+}
+
+function openEditShop(row) {
+  shopEditing.value = true
+  shopForm.shop_key = row.shop_key
+  shopForm.name = row.name
+  shopForm.channel = row.channel || ''
+  shopForm.platform = row.platform || ''
+  shopForm.note = row.note || ''
+  shopForm.enabled = !!row.enabled
+  shopShow.value = true
+}
+
+async function onSaveShop() {
+  if (!shopForm.name.trim()) {
+    ElMessage.error('请填写店铺名')
+    return
+  }
+  saving.value = true
+  try {
+    if (shopEditing.value) {
+      await updateShop(shopForm.shop_key, {
+        name: shopForm.name,
+        channel: shopForm.channel,
+        platform: shopForm.platform,
+        note: shopForm.note,
+        enabled: shopForm.enabled,
+      })
+    } else {
+      await createShop({ ...shopForm })
+    }
+    ElMessage.success('已保存')
+    shopShow.value = false
+    await load()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || e.message || '保存失败')
+  } finally {
+    saving.value = false
+  }
+}
+
+async function onDeleteShop(row) {
+  try {
+    await ElMessageBox.confirm(`删除店铺 ${row.name} 及其子账号？`, '确认', {
+      type: 'warning',
+    })
+    await deleteShop(row.shop_key)
+    ElMessage.success('已删除')
+    await load()
+  } catch (e) {
+    if (e === 'cancel' || e === 'close') return
+    ElMessage.error(e?.response?.data?.detail || e.message || '删除失败')
+  }
+}
+
+function openCreateAccount(shop) {
+  accEditing.value = false
+  accShopKey.value = shop.shop_key
+  accId.value = null
+  accForm.account_name = ''
+  accForm.login_id = ''
+  accForm.note = ''
+  accForm.enabled = true
+  accShow.value = true
+}
+
+function openEditAccount(shop, acc) {
+  accEditing.value = true
+  accShopKey.value = shop.shop_key
+  accId.value = acc.id
+  accForm.account_name = acc.account_name
+  accForm.login_id = acc.login_id || ''
+  accForm.note = acc.note || ''
+  accForm.enabled = !!acc.enabled
+  accShow.value = true
+}
+
+async function onSaveAccount() {
+  if (!accForm.account_name.trim()) {
+    ElMessage.error('请填写账号名')
+    return
+  }
+  saving.value = true
+  try {
+    if (accEditing.value) {
+      await updateAccount(accId.value, { ...accForm })
+    } else {
+      await createAccount(accShopKey.value, { ...accForm })
+    }
+    ElMessage.success('已保存')
+    accShow.value = false
+    await load()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || e.message || '保存失败')
+  } finally {
+    saving.value = false
+  }
+}
+
+async function onDeleteAccount(acc) {
+  try {
+    await ElMessageBox.confirm(`删除子账号 ${acc.account_name}？`, '确认', {
+      type: 'warning',
+    })
+    await deleteAccount(acc.id)
+    ElMessage.success('已删除')
+    await load()
+  } catch (e) {
+    if (e === 'cancel' || e === 'close') return
+    ElMessage.error(e?.response?.data?.detail || e.message || '删除失败')
+  }
+}
+
+onMounted(load)
+</script>
+
+<style scoped>
+.toolbar {
+  margin-bottom: 8px;
+}
+.accounts {
+  padding: 8px 24px 16px;
+}
+.accounts-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+</style>

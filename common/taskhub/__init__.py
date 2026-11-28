@@ -5,7 +5,7 @@
 - 临时过渡：``yingdao_queue`` 中的中文过程式 API（``查看队列`` / ``取任务`` 等）
 """
 
-from .client import TaskHubClient, TaskHubError
+from .client import TaskHubClient, TaskHubError, normalize_dispatch_envelope
 from .yingdao_queue import (
     ack_task,
     get_client,
@@ -24,6 +24,7 @@ from .yingdao_queue import (
 __all__ = [
     "TaskHubClient",
     "TaskHubError",
+    "normalize_dispatch_envelope",
     "ack_task",
     "get_client",
     "list_queue",

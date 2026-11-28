@@ -47,7 +47,9 @@ from .sign import (
     ExecuteJs,
     add_with_schema_via_browser,
     analyze_size_info_from_image_via_browser,
+    get_freight_template_list_via_browser,
     get_schema_via_browser,
+    refetch_schema_via_browser,
 )
 from .anti_risk import (
     AntiRiskConfig,
@@ -58,11 +60,16 @@ from .anti_risk import (
 )
 from .feishu.product import (
     DEFAULT_FOLDERS,
+    FREIGHT_TEMPLATE_OPTIONS_ACTION,
+    build_freight_options_model,
     build_skus_from_product,
     category_names_from_product,
     ensure_first,
     fill_category_properties,
     list_images,
+    match_freight_id_from_options,
+    parse_freight_template_list,
+    parse_freight_template_options,
     resolve_asset_dir,
     resolve_freight_id_safe,
 )
@@ -465,6 +472,20 @@ def publish_product(
         asset.parent if asset.parent.is_dir() else asset
     )
 
+    def _maybe_refresh(stage: str) -> None:
+        if refresh_sign is None:
+            return
+        try:
+            got = refresh_sign() or {}
+            inject_risk(
+                client,
+                ms_token=got.get("msToken") or got.get("ms_token"),
+                a_bogus=got.get("a_bogus"),
+            )
+            report["ok"].append(f"已刷新签名@{stage}")
+        except Exception as exc:  # noqa: BLE001
+            report["warn"].append(f"刷新签名失败@{stage}: {exc}")
+
     # ---- 1) 类目 ----
     # 兼容影刀飞书字段与精简 PRODUCT.category
     cat_names = category_names_from_product(product)
@@ -489,39 +510,80 @@ def publish_product(
         dump_report(report, out_dir)
         return report
 
-    # ---- 2) 运费 ----
-    def _preview_fb() -> int:
-        return int(pub.resolve_freight_id(None))
+    # ---- 2) 运费：优先 getFreightTemplateList 按名匹配；再本地映射；options 作回退 ----
+    expect_freight = str(
+        product.get("运费模版") or product.get("freight_name_expect") or ""
+    ).strip()
+    if expect_freight:
+        report["freight_name_expect"] = expect_freight
 
-    freight_id, freight_src = resolve_freight_id_safe(
-        product,
-        config=config,
-        freight_name_map=freight_name_map,
-        preview_fallback=_preview_fb,
-        report=report,
-    )
-    # 精简 PRODUCT 也可直接带 freight_id
-    if freight_id is None and product.get("freight_id") not in (None, ""):
-        try:
-            freight_id = int(product["freight_id"])
-            freight_src = "product.freight_id"
-        except (TypeError, ValueError):
-            pass
+    freight_id: int | None = None
+    freight_src = ""
+
+    # 2a) 店内模板列表（主路径；无需 getSchema）
+    try:
+        if execute_js is not None:
+            list_body = get_freight_template_list_via_browser(pub, execute_js)
+            list_tag = "浏览器现签"
+        else:
+            _maybe_refresh("getFreightTemplateList")
+            list_body = pub.get_freight_template_list()
+            list_tag = "直连"
+        list_opts = parse_freight_template_list(list_body)
+        matched_id, matched_src = match_freight_id_from_options(
+            expect_freight, list_opts
+        )
+        if matched_id is not None:
+            freight_id = matched_id
+            freight_src = f"list.{matched_src}"
+            report["ok"].append(
+                f"运费list({list_tag}) freight_id={freight_id} "
+                f"via={freight_src} n={len(list_opts)}"
+            )
+            report["freight_options"] = list_opts
+        else:
+            report["warn"].append(
+                f"运费list({list_tag}) 未匹配「{expect_freight or '(空)'}」；"
+                f"templates={list_opts!r}"
+            )
+    except Exception as exc:  # noqa: BLE001
+        report["warn"].append(f"getFreightTemplateList 失败: {exc}")
+
+    # 2b) 本地映射 / 配置 / previewDetail
     if freight_id is None:
-        freight_name = str(product.get("运费模版") or "").strip() or "（空）"
+        def _preview_fb() -> int:
+            return int(pub.resolve_freight_id(None))
+
+        freight_id, freight_src = resolve_freight_id_safe(
+            product,
+            config=config,
+            freight_name_map=freight_name_map,
+            preview_fallback=_preview_fb,
+            report=report,
+        )
+        if freight_id is None and product.get("freight_id") not in (None, ""):
+            try:
+                freight_id = int(product["freight_id"])
+                freight_src = "product.freight_id"
+            except (TypeError, ValueError):
+                pass
+        if freight_id is not None:
+            report["ok"].append(
+                f"运费(预解析) freight_id={freight_id} via={freight_src}"
+            )
+
+    if freight_id is None and not expect_freight:
         report["block"].append(
             "无法解析 freight_id。"
-            f"当前运费模版={freight_name!r}。"
-            "请在飞书写对「运费模版」名称，或在任务/环境配置 "
-            "freight_id / 运费模版映射 / DOUDIAN_FREIGHT_ID；"
-            "不要依赖 previewDetail（易风控）。"
+            "当前运费模版为空。"
+            "请在飞书写「运费模版」名称，或配置 freight_id。"
         )
         dump_report(report, out_dir)
         return report
-    report["ok"].append(f"运费 freight_id={freight_id} via={freight_src}")
-    expect_freight = str(product.get("运费模版") or product.get("freight_name_expect") or "").strip()
-    if expect_freight:
-        report["freight_name_expect"] = expect_freight
+    if freight_id is None:
+        report["warn"].append(
+            f"运费仍为空，将在 getSchema 后用 options_load 再试「{expect_freight}」"
+        )
 
     # ---- 3) 传图 ----
     pc = ensure_first(
@@ -556,20 +618,6 @@ def publish_product(
                 s["_spec_path"] = str(sp) if sp.is_file() else ""
     else:
         skus = build_skus_from_product(product, asset / folders["spec"])
-
-    def _maybe_refresh(stage: str) -> None:
-        if refresh_sign is None:
-            return
-        try:
-            got = refresh_sign() or {}
-            inject_risk(
-                client,
-                ms_token=got.get("msToken") or got.get("ms_token"),
-                a_bogus=got.get("a_bogus"),
-            )
-            report["ok"].append(f"已刷新签名@{stage}")
-        except Exception as exc:  # noqa: BLE001
-            report["warn"].append(f"刷新签名失败@{stage}: {exc}")
 
     # 标题：首张主图后标题敏感词 + getSchema 共用
     title = str(
@@ -655,6 +703,63 @@ def publish_product(
             report["hint"] = (
                 "getSchema 在首张主图后触发；需浏览器现签或当次 a_bogus；"
                 "请确认发布页打开且传入 execute_js，或刷新签后直连"
+            )
+            dump_report(report, out_dir)
+            return report
+
+        # ---- 3a.5) 列表未命中时：发布页 options_load 回退 ----
+        if freight_id is None:
+            try:
+                freight_model = build_freight_options_model(
+                    goods_category=goods_cat,
+                    title=title,
+                    pic_urls=list(first_pic),
+                )
+                if execute_js is not None:
+                    freight_body = refetch_schema_via_browser(
+                        pub,
+                        execute_js,
+                        action=FREIGHT_TEMPLATE_OPTIONS_ACTION,
+                        context=dict(schema_ctx),
+                        model=freight_model,
+                    )
+                    freight_tag = "浏览器现签"
+                else:
+                    _maybe_refresh("refetchSchema:freight")
+                    freight_body = pub.refetch_schema(
+                        action=FREIGHT_TEMPLATE_OPTIONS_ACTION,
+                        context=dict(schema_ctx),
+                        model=freight_model,
+                    )
+                    freight_tag = "直连"
+                opts, pref = parse_freight_template_options(freight_body)
+                matched_id, matched_src = match_freight_id_from_options(
+                    expect_freight,
+                    opts,
+                    preferred_value=pref,
+                )
+                if matched_id is not None:
+                    freight_id = matched_id
+                    freight_src = matched_src
+                    report["ok"].append(
+                        f"运费options({freight_tag}) freight_id={freight_id} "
+                        f"via={freight_src} n={len(opts)}"
+                    )
+                    report["freight_options"] = opts
+                else:
+                    name_show = expect_freight or "(空)"
+                    report["warn"].append(
+                        f"运费options({freight_tag}) 未匹配名称「{name_show}」；"
+                        f"options={opts!r} pref={pref!r}"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                report["warn"].append(f"运费options拉取失败: {exc}")
+
+        if freight_id is None:
+            report["block"].append(
+                "无法解析 freight_id（列表/options/本地映射均失败）。"
+                f"运费模版={expect_freight!r}。"
+                "请核对飞书名称是否与店内模板一致，或配置 freight_id。"
             )
             dump_report(report, out_dir)
             return report

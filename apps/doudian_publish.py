@@ -4,6 +4,13 @@
 主入参：``task_params`` = 完整「当前商品」字典（与影刀全局变量同形）。
 ``cdp_url`` 可省略，走 ``common.defaults.resolve_cdp_url`` 全局默认。
 
+两层职责
+--------
+- **调度层**（``python -m scheduler``）：按本机 ``DEVICE_ID`` 拉任意 job，再
+  ``run_job``；设备常驻循环在这里。
+- **本任务**：默认 ``mode=once``（单条 ``task_params`` / ``record_id``）。
+  ``mode=loop`` 仅兼容旧「商品队列」自循环；多脚本/多平台请用 scheduler。
+
 ::
 
     run_job("doudian_publish", {
@@ -53,7 +60,8 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     -------
     - ``task_params``：完整商品/任务参数（推荐；once 模式主路径）
     - ``record_id``：兼容旧用法，从飞书拉单
-    - ``mode``：``once`` | ``loop``
+    - ``mode``：``once``（推荐）| ``loop``（仅兼容：业务内消费 channel/shop 商品队列；
+      设备级常驻请用 ``python -m scheduler``）
     - ``cdp_url``：可选；默认 ``CHROME_CDP`` / ``DOUDIAN_CHROME_CDP`` / ``127.0.0.1:9222``
     - ``do_submit`` / ``asset_dir`` / ``update_feishu`` 等
     - ``ensure_login``：默认 True；上架前先开浏览器并等待登录

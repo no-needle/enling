@@ -9,7 +9,9 @@ from unittest.mock import patch
 import pytest
 
 from common.browser.profile_sync import (
+    DEFAULT_AUTOMATION_PROFILE_DIRNAME,
     ProfileSyncError,
+    automation_user_data_dir,
     sync_daily_default_profile,
 )
 
@@ -76,3 +78,21 @@ def test_sync_refuses_locked_daily(tmp_path: Path):
     ):
         with pytest.raises(ProfileSyncError, match="正在运行"):
             sync_daily_default_profile(tmp_path / "auto", force=True)
+
+
+def test_automation_user_data_dir_env_and_default(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CHROME_USER_DATA_DIR", str(tmp_path / "custom"))
+    assert automation_user_data_dir() == tmp_path / "custom"
+
+    monkeypatch.delenv("CHROME_USER_DATA_DIR", raising=False)
+    monkeypatch.delenv("CHROME_AUTOMATION_USER_DATA_DIR", raising=False)
+    monkeypatch.delenv("DOUDIAN_CHROME_USER_DATA_DIR", raising=False)
+    path = automation_user_data_dir()
+    assert path.name == DEFAULT_AUTOMATION_PROFILE_DIRNAME
+
+
+def test_isolated_debug_shares_automation_dir():
+    from common.browser.launch import isolated_debug_user_data_dir
+
+    assert isolated_debug_user_data_dir("fnyunhao") == automation_user_data_dir()
+    assert isolated_debug_user_data_dir("doudian") == automation_user_data_dir()

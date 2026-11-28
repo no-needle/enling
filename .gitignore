@@ -6,10 +6,13 @@
 *.bianjie_session.json
 .bianjie_devices.json
 *.bianjie_devices.json
+# 全项目共用自动化 Chrome（中性名）；下列旧名保留 ignore 以免误提交
+.chrome_automation_profile/
 .bianjie_chrome_profile/
 .chrome_debug_profile/
 .*_chrome_debug_profile/
 .doudian_chrome_profile/
+.fnyunhao_chrome_debug_profile/
 .doudian_session.json
 *.doudian_session.json
 .kwaixiaodian_session.json
@@ -39,3 +42,8 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+# 本仓调度网关 SQLite 与前端构建产物
+taskhub_server/data/*.db
+taskhub_server/data/*.db-*
+web/taskhub-admin/node_modules/
+web/taskhub-admin/dist/
