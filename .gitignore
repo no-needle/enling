@@ -24,6 +24,8 @@
 .photo_list_probe.json
 .photo_list*.json
 .tmp/
+# 本地下载/解压缓存（如 OpenSSH 安装包），勿提交
+.cache/
 # 应用运行日志（默认保留 48h，勿提交）
 logs/
 # 本地抓取/验证落盘（含业务数据，勿提交）
