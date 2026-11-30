@@ -149,6 +149,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
             display_name TEXT NOT NULL DEFAULT '',
             note TEXT NOT NULL DEFAULT '',
             enabled INTEGER NOT NULL DEFAULT 1,
+            device_heartbeat_at TEXT,
+            rpa_heartbeat_at TEXT,
+            rpa_service TEXT NOT NULL DEFAULT '',
+            rpa_meta_json TEXT NOT NULL DEFAULT '{}',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -182,6 +186,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
         """
     )
     _migrate_dispatch_columns(conn)
+    _migrate_device_columns(conn)
     conn.executescript(
         """
         CREATE INDEX IF NOT EXISTS idx_dispatch_queue
@@ -218,6 +223,36 @@ def _migrate_dispatch_columns(conn: sqlite3.Connection) -> None:
     for name, decl in alters:
         if name not in cols:
             conn.execute(f"ALTER TABLE dispatch_tasks ADD COLUMN {name} {decl}")
+
+
+def _migrate_device_columns(conn: sqlite3.Connection) -> None:
+    """旧库 devices 补心跳列。"""
+    cols = {
+        str(r[1])
+        for r in conn.execute("PRAGMA table_info(devices)").fetchall()
+    }
+    if not cols:
+        return
+    alters: list[tuple[str, str]] = [
+        ("device_heartbeat_at", "TEXT"),
+        ("rpa_heartbeat_at", "TEXT"),
+        ("rpa_service", "TEXT NOT NULL DEFAULT ''"),
+        ("rpa_meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ]
+    for name, decl in alters:
+        if name not in cols:
+            conn.execute(f"ALTER TABLE devices ADD COLUMN {name} {decl}")
+
+
+def heartbeat_timeout_sec() -> int:
+    """超过此时长未收到心跳视为离线（默认 90s）。"""
+    raw = (os.getenv("TASKHUB_HEARTBEAT_TIMEOUT_SEC") or "").strip()
+    if not raw:
+        return 90
+    try:
+        return max(15, int(float(raw)))
+    except ValueError:
+        return 90
 
 
 @contextmanager

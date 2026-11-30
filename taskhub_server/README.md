@@ -31,8 +31,12 @@ python -m taskhub_server
 | `TASKHUB_SEED` | 默认 `1`：空库写入示例任务；`0` 关闭 |
 | `TASKHUB_HOST` / `TASKHUB_PORT` | 监听地址 |
 | `TASKHUB_LEASE_SECONDS` | 领取租约秒数（默认 600）；超时未 ack 回收为「排队中」 |
+| `TASKHUB_HEARTBEAT_TIMEOUT_SEC` | 设备/RPA 心跳超时（默认 90）视为离线 |
+| `SCHEDULER_HEARTBEAT_SECONDS` | Worker 上报间隔（默认 30） |
 
 调度语义：`BEGIN IMMEDIATE` + `status=排队中` 条件更新保证单消费者；ack 对终态幂等；后台 tick 回收过期租约并晋级到期计划。
+
+心跳：`POST /api/heartbeat/device`（设备在线）+ `POST /api/heartbeat/rpa`（RPA 服务）；`python -m scheduler` 会双报。管理端「设备」页展示在线状态。
 
 ## 启动前端
 

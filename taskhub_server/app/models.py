@@ -160,3 +160,14 @@ class AdminUpdateAccount(BaseModel):
     login_id: str | None = None
     note: str | None = None
     enabled: bool | None = None
+
+
+class HeartbeatDeviceBody(BaseModel):
+    device_id: str
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class HeartbeatRpaBody(BaseModel):
+    device_id: str
+    service: str = "scheduler"
+    meta: dict[str, Any] = Field(default_factory=dict)

@@ -251,6 +251,43 @@ class TaskHubClient:
             body={"task_id": task_id, "ok": bool(ok), "error": error or ""},
         )
 
+    def heartbeat_device(
+        self,
+        device_id: str,
+        *,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """上报设备主机心跳（``POST /api/heartbeat/device``）。"""
+        did = (device_id or "").strip()
+        if not did:
+            raise TaskHubError("device_id 不能为空")
+        return self._call(
+            "POST",
+            "/api/heartbeat/device",
+            body={"device_id": did, "meta": meta or {}},
+        )
+
+    def heartbeat_rpa(
+        self,
+        device_id: str,
+        *,
+        service: str = "scheduler",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """上报设备上 RPA/调度服务心跳（``POST /api/heartbeat/rpa``）。"""
+        did = (device_id or "").strip()
+        if not did:
+            raise TaskHubError("device_id 不能为空")
+        return self._call(
+            "POST",
+            "/api/heartbeat/rpa",
+            body={
+                "device_id": did,
+                "service": (service or "scheduler").strip() or "scheduler",
+                "meta": meta or {},
+            },
+        )
+
     def set_status(
         self,
         channel: str,

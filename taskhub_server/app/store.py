@@ -694,6 +694,38 @@ def requeue_dispatch_by_id(
     return get_dispatch_by_id(conn, task_id)
 
 
+def run_now_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
+    """立即执行：不等计划时间，立刻变为可领取的「排队中」。
+
+    适用：计划中（含未来 next_run_at）、已暂停、排队中、失败、成功。
+    不适用：执行中（已在跑，请用重启回收）。
+    会把 next_run_at 置为当前时刻，清空 error/租约，供 scheduler 尽快 take。
+    """
+    now = _now()
+    cur = conn.execute(
+        """
+        UPDATE dispatch_tasks
+        SET status = ?, error = '', next_run_at = ?,
+            consumer = '', leased_until = NULL, updated_at = ?
+        WHERE task_id = ? AND status IN (?, ?, ?, ?, ?)
+        """,
+        (
+            STATUS_QUEUED,
+            now,
+            now,
+            task_id,
+            STATUS_SCHEDULED,
+            STATUS_QUEUED,
+            STATUS_PAUSED,
+            STATUS_FAIL,
+            STATUS_OK,
+        ),
+    )
+    if int(cur.rowcount or 0) <= 0:
+        return get_dispatch_by_id(conn, task_id)
+    return get_dispatch_by_id(conn, task_id)
+
+
 def pause_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
     """暂停：计划中 / 排队中 → 已暂停（不会被领取）。"""
     now = _now()
@@ -744,7 +776,7 @@ def batch_dispatch(
     action: str,
     task_ids: list[str],
 ) -> dict[str, Any]:
-    """批量：pause / resume / cancel / delete。"""
+    """批量：pause / resume / run_now / cancel / delete。"""
     act = (action or "").strip().lower()
     ids = [str(x).strip() for x in task_ids if str(x).strip()]
     if not ids:
@@ -763,6 +795,16 @@ def batch_dispatch(
                 (ok_ids if row and row.get("status") == STATUS_QUEUED else fail_ids).append(
                     tid
                 )
+            elif act in ("run_now", "run-now", "立即执行", "立即"):
+                before = get_dispatch_by_id(conn, tid)
+                row = run_now_dispatch(conn, tid)
+                ok = (
+                    before is not None
+                    and before.get("status") != STATUS_RUNNING
+                    and row is not None
+                    and row.get("status") == STATUS_QUEUED
+                )
+                (ok_ids if ok else fail_ids).append(tid)
             elif act in ("cancel", "取消"):
                 row = cancel_dispatch(conn, tid)
                 (ok_ids if row and row.get("status") == STATUS_FAIL else fail_ids).append(
@@ -772,12 +814,14 @@ def batch_dispatch(
                 (ok_ids if delete_dispatch(conn, tid) else fail_ids).append(tid)
             else:
                 raise ValueError(
-                    f"未知 action={action!r}；支持 pause/resume/cancel/delete"
+                    "未知 action="
+                    f"{action!r}；支持 pause/resume/run_now/cancel/delete"
                 )
         except ValueError:
             raise
         except Exception:  # noqa: BLE001
             fail_ids.append(tid)
+
     return {
         "action": act,
         "ok_count": len(ok_ids),

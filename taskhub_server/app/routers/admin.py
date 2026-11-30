@@ -428,6 +428,23 @@ def admin_requeue_dispatch(request: Request, task_id: str):
     return row
 
 
+@router.post("/dispatch-tasks/{task_id}/run-now")
+def admin_run_now_dispatch(request: Request, task_id: str):
+    """立即执行：计划中/暂停/排队/失败/成功 → 立刻排队可领。"""
+    db = _db(request)
+    with db.lock:
+        before = store.get_dispatch_by_id(db.conn, task_id)
+        if not before:
+            raise HTTPException(404, "task not found")
+        if before.get("status") == "执行中":
+            raise HTTPException(400, "任务执行中，请先重启或等待完成")
+        row = store.run_now_dispatch(db.conn, task_id)
+        db.conn.commit()
+    if not row or row.get("status") != "排队中":
+        raise HTTPException(400, "当前状态不可立即执行")
+    return row
+
+
 @router.delete("/dispatch-tasks/{task_id}")
 def admin_delete_dispatch(request: Request, task_id: str):
     db = _db(request)

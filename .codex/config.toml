@@ -1,0 +1,3 @@
+[mcp_servers.jsreverser-mcp]
+command = "node"
+args = ["D:/mcp/JSReverser-MCP/build/src/index.js"]

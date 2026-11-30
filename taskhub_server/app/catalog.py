@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+# json：rpa_meta。
+import json
+
 # sqlite3：
 import sqlite3
 
@@ -21,9 +24,35 @@ from datetime import datetime, timezone
 # typing：
 from typing import Any
 
+from .db import heartbeat_timeout_sec
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _parse_iso(ts: str | None) -> datetime | None:
+    raw = (ts or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_fresh(ts: str | None, *, timeout_sec: int | None = None) -> bool:
+    dt = _parse_iso(ts)
+    if dt is None:
+        return False
+    limit = int(timeout_sec if timeout_sec is not None else heartbeat_timeout_sec())
+    age = (datetime.now(timezone.utc) - dt).total_seconds()
+    return age <= float(limit)
 
 
 def _row(d: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -40,6 +69,34 @@ def _slug(text: str) -> str:
 # ----- devices -----
 
 
+def _device_public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(row)
+    try:
+        meta = json.loads(d.get("rpa_meta_json") or "{}")
+    except json.JSONDecodeError:
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    device_hb = d.get("device_heartbeat_at")
+    rpa_hb = d.get("rpa_heartbeat_at")
+    return {
+        "id": d["id"],
+        "device_id": d["device_id"],
+        "display_name": d.get("display_name") or d["device_id"],
+        "note": d.get("note") or "",
+        "enabled": bool(d.get("enabled", 1)),
+        "device_heartbeat_at": device_hb,
+        "rpa_heartbeat_at": rpa_hb,
+        "rpa_service": d.get("rpa_service") or "",
+        "rpa_meta": meta,
+        "device_online": _is_fresh(device_hb),
+        "rpa_online": _is_fresh(rpa_hb),
+        "heartbeat_timeout_sec": heartbeat_timeout_sec(),
+        "created_at": d.get("created_at"),
+        "updated_at": d.get("updated_at"),
+    }
+
+
 def list_devices(
     conn: sqlite3.Connection, *, enabled_only: bool = False
 ) -> list[dict[str, Any]]:
@@ -51,18 +108,7 @@ def list_devices(
         rows = conn.execute(
             "SELECT * FROM devices ORDER BY device_id"
         ).fetchall()
-    return [
-        {
-            "id": r["id"],
-            "device_id": r["device_id"],
-            "display_name": r["display_name"] or r["device_id"],
-            "note": r["note"] or "",
-            "enabled": bool(r["enabled"]),
-            "created_at": r["created_at"],
-            "updated_at": r["updated_at"],
-        }
-        for r in rows
-    ]
+    return [_device_public(r) for r in rows]
 
 
 def get_device(conn: sqlite3.Connection, device_id: str) -> dict[str, Any] | None:
@@ -71,15 +117,7 @@ def get_device(conn: sqlite3.Connection, device_id: str) -> dict[str, Any] | Non
     ).fetchone()
     if not row:
         return None
-    return {
-        "id": row["id"],
-        "device_id": row["device_id"],
-        "display_name": row["display_name"] or row["device_id"],
-        "note": row["note"] or "",
-        "enabled": bool(row["enabled"]),
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-    }
+    return _device_public(row)
 
 
 def create_device(
@@ -150,6 +188,82 @@ def delete_device(conn: sqlite3.Connection, device_id: str) -> bool:
         "DELETE FROM devices WHERE device_id = ?", ((device_id or "").strip(),)
     )
     return int(cur.rowcount or 0) > 0
+
+
+def ensure_device(
+    conn: sqlite3.Connection,
+    device_id: str,
+    *,
+    display_name: str = "",
+    note: str = "",
+) -> dict[str, Any]:
+    """心跳上报时若不存在则自动登记设备。"""
+    did = (device_id or "").strip()
+    cur = get_device(conn, did)
+    if cur:
+        return cur
+    return create_device(
+        conn,
+        device_id=did,
+        display_name=display_name or did,
+        note=note or "auto from heartbeat",
+        enabled=True,
+    )
+
+
+def heartbeat_device(
+    conn: sqlite3.Connection,
+    device_id: str,
+    *,
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """设备主机心跳（在线探测）。"""
+    _ = meta  # 预留扩展；设备级 meta 暂不落库
+    did = (device_id or "").strip()
+    if not did:
+        raise ValueError("device_id 不能为空")
+    ensure_device(conn, did)
+    now = _now()
+    conn.execute(
+        """
+        UPDATE devices
+        SET device_heartbeat_at = ?, updated_at = ?
+        WHERE device_id = ?
+        """,
+        (now, now, did),
+    )
+    return get_device(conn, did) or {"device_id": did}
+
+
+def heartbeat_rpa(
+    conn: sqlite3.Connection,
+    device_id: str,
+    *,
+    service: str = "scheduler",
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """设备上 RPA/调度服务心跳（进程存活探测）。"""
+    did = (device_id or "").strip()
+    if not did:
+        raise ValueError("device_id 不能为空")
+    ensure_device(conn, did)
+    now = _now()
+    svc = (service or "scheduler").strip() or "scheduler"
+    conn.execute(
+        """
+        UPDATE devices
+        SET rpa_heartbeat_at = ?, rpa_service = ?, rpa_meta_json = ?, updated_at = ?
+        WHERE device_id = ?
+        """,
+        (
+            now,
+            svc,
+            json.dumps(meta or {}, ensure_ascii=False),
+            now,
+            did,
+        ),
+    )
+    return get_device(conn, did) or {"device_id": did}
 
 
 # ----- shops + accounts -----

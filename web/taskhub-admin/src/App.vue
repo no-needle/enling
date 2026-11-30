@@ -10,10 +10,10 @@
         active-text-color="#ffffff"
       >
         <el-menu-item index="/">总览</el-menu-item>
-        <el-menu-item index="/apps">应用</el-menu-item>
-        <el-menu-item index="/devices">设备</el-menu-item>
-        <el-menu-item index="/shops">店铺</el-menu-item>
-        <el-menu-item index="/dispatch">任务队列</el-menu-item>
+        <el-menu-item index="/apps">应用管理</el-menu-item>
+        <el-menu-item index="/devices">设备管理</el-menu-item>
+        <el-menu-item index="/shops">店铺管理</el-menu-item>
+        <el-menu-item index="/dispatch">任务管理</el-menu-item>
         <el-menu-item index="/product">渠道队列（兼容）</el-menu-item>
         <el-menu-item index="/logs">运行日志</el-menu-item>
       </el-menu>
@@ -59,10 +59,10 @@ const baseURL = ref(cfg.baseURL)
 const token = ref(cfg.token)
 
 const pageTitle = computed(() => {
-  if (route.path.startsWith('/apps')) return '应用'
-  if (route.path.startsWith('/devices')) return '设备'
-  if (route.path.startsWith('/shops')) return '店铺'
-  if (route.path.startsWith('/dispatch')) return '任务队列'
+  if (route.path.startsWith('/apps')) return '应用管理'
+  if (route.path.startsWith('/devices')) return '设备管理'
+  if (route.path.startsWith('/shops')) return '店铺管理'
+  if (route.path.startsWith('/dispatch')) return '任务管理'
   if (route.path.startsWith('/product')) return '渠道队列（兼容）'
   if (route.path.startsWith('/logs')) return '运行日志'
   return '总览'

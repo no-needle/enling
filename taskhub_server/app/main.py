@@ -25,7 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import store
 from .db import Database
 from .seed import maybe_seed
-from .routers import admin, dispatch, tasks
+from .routers import admin, dispatch, heartbeat, tasks
 
 _log = logging.getLogger("taskhub_server")
 
@@ -85,6 +85,7 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
 
     app.include_router(tasks.router)
     app.include_router(dispatch.router)
+    app.include_router(heartbeat.router)
     app.include_router(admin.router)
     return app
 

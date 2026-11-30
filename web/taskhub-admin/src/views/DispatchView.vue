@@ -36,6 +36,14 @@
 
     <div class="batch-bar">
       <span>已选 {{ selected.length }} 条</span>
+      <el-button
+        size="small"
+        type="primary"
+        :disabled="!selected.length"
+        @click="batch('run_now')"
+      >
+        批量立即执行
+      </el-button>
       <el-button size="small" :disabled="!selected.length" @click="batch('pause')">批量暂停</el-button>
       <el-button size="small" type="warning" :disabled="!selected.length" @click="batch('resume')">
         批量重启
@@ -55,9 +63,12 @@
     >
       <el-table-column type="selection" width="42" />
       <el-table-column prop="task_id" label="task_id" min-width="150" />
-      <el-table-column prop="job" label="应用" width="120" />
-      <el-table-column prop="shop_key" label="店铺" width="110" show-overflow-tooltip />
-      <el-table-column prop="account_name" label="子账号" width="90" />
+      <el-table-column label="应用" width="140">
+        <template #default="{ row }">
+          <div>{{ appDisplayName(row.job) }}</div>
+          <div v-if="appDisplayName(row.job) !== row.job" class="muted">{{ row.job }}</div>
+        </template>
+      </el-table-column>
       <el-table-column prop="priority" label="优先级" width="70" />
       <el-table-column label="设备" width="110">
         <template #default="{ row }">
@@ -77,8 +88,16 @@
         </template>
       </el-table-column>
       <el-table-column prop="error" label="error" min-width="100" show-overflow-tooltip />
-      <el-table-column label="操作" width="280" fixed="right">
+      <el-table-column label="操作" width="360" fixed="right">
         <template #default="{ row }">
+          <el-button
+            size="small"
+            type="primary"
+            :disabled="row.status === '执行中'"
+            @click="onRunNow(row)"
+          >
+            立即执行
+          </el-button>
           <el-button
             size="small"
             :disabled="row.status !== '计划中' && row.status !== '排队中'"
@@ -222,6 +241,7 @@ import {
   listShops,
   pauseDispatch,
   requeueDispatch,
+  runNowDispatch,
 } from '../api'
 
 const statuses = ['计划中', '排队中', '已暂停', '执行中', '成功', '失败']
@@ -269,6 +289,14 @@ function scheduleLabel(row) {
   if (t === 'once_at') return '定点一次'
   if (t === 'cron') return `cron ${row.schedule_expr || ''}`.trim()
   return t
+}
+
+/** 应用列：优先显示中文名，找不到则回退 job_name */
+function appDisplayName(job) {
+  const name = (job || '').trim()
+  if (!name) return '-'
+  const a = allApps.value.find((x) => x.job_name === name)
+  return (a && a.display_name) || name
 }
 
 function onSel(rowsSel) {
@@ -415,6 +443,16 @@ async function onCancel(row) {
   }
 }
 
+async function onRunNow(row) {
+  try {
+    await runNowDispatch(row.task_id)
+    ElMessage.success('已立即入队，等待设备领取')
+    await load()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || e.message || '立即执行失败')
+  }
+}
+
 async function onRequeue(row) {
   try {
     await requeueDispatch(row.task_id)
@@ -439,7 +477,13 @@ async function onDelete(row) {
 
 async function batch(action) {
   const ids = selected.value.map((r) => r.task_id)
-  const labels = { pause: '暂停', resume: '重启', cancel: '取消', delete: '删除' }
+  const labels = {
+    run_now: '立即执行',
+    pause: '暂停',
+    resume: '重启',
+    cancel: '取消',
+    delete: '删除',
+  }
   try {
     await ElMessageBox.confirm(
       `对 ${ids.length} 条任务执行「${labels[action] || action}」？`,

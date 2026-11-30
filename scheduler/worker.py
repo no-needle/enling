@@ -33,6 +33,8 @@ from apps.registry import (
     run_job,
 )
 
+from .heartbeat import HeartbeatReporter
+
 
 def resolve_device_id(explicit: str | None = None) -> str:
     """本机调度身份：参数 > ``DEVICE_ID`` > ``SCHEDULER_DEVICE_ID``。"""
@@ -161,31 +163,37 @@ def run_worker(
         exit_when_empty,
     )
 
-    while True:
-        if max_tasks and processed >= max_tasks:
-            break
-        try:
-            raw = client.take_dispatch_task(did, wait_seconds=wait)
-        except TaskHubError as exc:
-            log.warning("步骤:取调度任务失败，稍后重试: %s", exc)
-            time.sleep(min(5.0, max(1.0, wait / 4)))
-            continue
-
-        if not raw:
-            if exit_when_empty:
-                log.info("步骤:调度队列空，结束 processed=%s", processed)
+    # 双心跳：设备在线 + RPA(scheduler) 进程存活
+    hb = HeartbeatReporter(client, did, log=log)
+    hb.start()
+    try:
+        while True:
+            if max_tasks and processed >= max_tasks:
                 break
-            log.info(
-                "步骤:调度队列空，继续轮询 device=%s wait=%ss", did, wait
-            )
-            continue
+            try:
+                raw = client.take_dispatch_task(did, wait_seconds=wait)
+            except TaskHubError as exc:
+                log.warning("步骤:取调度任务失败，稍后重试: %s", exc)
+                time.sleep(min(5.0, max(1.0, wait / 4)))
+                continue
 
-        summary = process_one_dispatch(client, raw, log=log)
-        processed += 1
-        if summary.get("ok"):
-            ok_count += 1
-        else:
-            fail_count += 1
+            if not raw:
+                if exit_when_empty:
+                    log.info("步骤:调度队列空，结束 processed=%s", processed)
+                    break
+                log.info(
+                    "步骤:调度队列空，继续轮询 device=%s wait=%ss", did, wait
+                )
+                continue
+
+            summary = process_one_dispatch(client, raw, log=log)
+            processed += 1
+            if summary.get("ok"):
+                ok_count += 1
+            else:
+                fail_count += 1
+    finally:
+        hb.stop()
 
     out = {
         "device_id": did,

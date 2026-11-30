@@ -6,17 +6,40 @@
     </el-form>
 
     <el-table :data="rows" v-loading="loading" border stripe>
-      <el-table-column prop="device_id" label="device_id" min-width="140" />
-      <el-table-column prop="display_name" label="显示名" width="160" />
-      <el-table-column prop="note" label="备注" min-width="160" show-overflow-tooltip />
-      <el-table-column label="启用" width="80">
+      <el-table-column prop="device_id" label="device_id" min-width="120" />
+      <el-table-column prop="display_name" label="显示名" width="140" />
+      <el-table-column label="设备在线" width="100">
+        <template #default="{ row }">
+          <el-tag :type="row.device_online ? 'success' : 'danger'" size="small">
+            {{ row.device_online ? '在线' : '离线' }}
+          </el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="RPA 服务" width="110">
+        <template #default="{ row }">
+          <el-tag :type="row.rpa_online ? 'success' : 'danger'" size="small">
+            {{ row.rpa_online ? '正常' : '异常/离线' }}
+          </el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="最近心跳" min-width="200">
+        <template #default="{ row }">
+          <div class="muted">设备: {{ row.device_heartbeat_at || '-' }}</div>
+          <div class="muted">
+            RPA: {{ row.rpa_heartbeat_at || '-' }}
+            <span v-if="row.rpa_service">({{ row.rpa_service }})</span>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column prop="note" label="备注" min-width="120" show-overflow-tooltip />
+      <el-table-column label="启用" width="70">
         <template #default="{ row }">
           <el-tag :type="row.enabled ? 'success' : 'info'" size="small">
             {{ row.enabled ? '是' : '否' }}
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="180" fixed="right">
+      <el-table-column label="操作" width="160" fixed="right">
         <template #default="{ row }">
           <el-button size="small" @click="openEdit(row)">编辑</el-button>
           <el-button size="small" type="danger" @click="onDelete(row)">删除</el-button>
@@ -48,7 +71,7 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { createDevice, deleteDevice, listDevices, updateDevice } from '../api'
 
@@ -57,6 +80,8 @@ const saving = ref(false)
 const show = ref(false)
 const editing = ref(false)
 const rows = ref([])
+/** 心跳状态定时刷新句柄 */
+let pollTimer = null
 const form = reactive({
   device_id: '',
   display_name: '',
@@ -82,14 +107,16 @@ function openEdit(row) {
   show.value = true
 }
 
-async function load() {
-  loading.value = true
+async function load({ silent = false } = {}) {
+  if (!silent) loading.value = true
   try {
     rows.value = await listDevices()
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || e.message || '加载失败')
+    if (!silent) {
+      ElMessage.error(e?.response?.data?.detail || e.message || '加载失败')
+    }
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
@@ -131,11 +158,24 @@ async function onDelete(row) {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  load()
+  // 与 Worker 心跳间隔对齐，静默刷新在线状态
+  pollTimer = setInterval(() => load({ silent: true }), 30000)
+})
+
+onUnmounted(() => {
+  if (pollTimer) clearInterval(pollTimer)
+})
 </script>
 
 <style scoped>
 .toolbar {
   margin-bottom: 8px;
+}
+.muted {
+  font-size: 12px;
+  color: #909399;
+  line-height: 1.4;
 }
 </style>

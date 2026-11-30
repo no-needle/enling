@@ -86,6 +86,11 @@ export async function requeueDispatch(taskId) {
   return data
 }
 
+export async function runNowDispatch(taskId) {
+  const { data } = await client().post(`/api/admin/dispatch-tasks/${taskId}/run-now`)
+  return data
+}
+
 export async function deleteDispatch(taskId) {
   const { data } = await client().delete(`/api/admin/dispatch-tasks/${taskId}`)
   return data

@@ -323,7 +323,46 @@ def test_cron_ack_idempotent_next_run(client: TestClient):
     assert second.json()["next_run_at"] == nxt
 
 
+def test_dispatch_run_now(client: TestClient):
+    """计划中任务可立即晋级为排队中，供设备领取。"""
+    created = client.post(
+        "/api/admin/dispatch-tasks",
+        json={
+            "job": "doudian_publish",
+            "schedule_type": "once_at",
+            "schedule_expr": "2099-01-01T00:00:00Z",
+            "payload": {"x": 1},
+        },
+    )
+    assert created.status_code == 200, created.text
+    tid = created.json()["task_id"]
+    assert created.json()["status"] == "计划中"
+
+    # 未到期前不应被领取
+    empty = client.get(
+        "/dispatch/next",
+        params={"device_id": "waai004", "timeout": 1},
+    )
+    assert empty.status_code == 204
+
+    now = client.post(f"/api/admin/dispatch-tasks/{tid}/run-now")
+    assert now.status_code == 200, now.text
+    assert now.json()["status"] == "排队中"
+
+    taken = client.get(
+        "/dispatch/next",
+        params={"device_id": "waai004", "timeout": 1},
+    )
+    assert taken.status_code == 200
+    assert taken.json()["task_id"] == tid
+
+    # 执行中不可立即执行
+    bad = client.post(f"/api/admin/dispatch-tasks/{tid}/run-now")
+    assert bad.status_code == 400
+
+
 def test_dispatch_search_pause_batch_delete(client: TestClient):
+
     a = client.post(
         "/api/admin/dispatch-tasks",
         json={"job": "doudian_publish", "priority": 1, "payload": {"k": "a"}},
@@ -388,7 +427,37 @@ def test_logs_list_empty_ok(client: TestClient, tmp_path, monkeypatch):
     assert "hello line2" in body.json()["content"]
 
 
+def test_device_and_rpa_heartbeat(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TASKHUB_HEARTBEAT_TIMEOUT_SEC", "120")
+    # 未知设备心跳会自动登记
+    d = client.post(
+        "/api/heartbeat/device",
+        json={"device_id": "hb-box-1", "meta": {"host": "pc1"}},
+    )
+    assert d.status_code == 200, d.text
+    assert d.json()["device_online"] is True
+    assert d.json()["rpa_online"] is False
+
+    r = client.post(
+        "/api/heartbeat/rpa",
+        json={
+            "device_id": "hb-box-1",
+            "service": "scheduler",
+            "meta": {"pid": 1},
+        },
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["rpa_online"] is True
+    assert r.json()["rpa_service"] == "scheduler"
+
+    listed = client.get("/api/admin/devices")
+    item = next(x for x in listed.json()["items"] if x["device_id"] == "hb-box-1")
+    assert item["device_online"] is True
+    assert item["rpa_online"] is True
+
+
 def test_devices_shops_accounts_and_dispatch_shop(client: TestClient):
+
     dev = client.post(
         "/api/admin/devices",
         json={"device_id": "box-01", "display_name": "盒子1"},
