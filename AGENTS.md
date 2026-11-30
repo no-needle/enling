@@ -70,6 +70,8 @@ from dotenv import load_dotenv
 | `responses` | mock HTTP，单测不打外网 |
 | `pymysql` | MySQL；公共 `common.db` 包 |
 | `numpy` / `opencv-python-headless` | 本地双缺口滑块图像匹配（`common.captcha`） |
+| `PyJWT` | TaskHub 管理端登录 `access_token`（HS256） |
+| `fastapi` / `uvicorn` | `taskhub_server` 双队列网关 + JWT/RBAC + WebSocket |
 
 ### 标准库
 

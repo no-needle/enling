@@ -187,6 +187,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
     )
     _migrate_dispatch_columns(conn)
     _migrate_device_columns(conn)
+    # 用户 / 角色 / 权限（管理端 JWT + RBAC）
+    from .iam import ensure_iam_schema
+
+    ensure_iam_schema(conn)
     conn.executescript(
         """
         CREATE INDEX IF NOT EXISTS idx_dispatch_queue

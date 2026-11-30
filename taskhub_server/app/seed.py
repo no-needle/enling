@@ -21,6 +21,9 @@ def maybe_seed(conn: sqlite3.Connection) -> None:
     # 应用 / 设备 / 店铺目录始终保证示例底数（与是否 seed 任务无关）
     store.ensure_default_apps(conn)
     catalog.ensure_default_catalog(conn)
+    from .iam import ensure_default_iam
+
+    ensure_default_iam(conn)
     conn.commit()
 
     flag = (os.getenv("TASKHUB_SEED") or "1").strip().lower()

@@ -1,5 +1,6 @@
 <template>
-  <el-container class="layout">
+  <router-view v-if="isLoginPage" />
+  <el-container v-else class="layout">
     <el-aside width="200px" class="aside">
       <div class="brand">TaskHub</div>
       <el-menu
@@ -9,35 +10,42 @@
         text-color="#ffffff"
         active-text-color="#ffffff"
       >
-        <el-menu-item index="/">总览</el-menu-item>
-        <el-menu-item index="/apps">应用管理</el-menu-item>
-        <el-menu-item index="/devices">设备管理</el-menu-item>
-        <el-menu-item index="/shops">店铺管理</el-menu-item>
-        <el-menu-item index="/dispatch">任务管理</el-menu-item>
-        <el-menu-item index="/product">渠道队列（兼容）</el-menu-item>
-        <el-menu-item index="/logs">运行日志</el-menu-item>
+        <el-menu-item v-if="can('dashboard:read')" index="/">总览</el-menu-item>
+        <el-menu-item v-if="can('app:read')" index="/apps">应用管理</el-menu-item>
+        <el-menu-item v-if="can('device:read')" index="/devices">设备管理</el-menu-item>
+        <el-menu-item v-if="can('shop:read')" index="/shops">店铺管理</el-menu-item>
+        <el-menu-item v-if="can('dispatch:read')" index="/dispatch">任务管理</el-menu-item>
+        <el-menu-item v-if="can('product:read')" index="/product">渠道队列（兼容）</el-menu-item>
+        <el-menu-item v-if="can('log:read')" index="/logs">运行日志</el-menu-item>
+        <el-menu-item v-if="can('user:admin')" index="/users">用户管理</el-menu-item>
+        <el-menu-item v-if="can('role:admin')" index="/roles">角色权限</el-menu-item>
       </el-menu>
     </el-aside>
     <el-container>
       <el-header class="header">
         <span class="title">{{ pageTitle }}</span>
         <div class="cfg">
+          <span v-if="userName" class="user">{{ userName }}</span>
           <el-input
             v-model="baseURL"
             placeholder="API Base（空=同源/代理）"
-            style="width: 220px"
+            style="width: 200px"
             size="small"
             clearable
           />
           <el-input
             v-model="token"
-            placeholder="X-Auth-Token"
-            style="width: 180px"
+            placeholder="网关 Token（可选）"
+            style="width: 150px"
             size="small"
             show-password
             clearable
           />
           <el-button size="small" type="primary" @click="save">保存</el-button>
+          <el-button v-if="loggedIn" size="small" @click="onLogout">退出</el-button>
+          <el-button v-else size="small" type="success" @click="$router.push('/login')">
+            登录
+          </el-button>
         </div>
       </el-header>
       <el-main>
@@ -49,14 +57,34 @@
 
 <script setup>
 import { computed, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { getConfig, saveConfig } from './api'
+import { getConfig, logout, saveConfig } from './api'
+import { getUser, hasPerm, isLoggedIn } from './auth'
 
 const route = useRoute()
+const router = useRouter()
 const cfg = getConfig()
 const baseURL = ref(cfg.baseURL)
 const token = ref(cfg.token)
+
+const isLoginPage = computed(() => route.path === '/login')
+// 依赖路由变化刷新 localStorage 会话（登录/退出后菜单与用户名即时更新）
+const loggedIn = computed(() => {
+  void route.fullPath
+  return isLoggedIn()
+})
+const userName = computed(() => {
+  void route.fullPath
+  const u = getUser()
+  return u?.display_name || u?.username || ''
+})
+function can(code) {
+  void route.fullPath
+  // 未登录（无 JWT）时菜单全开，兼容网关 token / 本地开发
+  if (!isLoggedIn()) return true
+  return hasPerm(code)
+}
 
 const pageTitle = computed(() => {
   if (route.path.startsWith('/apps')) return '应用管理'
@@ -65,12 +93,20 @@ const pageTitle = computed(() => {
   if (route.path.startsWith('/dispatch')) return '任务管理'
   if (route.path.startsWith('/product')) return '渠道队列（兼容）'
   if (route.path.startsWith('/logs')) return '运行日志'
+  if (route.path.startsWith('/users')) return '用户管理'
+  if (route.path.startsWith('/roles')) return '角色权限'
   return '总览'
 })
 
 function save() {
   saveConfig({ baseURL: baseURL.value, token: token.value })
   ElMessage.success('已保存到 localStorage')
+}
+
+function onLogout() {
+  logout()
+  ElMessage.success('已退出')
+  router.push('/login')
 }
 </script>
 
@@ -124,5 +160,10 @@ body,
   display: flex;
   gap: 8px;
   align-items: center;
+}
+.user {
+  font-size: 13px;
+  color: #606266;
+  margin-right: 4px;
 }
 </style>

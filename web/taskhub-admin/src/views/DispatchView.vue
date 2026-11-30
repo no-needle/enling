@@ -35,6 +35,9 @@
     </el-form>
 
     <div class="batch-bar">
+      <span class="ws-status" :class="wsOk ? 'on' : 'off'">
+        {{ wsOk ? '实时连接' : '实时断开' }}
+      </span>
       <span>已选 {{ selected.length }} 条</span>
       <el-button
         size="small"
@@ -228,11 +231,12 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   batchDispatch,
   cancelDispatch,
+  connectTaskSocket,
   createDispatch,
   deleteDispatch,
   listApps,
@@ -254,6 +258,9 @@ const apps = ref([])
 const allApps = ref([])
 const shops = ref([])
 const devices = ref([])
+const wsOk = ref(false)
+let ws = null
+let wsRetryTimer = null
 const filter = reactive({ q: '', job: '', device_id: '', status: '' })
 const form = reactive({
   job: '',
@@ -499,6 +506,83 @@ async function batch(action) {
   }
 }
 
+function rowMatchesFilter(row) {
+  if (filter.job && row.job !== filter.job) return false
+  if (filter.device_id && row.device_id !== filter.device_id) return false
+  if (filter.status && row.status !== filter.status) return false
+  if (filter.q) {
+    const q = filter.q.toLowerCase()
+    const blob = `${row.task_id} ${row.job} ${row.device_id || ''} ${row.error || ''}`.toLowerCase()
+    if (!blob.includes(q)) return false
+  }
+  return true
+}
+
+function applyWsEvent(msg) {
+  if (!msg || !msg.type) return
+  if (msg.type === 'hello') {
+    wsOk.value = true
+    return
+  }
+  if (msg.type === 'task_deleted') {
+    const tid = msg.task_id || msg.task?.task_id
+    if (!tid) return
+    rows.value = rows.value.filter((r) => r.task_id !== tid)
+    return
+  }
+  if (msg.type === 'task_updated' || msg.type === 'task_created') {
+    const task = msg.task
+    if (!task?.task_id) return
+    const idx = rows.value.findIndex((r) => r.task_id === task.task_id)
+    if (!rowMatchesFilter(task)) {
+      if (idx >= 0) rows.value.splice(idx, 1)
+      return
+    }
+    if (idx >= 0) {
+      rows.value[idx] = { ...rows.value[idx], ...task }
+    } else {
+      rows.value.unshift(task)
+    }
+  }
+}
+
+function startWs() {
+  stopWs()
+  try {
+    ws = connectTaskSocket((msg) => applyWsEvent(msg))
+    ws.onopen = () => {
+      wsOk.value = true
+    }
+    ws.onclose = () => {
+      wsOk.value = false
+      wsRetryTimer = setTimeout(startWs, 3000)
+    }
+    ws.onerror = () => {
+      wsOk.value = false
+    }
+  } catch {
+    wsOk.value = false
+    wsRetryTimer = setTimeout(startWs, 5000)
+  }
+}
+
+function stopWs() {
+  if (wsRetryTimer) {
+    clearTimeout(wsRetryTimer)
+    wsRetryTimer = null
+  }
+  if (ws) {
+    try {
+      ws.onclose = null
+      ws.close()
+    } catch {
+      /* ignore */
+    }
+    ws = null
+  }
+  wsOk.value = false
+}
+
 onMounted(async () => {
   try {
     allApps.value = await listApps()
@@ -506,6 +590,11 @@ onMounted(async () => {
     allApps.value = []
   }
   await load()
+  startWs()
+})
+
+onUnmounted(() => {
+  stopWs()
 })
 </script>
 
@@ -518,6 +607,19 @@ onMounted(async () => {
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
+}
+.ws-status {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+.ws-status.on {
+  background: #e1f3d8;
+  color: #67c23a;
+}
+.ws-status.off {
+  background: #f4f4f5;
+  color: #909399;
 }
 .json {
   font-size: 12px;

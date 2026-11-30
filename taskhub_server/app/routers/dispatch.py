@@ -13,6 +13,7 @@ import time
 from fastapi import APIRouter, Depends, Query, Request, Response
 
 from ..auth import require_token
+from ..events import publish_task_event
 from ..models import AckBody
 from .. import store
 
@@ -39,6 +40,7 @@ async def dispatch_next(
         with db.lock:
             task = store.take_dispatch_task(db.conn, device_id=device_id)
         if task:
+            publish_task_event(kind="task_updated", task=task)
             # 信封 device_id：指定设备用路由键；任意设备填领取方便于 Worker 侧日志
             route_device = (task.get("device_id") or "").strip()
             return {
@@ -65,4 +67,6 @@ def dispatch_ack(request: Request, body: AckBody):
         row = store.ack_dispatch_task(
             db.conn, body.task_id, ok=body.ok, error=body.error
         )
+    if row:
+        publish_task_event(kind="task_updated", task=row)
     return row or {"task_id": body.task_id, "ok": body.ok}

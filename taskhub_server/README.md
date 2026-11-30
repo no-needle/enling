@@ -6,7 +6,9 @@
 |------|------|------|
 | 渠道队列（兼容） | `/tasks/*`、`/task-statuses`、`/task-status` | 旧 channel+shop 商品单；`take_task` / `mode=loop` |
 | 任务队列（多脚本） | `/dispatch/next`、`/dispatch/ack` | `python -m scheduler` |
-| 管理 | `/api/admin/*` | Vue 管理页 |
+| 管理 | `/api/admin/*` | Vue 管理页（JWT 或网关 Token） |
+| 登录 / IAM | `/api/auth/*`、`/api/admin/iam/*` | JWT 登录、用户/角色权限配置 |
+| 实时推送 | `WS /api/ws?token=` | 任务状态变更 |
 
 先在管理页 **应用** 登记可调度脚本（`job_name` / 默认参数 / env_packages），创建任务时**必须选择已启用应用**。  
 还可指定：定时计划（立即 / 定点一次 / cron）、优先级、是否指定设备、payload 任务参数。
@@ -26,13 +28,27 @@ python -m taskhub_server
 
 | 变量 | 说明 |
 |------|------|
-| `TASKHUB_TOKEN` / `GATEWAY_TOKEN` | 非空则校验 `X-Auth-Token`；空则开发态不鉴权 |
+| `TASKHUB_TOKEN` / `GATEWAY_TOKEN` | Worker / 网关旁路口令；管理端也可带 `X-Auth-Token` 超管旁路；空则开发态不鉴权 |
+| `TASKHUB_JWT_SECRET` | 管理端 JWT 密钥（生产必改） |
+| `TASKHUB_JWT_EXPIRE_SEC` | JWT 有效期秒，默认 7 天 |
+| `TASKHUB_ADMIN_USER` / `TASKHUB_ADMIN_PASSWORD` | 首次空库默认管理员，默认 `admin` / `admin123` |
 | `TASKHUB_DB_PATH` | SQLite 路径，默认 `taskhub_server/data/hub.db` |
 | `TASKHUB_SEED` | 默认 `1`：空库写入示例任务；`0` 关闭 |
 | `TASKHUB_HOST` / `TASKHUB_PORT` | 监听地址 |
 | `TASKHUB_LEASE_SECONDS` | 领取租约秒数（默认 600）；超时未 ack 回收为「排队中」 |
 | `TASKHUB_HEARTBEAT_TIMEOUT_SEC` | 设备/RPA 心跳超时（默认 90）视为离线 |
 | `SCHEDULER_HEARTBEAT_SECONDS` | Worker 上报间隔（默认 30） |
+
+### 鉴权与权限
+
+- **Worker**：仍用 `X-Auth-Token`（与 `TASKHUB_TOKEN` 一致）。
+- **管理端**：优先 `Authorization: Bearer <jwt>`（`POST /api/auth/login`）；也可用网关 Token 旁路。
+- **无自助注册**：`/api/auth/register` 固定 403；账号只能由具备 `user:admin` 的管理员在「用户管理」添加。
+- **RBAC**：预置角色 `admin`（含用户/角色管理）/ `operator`（业务操作，不开户）/ `viewer`（只读）。在「角色权限」勾选权限码；「用户管理」把角色赋给用户。接口按权限码拒绝 403。
+
+### WebSocket
+
+任务页连接 `WS /api/ws?token=<jwt或网关token>`，服务端在创建/暂停/领取/ack 等变更时推送 `task_updated` / `task_deleted`。
 
 调度语义：`BEGIN IMMEDIATE` + `status=排队中` 条件更新保证单消费者；ack 对终态幂等；后台 tick 回收过期租约并晋级到期计划。
 
@@ -47,7 +63,7 @@ npm run dev
 # http://127.0.0.1:5173 ，Vite 代理到 8088
 ```
 
-页面：总览 / 应用 / 设备 / 店铺（含子账号）/ **任务队列**（多脚本调度，可选店铺·子账号·设备）/ 渠道队列（兼容旧商品单）/ 运行日志。顶部可填 Token（若后端开了鉴权）。
+页面：登录 → 总览 / 应用 / 设备 / 店铺 / **任务**（WebSocket 实时状态）/ 渠道队列 / 运行日志 / **用户管理** / **角色权限**。菜单按 JWT 权限过滤；顶部仍可填网关 Token 作旁路。
 
 ## Worker 联调
 
@@ -63,5 +79,5 @@ python -m scheduler --max-tasks 1 --once-empty-exit
 ## 单测
 
 ```bash
-python -m pytest tests/test_taskhub_server_api.py -q
+python -m pytest tests/test_taskhub_server_api.py tests/test_taskhub_auth_rbac_ws.py -q
 ```

@@ -6,7 +6,8 @@ from __future__ import annotations
 # fastapi：
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from ..auth import require_token
+from ..auth import require_admin, require_perm
+from ..events import publish_task_event
 from ..models import (
     AdminBatchDispatch,
     AdminCreateAccount,
@@ -25,7 +26,7 @@ from .. import catalog, logs_view, store
 router = APIRouter(
     prefix="/api/admin",
     tags=["admin"],
-    dependencies=[Depends(require_token)],
+    dependencies=[Depends(require_admin)],
 )
 
 
@@ -33,12 +34,12 @@ def _db(request: Request):
     return request.app.state.db
 
 
-@router.get("/stats")
+@router.get("/stats", dependencies=[Depends(require_perm("dashboard:read"))])
 def admin_stats(request: Request):
     return store.stats(_db(request).conn)
 
 
-@router.get("/apps")
+@router.get("/apps", dependencies=[Depends(require_perm("app:read"))])
 def admin_list_apps(
     request: Request,
     enabled_only: bool = Query(False),
@@ -51,7 +52,7 @@ def admin_list_apps(
     }
 
 
-@router.post("/apps")
+@router.post("/apps", dependencies=[Depends(require_perm("app:write"))])
 def admin_create_app(request: Request, body: AdminCreateApp):
     db = _db(request)
     try:
@@ -70,7 +71,7 @@ def admin_create_app(request: Request, body: AdminCreateApp):
     return row
 
 
-@router.put("/apps/{job_name}")
+@router.put("/apps/{job_name}", dependencies=[Depends(require_perm("app:write"))])
 def admin_update_app(request: Request, job_name: str, body: AdminUpdateApp):
     db = _db(request)
     row = store.update_app(
@@ -88,7 +89,7 @@ def admin_update_app(request: Request, job_name: str, body: AdminUpdateApp):
     return row
 
 
-@router.delete("/apps/{job_name}")
+@router.delete("/apps/{job_name}", dependencies=[Depends(require_perm("app:write"))])
 def admin_delete_app(request: Request, job_name: str):
     db = _db(request)
     ok = store.delete_app(db.conn, job_name)
@@ -98,14 +99,14 @@ def admin_delete_app(request: Request, job_name: str):
     return {"ok": True, "job_name": job_name}
 
 
-@router.get("/jobs")
+@router.get("/jobs", dependencies=[Depends(require_perm("app:read"))])
 def admin_list_jobs(request: Request):
     """兼容旧前端：返回已启用应用的 job_name 列表。"""
     items = store.list_apps(_db(request).conn, enabled_only=True)
     return {"items": [a["job_name"] for a in items]}
 
 
-@router.get("/devices")
+@router.get("/devices", dependencies=[Depends(require_perm("device:read"))])
 def admin_list_devices(request: Request, enabled_only: bool = Query(False)):
     return {
         "items": catalog.list_devices(
@@ -114,7 +115,7 @@ def admin_list_devices(request: Request, enabled_only: bool = Query(False)):
     }
 
 
-@router.post("/devices")
+@router.post("/devices", dependencies=[Depends(require_perm("device:write"))])
 def admin_create_device(request: Request, body: AdminCreateDevice):
     db = _db(request)
     with db.lock:
@@ -132,7 +133,7 @@ def admin_create_device(request: Request, body: AdminCreateDevice):
     return row
 
 
-@router.put("/devices/{device_id}")
+@router.put("/devices/{device_id}", dependencies=[Depends(require_perm("device:write"))])
 def admin_update_device(
     request: Request, device_id: str, body: AdminUpdateDevice
 ):
@@ -151,7 +152,10 @@ def admin_update_device(
     return row
 
 
-@router.delete("/devices/{device_id}")
+@router.delete(
+    "/devices/{device_id}",
+    dependencies=[Depends(require_perm("device:write"))],
+)
 def admin_delete_device(request: Request, device_id: str):
     db = _db(request)
     with db.lock:
@@ -162,7 +166,7 @@ def admin_delete_device(request: Request, device_id: str):
     return {"ok": True, "device_id": device_id}
 
 
-@router.get("/shops")
+@router.get("/shops", dependencies=[Depends(require_perm("shop:read"))])
 def admin_list_shops(request: Request, enabled_only: bool = Query(False)):
     return {
         "items": catalog.list_shops(
@@ -171,7 +175,7 @@ def admin_list_shops(request: Request, enabled_only: bool = Query(False)):
     }
 
 
-@router.post("/shops")
+@router.post("/shops", dependencies=[Depends(require_perm("shop:write"))])
 def admin_create_shop(request: Request, body: AdminCreateShop):
     db = _db(request)
     with db.lock:
@@ -191,7 +195,7 @@ def admin_create_shop(request: Request, body: AdminCreateShop):
     return row
 
 
-@router.put("/shops/{shop_key}")
+@router.put("/shops/{shop_key}", dependencies=[Depends(require_perm("shop:write"))])
 def admin_update_shop(request: Request, shop_key: str, body: AdminUpdateShop):
     db = _db(request)
     with db.lock:
@@ -210,7 +214,10 @@ def admin_update_shop(request: Request, shop_key: str, body: AdminUpdateShop):
     return row
 
 
-@router.delete("/shops/{shop_key}")
+@router.delete(
+    "/shops/{shop_key}",
+    dependencies=[Depends(require_perm("shop:write"))],
+)
 def admin_delete_shop(request: Request, shop_key: str):
     db = _db(request)
     with db.lock:
@@ -221,7 +228,10 @@ def admin_delete_shop(request: Request, shop_key: str):
     return {"ok": True, "shop_key": shop_key}
 
 
-@router.post("/shops/{shop_key}/accounts")
+@router.post(
+    "/shops/{shop_key}/accounts",
+    dependencies=[Depends(require_perm("shop:write"))],
+)
 def admin_create_account(
     request: Request, shop_key: str, body: AdminCreateAccount
 ):
@@ -242,7 +252,10 @@ def admin_create_account(
     return row
 
 
-@router.put("/shop-accounts/{account_id}")
+@router.put(
+    "/shop-accounts/{account_id}",
+    dependencies=[Depends(require_perm("shop:write"))],
+)
 def admin_update_account(
     request: Request, account_id: int, body: AdminUpdateAccount
 ):
@@ -262,7 +275,10 @@ def admin_update_account(
     return row
 
 
-@router.delete("/shop-accounts/{account_id}")
+@router.delete(
+    "/shop-accounts/{account_id}",
+    dependencies=[Depends(require_perm("shop:write"))],
+)
 def admin_delete_account(request: Request, account_id: int):
     db = _db(request)
     with db.lock:
@@ -272,7 +288,7 @@ def admin_delete_account(request: Request, account_id: int):
         db.conn.commit()
     return {"ok": True, "id": account_id}
 
-@router.get("/product-tasks")
+@router.get("/product-tasks", dependencies=[Depends(require_perm("product:read"))])
 def admin_list_product(
     request: Request,
     channel: str | None = None,
@@ -290,7 +306,7 @@ def admin_list_product(
     return {"items": items}
 
 
-@router.post("/product-tasks")
+@router.post("/product-tasks", dependencies=[Depends(require_perm("product:write"))])
 def admin_create_product(request: Request, body: AdminCreateProduct):
     db = _db(request)
     row = store.create_product_task(
@@ -305,7 +321,10 @@ def admin_create_product(request: Request, body: AdminCreateProduct):
     return row
 
 
-@router.post("/product-tasks/{task_id}/cancel")
+@router.post(
+    "/product-tasks/{task_id}/cancel",
+    dependencies=[Depends(require_perm("product:write"))],
+)
 def admin_cancel_product(request: Request, task_id: str):
     db = _db(request)
     row = store.cancel_product(db.conn, task_id)
@@ -315,7 +334,10 @@ def admin_cancel_product(request: Request, task_id: str):
     return row
 
 
-@router.post("/product-tasks/{task_id}/requeue")
+@router.post(
+    "/product-tasks/{task_id}/requeue",
+    dependencies=[Depends(require_perm("product:write"))],
+)
 def admin_requeue_product(request: Request, task_id: str):
     db = _db(request)
     row = store.requeue_product_by_id(db.conn, task_id)
@@ -325,7 +347,7 @@ def admin_requeue_product(request: Request, task_id: str):
     return row
 
 
-@router.get("/dispatch-tasks")
+@router.get("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:read"))])
 def admin_list_dispatch(
     request: Request,
     device_id: str | None = None,
@@ -345,7 +367,7 @@ def admin_list_dispatch(
     return {"items": items}
 
 
-@router.post("/dispatch-tasks")
+@router.post("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:write"))])
 def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
     db = _db(request)
     with db.lock:
@@ -378,10 +400,14 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         db.conn.commit()
+    publish_task_event(kind="task_updated", task=row)
     return row
 
 
-@router.post("/dispatch-tasks/batch")
+@router.post(
+    "/dispatch-tasks/batch",
+    dependencies=[Depends(require_perm("dispatch:write"))],
+)
 def admin_batch_dispatch(request: Request, body: AdminBatchDispatch):
     db = _db(request)
     with db.lock:
@@ -392,10 +418,17 @@ def admin_batch_dispatch(request: Request, body: AdminBatchDispatch):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         db.conn.commit()
+    publish_task_event(
+        kind="task_batch",
+        extra={"action": body.action, "result": result},
+    )
     return result
 
 
-@router.post("/dispatch-tasks/{task_id}/cancel")
+@router.post(
+    "/dispatch-tasks/{task_id}/cancel",
+    dependencies=[Depends(require_perm("dispatch:write"))],
+)
 def admin_cancel_dispatch(request: Request, task_id: str):
     db = _db(request)
     with db.lock:
@@ -403,10 +436,14 @@ def admin_cancel_dispatch(request: Request, task_id: str):
         db.conn.commit()
     if not row:
         raise HTTPException(404, "task not found")
+    publish_task_event(kind="task_updated", task=row)
     return row
 
 
-@router.post("/dispatch-tasks/{task_id}/pause")
+@router.post(
+    "/dispatch-tasks/{task_id}/pause",
+    dependencies=[Depends(require_perm("dispatch:write"))],
+)
 def admin_pause_dispatch(request: Request, task_id: str):
     db = _db(request)
     with db.lock:
@@ -414,10 +451,14 @@ def admin_pause_dispatch(request: Request, task_id: str):
         db.conn.commit()
     if not row or row.get("status") != "已暂停":
         raise HTTPException(400, "仅计划中/排队中可暂停")
+    publish_task_event(kind="task_updated", task=row)
     return row
 
 
-@router.post("/dispatch-tasks/{task_id}/requeue")
+@router.post(
+    "/dispatch-tasks/{task_id}/requeue",
+    dependencies=[Depends(require_perm("dispatch:write"))],
+)
 def admin_requeue_dispatch(request: Request, task_id: str):
     db = _db(request)
     with db.lock:
@@ -425,10 +466,14 @@ def admin_requeue_dispatch(request: Request, task_id: str):
         db.conn.commit()
     if not row:
         raise HTTPException(404, "task not found")
+    publish_task_event(kind="task_updated", task=row)
     return row
 
 
-@router.post("/dispatch-tasks/{task_id}/run-now")
+@router.post(
+    "/dispatch-tasks/{task_id}/run-now",
+    dependencies=[Depends(require_perm("dispatch:write"))],
+)
 def admin_run_now_dispatch(request: Request, task_id: str):
     """立即执行：计划中/暂停/排队/失败/成功 → 立刻排队可领。"""
     db = _db(request)
@@ -442,10 +487,14 @@ def admin_run_now_dispatch(request: Request, task_id: str):
         db.conn.commit()
     if not row or row.get("status") != "排队中":
         raise HTTPException(400, "当前状态不可立即执行")
+    publish_task_event(kind="task_updated", task=row)
     return row
 
 
-@router.delete("/dispatch-tasks/{task_id}")
+@router.delete(
+    "/dispatch-tasks/{task_id}",
+    dependencies=[Depends(require_perm("dispatch:write"))],
+)
 def admin_delete_dispatch(request: Request, task_id: str):
     db = _db(request)
     with db.lock:
@@ -453,15 +502,16 @@ def admin_delete_dispatch(request: Request, task_id: str):
         db.conn.commit()
     if not ok:
         raise HTTPException(404, "task not found")
+    publish_task_event(kind="task_deleted", task_id=task_id)
     return {"ok": True, "task_id": task_id}
 
 
-@router.get("/logs/apps")
+@router.get("/logs/apps", dependencies=[Depends(require_perm("log:read"))])
 def admin_log_apps():
     return {"items": logs_view.list_log_apps()}
 
 
-@router.get("/logs")
+@router.get("/logs", dependencies=[Depends(require_perm("log:read"))])
 def admin_log_files(
     app: str = Query(..., description="日志子目录名，如 doudian_publish"),
     limit: int = Query(100, ge=1, le=500),
@@ -472,7 +522,7 @@ def admin_log_files(
         raise HTTPException(400, str(exc)) from exc
 
 
-@router.get("/logs/content")
+@router.get("/logs/content", dependencies=[Depends(require_perm("log:read"))])
 def admin_log_content(
     app: str = Query(...),
     file: str = Query(..., description="文件名 *.log"),

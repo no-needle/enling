@@ -24,8 +24,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import store
 from .db import Database
+from .events import get_event_hub
 from .seed import maybe_seed
-from .routers import admin, dispatch, heartbeat, tasks
+from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, tasks, ws
 
 _log = logging.getLogger("taskhub_server")
 
@@ -38,6 +39,7 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
         db = Database(db_path)
         maybe_seed(db.conn)
         app.state.db = db
+        get_event_hub().bind_loop(asyncio.get_running_loop())
 
         async def _promote_loop() -> None:
             while True:
@@ -86,7 +88,10 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
     app.include_router(tasks.router)
     app.include_router(dispatch.router)
     app.include_router(heartbeat.router)
+    app.include_router(auth_api.router)
     app.include_router(admin.router)
+    app.include_router(iam_admin.router)
+    app.include_router(ws.router)
     return app
 
 

@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { clearSession, getJwt, setSession } from './auth'
 
 const KEY_BASE = 'taskhub_api_base'
 const KEY_TOKEN = 'taskhub_token'
@@ -18,12 +19,108 @@ export function saveConfig({ baseURL, token }) {
 function client() {
   const { baseURL, token } = getConfig()
   const headers = {}
-  if (token) headers['X-Auth-Token'] = token
-  return axios.create({
+  const jwt = getJwt()
+  if (jwt) headers.Authorization = `Bearer ${jwt}`
+  else if (token) headers['X-Auth-Token'] = token
+  const c = axios.create({
     baseURL: baseURL || '',
     headers,
     timeout: 30000,
   })
+  c.interceptors.response.use(
+    (res) => res,
+    (err) => {
+      const status = err?.response?.status
+      if (status === 401 && !window.location.pathname.startsWith('/login')) {
+        clearSession()
+        window.location.assign('/login')
+      }
+      return Promise.reject(err)
+    },
+  )
+  return c
+}
+
+export async function login(username, password) {
+  const { data } = await client().post('/api/auth/login', { username, password })
+  setSession({ access_token: data.access_token, user: data.user })
+  return data
+}
+
+export function logout() {
+  clearSession()
+}
+
+export async function fetchMe() {
+  const { data } = await client().get('/api/auth/me')
+  return data.user
+}
+
+export async function listIamPermissions() {
+  const { data } = await client().get('/api/admin/iam/permissions')
+  return data.items || []
+}
+
+export async function listIamRoles() {
+  const { data } = await client().get('/api/admin/iam/roles')
+  return data.items || []
+}
+
+export async function updateIamRole(roleKey, permissions) {
+  const { data } = await client().put(`/api/admin/iam/roles/${encodeURIComponent(roleKey)}`, {
+    permissions,
+  })
+  return data
+}
+
+export async function listIamUsers() {
+  const { data } = await client().get('/api/admin/iam/users')
+  return data.items || []
+}
+
+export async function createIamUser(body) {
+  const { data } = await client().post('/api/admin/iam/users', body)
+  return data
+}
+
+export async function updateIamUser(userId, body) {
+  const { data } = await client().put(`/api/admin/iam/users/${userId}`, body)
+  return data
+}
+
+export async function deleteIamUser(userId) {
+  const { data } = await client().delete(`/api/admin/iam/users/${userId}`)
+  return data
+}
+
+/** 任务状态 WebSocket；token 优先 JWT */
+export function connectTaskSocket(onEvent) {
+  const { baseURL } = getConfig()
+  const jwt = getJwt()
+  const gateway = getConfig().token
+  const token = jwt || gateway || ''
+  let wsBase = baseURL
+  if (!wsBase) {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+    wsBase = `${proto}//${location.host}`
+  } else {
+    wsBase = wsBase.replace(/^http/, 'ws')
+  }
+  const url = `${wsBase.replace(/\/$/, '')}/api/ws?token=${encodeURIComponent(token)}`
+  const ws = new WebSocket(url)
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data)
+      onEvent && onEvent(msg)
+    } catch {
+      /* ignore */
+    }
+  }
+  const ping = setInterval(() => {
+    if (ws.readyState === WebSocket.OPEN) ws.send('ping')
+  }, 25000)
+  ws.addEventListener('close', () => clearInterval(ping))
+  return ws
 }
 
 export async function fetchStats() {
