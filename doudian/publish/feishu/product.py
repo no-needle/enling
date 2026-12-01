@@ -27,6 +27,9 @@ import os
 # re：完整类目按 > 分割；运费名【】截取。
 import re
 
+# struct：读 PNG/JPEG 头里的宽高，免引入 Pillow。
+import struct
+
 # Path：素材路径。
 from pathlib import Path
 
@@ -95,6 +98,144 @@ def list_images(folder: Path) -> list[Path]:
         files.extend(folder.glob(ext))
     uniq = {p.resolve(): p for p in files}
     return sorted(uniq.values(), key=lambda p: p.name)
+
+
+def read_image_size(path: str | Path) -> tuple[int, int]:
+    """只读文件头得到 ``(宽, 高)``，支持 PNG / JPEG。
+
+    知识点：PNG 固定 IHDR；JPEG 需扫 SOF0/1/2 等帧头。
+    不解码整图，避免上架前核对拖慢 IO。
+    """
+    p = Path(path)
+    raw = p.read_bytes()
+    if len(raw) < 24:
+        raise ValueError(f"图片过小无法读尺寸: {p.name}")
+
+    # PNG：签名 8 字节 + IHDR 长度/类型后紧跟 4+4 宽高（大端）
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        width, height = struct.unpack(">II", raw[16:24])
+        if width <= 0 or height <= 0:
+            raise ValueError(f"PNG 尺寸非法: {p.name} {width}x{height}")
+        return int(width), int(height)
+
+    # JPEG：以 FF D8 开头，段格式 FF xx + 2 字节长度
+    if raw.startswith(b"\xff\xd8"):
+        i = 2
+        n = len(raw)
+        while i + 9 < n:
+            if raw[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and raw[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = raw[i]
+            i += 1
+            # 无长度的独立标记
+            if marker in (0xD8, 0xD9) or marker == 0x01 or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack(">H", raw[i : i + 2])[0]
+            if seg_len < 2:
+                break
+            # SOF0/1/2/3/5/6/7/9/10/11/13/14/15：精度 1B + 高 2B + 宽 2B
+            if marker in (
+                0xC0,
+                0xC1,
+                0xC2,
+                0xC3,
+                0xC5,
+                0xC6,
+                0xC7,
+                0xC9,
+                0xCA,
+                0xCB,
+                0xCD,
+                0xCE,
+                0xCF,
+            ):
+                if i + 7 > n:
+                    break
+                height, width = struct.unpack(">HH", raw[i + 3 : i + 7])
+                if width <= 0 or height <= 0:
+                    raise ValueError(f"JPEG 尺寸非法: {p.name} {width}x{height}")
+                return int(width), int(height)
+            i += seg_len
+        raise ValueError(f"JPEG 未找到帧尺寸: {p.name}")
+
+    raise ValueError(f"不支持的图片格式（仅 PNG/JPEG）: {p.name}")
+
+
+def aspect_ratio_matches(
+    width: int,
+    height: int,
+    ratio_w: int,
+    ratio_h: int,
+    *,
+    tol: float = 0.02,
+) -> bool:
+    """判断宽高比是否接近 ``ratio_w:ratio_h``。
+
+    ``tol``：相对误差上限（默认 2%）。1:1 时等价于近似正方形；
+    3:4 允许压缩/裁切带来的少量像素偏差。
+    """
+    if width <= 0 or height <= 0 or ratio_w <= 0 or ratio_h <= 0:
+        return False
+    expect = float(ratio_w) / float(ratio_h)
+    actual = float(width) / float(height)
+    return abs(actual - expect) <= tol
+
+
+def validate_main_image_aspects(
+    *,
+    pc_paths: list[Path],
+    phone_paths: list[Path],
+    tol: float = 0.02,
+) -> list[str]:
+    """上架前核对主图比例：电脑必须约 1:1，手机必须约 3:4。
+
+    返回错误文案列表（空表示通过）。读尺寸失败也记入错误，避免带病上传。
+    """
+    errors: list[str] = []
+
+    def _check(
+        paths: list[Path],
+        *,
+        label: str,
+        ratio_w: int,
+        ratio_h: int,
+        expect_text: str,
+    ) -> None:
+        for path in paths:
+            try:
+                w, h = read_image_size(path)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{label}无法读取尺寸: {path.name}（{exc}）")
+                continue
+            if aspect_ratio_matches(w, h, ratio_w, ratio_h, tol=tol):
+                continue
+            errors.append(
+                f"{label}尺寸不符合{expect_text}要求: {path.name} "
+                f"实际={w}x{h}（约 {w}:{h}）"
+            )
+
+    _check(
+        pc_paths,
+        label="电脑端主图",
+        ratio_w=1,
+        ratio_h=1,
+        expect_text="1:1",
+    )
+    _check(
+        phone_paths,
+        label="手机端主图",
+        ratio_w=3,
+        ratio_h=4,
+        expect_text="3:4",
+    )
+    return errors
 
 
 def ensure_first(paths: list[Path], first: Any) -> list[Path]:

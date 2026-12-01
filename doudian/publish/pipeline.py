@@ -6,12 +6,13 @@
 把飞书/影刀 ``当前商品`` + 素材目录编排成：
 
 1. 解析类目 / 运费
-2. ``batchupload`` 传图（默认一张一张，张间随机间隔 5–10 秒）
+2. 传图前核对主图比例：电脑端约 **1:1**、手机端约 **3:4**；不符则写入 ``block`` 中止
+3. ``batchupload`` 传图（默认一张一张，张间随机间隔 5–10 秒）
    - 每张上传后：``getBadWordHint`` 图片检测 + ``submitPredictTask``
    - **首张电脑主图后**：标题敏感词 → AI 推荐类目 ``predictCategoryN``（软）
      → **立刻 ``getSchema``**
-3. 其余图继续传完 → 随机等 2–4 分钟 → 填属性 / 拼 model → ``addWithSchema``
-4. （``getSchema`` 不再等全部传完；AI 推荐不覆盖飞书类目）
+4. 其余图继续传完 → 随机等 2–4 分钟 → 填属性 / 拼 model → ``addWithSchema``
+5. （``getSchema`` 不再等全部传完；AI 推荐不覆盖飞书类目）
 
 签名策略
 --------
@@ -72,6 +73,7 @@ from .feishu.product import (
     parse_freight_template_options,
     resolve_asset_dir,
     resolve_freight_id_safe,
+    validate_main_image_aspects,
 )
 from .product import (
     ProductApiError,
@@ -608,6 +610,25 @@ def publish_product(
         )
         dump_report(report, out_dir)
         return report
+
+    # 上传前硬校验：电脑 1:1、手机 3:4（只检本次会用到的张数）
+    pc_check = pc[: int(lim["pc"])]
+    phone_check = phone[: int(lim["phone"])] if phone else []
+    aspect_errors = validate_main_image_aspects(
+        pc_paths=pc_check,
+        phone_paths=phone_check,
+    )
+    if aspect_errors:
+        report["block"].extend(aspect_errors)
+        report["hint"] = (
+            "请将电脑端主图裁成 1:1（正方形），手机端主图裁成 3:4 后再上架"
+        )
+        dump_report(report, out_dir)
+        return report
+    report["ok"].append(
+        f"主图比例已核对：电脑{len(pc_check)}张≈1:1"
+        + (f"，手机{len(phone_check)}张≈3:4" if phone_check else "（无手机主图）")
+    )
 
     # 精简 PRODUCT.skus 或飞书规格模板
     if product.get("skus"):

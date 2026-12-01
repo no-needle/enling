@@ -2,15 +2,51 @@
 
 from __future__ import annotations
 
+# pathlib：临时 PNG。
+from pathlib import Path
+
+# struct：拼最小合法 PNG IHDR。
+import struct
+
+# zlib：IHDR 后需 CRC；用空 IDAT 即可被我们的读头逻辑跳过。
+import zlib
+
 from doudian.publish.feishu.product import (
+    aspect_ratio_matches,
     category_names_from_product,
     fill_category_properties,
     match_freight_id_from_options,
     parse_freight_template_list,
     parse_freight_template_options,
+    read_image_size,
     resolve_freight_id_safe,
+    validate_main_image_aspects,
 )
 from doudian.publish.pipeline import attach_product_identity, build_product_link
+
+
+def _write_png(path: Path, width: int, height: int) -> Path:
+    """写入仅含 IHDR 的最小 PNG（无像素数据也对 read_image_size 足够）。"""
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    # 1x1 空压缩块：读尺寸只看 IHDR，不依赖 IDAT 内容
+    idat = zlib.compress(b"\x00" + b"\x00\x00\x00" * max(1, width), 9)
+    raw = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
+    )
+    path.write_bytes(raw)
+    return path
 
 
 def test_category_names_from_full_path():
@@ -124,3 +160,30 @@ def test_attach_product_identity():
     assert report["product_id"] == report["商品ID"]
     assert report["商品链接"] == report["product_url"]
     assert "id=3855579737938329914" in report["商品链接"]
+
+
+def test_read_image_size_png(tmp_path: Path):
+    p = _write_png(tmp_path / "sq.png", 800, 800)
+    assert read_image_size(p) == (800, 800)
+
+
+def test_aspect_ratio_matches():
+    assert aspect_ratio_matches(800, 800, 1, 1)
+    assert not aspect_ratio_matches(800, 1000, 1, 1)
+    assert aspect_ratio_matches(750, 1000, 3, 4)
+    assert not aspect_ratio_matches(1000, 1000, 3, 4)
+
+
+def test_validate_main_image_aspects_ok_and_fail(tmp_path: Path):
+    pc_ok = _write_png(tmp_path / "pc.png", 800, 800)
+    phone_ok = _write_png(tmp_path / "phone.png", 750, 1000)
+    assert validate_main_image_aspects(pc_paths=[pc_ok], phone_paths=[phone_ok]) == []
+
+    pc_bad = _write_png(tmp_path / "pc_bad.png", 800, 1000)
+    phone_bad = _write_png(tmp_path / "phone_bad.png", 800, 800)
+    errs = validate_main_image_aspects(
+        pc_paths=[pc_bad],
+        phone_paths=[phone_bad],
+    )
+    assert any("电脑端主图" in e and "1:1" in e for e in errs)
+    assert any("手机端主图" in e and "3:4" in e for e in errs)
