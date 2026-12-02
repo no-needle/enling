@@ -26,7 +26,7 @@ from . import store
 from .db import Database
 from .events import get_event_hub
 from .seed import maybe_seed
-from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, tasks, ws
+from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, settings_api, tasks, ws
 
 _log = logging.getLogger("taskhub_server")
 
@@ -91,6 +91,9 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
     app.include_router(auth_api.router)
     app.include_router(admin.router)
     app.include_router(iam_admin.router)
+    # TEMP: queue_mode — remove when /tasks retired
+    app.include_router(settings_api.admin_router)
+    app.include_router(settings_api.worker_router)
     app.include_router(ws.router)
     return app
 

@@ -128,6 +128,17 @@ export async function fetchStats() {
   return data
 }
 
+/** TEMP: 队列模式开关（渠道队列退役后删除） */
+export async function fetchQueueMode() {
+  const { data } = await client().get('/api/admin/settings/queue-mode')
+  return data
+}
+
+export async function saveQueueMode(body) {
+  const { data } = await client().put('/api/admin/settings/queue-mode', body)
+  return data
+}
+
 export async function listJobs() {
   const { data } = await client().get('/api/admin/jobs')
   return data.items || []

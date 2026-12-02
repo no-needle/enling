@@ -191,6 +191,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
     from .iam import ensure_iam_schema
 
     ensure_iam_schema(conn)
+    # TEMP: queue_mode 等键值配置（渠道队列开关退役后可删）
+    from .settings import ensure_settings_schema
+
+    ensure_settings_schema(conn)
     conn.executescript(
         """
         CREATE INDEX IF NOT EXISTS idx_dispatch_queue
