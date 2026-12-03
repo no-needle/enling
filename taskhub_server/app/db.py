@@ -38,6 +38,9 @@ STATUS_FAIL = "失败"
 STATUS_SCHEDULED = "计划中"
 STATUS_PAUSED = "已暂停"
 STATUS_IMPORTED = "已转入任务队列"
+STATUS_WAIT_UPSTREAM = "等待上游"
+STATUS_PREP_RETRY = "等待重试"
+FEISHU_PREP_JOB = "doudian_prepare_feishu"
 
 ALL_STATUSES = (
     STATUS_SCHEDULED,
@@ -46,6 +49,8 @@ ALL_STATUSES = (
     STATUS_RUNNING,
     STATUS_OK,
     STATUS_FAIL,
+    STATUS_WAIT_UPSTREAM,
+    STATUS_PREP_RETRY,
 )
 
 # 领取租约默认秒数；超时未 ack 则回收为「排队中」。

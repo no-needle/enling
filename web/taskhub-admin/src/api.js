@@ -178,6 +178,11 @@ export async function createDispatch(body) {
   return data
 }
 
+export async function updateDispatchPayload(taskId, body) {
+  const { data } = await client().put(`/api/admin/dispatch-tasks/${encodeURIComponent(taskId)}/payload`, body)
+  return data
+}
+
 export async function cancelDispatch(taskId) {
   const { data } = await client().post(`/api/admin/dispatch-tasks/${taskId}/cancel`)
   return data

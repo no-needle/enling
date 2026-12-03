@@ -11,7 +11,7 @@
     from doudian import ensure_login, switch_shop, DoudianPublishBrowser
 """
 
-from .browser.auth import ensure_login, on_merchant_homepage, switch_shop
+from .browser.auth import ensure_login, logout, on_merchant_homepage, switch_shop
 from .browser.login import (
     BrowserLoginError,
     ensure_browser_login,
@@ -79,6 +79,7 @@ __all__ = [
     "prepare_publish_browser",
     "DoudianPublishBrowser",
     "ensure_login",
+    "logout",
     "switch_shop",
     "on_merchant_homepage",
     "ensure_target_shop",

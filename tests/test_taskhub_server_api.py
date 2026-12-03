@@ -138,6 +138,25 @@ def test_product_next_ack_flow(client: TestClient):
     assert any(x["task_id"] == tid for x in listed.json()["items"])
 
 
+def test_dispatch_payload_edit_preserves_route_and_locks_after_claim(client: TestClient):
+    created = client.post("/api/admin/dispatch-tasks", json={
+        "job": "doudian_publish", "assign_device": True, "device_id": "box-a",
+        "payload": {"channel_task": {"task_id": "old-1", "record_id": "rec_old"}},
+    }).json()
+    endpoint = f"/api/admin/dispatch-tasks/{created['task_id']}/payload"
+    update = {"payload": {"record_id": "rec_new", "custom": [1]}, "expected_updated_at": created["updated_at"]}
+    assert client.put(endpoint, json={"payload": {"custom": [1]}}).status_code == 400
+    saved = client.put(endpoint, json=update)
+    assert saved.status_code == 200
+    assert saved.json()["device_id"] == "box-a"
+    assert saved.json()["payload"]["source_task_id"] == "old-1"
+    assert saved.json()["payload"]["channel_task"]["record_id"] == "rec_new"
+    assert client.put(endpoint, json=update).status_code == 409
+    taken = client.get("/dispatch/next", params={"device_id": "box-a", "timeout": 0}).json()
+    assert taken["payload"]["task_param"] == update["payload"]
+    assert client.put(endpoint, json={"payload": {"record_id": "rec_other"}}).status_code == 409
+
+
 def test_product_import_moves_only_eligible_tasks_once(client: TestClient):
     source = {"channel": "抖音", "shop": "店A"}
     seed = [
@@ -298,6 +317,60 @@ def test_dispatch_prefers_own_device_and_reports_runtime_device(client: TestClie
     listed = {row["task_id"]: row for row in client.get(endpoint).json()["items"]}
     assert listed[shared["task_id"]]["payload"]["run_device_id"] == ["box-a"]
     assert listed[other["task_id"]]["status"] == "排队中"
+
+
+def test_feishu_upstream_retries_and_creates_configured_downstream(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    from common.feishu.auth import FeishuApiError
+    from taskhub_server.app import feishu_preparation
+
+    monkeypatch.setattr("taskhub_server.app.main.prepare_next", lambda path: None)
+    product = {"记录id": "rec-prepare", "上架属性": {"品牌": "A"}, "规格模板_list": {"颜色": ["红色"]}}
+    attempts = []
+
+    def load(source):
+        assert source["record_id"] == "rec-prepare"
+        attempts.append(source)
+        if len(attempts) == 1:
+            raise FeishuApiError("限流", code=1254290)
+        return product
+
+    monkeypatch.setattr(feishu_preparation, "_load_product", load)
+    created = client.post("/api/admin/dispatch-tasks", json={
+        "job": "doudian_publish", "prepare_feishu": True,
+        "assign_device": True, "device_ids": ["worker"], "priority": 7,
+        "payload": {"mode": "once", "task_param": {"record_id": "rec-prepare"}},
+    })
+    assert created.status_code == 200
+    task = created.json()
+    upstream = task["task_id"]
+    assert task["job"] == "doudian_prepare_feishu"
+    assert task["payload"]["downstream"]["device_ids"] == ["worker"]
+    assert "downstream_task_id" not in task["payload"]
+    params = {"device_id": "worker", "timeout": 0}
+    assert client.get("/dispatch/next", params=params).status_code == 204
+
+    db = client.app.state.db
+    feishu_preparation.prepare_next(db.path)
+    rows = {row["task_id"]: row for row in client.get("/api/admin/dispatch-tasks").json()["items"]}
+    assert rows[upstream]["status"] == "等待重试"
+    assert list(rows) == [upstream]
+    assert rows[upstream]["next_run_at"]
+    assert client.get("/dispatch/next", params=params).status_code == 204
+    with db.lock:
+        db.conn.execute("UPDATE dispatch_tasks SET next_run_at = NULL WHERE task_id = ?", (upstream,))
+        db.conn.commit()
+    feishu_preparation.prepare_next(db.path)
+    taken = client.get("/dispatch/next", params=params).json()
+    assert taken["task_id"] != upstream
+    assert taken["device_id"] == "worker"
+    assert taken["priority"] == 7
+    assert taken["payload"]["task_param"] == product
+    assert taken["payload"]["prepared_upstream_task_id"] == upstream
+    rows = {row["task_id"]: row for row in client.get("/api/admin/dispatch-tasks").json()["items"]}
+    assert rows[upstream]["payload"]["downstream_task_id"] == taken["task_id"]
+    client.post(f"/api/admin/dispatch-tasks/{upstream}/run-now")
+    feishu_preparation.prepare_next(db.path)
+    assert len(attempts) == 2
 
 
 def test_dispatch_once_at_promote(client: TestClient):

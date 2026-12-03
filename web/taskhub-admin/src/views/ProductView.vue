@@ -23,6 +23,7 @@
       <el-form-item>
         <el-button type="primary" @click="load">查询</el-button>
         <el-button v-if="!legacy" type="success" @click="showCreate = true">入队</el-button>
+        <el-checkbox v-if="legacy" v-model="prepareFeishu">先准备飞书参数</el-checkbox>
         <el-button
           type="primary"
           :loading="importing"
@@ -109,6 +110,7 @@ import {
 } from '../api'
 
 const legacy = ref(false)
+const prepareFeishu = ref(true)
 const statuses = computed(() => legacy.value
   ? ['排队中', '执行中', '处理完成', '异常', '超时']
   : ['排队中', '执行中', '成功', '失败', '已转入任务队列'])
@@ -163,7 +165,7 @@ async function joinTasks(tasks) {
     const task_ids = tasks.map((row) => row.task_id)
     // 使用展示列表时提交的条件，避免把用户尚未查询的新筛选带到复制请求。
     const { imported, skipped } = legacy.value
-      ? await copyLegacyProductTasks({ ...lastQuery.value, task_ids })
+      ? await copyLegacyProductTasks({ ...lastQuery.value, task_ids, prepare_feishu: prepareFeishu.value })
       : await importProductTasks({ task_ids })
     if (skipped) {
       ElMessage.warning(`已加入 ${imported} 条，跳过 ${skipped} 条重复或不可用的任务`)

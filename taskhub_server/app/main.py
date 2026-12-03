@@ -25,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import store
 from .db import Database
 from .events import get_event_hub
+from .feishu_preparation import prepare_next
 from .seed import maybe_seed
 from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, settings_api, tasks, ws
 
@@ -57,12 +58,27 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
                 await asyncio.sleep(2)
 
         tick = asyncio.create_task(_promote_loop())
+        async def _prepare_loop() -> None:
+            while True:
+                try:
+                    # I/O 交给线程，避免规格表分页等待阻塞网关和心跳。
+                    await asyncio.to_thread(prepare_next, db.path)
+                except Exception:  # noqa: BLE001
+                    _log.exception("飞书准备任务调度失败")
+                await asyncio.sleep(2)
+
+        prep = asyncio.create_task(_prepare_loop())
         try:
             yield
         finally:
             tick.cancel()
+            prep.cancel()
             try:
                 await tick
+            except asyncio.CancelledError:
+                pass
+            try:
+                await prep
             except asyncio.CancelledError:
                 pass
             db.close()

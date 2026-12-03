@@ -47,6 +47,7 @@ class AdminCopyLegacyProduct(BaseModel):
     shop: str = ""
     status: str | None = None
     task_ids: list[str] = Field(min_length=1, max_length=200)
+    prepare_feishu: bool = False
 
 
 class AdminCreateProduct(BaseModel):
@@ -79,6 +80,7 @@ class AdminCreateDispatch(BaseModel):
     schedule_expr: str = ""
     shop_key: str = ""
     account_name: str = ""
+    prepare_feishu: bool = False
 
     @field_validator("job")
     @classmethod
@@ -127,6 +129,13 @@ class AdminUpdateApp(BaseModel):
     env_packages: list[str] | None = None
     default_payload: dict[str, Any] | None = None
     enabled: bool | None = None
+
+
+class AdminUpdateDispatchPayload(BaseModel):
+    """替换可编辑的业务参数，更新时间用于检测并发修改。"""
+
+    payload: dict[str, Any]
+    expected_updated_at: str | None = None
 
 
 class AdminBatchDispatch(BaseModel):

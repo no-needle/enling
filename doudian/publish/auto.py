@@ -42,13 +42,17 @@ from pathlib import Path
 # typing：报告。
 from typing import Any
 
+# urlsplit：按域名和路径识别店铺接口，查询串中的签名和凭据不参与匹配。
+from urllib.parse import urlsplit
+
 from common.defaults import resolve_cdp_url
 from common.db import DbError
 from common.runlog import get_logger
 from common.taskhub import TaskHubClient, TaskHubError
 
 from ..browser.auth import ensure_login as doudian_ensure_login
-from ..browser.login import BrowserLoginError, resolve_home_url, url_looks_like_login
+from ..browser.auth import logout as doudian_logout
+from ..browser.login import BrowserLoginError, resolve_home_url
 from ..browser.runtime import DoudianPublishBrowser
 from ..browser.shop_switch import read_current_shop_name, resolve_shop_name
 from .feishu.assets import AssetError, prepare_product_assets
@@ -83,40 +87,80 @@ class AutoPublishError(Exception):
     """自动上架编排失败。"""
 
 
-def _verify_publish_shop(browser: DoudianPublishBrowser, target: str, *, login: bool) -> None:
-    """在商家主页核对顶栏店名，避免将商品提交到其他店铺。"""
+def _verify_publish_shop(
+    browser: DoudianPublishBrowser, target: str, *, login: bool, login_phone: str | None = None
+) -> None:
+    """优先用商家后台返回的店名核对上架目标，缺少响应时读顶栏。"""
     if not target:
         raise AutoPublishError("未提供上架目标店铺，已停止上架")
 
     page = browser.page
     log = get_logger("doudian.publish.auto")
-    if login:
-        # 关闭公共登录入口的自动切店，让本次上架先核对原有会话的店铺。
-        doudian_ensure_login(browser, shop=target, switch_after=False)
-    else:
-        page.goto(resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
+    response_shop = ""
+    shop_requests = set()
 
-    # 店名做完整比对，避免同品牌、不同后缀的门店被当作同一家。
-    current = read_current_shop_name(page)
-    if current and current != target and login:
-        log.info("步骤:当前店铺与任务不符，退出后重新登录 current=%s target=%s", current, target)
+    def remember_shop_request(request: Any) -> None:
+        url = urlsplit(request.url)
+        if url.hostname == "fxg.jinritemai.com" and url.path == "/center/qualification/shop/info":
+            shop_requests.add(request)
+
+    def capture_shop_response(response: Any) -> None:
+        nonlocal response_shop
+        if response.request not in shop_requests:
+            return
+        shop_requests.discard(response.request)
+        if not response.ok:
+            return
         try:
-            # Playwright 精确匹配退出入口。入口藏在菜单中时，由操作人打开菜单并退出。
-            logout = page.get_by_text("退出登录", exact=True)
-            if logout.count() == 1 and logout.is_visible():
-                logout.click(timeout=5_000)
-            else:
-                log.warning("步骤:请在抖店浏览器中退出当前账号，等待进入登录页")
-            page.wait_for_url(url_looks_like_login, timeout=60_000)
-        except Exception as exc:
-            raise AutoPublishError("未能确认已退出当前抖店账号，已停止上架") from exc
+            body = response.json()
+        except Exception:  # noqa: BLE001
+            # 响应体读取失败时，由现有页面店名校验兜底。
+            return
+        if not isinstance(body, dict) or body.get("code") != 0:
+            return
+        data = body.get("data")
+        name = data.get("shop_name") if isinstance(data, dict) else None
+        if isinstance(name, str) and name.strip():
+            response_shop = name.strip()
 
-        # 复用已有登录流程处理短信、选店和人工验证码，退出后仅重登一次。
-        doudian_ensure_login(browser, shop=target, switch_after=False, navigate=False)
-        current = read_current_shop_name(page)
+    def current_shop() -> str:
+        if not response_shop and shop_requests:
+            # 只在页面已经发出查询时短暂等待，让 Playwright 派发响应事件。
+            page.wait_for_timeout(800)
+        return response_shop or read_current_shop_name(page)
 
-    if current != target:
-        raise AutoPublishError(f"无法确认上架店铺，任务店铺={target}，当前店铺={current or '未识别'}")
+    # 必须在导航或登录前挂钩，浏览器自行管理 Cookie 和请求签名。
+    page.on("request", remember_shop_request)
+    page.on("response", capture_shop_response)
+    try:
+        if login:
+            # 关闭公共登录入口的自动切店，让本次上架先核对原有会话的店铺。
+            doudian_ensure_login(browser, shop=target, switch_after=False, phone=login_phone)
+        else:
+            page.goto(resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
+
+        # 店名做完整比对，避免同品牌、不同后缀的门店被当作同一家。
+        current = current_shop()
+        if current and current != target and login:
+            log.info("步骤:当前店铺与任务不符，退出后重新登录 current=%s target=%s", current, target)
+            try:
+                doudian_logout(page)
+            except BrowserLoginError as exc:
+                raise AutoPublishError(f"抖店退登失败，已停止上架：{exc}") from exc
+
+            # 退登前发起的请求可能晚到，重登只接收本阶段的新请求。
+            shop_requests.clear()
+            response_shop = ""
+            # 复用已有登录流程处理短信、选店和人工验证码，退出后仅重登一次。
+            doudian_ensure_login(browser, shop=target, switch_after=False, navigate=False, phone=login_phone)
+            current = current_shop()
+
+        if current != target:
+            raise AutoPublishError(f"无法确认上架店铺，任务店铺={target}，当前店铺={current or '未识别'}")
+    finally:
+        page.remove_listener("response", capture_shop_response)
+        page.remove_listener("request", remember_shop_request)
+
 
 
 def _env(name: str, default: str = "") -> str:
@@ -192,6 +236,7 @@ def publish_from_task_params(
     write_db: bool = True,
     prefer_local_assets: bool = False,
     ensure_login: bool = True,
+    login_phone: str | None = None,
     shop: str | None = None,
     browser: DoudianPublishBrowser | None = None,
     close_browser: bool | None = None,
@@ -264,7 +309,7 @@ def publish_from_task_params(
         assert publish_browser is not None
 
         try:
-            _verify_publish_shop(publish_browser, target_shop, login=ensure_login)
+            _verify_publish_shop(publish_browser, target_shop, login=ensure_login, login_phone=login_phone)
         except BrowserLoginError as exc:
             raise AutoPublishError(str(exc)) from exc
 
@@ -419,6 +464,7 @@ def publish_one_record(
     enable_spec_code: bool = False,
     use_spec_db: bool = True,
     ensure_login: bool = True,
+    login_phone: str | None = None,
     shop: str | None = None,
     freight_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -451,6 +497,7 @@ def publish_one_record(
         use_spec_db=False,
         update_feishu=True,
         ensure_login=ensure_login,
+        login_phone=login_phone,
         shop=shop,
         freight_config=freight_config,
     )

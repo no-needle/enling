@@ -75,6 +75,9 @@ def process_one_dispatch(
     task_id = env["task_id"]
     job = env["job"]
     payload = env["payload"]
+    if job == "doudian_publish" and isinstance(payload.get("shop_info"), dict):
+        # 多设备路由的信封可能仍携带首选设备，consumer 才是本次实际领取的设备。
+        payload = {**payload, "_worker_device_id": raw.get("consumer") or env.get("device_id")}
     pkgs = list(env["env_packages"] or [])
     logger.info(
         "步骤:执行调度任务 task_id=%s job=%s device=%s pkgs=%s",

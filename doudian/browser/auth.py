@@ -20,6 +20,7 @@
 --------
 - ``ensure_login(browser, shop=...)``：上面两条分支的统一入口
 - ``switch_shop(page, shop)``：仅主页切店（分支 2 的实现）
+- ``logout(page)``：从当前浏览器退出并确认回到登录页
 - ``on_merchant_homepage(page, cookies=...)``：是否已在账号主页
 
 标准库 / 第三方
@@ -40,6 +41,9 @@ from pathlib import Path
 # typing：browser / page / 摘要。
 from typing import Any
 
+# urlsplit：仅按主机与路径识别 SSO 退登响应，忽略含临时凭据的查询串。
+from urllib.parse import urlsplit
+
 from common.runlog import get_logger
 
 from .login import (
@@ -57,6 +61,7 @@ from .shop_switch import (
 __all__ = [
     "ensure_login",
     "switch_shop",
+    "logout",
     "on_merchant_homepage",
     "resolve_shop_name",
     "BrowserLoginError",
@@ -81,6 +86,57 @@ _HOMEPAGE_URL_HINTS = (
     "homepage/index",
     "fxg.jinritemai.com/ffa/",
 )
+
+
+def logout(page: Any, *, timeout_ms: int = 60_000) -> None:
+    """触发浏览器原生退登，确认 SSO 响应成功且已进入登录页。"""
+    if url_looks_like_login(page.url or ""):
+        return
+
+    deadline = time.monotonic() + timeout_ms / 1000
+
+    def remaining() -> int:
+        return max(1, int((deadline - time.monotonic()) * 1000))
+
+    def is_logout_response(response: Any) -> bool:
+        url = urlsplit(response.url)
+        return (
+            url.hostname == "fxg-sso.jinritemai.com"
+            and url.path.rstrip("/") == "/aff/logout"
+            and response.request.method == "POST"
+        )
+
+    try:
+        entry = page.get_by_text("退出登录", exact=True)
+        # 顶栏的用户菜单可能通过悬停或点击展开。优先定位账号区域。
+        for selector in ("[class*='usercenter']", "[class*='UserCenter']", ".headerShopName"):
+            if entry.count() == 1 and entry.is_visible():
+                break
+            menu = page.locator(selector).first
+            if menu.is_visible():
+                menu.hover(timeout=min(1000, remaining()))
+                if not (entry.count() == 1 and entry.is_visible()):
+                    menu.click(timeout=min(1000, remaining()))
+        if entry.count() != 1 or not entry.is_visible():
+            raise BrowserLoginError("抖店账号菜单中未找到唯一可见的「退出登录」入口")
+
+        # 先注册响应等待，再点击。Cookie 和 CSRF 由当前页面自行处理。
+        with page.expect_response(is_logout_response, timeout=remaining()) as pending:
+            entry.click(timeout=min(5000, remaining()))
+            dialog = page.get_by_role("dialog").filter(has_text="退出")
+            if dialog.count() == 1 and dialog.is_visible():
+                for label in ("确认退出", "退出登录", "确定"):
+                    confirm = dialog.get_by_role("button", name=label, exact=True)
+                    if confirm.count() == 1 and confirm.is_visible():
+                        confirm.click(timeout=min(5000, remaining()))
+                        break
+        if not pending.value.ok:
+            raise BrowserLoginError("抖店 SSO 退登请求失败")
+        page.wait_for_url(url_looks_like_login, timeout=remaining())
+    except BrowserLoginError:
+        raise
+    except Exception as exc:
+        raise BrowserLoginError("未能确认抖店 SSO 退登成功并返回登录页") from exc
 
 
 def switch_shop(page: Any, shop: str) -> dict[str, Any]:
@@ -183,6 +239,7 @@ def ensure_login(
     browser: Any,
     *,
     shop: str | None = None,
+    phone: str | None = None,
     timeout_sec: float | None = None,
     poll_sec: float = 3,
     navigate: bool = True,
@@ -202,6 +259,7 @@ def ensure_login(
     2. 已进账号主页（关键元素等）→ 当前店 ≠ 任务 ``shop`` 则 ``switch_shop``
 
     :param shop: 执行参数 / 任务 ``shop`` / ``销售店铺``
+    :param phone: 任务指定的短信登录账号，省略时由原有环境配置提供。
     :param switch_after: 已在主页时是否按 ``shop`` 切店（默认是）
     """
     log = get_logger("doudian.browser.auth")
@@ -328,12 +386,13 @@ def ensure_login(
                 continue
 
             on_login_ui = url_looks_like_login(last_url) or login_form_visible(page)
-            if on_login_ui and phone_login_enabled():
+            if on_login_ui and phone_login_enabled(phone=phone):
                 phone_login_done = True
                 log.info("步骤:判定未登录，走短信登录流程")
                 try:
                     phone_login_summary = ensure_phone_sms_login(
                         page,
+                        phone=phone,
                         cookies=cookies,
                         shop=target or None,
                     )
@@ -352,7 +411,7 @@ def ensure_login(
                 except BrowserLoginError as exc:
                     phone_login_summary = {"attempted": True, "error": str(exc)}
                     log.warning("步骤:短信登录失败，继续等待人工: %s", exc)
-            elif on_login_ui and not phone_login_enabled():
+            elif on_login_ui:
                 log.info(
                     "步骤:在登录页但未启用手机号自动登录，等待人工登录"
                 )

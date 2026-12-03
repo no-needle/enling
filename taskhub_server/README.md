@@ -6,9 +6,12 @@
 |------|------|------|
 | 渠道队列（兼容） | `/tasks/*`、`/task-statuses`、`/task-status` | 旧 channel+shop 商品单；`take_task` / `mode=loop` |
 | 任务队列（多脚本） | `/dispatch/next`、`/dispatch/ack` | `python -m scheduler` |
+
 | 管理 | `/api/admin/*` | Vue 管理页（JWT 或网关 Token） |
 | 登录 / IAM | `/api/auth/*`、`/api/admin/iam/*` | JWT 登录、用户/角色权限配置 |
 | 实时推送 | `WS /api/ws?token=` | 任务状态变更 |
+
+创建抖店任务时可选「先准备飞书参数，成功后生成上架任务」。店铺、账号、设备、执行时间和任务参数作为下游生成配置保存到上游。上游先单独入队，查询成功后创建下游。复制现网渠道任务时默认启用准备；限流和临时故障会退避重试，准备失败时可修正上游的 `source.record_id` 再重启。
 
 先在管理页 **应用** 登记可调度脚本（`job_name` / 默认参数 / env_packages），创建任务时**必须选择已启用应用**。  
 还可指定：定时计划（立即 / 定点一次 / cron）、优先级、是否指定设备、payload 任务参数。

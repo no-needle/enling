@@ -550,6 +550,7 @@ def take_dispatch_task(
                 """
                 SELECT * FROM dispatch_tasks
                 WHERE status = ?
+                  AND job != 'doudian_prepare_feishu'
                   AND (device_id = '' OR device_id = ?)
                   AND (device_ids_json = '[]' OR ? IN (SELECT value FROM json_each(device_ids_json)))
                   AND (next_run_at IS NULL OR next_run_at <= ?)
@@ -760,6 +761,7 @@ def run_now_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] |
         SET status = ?, error = '', next_run_at = ?,
             consumer = '', leased_until = NULL, updated_at = ?
         WHERE task_id = ? AND status IN (?, ?, ?, ?, ?)
+          AND NOT (job = 'doudian_prepare_feishu' AND status = '成功')
         """,
         (
             STATUS_QUEUED,

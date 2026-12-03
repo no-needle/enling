@@ -92,13 +92,23 @@
           </button>
         </template>
       </el-table-column>
-      <el-table-column prop="error" label="error" min-width="100" show-overflow-tooltip />
+      <el-table-column label="错误" min-width="155">
+        <template #default="{ row }">
+          <div v-if="row.error" class="task-error">
+            <el-tooltip :content="row.error" placement="top">
+              <span class="task-error-text">{{ row.error }}</span>
+            </el-tooltip>
+            <el-button link type="primary" size="small" @click.stop="copyText(row.error, '已复制错误信息')">复制</el-button>
+          </div>
+          <span v-else>—</span>
+        </template>
+      </el-table-column>
       <el-table-column label="操作" width="360" fixed="right">
         <template #default="{ row }">
           <el-button
             size="small"
             type="primary"
-            :disabled="row.status === '执行中'"
+            :disabled="row.status === '执行中' || (row.job === 'doudian_prepare_feishu' && row.status === '成功')"
             @click="onRunNow(row)"
           >
             立即执行
@@ -124,15 +134,30 @@
     </el-table>
 
     <el-dialog v-model="showPayload" title="任务参数 JSON" width="min(760px, 92vw)" destroy-on-close>
-      <div v-loading="detailLoading">
+      <el-input
+        v-if="editingPayload"
+        v-model="payloadDraft"
+        type="textarea"
+        :rows="17"
+        :disabled="savingPayload"
+        aria-label="编辑任务参数 JSON"
+      />
+      <div v-else v-loading="detailLoading">
         <div class="json-content" tabindex="0">
           <JsonNode :key="jsonViewVersion" :value="jsonTree" :expanded="jsonExpanded" />
         </div>
       </div>
       <template #footer>
-        <el-button :disabled="detailLoading" @click="setJsonExpanded(true)">全部展开</el-button>
-        <el-button :disabled="detailLoading" @click="setJsonExpanded(false)">全部收起</el-button>
-        <el-button type="primary" :disabled="detailLoading" @click="copyPayload">复制 JSON</el-button>
+        <template v-if="editingPayload">
+          <el-button :disabled="savingPayload" @click="editingPayload = false">取消编辑</el-button>
+          <el-button type="primary" :loading="savingPayload" @click="savePayload">保存参数</el-button>
+        </template>
+        <template v-else>
+          <el-button v-if="canEditPayload" :disabled="detailLoading" @click="editPayload">编辑参数</el-button>
+          <el-button :disabled="detailLoading" @click="setJsonExpanded(true)">全部展开</el-button>
+          <el-button :disabled="detailLoading" @click="setJsonExpanded(false)">全部收起</el-button>
+          <el-button type="primary" :disabled="detailLoading" @click="copyPayload">复制 JSON</el-button>
+        </template>
       </template>
     </el-dialog>
 
@@ -235,6 +260,9 @@
         <el-form-item v-if="form.schedule_type === 'cron'" label="Cron 表达式" required>
           <el-input v-model="form.cron_expr" placeholder="*/5 * * * *" />
         </el-form-item>
+        <el-form-item v-if="form.job === 'doudian_publish' && form.schedule_type !== 'cron'" label="上游任务">
+          <el-checkbox v-model="form.prepare_feishu">先准备飞书参数，成功后生成上架任务</el-checkbox>
+        </el-form-item>
         <el-form-item label="任务参数 JSON" required>
           <el-input v-model="form.payload_text" type="textarea" :rows="10" />
         </el-form-item>
@@ -264,13 +292,17 @@ import {
   pauseDispatch,
   requeueDispatch,
   runNowDispatch,
+  updateDispatchPayload,
 } from '../api'
 
-const statuses = ['计划中', '排队中', '已暂停', '执行中', '成功', '失败']
+const statuses = ['计划中', '等待上游', '等待重试', '排队中', '已暂停', '执行中', '成功', '失败']
 const loading = ref(false)
 const creating = ref(false)
 const showCreate = ref(false)
 const showPayload = ref(false)
+const editingPayload = ref(false)
+const savingPayload = ref(false)
+const payloadDraft = ref('')
 const jsonViewVersion = ref(0)
 const jsonExpanded = ref(null)
 const detailTask = ref(null)
@@ -292,6 +324,7 @@ const form = reactive({
   env_packages_text: '',
   priority: 0,
   assign_device: false,
+  prepare_feishu: false,
   device_ids: [],
   shop_key: '',
   account_name: '',
@@ -387,6 +420,49 @@ const formattedPayload = computed(() => {
 })
 
 const jsonTree = computed(() => JSON.parse(formattedPayload.value))
+const canEditPayload = computed(() =>
+  ['排队中', '已暂停', '计划中', '失败'].includes(detailTask.value?.status),
+)
+
+function editPayload() {
+  const { run_device_id, channel_task, ...business } = detailPayload.value
+  // 渠道副本只编辑业务对象，调度字段和来源在服务端保留。
+  const editable = channel_task
+    ? { record_id: channel_task.record_id, ...business.task_param }
+    : business
+  payloadDraft.value = JSON.stringify(editable, null, 2)
+  editingPayload.value = true
+}
+
+async function savePayload() {
+  if (savingPayload.value) return
+  let payload
+  try {
+    payload = JSON.parse(payloadDraft.value)
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error()
+  } catch {
+    ElMessage.warning('请输入合法的 JSON 对象')
+    return
+  }
+  savingPayload.value = true
+  const task = detailTask.value
+  try {
+    const updated = await updateDispatchPayload(task.task_id, {
+      payload,
+      expected_updated_at: task.updated_at,
+    })
+    if (detailTask.value === task) {
+      detailTask.value = updated
+      editingPayload.value = false
+    }
+    ElMessage.success('任务参数已保存')
+    await load()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || e.message || '保存参数失败')
+  } finally {
+    savingPayload.value = false
+  }
+}
 
 function setJsonExpanded(expanded) {
   jsonExpanded.value = expanded
@@ -396,6 +472,7 @@ function setJsonExpanded(expanded) {
 
 async function viewPayload(row) {
   setJsonExpanded(null)
+  editingPayload.value = false
   detailTask.value = row
   detailShops.value = []
   showPayload.value = true
@@ -414,15 +491,19 @@ async function viewPayload(row) {
   }
 }
 
-async function copyPayload() {
+function copyPayload() {
+  return copyText(formattedPayload.value, '已复制任务参数 JSON')
+}
+
+async function copyText(value, successMessage) {
   try {
     if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(formattedPayload.value)
+      await navigator.clipboard.writeText(value)
     } else {
       // 局域网 HTTP 页面可能没有 Clipboard API，用临时文本框复制完整内容。
       const active = document.activeElement
       const field = document.createElement('textarea')
-      field.value = formattedPayload.value
+      field.value = value
       field.readOnly = true
       field.style.cssText = 'position:fixed;opacity:0;pointer-events:none'
       const container = active?.closest('.el-dialog') || document.body
@@ -435,9 +516,9 @@ async function copyPayload() {
         active?.focus()
       }
     }
-    ElMessage.success('已复制任务参数 JSON')
+    ElMessage.success(successMessage)
   } catch {
-    ElMessage.error('复制失败，可选中 JSON 后手动复制')
+    ElMessage.error('复制失败，请检查浏览器剪贴板权限')
   }
 }
 
@@ -461,6 +542,7 @@ function scheduleLabel(row) {
 /** 应用列：优先显示中文名，找不到则回退 job_name */
 function appDisplayName(job) {
   const name = (job || '').trim()
+  if (name === 'doudian_prepare_feishu') return '飞书上架参数准备'
   if (!name) return '-'
   const a = allApps.value.find((x) => x.job_name === name)
   return (a && a.display_name) || name
@@ -569,6 +651,7 @@ async function onCreate() {
       priority: Number(form.priority) || 0,
       schedule_type: form.schedule_type,
       schedule_expr,
+      prepare_feishu: form.job === 'doudian_publish' && form.schedule_type !== 'cron' && form.prepare_feishu,
     })
     ElMessage.success('已创建')
     showCreate.value = false
@@ -756,6 +839,17 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.task-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.task-error-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .toolbar {
   margin-bottom: 8px;
 }

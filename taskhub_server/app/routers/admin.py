@@ -17,8 +17,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from common.taskhub import TaskHubClient, TaskHubError
 
 from ..auth import require_admin, require_perm
-from ..db import STATUS_FAIL, STATUS_IMPORTED, STATUS_QUEUED, session
+from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_IMPORTED, STATUS_PAUSED, STATUS_QUEUED, STATUS_SCHEDULED, session
 from ..events import publish_task_event
+from ..feishu_preparation import create_feishu_preparation
 from ..models import (
     AdminBatchDispatch,
     AdminCopyLegacyProduct,
@@ -32,6 +33,7 @@ from ..models import (
     AdminUpdateAccount,
     AdminUpdateApp,
     AdminUpdateDevice,
+    AdminUpdateDispatchPayload,
     AdminUpdateShop,
 )
 from .. import catalog, logs_view, store
@@ -379,8 +381,10 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 continue
             already_copied = conn.execute(
                 """SELECT 1 FROM dispatch_tasks
-                   WHERE job = ? AND json_extract(payload_json, '$.legacy_source_id') = ? LIMIT 1""",
-                ("doudian_publish", source_id),
+                   WHERE (job = 'doudian_publish' AND json_extract(payload_json, '$.legacy_source_id') = ?)
+                      OR (job = ? AND json_extract(payload_json, '$.downstream.payload.legacy_source_id') = ?)
+                   LIMIT 1""",
+                (source_id, FEISHU_PREP_JOB, source_id),
             ).fetchone()
             if already_copied:
                 continue
@@ -411,11 +415,12 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 "platform": registered["platform"] if registered else None,
                 "accounts": [
                     {key: item[key] for key in ("account_name", "login_id", "enabled", "login_device_ids")}
-                    for item in enabled_accounts
-                    if len(enabled_accounts) == 1
+                    # Worker 领取后才能按实际设备筛选账号，复制时保留店铺的全部候选。
+                    for item in accounts
                 ],
             }
-            task = store.create_dispatch_task(
+            create_task = create_feishu_preparation if body.prepare_feishu else store.create_dispatch_task
+            task = create_task(
                 conn,
                 job="doudian_publish",
                 payload={
@@ -435,12 +440,6 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 shop_key=registered["shop_key"] if registered and registered["enabled"] else "",
                 account_name=account_name,
                 device_id=run_device,
-            )
-            # 调度 ID 由本地队列生成，在提交前写回 JSON，Worker 领取时即可获得完整参数。
-            task["payload"]["task_id"] = task["task_id"]
-            conn.execute(
-                "UPDATE dispatch_tasks SET payload_json = ? WHERE task_id = ?",
-                (json.dumps(task["payload"], ensure_ascii=False), task["task_id"]),
             )
             copied.append(task)
     for task in copied:
@@ -573,8 +572,11 @@ def admin_list_dispatch(
 @router.post("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:write"))])
 def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
     db = _db(request)
-    with db.lock:
-        app = store.get_app_by_job(db.conn, body.job)
+    if body.prepare_feishu and (body.job != "doudian_publish" or body.schedule_type == "cron"):
+        raise HTTPException(400, "飞书准备仅支持立即或定点执行的抖店上架任务")
+    with db.lock, session(db.path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        app = store.get_app_by_job(conn, body.job)
         if not app or not app.get("enabled"):
             raise HTTPException(
                 400,
@@ -587,8 +589,9 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
             app.get("default_payload") or {}
         )
         try:
-            row = store.create_dispatch_task(
-                db.conn,
+            create_task = create_feishu_preparation if body.prepare_feishu else store.create_dispatch_task
+            row = create_task(
+                conn,
                 job=body.job,
                 payload=payload,
                 env_packages=pkgs,
@@ -603,7 +606,6 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        db.conn.commit()
     publish_task_event(kind="task_updated", task=row)
     return row
 
@@ -627,6 +629,63 @@ def admin_batch_dispatch(request: Request, body: AdminBatchDispatch):
         extra={"action": body.action, "result": result},
     )
     return result
+
+
+@router.put(
+    "/dispatch-tasks/{task_id}/payload",
+    dependencies=[Depends(require_perm("dispatch:write"))],
+)
+def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpdateDispatchPayload):
+    """编辑尚可重跑的业务参数，保留路由与旧队列来源。"""
+    db = _db(request)
+    with db.lock, session(db.path) as conn:
+        # 与领取使用同一事务锁，避免保存时任务已经被 Worker 取走。
+        conn.execute("BEGIN IMMEDIATE")
+        row = store.get_dispatch_by_id(conn, task_id)
+        if not row:
+            raise HTTPException(404, "任务不存在")
+        if row["status"] not in (STATUS_QUEUED, STATUS_PAUSED, STATUS_SCHEDULED, STATUS_FAIL):
+            raise HTTPException(409, "当前状态不能修改任务参数")
+        if body.expected_updated_at and row["updated_at"] != body.expected_updated_at:
+            raise HTTPException(409, "任务已更新，请重新打开参数窗口")
+
+        current = row["payload"]
+        source = current.get("channel_task")
+        editable = dict(body.payload)
+        if row["job"] == FEISHU_PREP_JOB:
+            # 允许修正查询来源，依赖关系和重试计数由网关维护。
+            reference = editable.get("source")
+            if not isinstance(reference, dict) or not str(reference.get("record_id") or "").strip():
+                raise HTTPException(400, "飞书准备任务需要有效的 source.record_id")
+            current["source"] = reference
+        elif isinstance(source, dict):
+            # 复制任务只替换业务对象。同步旧引用中的 record_id，兼容仍从它读取的 Worker。
+            record_id = editable.get("record_id")
+            if not isinstance(record_id, str) or not record_id.strip():
+                raise HTTPException(400, "渠道任务参数需要有效的 record_id")
+            editable["record_id"] = record_id.strip()
+            current["task_param"] = editable
+            if current.get("prepared_upstream_task_id"):
+                if not editable.get("上架属性") or not editable.get("规格模板_list"):
+                    raise HTTPException(400, "已准备的任务需要保留上架属性和规格")
+                current["task_params"] = editable
+            current["record_id"] = editable["record_id"]
+            source["record_id"] = editable["record_id"]
+            if isinstance(editable.get("link_no"), str):
+                source["link_no"] = current["link_no"] = editable["link_no"]
+            current["run_device_id"] = row["device_ids"]
+        else:
+            current = editable
+            current["run_device_id"] = row["device_ids"]
+
+        conn.execute(
+            """UPDATE dispatch_tasks SET payload_json = ?,
+               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE task_id = ?""",
+            (json.dumps(current, ensure_ascii=False), task_id),
+        )
+        updated = store.get_dispatch_by_id(conn, task_id)
+    publish_task_event(kind="task_updated", task=updated)
+    return updated
 
 
 @router.post(

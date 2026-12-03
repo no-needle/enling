@@ -14,6 +14,7 @@
 from .auth import (
     BrowserLoginError,
     ensure_login,
+    logout,
     on_merchant_homepage,
     resolve_shop_name,
     switch_shop,
@@ -35,6 +36,7 @@ __all__ = [
     "BrowserLoginError",
     "DoudianPublishBrowser",
     "ensure_login",
+    "logout",
     "switch_shop",
     "on_merchant_homepage",
     "ensure_target_shop",

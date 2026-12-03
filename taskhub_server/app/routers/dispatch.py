@@ -44,11 +44,15 @@ async def dispatch_next(
             publish_task_event(kind="task_updated", task=task)
             # 信封 device_id：指定设备用路由键；任意设备填领取方便于 Worker 侧日志
             route_device = (task.get("device_id") or "").strip()
+            payload = dict(task.get("payload") or {})
+            if payload.get("prepared_upstream_task_id") and payload.get("task_params"):
+                # 旧 Worker 看到原始渠道引用会重新查飞书。执行信封直接交付已准备参数。
+                payload.pop("channel_task", None)
             return {
                 "task_id": task["task_id"],
                 "job": task["job"],
                 "device_id": route_device or device_id,
-                "payload": task.get("payload") or {},
+                "payload": payload,
                 "env_packages": task.get("env_packages") or [],
                 "status": task.get("status") or "执行中",
                 "priority": int(task.get("priority") or 0),

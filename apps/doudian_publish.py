@@ -53,12 +53,40 @@ from .registry import register
 JOB_NAME = "doudian_publish"
 
 
+def _task_login_phone(data: dict[str, Any], shop_info: dict[str, Any]) -> str | None:
+    """按任务指定账号或实际 Worker 设备，选出本次短信登录的账号名。"""
+    requested = str(data.get("account_name") or data.get("子账号") or "").strip()
+    accounts = shop_info.get("accounts") or []
+    if not accounts:
+        return requested or None
+
+    device = data.get("_worker_device_id")
+    eligible = {
+        str(account.get("account_name") or "").strip()
+        for account in accounts
+        if isinstance(account, dict)
+        and account.get("enabled")
+        and (
+            not account.get("login_device_ids")
+            or device in account["login_device_ids"]
+        )
+    } - {""}
+    if requested:
+        if requested not in eligible:
+            raise AutoPublishError("任务指定的抖店账号未启用或未绑定本机")
+        return requested
+    if len(eligible) != 1:
+        raise AutoPublishError("无法确定本机可用的唯一抖店账号，请检查登录设备绑定或指定 account_name")
+    return next(iter(eligible))
+
+
 def run(payload: dict[str, Any]) -> dict[str, Any]:
     """统一任务入口。
 
     payload
     -------
     - ``task_params``：完整商品/任务参数（推荐；once 模式主路径）
+    - ``task_param``：新队列业务对象，可包含完整商品参数或飞书商品引用
     - ``record_id``：兼容旧用法，从飞书拉单
     - ``channel_task``：从渠道队列导入的商品引用，执行时从飞书补齐参数
     - ``mode``：``once``（推荐）| ``loop``（仅兼容：业务内消费 channel/shop 商品队列；
@@ -66,7 +94,8 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     - ``cdp_url``：可选；默认 ``CHROME_CDP`` / ``DOUDIAN_CHROME_CDP`` / ``127.0.0.1:9222``
     - ``do_submit`` / ``asset_dir`` / ``update_feishu`` 等
     - ``ensure_login``：默认 True；上架前先开浏览器并等待登录
-    - ``shop``：目标店铺（任务 ``shop`` / 商品 ``销售店铺``）；登录后按此切店
+    - ``shop_info``：任务携带的店铺资料，用于确认上架目标
+    - ``shop``：没有 ``shop_info.name`` 时使用的目标店铺
     - ``anti_risk``：防风控（间隔/阻塞/旁路）；也可用 ``doudian/.env`` 的 ``DOUDIAN_ANTI_RISK*``
     - ``freight_id`` / ``运费模版映射``：运费模板（也可用 ``DOUDIAN_FREIGHT_ID``）
     """
@@ -81,7 +110,15 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     ensure_login = bool(data.get("ensure_login", True))
     cdp_url = resolve_cdp_url(data.get("cdp_url") or data.get("cdp"))
     asset_dir = data.get("asset_dir")
-    shop = str(data.get("shop") or "").strip() or None
+    business = data.get("task_param")
+    if "task_param" in data and not isinstance(business, dict):
+        raise AutoPublishError("task_param 必须是 JSON 对象")
+    business = business or {}
+    shop_info = data.get("shop_info")
+    shop_info = shop_info if isinstance(shop_info, dict) else {}
+    task_shop = str(shop_info.get("name") or "").strip()
+    task_channel = str(shop_info.get("channel") or data.get("channel") or "").strip()
+    shop = task_shop or str(data.get("shop") or business.get("shop") or "").strip() or None
     anti_risk = data.get("anti_risk")
     # 任务级运费配置（与环境变量合并在 load_freight_config）
     freight_config: dict[str, Any] = {}
@@ -93,13 +130,36 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         freight_config["运费模版映射"] = data["freight_name_map"]
 
     task_params = data.get("task_params")
-    if "channel_task" in data:
+    record_id = str(data.get("record_id") or business.get("record_id") or "").strip()
+    # 来源任务 ID 标识渠道副本。只有引用字段的业务对象也需要先从飞书加载完整商品。
+    reference_keys = {"record_id", "link_no", "channel", "shop", "source_task_id"}
+    queue_reference = (
+        "channel_task" in data
+        or bool(data.get("source_task_id") or data.get("legacy_source_id"))
+        or bool(business and record_id and business.keys() <= reference_keys)
+    )
+    prepared = bool(data.get("prepared_upstream_task_id") and task_params)
+    if queue_reference and not prepared and ("channel_task" in data or not task_params):
         # 复用原渠道任务的参数构建逻辑。飞书读取发生在 Worker 执行时。
         from doudian.publish.feishu.load import build_task_params_from_queue_task
 
+        legacy = data.get("channel_task")
+        source = dict(legacy) if isinstance(legacy, dict) else {}
+        for key in ("record_id", "link_no", "channel", "shop"):
+            value = data.get(key) or business.get(key)
+            if value:
+                source[key] = value
+        if shop:
+            source["shop"] = shop
+        if task_channel:
+            source["channel"] = task_channel
+        source["task_id"] = data.get("source_task_id") or data.get("legacy_source_id") or source.get("task_id")
         load_envs("doudian")
-        task_params = build_task_params_from_queue_task(data["channel_task"])
-    record_id = str(data.get("record_id") or "").strip()
+        task_params = build_task_params_from_queue_task(source)
+    elif not task_params and "task_param" in data:
+        if not business and not record_id:
+            raise AutoPublishError("task_param 缺少商品参数或飞书 record_id")
+        task_params = business
     mode = (
         data.get("mode")
         or ("once" if task_params or record_id else "loop")
@@ -115,10 +175,18 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
     if mode == "once" or task_params or record_id:
+        # 使用账号名进入原短信登录流程，跳过登录时只执行现有店铺核对。
+        login_phone = _task_login_phone(data, shop_info) if ensure_login else None
         if isinstance(task_params, dict) and task_params:
+            if task_shop:
+                # 店铺与渠道由任务携带的目录资料决定，同步给后续上架和回写步骤。
+                # 飞书商品中的店铺字段可能是旧值，不能覆盖任务指定的上架目标。
+                task_params = {**task_params, "shop": task_shop, "销售店铺": task_shop}
+                if task_channel:
+                    task_params["销售渠道"] = task_channel
             link_no = task_params.get("链接编号") or ""
             log.info("步骤:task_params上架 链接编号=%s", link_no or "-")
-            # payload.shop 优先；否则 task_params 内销售店铺 / shop
+            # 上架流程用任务解析出的目标店铺校验浏览器登录态。
             report = publish_from_task_params(
                 task_params,
                 cdp_url=cdp_url,
@@ -128,6 +196,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
                 use_spec_db=use_spec_db,
                 update_feishu=update_feishu,
                 ensure_login=ensure_login,
+                login_phone=login_phone,
                 shop=shop,
                 anti_risk=anti_risk if isinstance(anti_risk, dict) else None,
                 freight_config=freight_config or None,
@@ -142,6 +211,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
                 enable_spec_code=enable_spec_code,
                 use_spec_db=True,
                 ensure_login=ensure_login,
+                login_phone=login_phone,
                 shop=shop,
             )
         else:

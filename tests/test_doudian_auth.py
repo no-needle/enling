@@ -8,6 +8,29 @@ from unittest.mock import MagicMock
 import pytest
 
 from doudian.browser.auth import ensure_login, on_merchant_homepage, switch_shop
+
+
+def test_logout_listens_for_sso_post_before_confirming_login_page():
+    from doudian.browser.auth import logout
+
+    page = MagicMock()
+    page.url = "https://fxg.jinritemai.com/ffa/mshop/homepage/index"
+    entry = page.get_by_text.return_value
+    entry.count.return_value = 1
+    entry.is_visible.return_value = True
+    page.get_by_role.return_value.filter.return_value.count.return_value = 0
+    response = MagicMock()
+    response.url = "https://fxg-sso.jinritemai.com/aff/logout/?aid=4272"
+    response.request.method = "POST"
+    response.ok = True
+    page.expect_response.return_value.__enter__.return_value.value = response
+    logout(page)
+    predicate = page.expect_response.call_args.args[0]
+    assert predicate(response)
+    response.request.method = "GET"
+    assert not predicate(response)
+    entry.click.assert_called_once()
+    page.wait_for_url.assert_called_once()
 from doudian.browser.login import BrowserLoginError
 
 
