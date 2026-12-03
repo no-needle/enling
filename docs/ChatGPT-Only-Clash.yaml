@@ -1,0 +1,142 @@
+# ============================================================
+# ChatGPT-Only（本机 MyClash / Clash Plus）
+# 只有 ChatGPT / OpenAI 走代理，其余（含飞书）全部直连
+#
+# 导入步骤（Clash Plus / MyClash）：
+# 1. 把下面 proxy-providers.main.url 换成你的订阅链接
+# 2. 配置 → 导入 / 新建配置 → 选本文件
+# 3. 运行模式必须是「规则 / Rule」，不要「全局 / Global」
+# 4. 系统代理开启即可；尽量不要开 TUN/增强模式（易把飞书也劫持）
+# ============================================================
+
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
+unified-delay: true
+tcp-concurrent: true
+find-process-mode: "off"
+global-client-fingerprint: chrome
+
+profile:
+  store-selected: true
+  store-fake-ip: true
+
+proxy-providers:
+  main:
+    type: http
+    # ★★★ 只改这一行：填你的订阅 URL ★★★
+    url: "https://你的订阅域名/api/v1/client/subscribe?token=你的TOKEN"
+    interval: 3600
+    path: ./providers/main.yaml
+    override:
+      udp: true
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+      lazy: true
+
+proxy-groups:
+  - name: GPT
+    type: select
+    use:
+      - main
+
+  - name: GPT-Auto
+    type: url-test
+    use:
+      - main
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+
+dns:
+  enable: true
+  ipv6: false
+  respect-rules: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - "*.arpa"
+    - "localhost.ptlogin2.qq.com"
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "+.ntp.org"
+    # 飞书相关不要进 fake-ip，避免国内 API 异常
+    - "+.feishu.cn"
+    - "+.feishucdn.com"
+    - "+.larksuite.com"
+    - "+.larkoffice.com"
+    - "+.bytedance.com"
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  nameserver:
+    - https://223.5.5.5/dns-query
+    - https://doh.pub/dns-query
+  proxy-server-nameserver:
+    - https://223.5.5.5/dns-query
+    - 223.5.5.5
+  nameserver-policy:
+    "+.openai.com,+.chatgpt.com,+.chat.com,+.oaistatic.com,+.oaiusercontent.com,+.sora.com,+.livekit.cloud,+.openai.azure.com":
+      - https://1.1.1.1/dns-query
+      - https://8.8.8.8/dns-query
+
+rules:
+  # 本机 / 内网
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - GEOIP,LAN,DIRECT,no-resolve
+
+  # ---- 飞书 / Lark：强制直连（开 VPN 也要能请求）----
+  - DOMAIN-SUFFIX,feishu.cn,DIRECT
+  - DOMAIN-SUFFIX,feishucdn.com,DIRECT
+  - DOMAIN-SUFFIX,feishu.net,DIRECT
+  - DOMAIN-SUFFIX,larksuite.com,DIRECT
+  - DOMAIN-SUFFIX,larkoffice.com,DIRECT
+  - DOMAIN-SUFFIX,larksuitecdn.com,DIRECT
+  - DOMAIN-SUFFIX,bitable.feishu.cn,DIRECT
+  - DOMAIN-KEYWORD,feishu,DIRECT
+  - DOMAIN-KEYWORD,lark,DIRECT
+
+  # ======== 只有 ChatGPT / OpenAI 走代理 ========
+  - DOMAIN-SUFFIX,chatgpt.com,GPT
+  - DOMAIN-SUFFIX,chat.com,GPT
+  - DOMAIN-SUFFIX,openai.com,GPT
+  - DOMAIN-SUFFIX,openai.azure.com,GPT
+  - DOMAIN-SUFFIX,oaistatic.com,GPT
+  - DOMAIN-SUFFIX,oaiusercontent.com,GPT
+  - DOMAIN-SUFFIX,sora.com,GPT
+  - DOMAIN-SUFFIX,livekit.cloud,GPT
+
+  - DOMAIN,challenges.cloudflare.com,GPT
+  - DOMAIN-SUFFIX,cloudflarechallenge.com,GPT
+  - DOMAIN-SUFFIX,hcaptcha.com,GPT
+
+  - DOMAIN-SUFFIX,statsig.com,GPT
+  - DOMAIN-SUFFIX,statsigapi.net,GPT
+  - DOMAIN-SUFFIX,featuregates.org,GPT
+
+  - DOMAIN-SUFFIX,intercom.io,GPT
+  - DOMAIN-SUFFIX,intercomcdn.com,GPT
+  - DOMAIN-SUFFIX,stripe.com,GPT
+  - DOMAIN-SUFFIX,sentry.io,GPT
+  - DOMAIN-SUFFIX,datadoghq.com,GPT
+
+  # 用 Google / Apple 登录 ChatGPT 时再取消注释
+  # - DOMAIN-SUFFIX,accounts.google.com,GPT
+  # - DOMAIN-SUFFIX,gstatic.com,GPT
+
+  # 国内直连兜底
+  - GEOIP,CN,DIRECT
+
+  # ★ 关键：其余全部直连（不要写成代理组名）
+  - MATCH,DIRECT
