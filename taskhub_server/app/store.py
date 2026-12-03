@@ -24,6 +24,7 @@ from typing import Any
 
 from .db import (
     STATUS_FAIL,
+    STATUS_IMPORTED,
     STATUS_OK,
     STATUS_PAUSED,
     STATUS_QUEUED,
@@ -144,7 +145,7 @@ def take_product_task(
         return None
     tid = row["task_id"]
     now = _now()
-    conn.execute(
+    updated = conn.execute(
         """
         UPDATE product_tasks
         SET status = ?, consumer = ?, updated_at = ?
@@ -152,7 +153,8 @@ def take_product_task(
         """,
         (STATUS_RUNNING, (consumer or "").strip(), now, tid, STATUS_QUEUED),
     )
-    if conn.total_changes == 0:
+    # rowcount 只统计本次 UPDATE，避免把已被其他连接导入的任务再次领走。
+    if updated.rowcount != 1:
         return None
     return get_product_by_id(conn, tid)
 
@@ -170,9 +172,9 @@ def ack_product_task(
         """
         UPDATE product_tasks
         SET status = ?, error = ?, updated_at = ?
-        WHERE task_id = ?
+        WHERE task_id = ? AND status != ?
         """,
-        (status, error or "", now, task_id),
+        (status, error or "", now, task_id, STATUS_IMPORTED),
     )
     return get_product_by_id(conn, task_id)
 
@@ -218,7 +220,7 @@ def set_product_status(
         """
         UPDATE product_tasks
         SET status = ?, note = ?, updated_at = ?
-        WHERE channel = ? AND shop = ? AND link_no = ?
+        WHERE channel = ? AND shop = ? AND link_no = ? AND status != ?
         """,
         (
             status.strip(),
@@ -227,6 +229,7 @@ def set_product_status(
             channel.strip(),
             shop.strip(),
             link_no.strip(),
+            STATUS_IMPORTED,
         ),
     )
     row = conn.execute(
@@ -303,6 +306,7 @@ def create_dispatch_task(
     payload: dict[str, Any] | None = None,
     env_packages: list[str] | None = None,
     device_id: str = "",
+    device_ids: list[str] | None = None,
     assign_device: bool | None = None,
     priority: int = 0,
     schedule_type: str = "immediate",
@@ -322,14 +326,19 @@ def create_dispatch_task(
     tid = _new_task_id("disp")
     now = _now()
     pkgs = [str(x).strip() for x in (env_packages or []) if str(x).strip()]
-    did = (device_id or "").strip()
-    if assign_device is True and not did:
-        raise ValueError("已勾选指定设备，但 device_id 为空")
+    # 单设备继续使用旧路由键，多设备保存为独立列表，避免把多个 ID 拼成一个。
+    candidates = list(dict.fromkeys(d.strip() for d in (device_ids or [device_id]) if d.strip()))
     if assign_device is False:
-        did = ""
+        candidates = []
+    if assign_device is True and not candidates:
+        raise ValueError("请至少指定一台运行设备")
+    did = candidates[0] if len(candidates) == 1 else ""
+    multi_devices = candidates if len(candidates) > 1 else []
     sk = (shop_key or "").strip()
     an = (account_name or "").strip()
     body = dict(payload or {})
+    # 未指定时保存空数组，领取后由消费者信息补齐。
+    body["run_device_id"] = candidates
     if sk:
         shop = catalog.get_shop_by_key(conn, sk)
         if not shop or not shop.get("enabled"):
@@ -349,8 +358,23 @@ def create_dispatch_task(
                 raise ValueError(f"子账号不属于该店铺: {an}")
             if an not in enabled:
                 raise ValueError(f"子账号未启用: {an}")
+            account = next(a for a in shop["accounts"] if a["account_name"] == an)
+            allowed_devices = account["login_device_ids"]
+            if allowed_devices and any(device not in allowed_devices for device in candidates):
+                raise ValueError("指定设备不在该子账号的登录设备列表中")
             body.setdefault("子账号", an)
             body.setdefault("account_name", an)
+            if "shop_info" not in body:
+                body["shop_info"] = {
+                    "shop_key": sk,
+                    "name": shop["name"],
+                    "channel": shop["channel"],
+                    "platform": shop["platform"],
+                    "accounts": [{
+                        key: account[key]
+                        for key in ("account_name", "login_id", "enabled", "login_device_ids")
+                    }],
+                }
     elif an:
         raise ValueError("指定子账号时必须同时选择店铺")
 
@@ -365,15 +389,16 @@ def create_dispatch_task(
     conn.execute(
         """
         INSERT INTO dispatch_tasks(
-            task_id, device_id, job, payload_json, env_packages_json,
+            task_id, device_id, device_ids_json, job, payload_json, env_packages_json,
             priority, schedule_type, schedule_expr, next_run_at,
             shop_key, account_name,
             status, error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
         """,
         (
             tid,
             did,
+            json.dumps(multi_devices),
             job.strip(),
             json.dumps(body, ensure_ascii=False),
             json.dumps(pkgs, ensure_ascii=False),
@@ -416,10 +441,23 @@ def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(pkgs, list):
         pkgs = []
     did = (d.get("device_id") or "").strip()
+    # 旧任务也统一展示运行设备。租约回收会清空 consumer，避免留下过期路由。
+    devices = json.loads(d.get("device_ids_json") or "[]") or ([did] if did else [])
+    consumer = (d.get("consumer") or "").strip()
+    payload["run_device_id"] = devices or ([consumer] if consumer else [])
+    source = payload.get("channel_task")
+    if isinstance(source, dict):
+        # 任务标识和路由信息在外层，业务对象按原结构传递。旧引用继续供 Worker 兼容读取。
+        for key in ("record_id", "link_no", "channel", "shop"):
+            payload.setdefault(key, source.get(key))
+        payload["task_id"] = d["task_id"]
+        payload["source_task_id"] = source.get("task_id") or payload.get("legacy_source_id")
+        payload.setdefault("task_param", {key: value for key, value in source.items() if key != "task_id"})
     return {
         "task_id": d["task_id"],
         "device_id": did,
-        "assign_device": bool(did),
+        "device_ids": devices,
+        "assign_device": bool(devices),
         "job": d["job"],
         "payload": payload,
         "env_packages": pkgs,
@@ -505,6 +543,7 @@ def take_dispatch_task(
         promote_due_dispatch(conn)
         now = _now()
         leased_until = format_iso(utc_now() + timedelta(seconds=secs))
+        # 领取时读取子账号的设备列表，修改绑定后对尚未领取的任务即时生效。
         # 争用时换下一条，最多试若干次
         for _ in range(8):
             row = conn.execute(
@@ -512,11 +551,24 @@ def take_dispatch_task(
                 SELECT * FROM dispatch_tasks
                 WHERE status = ?
                   AND (device_id = '' OR device_id = ?)
+                  AND (device_ids_json = '[]' OR ? IN (SELECT value FROM json_each(device_ids_json)))
                   AND (next_run_at IS NULL OR next_run_at <= ?)
-                ORDER BY priority DESC, id ASC
+                  AND NOT EXISTS (
+                      SELECT 1 FROM shops AS shop
+                      JOIN shop_accounts AS account ON account.shop_id = shop.id
+                      WHERE shop.shop_key = dispatch_tasks.shop_key
+                        AND account.account_name = dispatch_tasks.account_name
+                        AND json_array_length(account.login_device_ids_json) > 0
+                        AND NOT EXISTS (
+                            SELECT 1 FROM json_each(account.login_device_ids_json) AS allowed
+                            JOIN devices AS device ON device.device_id = allowed.value
+                            WHERE device.device_id = ? AND device.enabled = 1
+                        )
+                  )
+                ORDER BY (device_id = ? OR device_ids_json != '[]') DESC, priority DESC, id ASC
                 LIMIT 1
                 """,
-                (STATUS_QUEUED, did, now),
+                (STATUS_QUEUED, did, did, now, did, did),
             ).fetchone()
             if row is None:
                 conn.commit()
@@ -646,8 +698,8 @@ def list_dispatch_tasks(
     clauses: list[str] = []
     args: list[Any] = []
     if device_id:
-        clauses.append("device_id = ?")
-        args.append(device_id.strip())
+        clauses.append("(device_id = ? OR ? IN (SELECT value FROM json_each(device_ids_json)))")
+        args.extend([device_id.strip(), device_id.strip()])
     if status:
         clauses.append("status = ?")
         args.append(status.strip())

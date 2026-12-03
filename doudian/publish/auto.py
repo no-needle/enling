@@ -8,7 +8,7 @@
 3. 循环：
    a. TaskHub 取任务
    b. 用 ``record_id`` 查飞书 → 完整上架参数
-   c. 复用已开页面：是否进登录页 → ``ensure_login`` / 按 shop 切店
+   c. 复用已开页面，核对顶栏店名。店铺不符时退出并重新登录，再核对店名。
    d. 下素材 → 创建页采签 → ``publish_product`` 接口上架
    e. 本单收尾：飞书回写 → MySQL 写本单 → ack（**不关浏览器**）
    f. 防风控：传图后等 2–4 分钟再上架；命中通道风控阻塞等人 ``continue``；
@@ -47,10 +47,10 @@ from common.db import DbError
 from common.runlog import get_logger
 from common.taskhub import TaskHubClient, TaskHubError
 
-from ..browser.auth import ensure_login as doudian_ensure_login, switch_shop
-from ..browser.login import BrowserLoginError, resolve_home_url
+from ..browser.auth import ensure_login as doudian_ensure_login
+from ..browser.login import BrowserLoginError, resolve_home_url, url_looks_like_login
 from ..browser.runtime import DoudianPublishBrowser
-from ..browser.shop_switch import resolve_shop_name
+from ..browser.shop_switch import read_current_shop_name, resolve_shop_name
 from .feishu.assets import AssetError, prepare_product_assets
 from .feishu.load import (
     DoudianFeishuLoader,
@@ -81,6 +81,42 @@ from .risk import (
 
 class AutoPublishError(Exception):
     """自动上架编排失败。"""
+
+
+def _verify_publish_shop(browser: DoudianPublishBrowser, target: str, *, login: bool) -> None:
+    """在商家主页核对顶栏店名，避免将商品提交到其他店铺。"""
+    if not target:
+        raise AutoPublishError("未提供上架目标店铺，已停止上架")
+
+    page = browser.page
+    log = get_logger("doudian.publish.auto")
+    if login:
+        # 关闭公共登录入口的自动切店，让本次上架先核对原有会话的店铺。
+        doudian_ensure_login(browser, shop=target, switch_after=False)
+    else:
+        page.goto(resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
+
+    # 店名做完整比对，避免同品牌、不同后缀的门店被当作同一家。
+    current = read_current_shop_name(page)
+    if current and current != target and login:
+        log.info("步骤:当前店铺与任务不符，退出后重新登录 current=%s target=%s", current, target)
+        try:
+            # Playwright 精确匹配退出入口。入口藏在菜单中时，由操作人打开菜单并退出。
+            logout = page.get_by_text("退出登录", exact=True)
+            if logout.count() == 1 and logout.is_visible():
+                logout.click(timeout=5_000)
+            else:
+                log.warning("步骤:请在抖店浏览器中退出当前账号，等待进入登录页")
+            page.wait_for_url(url_looks_like_login, timeout=60_000)
+        except Exception as exc:
+            raise AutoPublishError("未能确认已退出当前抖店账号，已停止上架") from exc
+
+        # 复用已有登录流程处理短信、选店和人工验证码，退出后仅重登一次。
+        doudian_ensure_login(browser, shop=target, switch_after=False, navigate=False)
+        current = read_current_shop_name(page)
+
+    if current != target:
+        raise AutoPublishError(f"无法确认上架店铺，任务店铺={target}，当前店铺={current or '未识别'}")
 
 
 def _env(name: str, default: str = "") -> str:
@@ -185,7 +221,8 @@ def publish_from_task_params(
     )
     product = dict(task_params)
     record_id = _record_id_of(product)
-    target_shop = resolve_shop_name(shop, product.get("shop"), product)
+    # 上架必须以本单指定的店铺为准，缺字段时由校验步骤拦截。
+    target_shop = resolve_shop_name(shop, product.get("shop"), product, env_fallback=False)
     log.info(
         "步骤:开始上架 记录id=%s 链接编号=%s 上架状态=%s",
         record_id or "-",
@@ -226,36 +263,10 @@ def publish_from_task_params(
 
         assert publish_browser is not None
 
-        if ensure_login:
-            log.info(
-                "步骤:检查登录态/切店 profile=%s shop=%s",
-                publish_browser.user_data_dir,
-                target_shop or "-",
-            )
-            try:
-                # 看当前页是否进登录 → 登录相关操作；有 shop 则切店
-                login = doudian_ensure_login(
-                    publish_browser, shop=target_shop or None
-                )
-            except BrowserLoginError as exc:
-                raise AutoPublishError(str(exc)) from exc
-            log.info(
-                "步骤:登录就绪 final_url=%s cookies=%s shop_switch=%s",
-                login.get("final_url") or "-",
-                login.get("cookie_count") or 0,
-                (login.get("shop_switch") or {}).get("switched"),
-            )
-        elif target_shop:
-            log.info("步骤:按任务shop切店 shop=%s", target_shop)
-            try:
-                publish_browser.page.goto(
-                    resolve_home_url(),
-                    wait_until="domcontentloaded",
-                    timeout=60_000,
-                )
-                switch_shop(publish_browser.page, target_shop)
-            except BrowserLoginError as exc:
-                raise AutoPublishError(str(exc)) from exc
+        try:
+            _verify_publish_shop(publish_browser, target_shop, login=ensure_login)
+        except BrowserLoginError as exc:
+            raise AutoPublishError(str(exc)) from exc
 
         need_specs = not (
             isinstance(product.get("规格模板_list"), dict)

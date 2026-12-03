@@ -75,7 +75,7 @@
       <el-table-column prop="priority" label="优先级" width="70" />
       <el-table-column label="设备" width="110">
         <template #default="{ row }">
-          {{ row.device_id || '任意' }}
+          {{ (row.device_ids || []).join('、') || row.device_id || '任意' }}
         </template>
       </el-table-column>
       <el-table-column label="计划" width="150">
@@ -87,7 +87,9 @@
       <el-table-column prop="status" label="状态" width="90" />
       <el-table-column label="参数" min-width="160">
         <template #default="{ row }">
-          <code class="json">{{ shortJson(row.payload) }}</code>
+          <button type="button" class="json-preview" aria-label="查看任务详情" @click.stop="viewPayload(row)">
+            <code>{{ shortJson(row.payload) }}</code>
+          </button>
         </template>
       </el-table-column>
       <el-table-column prop="error" label="error" min-width="100" show-overflow-tooltip />
@@ -120,6 +122,19 @@
         </template>
       </el-table-column>
     </el-table>
+
+    <el-dialog v-model="showPayload" title="任务参数 JSON" width="min(760px, 92vw)" destroy-on-close>
+      <div v-loading="detailLoading">
+        <div class="json-content" tabindex="0">
+          <JsonNode :key="jsonViewVersion" :value="jsonTree" :expanded="jsonExpanded" />
+        </div>
+      </div>
+      <template #footer>
+        <el-button :disabled="detailLoading" @click="setJsonExpanded(true)">全部展开</el-button>
+        <el-button :disabled="detailLoading" @click="setJsonExpanded(false)">全部收起</el-button>
+        <el-button type="primary" :disabled="detailLoading" @click="copyPayload">复制 JSON</el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="showCreate" title="创建任务" width="640px" destroy-on-close>
       <el-form label-width="120px">
@@ -184,11 +199,13 @@
         </el-form-item>
         <el-form-item v-if="form.assign_device" label="设备" required>
           <el-select
-            v-model="form.device_id"
+            v-model="form.device_ids"
+            multiple
+            clearable
             filterable
             allow-create
             default-first-option
-            placeholder="从设备列表选择或手输"
+            placeholder="选择或输入一台或多台设备"
             style="width: 100%"
           >
             <el-option
@@ -233,6 +250,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import JsonNode from '../components/JsonNode.vue'
 import {
   batchDispatch,
   cancelDispatch,
@@ -252,6 +270,13 @@ const statuses = ['计划中', '排队中', '已暂停', '执行中', '成功', 
 const loading = ref(false)
 const creating = ref(false)
 const showCreate = ref(false)
+const showPayload = ref(false)
+const jsonViewVersion = ref(0)
+const jsonExpanded = ref(null)
+const detailTask = ref(null)
+const detailShops = ref([])
+const detailLoading = ref(false)
+let detailRequest = 0
 const rows = ref([])
 const selected = ref([])
 const apps = ref([])
@@ -267,7 +292,7 @@ const form = reactive({
   env_packages_text: '',
   priority: 0,
   assign_device: false,
-  device_id: '',
+  device_ids: [],
   shop_key: '',
   account_name: '',
   schedule_type: 'immediate',
@@ -281,9 +306,144 @@ const shopAccounts = computed(() => {
   return (s?.accounts || []).filter((a) => a.enabled)
 })
 
+const detailPayload = computed(() => detailTask.value?.payload ?? {})
+const detailSource = computed(() => detailPayload.value.channel_task ?? {})
+const detailShopName = computed(() =>
+  detailPayload.value.shop || detailPayload.value['销售店铺'] || detailSource.value.shop ||
+  detailPayload.value.task_params?.['销售店铺'] || detailPayload.value.task_params?.shop,
+)
+const detailChannel = computed(() =>
+  detailSource.value.channel || detailPayload.value['销售渠道'] || detailPayload.value.task_params?.['销售渠道'],
+)
+const detailAccountName = computed(() =>
+  detailTask.value?.account_name || detailPayload.value.account_name || detailPayload.value['子账号'],
+)
+const detailShop = computed(() => {
+  const key = detailTask.value?.shop_key
+  if (key) return detailShops.value.find((shop) => shop.shop_key === key)
+  // 旧队列副本只有店名与渠道，只有唯一匹配时才展示账号，避免串店。
+  if (!detailShopName.value) return undefined
+  const matches = detailShops.value.filter((shop) =>
+    shop.name === detailShopName.value && (!detailChannel.value || shop.channel === detailChannel.value),
+  )
+  return matches.length === 1 ? matches[0] : undefined
+})
+const detailAccounts = computed(() => singleTaskAccount(detailShop.value?.accounts, detailAccountName.value))
+
+function singleTaskAccount(accounts = [], accountName) {
+  const eligible = accounts.filter((account) =>
+    accountName ? account.account_name === accountName : account.enabled,
+  )
+  return eligible.length === 1 ? eligible : []
+}
+function displayPayload(payload) {
+  // 店铺、来源任务和账号信息可从嵌套字段查看，省去重复的顶层字段。
+  const result = { ...payload }
+  const channel = result['销售渠道']
+  if (result.shop_info) {
+    result.shop_info = {
+      ...result.shop_info,
+      accounts: singleTaskAccount(result.shop_info.accounts, result.account_name || result['子账号']),
+    }
+  }
+  delete result.shop
+  delete result.legacy_source_id
+  delete result.account_name
+  delete result['销售店铺']
+  delete result['销售渠道']
+  delete result['子账号']
+  if (result.channel == null && channel != null) result.channel = channel
+  if (!result.channel_task) return result
+
+  // 旧数据用来源字段补齐外层，自定义业务参数完整保留在 task_param。
+  const { channel_task: source, task_param: existingTaskParam, ...metadata } = result
+  const { task_id: sourceTaskId, ...sourceFields } = source
+  return {
+    ...sourceFields,
+    ...metadata,
+    shop: payload.shop ?? sourceFields.shop,
+    source_task_id: sourceTaskId || payload.legacy_source_id,
+    task_param: existingTaskParam ?? sourceFields,
+  }
+}
+
+const formattedPayload = computed(() => {
+  const payload = detailPayload.value
+  if (!payload.legacy_source_id || payload.shop_info) return JSON.stringify(displayPayload(payload), null, 2)
+  // 历史副本没有店铺快照，详情按当前店铺管理的数据补齐 JSON。
+  return JSON.stringify(displayPayload({
+    ...payload,
+    task_id: detailTask.value.task_id,
+    shop_info: {
+      shop_key: detailShop.value?.shop_key || null,
+      name: detailShop.value?.name || detailShopName.value || null,
+      channel: detailShop.value?.channel || detailChannel.value || null,
+      platform: detailShop.value?.platform || null,
+      accounts: detailAccounts.value.map(({ account_name, login_id, enabled }) => ({
+        account_name, login_id, enabled,
+      })),
+    },
+  }), null, 2)
+})
+
+const jsonTree = computed(() => JSON.parse(formattedPayload.value))
+
+function setJsonExpanded(expanded) {
+  jsonExpanded.value = expanded
+  // 重新挂载节点，将全局操作应用到用户之前手动展开或收起的节点。
+  jsonViewVersion.value += 1
+}
+
+async function viewPayload(row) {
+  setJsonExpanded(null)
+  detailTask.value = row
+  detailShops.value = []
+  showPayload.value = true
+  const request = ++detailRequest
+  detailLoading.value = Boolean(row.payload?.legacy_source_id && !row.payload?.shop_info)
+  if (!detailLoading.value) return
+  try {
+    const items = await listShops()
+    if (request === detailRequest) detailShops.value = items
+  } catch (error) {
+    if (request === detailRequest) {
+      ElMessage.warning(error?.response?.status === 403 ? '当前账号无权查看店铺登录信息' : '读取店铺账号失败')
+    }
+  } finally {
+    if (request === detailRequest) detailLoading.value = false
+  }
+}
+
+async function copyPayload() {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(formattedPayload.value)
+    } else {
+      // 局域网 HTTP 页面可能没有 Clipboard API，用临时文本框复制完整内容。
+      const active = document.activeElement
+      const field = document.createElement('textarea')
+      field.value = formattedPayload.value
+      field.readOnly = true
+      field.style.cssText = 'position:fixed;opacity:0;pointer-events:none'
+      const container = active?.closest('.el-dialog') || document.body
+      container.appendChild(field)
+      try {
+        field.select()
+        if (!document.execCommand('copy')) throw new Error('复制未获允许')
+      } finally {
+        field.remove()
+        active?.focus()
+      }
+    }
+    ElMessage.success('已复制任务参数 JSON')
+  } catch {
+    ElMessage.error('复制失败，可选中 JSON 后手动复制')
+  }
+}
+
 function shortJson(obj) {
   try {
-    const s = JSON.stringify(obj ?? {})
+    const s = JSON.stringify(displayPayload(obj ?? {}))
     return s.length > 80 ? s.slice(0, 80) + '…' : s
   } catch {
     return ''
@@ -341,9 +501,6 @@ async function openCreate() {
       form.job = apps.value[0].job_name
       onAppChange(form.job)
     }
-    if (!form.device_id && devices.value.length) {
-      form.device_id = devices.value[0].device_id
-    }
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '加载失败')
   }
@@ -377,8 +534,8 @@ async function onCreate() {
     ElMessage.error('请选择应用')
     return
   }
-  if (form.assign_device && !form.device_id?.trim()) {
-    ElMessage.error('请填写 device_id')
+  if (form.assign_device && !form.device_ids.length) {
+    ElMessage.error('请至少指定一台运行设备')
     return
   }
   let schedule_expr = ''
@@ -406,7 +563,7 @@ async function onCreate() {
         .map((x) => x.trim())
         .filter(Boolean),
       assign_device: !!form.assign_device,
-      device_id: form.assign_device ? form.device_id.trim() : '',
+      device_ids: form.assign_device ? form.device_ids : [],
       shop_key: form.shop_key || '',
       account_name: form.account_name || '',
       priority: Number(form.priority) || 0,
@@ -508,7 +665,7 @@ async function batch(action) {
 
 function rowMatchesFilter(row) {
   if (filter.job && row.job !== filter.job) return false
-  if (filter.device_id && row.device_id !== filter.device_id) return false
+  if (filter.device_id && !(row.device_ids || [row.device_id]).includes(filter.device_id)) return false
   if (filter.status && row.status !== filter.status) return false
   if (filter.q) {
     const q = filter.q.toLowerCase()
@@ -621,9 +778,35 @@ onUnmounted(() => {
   background: #f4f4f5;
   color: #909399;
 }
-.json {
+.json-preview {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
   font-size: 12px;
-  color: #606266;
+  color: var(--el-color-primary);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.json-preview:hover {
+  text-decoration: underline;
+}
+.json-content {
+  font-family: monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 60vh;
+  margin: 0;
+  padding: 16px;
+  overflow: auto;
+  border-radius: 6px;
+  background: var(--el-fill-color-light);
+  font-size: 13px;
+  line-height: 1.6;
 }
 .muted {
   font-size: 11px;

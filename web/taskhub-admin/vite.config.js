@@ -13,7 +13,8 @@ export default defineConfig({
         ws: true,
       },
       '/tasks': { target: 'http://127.0.0.1:8088', changeOrigin: true },
-      '/dispatch': { target: 'http://127.0.0.1:8088', changeOrigin: true },
+      // /dispatch 是任务管理页面，只有其子路径属于调度 API。
+      '^/dispatch/': { target: 'http://127.0.0.1:8088', changeOrigin: true },
       '/task-statuses': { target: 'http://127.0.0.1:8088', changeOrigin: true },
       '/task-status': { target: 'http://127.0.0.1:8088', changeOrigin: true },
       '/health': { target: 'http://127.0.0.1:8088', changeOrigin: true },

@@ -17,6 +17,11 @@
             </div>
             <el-table :data="row.accounts || []" border size="small">
               <el-table-column prop="account_name" label="账号名" />
+              <el-table-column label="登录设备" min-width="160">
+                <template #default="{ row: account }">
+                  {{ (account.login_device_ids || []).map(deviceLabel).join('、') || '未指定' }}
+                </template>
+              </el-table-column>
               <el-table-column prop="login_id" label="登录标识" />
               <el-table-column prop="note" label="备注" />
               <el-table-column label="启用" width="70">
@@ -100,6 +105,25 @@
         <el-form-item label="登录标识">
           <el-input v-model="accForm.login_id" placeholder="手机号/邮箱等" />
         </el-form-item>
+        <el-form-item label="登录设备">
+          <el-select
+            v-model="accForm.login_device_ids"
+            multiple
+            filterable
+            clearable
+            :loading="loadingDevices"
+            placeholder="选择一台或多台设备"
+            style="width: 100%"
+          >
+            <el-option
+              v-for="device in deviceOptions"
+              :key="device.device_id"
+              :label="deviceLabel(device.device_id)"
+              :value="device.device_id"
+              :disabled="!device.enabled && !accForm.login_device_ids.includes(device.device_id)"
+            />
+          </el-select>
+        </el-form-item>
         <el-form-item label="备注">
           <el-input v-model="accForm.note" />
         </el-form-item>
@@ -116,13 +140,14 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   createAccount,
   createShop,
   deleteAccount,
   deleteShop,
+  listDevices,
   listShops,
   updateAccount,
   updateShop,
@@ -131,6 +156,8 @@ import {
 const loading = ref(false)
 const saving = ref(false)
 const rows = ref([])
+const devices = ref([])
+const loadingDevices = ref(false)
 
 const shopShow = ref(false)
 const shopEditing = ref(false)
@@ -150,9 +177,31 @@ const accId = ref(null)
 const accForm = reactive({
   account_name: '',
   login_id: '',
+  login_device_ids: [],
   note: '',
   enabled: true,
 })
+
+const deviceOptions = computed(() => {
+  const missing = accForm.login_device_ids.filter((id) => !devices.value.some((device) => device.device_id === id))
+  return [...devices.value, ...missing.map((device_id) => ({ device_id, enabled: false }))]
+})
+
+function deviceLabel(id) {
+  const device = devices.value.find((item) => item.device_id === id)
+  return device?.display_name && device.display_name !== id ? `${device.display_name}（${id}）` : id
+}
+
+async function loadDevices() {
+  loadingDevices.value = true
+  try {
+    devices.value = await listDevices()
+  } catch (e) {
+    ElMessage.warning(e?.response?.data?.detail || e.message || '加载设备失败')
+  } finally {
+    loadingDevices.value = false
+  }
+}
 
 async function load() {
   loading.value = true
@@ -235,9 +284,11 @@ function openCreateAccount(shop) {
   accId.value = null
   accForm.account_name = ''
   accForm.login_id = ''
+  accForm.login_device_ids = []
   accForm.note = ''
   accForm.enabled = true
   accShow.value = true
+  void loadDevices()
 }
 
 function openEditAccount(shop, acc) {
@@ -246,9 +297,11 @@ function openEditAccount(shop, acc) {
   accId.value = acc.id
   accForm.account_name = acc.account_name
   accForm.login_id = acc.login_id || ''
+  accForm.login_device_ids = [...(acc.login_device_ids || [])]
   accForm.note = acc.note || ''
   accForm.enabled = !!acc.enabled
   accShow.value = true
+  void loadDevices()
 }
 
 async function onSaveAccount() {

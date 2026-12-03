@@ -311,6 +311,7 @@ def list_accounts(
             "shop_id": r["shop_id"],
             "account_name": r["account_name"],
             "login_id": r["login_id"] or "",
+            "login_device_ids": json.loads(r["login_device_ids_json"]),
             "note": r["note"] or "",
             "enabled": bool(r["enabled"]),
             "created_at": r["created_at"],
@@ -454,12 +455,21 @@ def delete_shop(conn: sqlite3.Connection, shop_key: str) -> bool:
     return int(cur.rowcount or 0) > 0
 
 
+def _validate_login_devices(conn: sqlite3.Connection, device_ids: list[str]) -> None:
+    """绑定设备必须已登记且启用，空值表示交由任务自行选择设备。"""
+    for device_id in device_ids:
+        device = get_device(conn, device_id)
+        if not device or not device["enabled"]:
+            raise ValueError(f"登录设备不存在或未启用: {device_id}")
+
+
 def create_account(
     conn: sqlite3.Connection,
     shop_key: str,
     *,
     account_name: str,
     login_id: str = "",
+    login_device_ids: list[str] | None = None,
     note: str = "",
     enabled: bool = True,
 ) -> dict[str, Any]:
@@ -469,18 +479,21 @@ def create_account(
     aname = (account_name or "").strip()
     if not aname:
         raise ValueError("子账号名不能为空")
+    devices = list(dict.fromkeys(value.strip() for value in login_device_ids or [] if value.strip()))
+    _validate_login_devices(conn, devices)
     now = _now()
     try:
         conn.execute(
             """
             INSERT INTO shop_accounts(
-                shop_id, account_name, login_id, note, enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                shop_id, account_name, login_id, login_device_ids_json, note, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 shop["id"],
                 aname,
                 (login_id or "").strip(),
+                json.dumps(devices),
                 (note or "").strip(),
                 1 if enabled else 0,
                 now,
@@ -502,6 +515,7 @@ def update_account(
     *,
     account_name: str | None = None,
     login_id: str | None = None,
+    login_device_ids: list[str] | None = None,
     note: str | None = None,
     enabled: bool | None = None,
 ) -> dict[str, Any] | None:
@@ -510,16 +524,22 @@ def update_account(
     ).fetchone()
     if not row:
         return None
+    previous_devices = json.loads(row["login_device_ids_json"])
+    devices = previous_devices
+    if login_device_ids is not None:
+        devices = list(dict.fromkeys(value.strip() for value in login_device_ids if value.strip()))
+        _validate_login_devices(conn, [device for device in devices if device not in previous_devices])
     now = _now()
     conn.execute(
         """
         UPDATE shop_accounts
-        SET account_name = ?, login_id = ?, note = ?, enabled = ?, updated_at = ?
+        SET account_name = ?, login_id = ?, login_device_ids_json = ?, note = ?, enabled = ?, updated_at = ?
         WHERE id = ?
         """,
         (
             account_name if account_name is not None else row["account_name"],
             login_id if login_id is not None else row["login_id"],
+            json.dumps(devices),
             note if note is not None else row["note"],
             (
                 (1 if enabled else 0)
@@ -539,6 +559,7 @@ def update_account(
         "shop_id": r["shop_id"],
         "account_name": r["account_name"],
         "login_id": r["login_id"] or "",
+        "login_device_ids": json.loads(r["login_device_ids_json"]),
         "note": r["note"] or "",
         "enabled": bool(r["enabled"]),
         "created_at": r["created_at"],

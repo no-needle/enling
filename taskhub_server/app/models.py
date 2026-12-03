@@ -32,6 +32,23 @@ class ProductRequeueBody(BaseModel):
     link_no: str
 
 
+class AdminImportProduct(BaseModel):
+    """按渠道与店铺导入待处理商品，或按查询结果中的任务 ID 导入。"""
+
+    channel: str = ""
+    shop: str = ""
+    task_ids: list[str] | None = Field(default=None, min_length=1, max_length=1000)
+
+
+class AdminCopyLegacyProduct(BaseModel):
+    """以列表查询条件核对现网来源，只复制明确勾选的任务。"""
+
+    channel: str = ""
+    shop: str = ""
+    status: str | None = None
+    task_ids: list[str] = Field(min_length=1, max_length=200)
+
+
 class AdminCreateProduct(BaseModel):
     channel: str
     shop: str
@@ -55,6 +72,7 @@ class AdminCreateDispatch(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     env_packages: list[str] = Field(default_factory=list)
     device_id: str = ""
+    device_ids: list[str] = Field(default_factory=list)
     assign_device: bool = False
     priority: int = 0
     schedule_type: str = "immediate"
@@ -79,8 +97,8 @@ class AdminCreateDispatch(BaseModel):
             raise ValueError("once_at 需要 schedule_expr（ISO 时间）")
         if kind in ("cron", "crontab") and not (self.schedule_expr or "").strip():
             raise ValueError("cron 需要 schedule_expr（如 */5 * * * *）")
-        if self.assign_device and not (self.device_id or "").strip():
-            raise ValueError("指定设备时必须填写 device_id")
+        if self.assign_device and not (self.device_id.strip() or any(d.strip() for d in self.device_ids)):
+            raise ValueError("请至少指定一台运行设备")
         return self
 
 
@@ -151,6 +169,7 @@ class AdminUpdateShop(BaseModel):
 class AdminCreateAccount(BaseModel):
     account_name: str
     login_id: str = ""
+    login_device_ids: list[str] = Field(default_factory=list)
     note: str = ""
     enabled: bool = True
 
@@ -158,6 +177,7 @@ class AdminCreateAccount(BaseModel):
 class AdminUpdateAccount(BaseModel):
     account_name: str | None = None
     login_id: str | None = None
+    login_device_ids: list[str] | None = None
     note: str | None = None
     enabled: bool | None = None
 

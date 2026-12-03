@@ -60,6 +60,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     -------
     - ``task_params``：完整商品/任务参数（推荐；once 模式主路径）
     - ``record_id``：兼容旧用法，从飞书拉单
+    - ``channel_task``：从渠道队列导入的商品引用，执行时从飞书补齐参数
     - ``mode``：``once``（推荐）| ``loop``（仅兼容：业务内消费 channel/shop 商品队列；
       设备级常驻请用 ``python -m scheduler``）
     - ``cdp_url``：可选；默认 ``CHROME_CDP`` / ``DOUDIAN_CHROME_CDP`` / ``127.0.0.1:9222``
@@ -92,6 +93,12 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         freight_config["运费模版映射"] = data["freight_name_map"]
 
     task_params = data.get("task_params")
+    if "channel_task" in data:
+        # 复用原渠道任务的参数构建逻辑。飞书读取发生在 Worker 执行时。
+        from doudian.publish.feishu.load import build_task_params_from_queue_task
+
+        load_envs("doudian")
+        task_params = build_task_params_from_queue_task(data["channel_task"])
     record_id = str(data.get("record_id") or "").strip()
     mode = (
         data.get("mode")

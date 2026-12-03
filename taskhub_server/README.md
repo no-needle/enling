@@ -65,7 +65,7 @@ npm run dev
 
 页面：登录 → 总览 / 应用 / 设备 / 店铺 / **任务**（WebSocket 实时状态）/ 渠道队列 / 运行日志 / **用户管理** / **角色权限**。菜单按 JWT 权限过滤；顶部仍可填网关 Token 作旁路。
 
-**临时队列模式**：总览页单选控制 `scheduler` 取 `/dispatch` 还是 `/tasks`（`GET/PUT /api/admin/settings/queue-mode`；Worker 读 `GET /api/worker/queue-mode`）。渠道队列退役后删除该开关。
+总览页填写渠道和店铺，点击「取任务」即可批量导入该店铺的排队商品。导入接口 `POST /api/admin/product-tasks/import` 需要渠道队列和任务队列的写权限。缺少飞书记录 ID 的商品留在原队列。导入后由 Worker 从 `/dispatch/next` 领取，执行状态在「任务管理」查看。
 
 ## Worker 联调
 

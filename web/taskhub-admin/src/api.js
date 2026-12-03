@@ -128,14 +128,13 @@ export async function fetchStats() {
   return data
 }
 
-/** TEMP: 队列模式开关（渠道队列退役后删除） */
-export async function fetchQueueMode() {
-  const { data } = await client().get('/api/admin/settings/queue-mode')
+export async function importProductTasks(body) {
+  const { data } = await client().post('/api/admin/product-tasks/import', body)
   return data
 }
 
-export async function saveQueueMode(body) {
-  const { data } = await client().put('/api/admin/settings/queue-mode', body)
+export async function copyLegacyProductTasks(body) {
+  const { data } = await client().post('/api/admin/product-tasks/copy-legacy', body)
   return data
 }
 
@@ -296,7 +295,7 @@ export async function deleteAccount(accountId) {
 
 export async function listProduct(params = {}) {
   const { data } = await client().get('/api/admin/product-tasks', { params })
-  return data.items || []
+  return data
 }
 
 export async function createProduct(body) {

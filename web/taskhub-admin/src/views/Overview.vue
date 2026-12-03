@@ -1,41 +1,24 @@
 <template>
   <div v-loading="loading">
     <el-card shadow="never" class="queue-mode-card">
-      <template #header>
-        <span>Worker 取数队列</span>
-        <el-tag type="warning" size="small" style="margin-left: 8px">临时</el-tag>
-      </template>
-      <p class="hint">
-        控制本机 <code>python -m scheduler</code> 拉取新任务队列还是渠道队列。渠道队列后期会取消。
-      </p>
-      <el-radio-group v-model="queueMode.mode" @change="onModeChange">
-        <el-radio-button value="dispatch">新任务队列 /dispatch</el-radio-button>
-        <el-radio-button value="product">渠道队列（兼容）/tasks</el-radio-button>
-      </el-radio-group>
-      <div v-if="queueMode.mode === 'product'" class="product-fields">
-        <el-form :inline="true" @submit.prevent>
-          <el-form-item label="channel" required>
-            <el-input
-              v-model="queueMode.product_channel"
-              placeholder="如 抖音"
-              style="width: 140px"
-              clearable
-            />
-          </el-form-item>
-          <el-form-item label="shop" required>
-            <el-input
-              v-model="queueMode.product_shop"
-              placeholder="店铺名"
-              style="width: 180px"
-              clearable
-            />
-          </el-form-item>
-        </el-form>
-      </div>
-      <el-button type="primary" size="small" :loading="savingMode" @click="saveMode">
-        保存取数模式
-      </el-button>
-      <span v-if="modeSavedHint" class="saved">{{ modeSavedHint }}</span>
+      <template #header>从渠道队列取任务</template>
+      <p class="hint">将指定渠道和店铺的待处理商品加入任务队列。</p>
+      <el-form :inline="true" @submit.prevent="takeTasks">
+        <el-form-item label="渠道" required>
+          <el-input v-model="source.channel" placeholder="如 抖音" clearable />
+        </el-form-item>
+        <el-form-item label="店铺" required>
+          <el-input v-model="source.shop" placeholder="店铺名" clearable />
+        </el-form-item>
+        <el-form-item>
+          <el-button
+            type="primary"
+            native-type="submit"
+            :loading="importing"
+            :disabled="!source.channel.trim() || !source.shop.trim()"
+          >取任务</el-button>
+        </el-form-item>
+      </el-form>
     </el-card>
 
     <el-row :gutter="16" style="margin-bottom: 16px; margin-top: 16px">
@@ -49,7 +32,7 @@
     </el-row>
     <el-row :gutter="16">
       <el-col :span="12">
-        <el-card shadow="never" :class="{ active: queueMode.mode === 'dispatch' }">
+        <el-card shadow="never">
           <template #header>任务队列 /dispatch</template>
           <el-descriptions :column="2" border>
             <el-descriptions-item
@@ -63,7 +46,7 @@
         </el-card>
       </el-col>
       <el-col :span="12">
-        <el-card shadow="never" :class="{ active: queueMode.mode === 'product' }">
+        <el-card shadow="never">
           <template #header>渠道队列（兼容） /tasks</template>
           <el-descriptions :column="2" border>
             <el-descriptions-item
@@ -86,59 +69,40 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { fetchQueueMode, fetchStats, saveQueueMode } from '../api'
+import { fetchStats, importProductTasks } from '../api'
 
 const loading = ref(false)
-const savingMode = ref(false)
-const modeSavedHint = ref('')
+const importing = ref(false)
 const stats = ref({ dispatch: {}, product: {} })
-const queueMode = reactive({
-  mode: 'dispatch',
-  product_channel: '',
-  product_shop: '',
-})
+const source = reactive({ channel: '', shop: '' })
 
 const dispatchEntries = computed(() => stats.value.dispatch || {})
 const productEntries = computed(() => stats.value.product || {})
 
-function onModeChange() {
-  modeSavedHint.value = '未保存'
-}
-
-async function saveMode() {
-  savingMode.value = true
-  modeSavedHint.value = ''
+async function takeTasks() {
+  if (importing.value || !source.channel.trim() || !source.shop.trim()) return
+  importing.value = true
   try {
-    const data = await saveQueueMode({
-      mode: queueMode.mode,
-      product_channel: queueMode.product_channel,
-      product_shop: queueMode.product_shop,
-    })
-    queueMode.mode = data.mode
-    queueMode.product_channel = data.product_channel || ''
-    queueMode.product_shop = data.product_shop || ''
-    modeSavedHint.value = '已保存'
-    ElMessage.success(
-      data.mode === 'product'
-        ? `Worker 将拉渠道队列 ${data.product_channel}/${data.product_shop}`
-        : 'Worker 将拉新任务队列 /dispatch',
-    )
+    const { imported, skipped } = await importProductTasks(source)
+    if (skipped) {
+      ElMessage.warning(`已加入 ${imported} 条，另有 ${skipped} 条缺少飞书记录 ID，仍在渠道队列`)
+    } else if (imported) {
+      ElMessage.success(`已加入任务队列 ${imported} 条`)
+    } else {
+      ElMessage.info('当前渠道和店铺没有待取任务')
+    }
+    await load()
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || e.message || '保存失败')
+    ElMessage.error(e?.response?.data?.detail || e.message || '取任务失败')
   } finally {
-    savingMode.value = false
+    importing.value = false
   }
 }
 
 async function load() {
   loading.value = true
   try {
-    const [s, q] = await Promise.all([fetchStats(), fetchQueueMode()])
-    stats.value = s
-    queueMode.mode = q.mode || 'dispatch'
-    queueMode.product_channel = q.product_channel || ''
-    queueMode.product_shop = q.product_shop || ''
-    modeSavedHint.value = ''
+    stats.value = await fetchStats()
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '加载失败')
   } finally {
@@ -162,17 +126,5 @@ onMounted(load)
   margin: 0 0 12px;
   color: #606266;
   font-size: 13px;
-}
-.product-fields {
-  margin: 12px 0;
-}
-.saved {
-  margin-left: 10px;
-  color: #909399;
-  font-size: 12px;
-}
-.active {
-  outline: 2px solid #409eff;
-  outline-offset: 2px;
 }
 </style>

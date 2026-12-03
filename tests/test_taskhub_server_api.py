@@ -14,6 +14,7 @@ from taskhub_server.app.main import create_app
 
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TASKHUB_LEGACY_BASE_URL", "")
     monkeypatch.delenv("TASKHUB_TOKEN", raising=False)
     monkeypatch.delenv("GATEWAY_TOKEN", raising=False)
     monkeypatch.setenv("TASKHUB_SEED", "0")
@@ -27,6 +28,63 @@ def test_health(client: TestClient):
     r = client.get("/health")
     assert r.status_code == 200
     assert r.json()["ok"] is True
+
+
+def test_legacy_product_list_passes_filters(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TASKHUB_LEGACY_BASE_URL", "https://legacy.example.com")
+    monkeypatch.setenv("TASKHUB_LEGACY_TOKEN", "mock-token")
+
+    class LegacyClient:
+        def __init__(self, *, base_url, token, default_timeout):
+            assert base_url == "https://legacy.example.com"
+            assert token == "mock-token"
+
+        def list_statuses(self, channel, shop, *, status, limit):
+            assert (channel, shop, status, limit) == ("抖音", "店A", "超时", 200)
+            return [{"task_id": "remote-1", "status": "超时"}]
+
+    monkeypatch.setattr("taskhub_server.app.routers.admin.TaskHubClient", LegacyClient)
+    result = client.get("/api/admin/product-tasks", params={
+        "channel": "抖音", "shop": "店A", "status": "超时",
+    })
+    assert result.json() == {"source": "legacy", "items": [{"task_id": "remote-1", "status": "超时"}]}
+
+
+def test_copy_legacy_product_creates_only_selected_local_tasks(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    class ReadOnlyLegacy:
+        def list_statuses(self, channel, shop, *, status, limit):
+            assert (channel, shop, status, limit) == ("", "店A", None, 200)
+            return [
+                {"task_id": "old-1", "channel": "抖音", "shop": "店A", "record_id": "rec1"},
+                {"task_id": "old-2", "channel": "抖音", "shop": "店A", "record_id": "rec2"},
+                {"task_id": "old-3", "channel": "拼多多", "shop": "店A", "record_id": "rec3"},
+                {"task_id": "old-4", "channel": "抖音", "shop": "店A", "record_id": "rec4"},
+            ]
+
+    monkeypatch.setattr("taskhub_server.app.routers.admin._legacy_product_client", ReadOnlyLegacy)
+    shop = client.post("/api/admin/shops", json={
+        "shop_key": "copy-shop", "name": "店A", "channel": "抖音", "platform": "doudian",
+    })
+    assert shop.status_code == 200
+    assert client.post("/api/admin/devices", json={"device_id": "copy-box"}).status_code == 200
+    account = client.post("/api/admin/shops/copy-shop/accounts", json={
+        "account_name": "运营账号", "login_id": "example-login", "login_device_ids": ["copy-box"],
+    })
+    assert account.status_code == 200
+    endpoint = "/api/admin/product-tasks/copy-legacy"
+    body = {"shop": "店A", "task_ids": ["old-1", "old-2", "old-3"]}
+    assert client.post(endpoint, json=body).json() == {"imported": 2, "skipped": 1}
+    assert client.post(endpoint, json=body).json() == {"imported": 0, "skipped": 3}
+    tasks = client.get("/api/admin/dispatch-tasks").json()["items"]
+    assert {task["payload"]["legacy_source_id"] for task in tasks} == {"old-1", "old-2"}
+    for task in tasks:
+        assert task["shop_key"] == "copy-shop"
+        assert task["payload"]["task_id"] == task["task_id"]
+        assert task["payload"]["account_name"] == task["account_name"] == "运营账号"
+        assert task["payload"]["run_device_id"] == [task["device_id"]] == ["copy-box"]
+        assert task["payload"]["shop_info"]["accounts"] == [
+            {"account_name": "运营账号", "login_id": "example-login", "enabled": True, "login_device_ids": ["copy-box"]},
+        ]
 
 
 def test_product_next_ack_flow(client: TestClient):
@@ -78,6 +136,64 @@ def test_product_next_ack_flow(client: TestClient):
     )
     assert listed.status_code == 200
     assert any(x["task_id"] == tid for x in listed.json()["items"])
+
+
+def test_product_import_moves_only_eligible_tasks_once(client: TestClient):
+    source = {"channel": "抖音", "shop": "店A"}
+    seed = [
+        {**source, "record_id": "rec1", "link_no": "L1"},
+        {**source, "record_id": "rec2", "link_no": "L2"},
+        {**source, "link_no": "未填记录"},
+        {**source, "shop": "店B", "record_id": "rec3"},
+    ]
+    created = [client.post("/api/admin/product-tasks", json=row).json() for row in seed]
+    endpoint = "/api/admin/product-tasks/import"
+    assert client.post(endpoint, json=source).json() == {"imported": 2, "skipped": 1}
+    assert client.post(endpoint, json=source).json() == {"imported": 0, "skipped": 1}
+
+    # 旧接口按店铺领取时只看见留在渠道队列的商品。
+    old = client.get("/tasks/next", params={**source, "timeout": 0})
+    assert old.json()["task_id"] == created[2]["task_id"]
+    for original in created[:2]:
+        taken = client.get("/dispatch/next", params={"device_id": "worker", "timeout": 0})
+        assert taken.status_code == 200
+        body = taken.json()
+        assert body["job"] == "doudian_publish"
+        assert body["payload"]["shop"] == source["shop"]
+        assert body["payload"]["channel_task"]["task_id"] == original["task_id"]
+        assert body["payload"]["channel_task"]["record_id"] == original["record_id"]
+        assert body["payload"]["task_param"]["record_id"] == original["record_id"]
+        assert body["payload"]["source_task_id"] == original["task_id"]
+        assert body["payload"]["task_id"] == body["task_id"]
+        assert "run_device_id" not in body["payload"]["task_param"]
+    untouched = client.get("/task-statuses", params={**source, "shop": "店B"})
+    assert untouched.json()["items"][0]["status"] == "排队中"
+
+
+def test_product_import_selected_tasks_across_shops(client: TestClient):
+    def create(shop, record_id):
+        return client.post("/api/admin/product-tasks", json={
+            "channel": "抖音", "shop": shop, "record_id": record_id,
+        }).json()["task_id"]
+
+    failed = create("店A", "rec1")
+    queued = create("店B", "rec2")
+    unselected = create("店B", "rec3")
+    done = create("店B", "rec4")
+    client.post("/tasks/ack", json={"task_id": failed, "ok": False})
+    client.post("/tasks/ack", json={"task_id": done, "ok": True})
+
+    endpoint = "/api/admin/product-tasks/import"
+    assert client.post(endpoint, json={"task_ids": [failed]}).json() == {"imported": 1, "skipped": 0}
+    assert client.post(endpoint, json={"task_ids": [queued, failed, done]}).json() == {
+        "imported": 1, "skipped": 2,
+    }
+    listed = client.get("/api/admin/product-tasks").json()["items"]
+    statuses = {row["task_id"]: row["status"] for row in listed}
+    assert statuses[unselected] == "排队中"
+    assert statuses[done] == "成功"
+    entries = client.get("/api/admin/dispatch-tasks").json()["items"]
+    assert {row["payload"]["shop"] for row in entries} == {"店A", "店B"}
 
 
 def test_dispatch_next_ack_flow(client: TestClient):
@@ -155,6 +271,33 @@ def test_dispatch_priority_and_any_device(client: TestClient):
     assert got.status_code == 200
     assert got.json()["payload"]["n"] == "high"
     assert got.json()["device_id"] == "waai004"
+
+
+def test_dispatch_prefers_own_device_and_reports_runtime_device(client: TestClient):
+    endpoint = "/api/admin/dispatch-tasks"
+    shared = client.post(endpoint, json={
+        "job": "doudian_publish", "assign_device": False, "priority": 99,
+    }).json()
+    other = client.post(endpoint, json={
+        "job": "doudian_publish", "assign_device": True, "device_id": "box-b",
+    }).json()
+    own = client.post(endpoint, json={
+        "job": "doudian_publish", "assign_device": True, "device_ids": ["box-a", "box-c"],
+    }).json()
+    assert shared["payload"]["run_device_id"] == []
+    assert own["payload"]["run_device_id"] == ["box-a", "box-c"]
+    assert client.get(endpoint, params={"device_id": "box-c"}).json()["items"][0]["task_id"] == own["task_id"]
+    params = {"device_id": "box-a", "timeout": 0}
+    first = client.get("/dispatch/next", params=params).json()
+    second = client.get("/dispatch/next", params=params).json()
+    assert [first["task_id"], second["task_id"]] == [own["task_id"], shared["task_id"]]
+    assert first["payload"]["run_device_id"] == ["box-a", "box-c"]
+    assert first["device_id"] == "box-a"
+    assert second["payload"]["run_device_id"] == ["box-a"]
+    assert client.get("/dispatch/next", params={"device_id": "box-c", "timeout": 0}).status_code == 204
+    listed = {row["task_id"]: row for row in client.get(endpoint).json()["items"]}
+    assert listed[shared["task_id"]]["payload"]["run_device_id"] == ["box-a"]
+    assert listed[other["task_id"]]["status"] == "排队中"
 
 
 def test_dispatch_once_at_promote(client: TestClient):
@@ -454,6 +597,33 @@ def test_device_and_rpa_heartbeat(client: TestClient, monkeypatch: pytest.Monkey
     item = next(x for x in listed.json()["items"] if x["device_id"] == "hb-box-1")
     assert item["device_online"] is True
     assert item["rpa_online"] is True
+
+
+def test_shop_account_multiple_login_devices_route_dispatch(client: TestClient):
+    for device_id in ("box-a", "box-b", "box-c"):
+        assert client.post("/api/admin/devices", json={"device_id": device_id}).status_code == 200
+    assert client.post("/api/admin/shops", json={
+        "shop_key": "device-shop", "name": "设备测试店", "channel": "抖音",
+    }).status_code == 200
+    endpoint = "/api/admin/shops/device-shop/accounts"
+    assert client.post(endpoint, json={
+        "account_name": "无效", "login_device_ids": ["unknown-device"],
+    }).status_code == 400
+    account = client.post(endpoint, json={
+        "account_name": "运营", "login_device_ids": ["box-a", "box-b", "box-a"],
+    }).json()
+    assert account["login_device_ids"] == ["box-a", "box-b"]
+    task = {"job": "doudian_publish", "shop_key": "device-shop", "account_name": "运营"}
+    assert client.post("/api/admin/dispatch-tasks", json={
+        **task, "assign_device": True, "device_id": "box-c",
+    }).status_code == 400
+    created = client.post("/api/admin/dispatch-tasks", json=task)
+    assert created.status_code == 200
+    assert client.get("/dispatch/next", params={"device_id": "box-c", "timeout": 0}).status_code == 204
+    claimed = client.get("/dispatch/next", params={"device_id": "box-b", "timeout": 0})
+    assert claimed.json()["task_id"] == created.json()["task_id"]
+    updated = client.put(f"/api/admin/shop-accounts/{account['id']}", json={"login_device_ids": []})
+    assert updated.json()["login_device_ids"] == []
 
 
 def test_devices_shops_accounts_and_dispatch_shop(client: TestClient):

@@ -1,13 +1,5 @@
 # -*- coding: utf-8 -*-
-"""调度 Worker：按网关「队列模式」取任务 → load_envs → run_job → ack。
-
-知识点
-------
-- 默认 ``dispatch``：按 ``device_id`` 拉任意 job 的调度信封。
-- TEMP ``product``：拉旧渠道队列 ``/tasks``（channel+shop），单次走
-  ``doudian_publish`` 的 ``mode=loop`` + ``max_tasks=1``（复用飞书构建与 ack）。
-- 业务脚本宜用 ``mode=once``；设备常驻循环由本进程承担。
-"""
+"""设备 Worker 只领取调度信封，加载任务环境后运行应用并回报结果。"""
 
 from __future__ import annotations
 
@@ -36,9 +28,7 @@ from apps.registry import (
 
 from .heartbeat import HeartbeatReporter
 
-# TEMP: product queue mode — remove when /tasks retired
 QUEUE_MODE_DISPATCH = "dispatch"
-QUEUE_MODE_PRODUCT = "product"
 
 
 def resolve_device_id(explicit: str | None = None) -> str:
@@ -60,32 +50,6 @@ def _job_ok(result: Any) -> bool:
         return True
     return bool(result.get("ok", True))
 
-
-def fetch_queue_mode(hub: TaskHubClient, *, log: Any = None) -> dict[str, Any]:
-    """从网关读取总览页配置的取数模式。
-
-    TEMP: product queue mode — remove when /tasks retired
-    不改 common.taskhub 签名，直接走客户端 ``_call``。
-    网关不可达时抛 ``TaskHubError``（由调用方退避重试，避免误回退 dispatch）。
-    """
-    logger = log or get_logger("scheduler")
-    # TaskHubClient._call：拼 BASE_URL + path，自动带 X-Auth-Token
-    data = hub._call("GET", "/api/worker/queue-mode")  # noqa: SLF001
-    if not isinstance(data, dict):
-        logger.warning("步骤:queue-mode 响应非对象，按 dispatch 处理")
-        return {
-            "mode": QUEUE_MODE_DISPATCH,
-            "product_channel": "",
-            "product_shop": "",
-        }
-    mode = str(data.get("mode") or QUEUE_MODE_DISPATCH).strip().lower()
-    if mode not in (QUEUE_MODE_DISPATCH, QUEUE_MODE_PRODUCT):
-        mode = QUEUE_MODE_DISPATCH
-    return {
-        "mode": mode,
-        "product_channel": str(data.get("product_channel") or "").strip(),
-        "product_shop": str(data.get("product_shop") or "").strip(),
-    }
 
 def process_one_dispatch(
     hub: TaskHubClient,
@@ -161,130 +125,6 @@ def process_one_dispatch(
     }
 
 
-def process_one_product(
-    hub: TaskHubClient,
-    *,
-    channel: str,
-    shop: str,
-    consumer: str,
-    wait_seconds: float,
-    log: Any = None,
-) -> dict[str, Any]:
-    """TEMP: 先 ``take_task``，有单再 ``doudian_publish`` once；空队列不开浏览器。
-
-    渠道队列 ``/tasks/next`` 必须 channel+shop 完全一致才能领到。
-    """
-    logger = log or get_logger("scheduler")
-    logger.info(
-        "步骤:渠道队列取一条 channel=%s shop=%s consumer=%s wait=%ss",
-        channel,
-        shop,
-        consumer,
-        wait_seconds,
-    )
-    try:
-        task = hub.take_task(
-            channel, shop, consumer, wait_seconds=wait_seconds
-        )
-    except TaskHubError as exc:
-        logger.warning("步骤:渠道队列 take_task 失败: %s", exc)
-        return {
-            "ok": False,
-            "empty": False,
-            "task_id": "",
-            "job": "doudian_publish",
-            "error": str(exc),
-            "result": None,
-            "queue": QUEUE_MODE_PRODUCT,
-            "count": 0,
-        }
-
-    if not task:
-        logger.info(
-            "步骤:渠道队列空（请确认总览 channel/shop 与任务完全一致，"
-            "当前 channel=%s shop=%s）",
-            channel,
-            shop,
-        )
-        return {
-            "ok": True,
-            "empty": True,
-            "task_id": "",
-            "job": "doudian_publish",
-            "error": "",
-            "result": None,
-            "queue": QUEUE_MODE_PRODUCT,
-            "count": 0,
-        }
-
-    tid = str(task.get("task_id") or "").strip()
-    logger.info(
-        "步骤:渠道队列领到 task_id=%s record_id=%s link_no=%s",
-        tid or "-",
-        task.get("record_id") or "-",
-        task.get("link_no") or "-",
-    )
-
-    try:
-        load_envs("doudian")
-        # 延迟 import：仅 product 模式需要飞书构建
-        from doudian.publish.feishu.load import build_task_params_from_queue_task
-
-        task_params = build_task_params_from_queue_task(task)
-        ensure_builtin_jobs_loaded()
-        result = run_job(
-            "doudian_publish",
-            {
-                "mode": "once",
-                "task_params": task_params,
-                "shop": shop
-                or task_params.get("销售店铺")
-                or task_params.get("shop")
-                or "",
-            },
-        )
-        ok = _job_ok(result)
-        err = ""
-        if not ok and isinstance(result, dict):
-            blocks: list[str] = []
-            if isinstance(result.get("report"), dict):
-                blocks = [
-                    str(x) for x in (result["report"].get("block") or []) if x
-                ]
-            err = "; ".join(blocks) or "job ok=false"
-        try:
-            hub.ack_task(task, ok=ok, error=err if not ok else "")
-        except TaskHubError as ack_exc:
-            logger.warning("步骤:渠道队列 ack 失败 task_id=%s err=%s", tid, ack_exc)
-        return {
-            "ok": ok,
-            "empty": False,
-            "task_id": tid,
-            "job": "doudian_publish",
-            "error": err,
-            "result": result,
-            "queue": QUEUE_MODE_PRODUCT,
-            "count": 1,
-        }
-    except Exception as exc:  # noqa: BLE001
-        err = f"{type(exc).__name__}: {exc}"
-        logger.exception("步骤:渠道队列执行失败 task_id=%s", tid or "-")
-        try:
-            hub.ack_task(task, ok=False, error=err[:500])
-        except TaskHubError as ack_exc:
-            logger.warning("步骤:渠道队列失败后 ack 仍失败: %s", ack_exc)
-        return {
-            "ok": False,
-            "empty": False,
-            "task_id": tid,
-            "job": "doudian_publish",
-            "error": err,
-            "result": None,
-            "queue": QUEUE_MODE_PRODUCT,
-            "count": 1,
-        }
-
-
 def run_worker(
     *,
     device_id: str | None = None,
@@ -293,7 +133,7 @@ def run_worker(
     exit_when_empty: bool = False,
     hub: TaskHubClient | None = None,
 ) -> dict[str, Any]:
-    """常驻循环：按网关 queue_mode 取调度或渠道任务并执行。
+    """常驻循环：从任务队列领取调度任务并执行。
 
     :param max_tasks: 0=不限制；>0 处理满条数后返回
     :param exit_when_empty: True 时空队列结束；默认继续轮询
@@ -318,12 +158,6 @@ def run_worker(
     processed = 0
     ok_count = 0
     fail_count = 0
-    qcfg: dict[str, Any] = {
-        "mode": QUEUE_MODE_DISPATCH,
-        "product_channel": "",
-        "product_shop": "",
-    }
-    logged_ready = False
 
     # 双心跳：设备在线 + RPA(scheduler) 进程存活
     hb = HeartbeatReporter(client, did, log=log)
@@ -333,70 +167,6 @@ def run_worker(
             if max_tasks and processed >= max_tasks:
                 break
 
-            # 每轮刷新一次模式；网关未开则退避，勿误当成 dispatch 空转
-            try:
-                qcfg = fetch_queue_mode(client, log=log)
-            except TaskHubError as exc:
-                log.warning(
-                    "步骤:连不上网关 %s ，5s 后重试（请先启动 taskhub_server）: %s",
-                    client.base_url,
-                    exc,
-                )
-                time.sleep(5.0)
-                continue
-
-            mode = qcfg.get("mode") or QUEUE_MODE_DISPATCH
-            if not logged_ready:
-                logged_ready = True
-                log.info(
-                    "步骤:scheduler 已连上网关 device_id=%s wait=%ss "
-                    "queue_mode=%s channel=%s shop=%s",
-                    did,
-                    wait,
-                    mode,
-                    qcfg.get("product_channel") or "-",
-                    qcfg.get("product_shop") or "-",
-                )
-
-            if mode == QUEUE_MODE_PRODUCT:
-                channel = str(qcfg.get("product_channel") or "").strip()
-                shop = str(qcfg.get("product_shop") or "").strip()
-                if not channel or not shop:
-                    log.warning(
-                        "步骤:queue_mode=product 但未配置 channel/shop，"
-                        "请在总览页保存；稍后重试"
-                    )
-                    time.sleep(min(5.0, max(1.0, wait / 4)))
-                    continue
-                summary = process_one_product(
-                    client,
-                    channel=channel,
-                    shop=shop,
-                    consumer=did,
-                    wait_seconds=wait,
-                    log=log,
-                )
-                if summary.get("empty"):
-                    if exit_when_empty:
-                        log.info(
-                            "步骤:渠道队列空，结束 processed=%s", processed
-                        )
-                        break
-                    log.info(
-                        "步骤:渠道队列空，继续轮询 channel=%s shop=%s wait=%ss",
-                        channel,
-                        shop,
-                        wait,
-                    )
-                    continue
-                processed += 1
-                if summary.get("ok"):
-                    ok_count += 1
-                else:
-                    fail_count += 1
-                continue
-
-            # ---- dispatch（默认）----
             try:
                 raw = client.take_dispatch_task(did, wait_seconds=wait)
             except TaskHubError as exc:
@@ -427,13 +197,13 @@ def run_worker(
         "processed": processed,
         "ok_count": ok_count,
         "fail_count": fail_count,
-        "queue_mode": qcfg.get("mode"),
+        "queue_mode": QUEUE_MODE_DISPATCH,
     }
     log.info(
         "步骤:scheduler 结束 processed=%s ok=%s fail=%s mode=%s",
         processed,
         ok_count,
         fail_count,
-        qcfg.get("mode"),
+        QUEUE_MODE_DISPATCH,
     )
     return out

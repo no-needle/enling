@@ -1,6 +1,6 @@
 # ============================================================
 # ChatGPT-Only（本机 MyClash / Clash Plus）
-# 只有 ChatGPT / OpenAI 走代理，其余（含飞书）全部直连
+# ChatGPT / OpenAI 和 github.com 走代理，其余（含飞书、云码）直连
 #
 # 导入步骤（Clash Plus / MyClash）：
 # 1. 复制本模板到本地，在副本的 proxy-providers.main.url 填入 Clash / Mihomo 订阅链接。
@@ -69,9 +69,13 @@ dns:
     # 飞书相关不要进 fake-ip，避免国内 API 异常
     - "+.feishu.cn"
     - "+.feishucdn.com"
+    - "+.feishu.net"
     - "+.larksuite.com"
     - "+.larkoffice.com"
+    - "+.larksuitecdn.com"
     - "+.bytedance.com"
+    # 云码控制台和主站使用真实 DNS 地址，避免 fake-ip 影响直连。
+    - "+.jfbym.com"
   default-nameserver:
     - 223.5.5.5
     - 119.29.29.29
@@ -87,6 +91,9 @@ dns:
       - https://8.8.8.8/dns-query
 
 rules:
+  # 控制台和页面引用的云码主站都在同一个域名后缀下。
+  - DOMAIN-SUFFIX,jfbym.com,DIRECT
+
   # 本机 / 内网
   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
   - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
@@ -104,7 +111,10 @@ rules:
   - DOMAIN-SUFFIX,larkoffice.com,DIRECT
   - DOMAIN-SUFFIX,larksuitecdn.com,DIRECT
 
-  # ======== 只有 ChatGPT / OpenAI 走代理 ========
+  # Git HTTPS 远端使用 github.com。域名匹配覆盖该主机上的所有仓库。
+  - DOMAIN,github.com,GPT
+
+  # ======== ChatGPT / OpenAI 走代理 ========
   - DOMAIN-SUFFIX,chatgpt.com,GPT
   - DOMAIN-SUFFIX,chat.com,GPT
   - DOMAIN-SUFFIX,openai.com,GPT

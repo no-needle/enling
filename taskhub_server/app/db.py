@@ -37,6 +37,7 @@ STATUS_OK = "成功"
 STATUS_FAIL = "失败"
 STATUS_SCHEDULED = "计划中"
 STATUS_PAUSED = "已暂停"
+STATUS_IMPORTED = "已转入任务队列"
 
 ALL_STATUSES = (
     STATUS_SCHEDULED,
@@ -174,6 +175,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             shop_id INTEGER NOT NULL,
             account_name TEXT NOT NULL,
             login_id TEXT NOT NULL DEFAULT '',
+            login_device_ids_json TEXT NOT NULL DEFAULT '[]',
             note TEXT NOT NULL DEFAULT '',
             enabled INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
@@ -187,6 +189,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
     )
     _migrate_dispatch_columns(conn)
     _migrate_device_columns(conn)
+    # CREATE TABLE IF NOT EXISTS 不会给旧库追加字段，已有子账号默认为未绑定。
+    account_columns = {row[1] for row in conn.execute("PRAGMA table_info(shop_accounts)")}
+    if "login_device_ids_json" not in account_columns:
+        conn.execute("ALTER TABLE shop_accounts ADD COLUMN login_device_ids_json TEXT NOT NULL DEFAULT '[]'")
     # 用户 / 角色 / 权限（管理端 JWT + RBAC）
     from .iam import ensure_iam_schema
 
@@ -227,6 +233,7 @@ def _migrate_dispatch_columns(conn: sqlite3.Connection) -> None:
         ("leased_until", "TEXT"),
         ("shop_key", "TEXT NOT NULL DEFAULT ''"),
         ("account_name", "TEXT NOT NULL DEFAULT ''"),
+        ("device_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
     ]
     for name, decl in alters:
         if name not in cols:

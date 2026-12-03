@@ -1,21 +1,34 @@
 # -*- coding: utf-8 -*-
-"""管理端 API：供 Vue 前端列表/创建/取消/统计。"""
+"""管理端 API，提供列表、任务管理和渠道队列导入。"""
 
 from __future__ import annotations
 
-# fastapi：
+# json 序列化调度参数；os 读取部署环境变量；pathlib 定位本地开发配置。
+import json
+import os
+from pathlib import Path
+
+# python-dotenv 读取本地配置，避免把旧队列凭据混入网关自身的环境变量。
+from dotenv import dotenv_values
+
+# FastAPI 提供路由、权限依赖与 HTTP 错误响应。
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
+from common.taskhub import TaskHubClient, TaskHubError
+
 from ..auth import require_admin, require_perm
+from ..db import STATUS_FAIL, STATUS_IMPORTED, STATUS_QUEUED, session
 from ..events import publish_task_event
 from ..models import (
     AdminBatchDispatch,
+    AdminCopyLegacyProduct,
     AdminCreateAccount,
     AdminCreateApp,
     AdminCreateDevice,
     AdminCreateDispatch,
     AdminCreateProduct,
     AdminCreateShop,
+    AdminImportProduct,
     AdminUpdateAccount,
     AdminUpdateApp,
     AdminUpdateDevice,
@@ -243,6 +256,7 @@ def admin_create_account(
                 shop_key,
                 account_name=body.account_name,
                 login_id=body.login_id,
+                login_device_ids=body.login_device_ids,
                 note=body.note,
                 enabled=body.enabled,
             )
@@ -261,14 +275,18 @@ def admin_update_account(
 ):
     db = _db(request)
     with db.lock:
-        row = catalog.update_account(
-            db.conn,
-            account_id,
-            account_name=body.account_name,
-            login_id=body.login_id,
-            note=body.note,
-            enabled=body.enabled,
-        )
+        try:
+            row = catalog.update_account(
+                db.conn,
+                account_id,
+                account_name=body.account_name,
+                login_id=body.login_id,
+                login_device_ids=body.login_device_ids,
+                note=body.note,
+                enabled=body.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if not row:
             raise HTTPException(404, "account not found")
         db.conn.commit()
@@ -288,6 +306,29 @@ def admin_delete_account(request: Request, account_id: int):
         db.conn.commit()
     return {"ok": True, "id": account_id}
 
+def _legacy_product_client():
+    """读取旧网关专用配置，凭据只用于服务端查询。"""
+    config = dotenv_values(Path(__file__).resolve().parents[3] / ".env")
+    legacy_url = os.getenv("TASKHUB_LEGACY_BASE_URL", config.get("TASKHUB_LEGACY_BASE_URL") or "").strip()
+    if not legacy_url:
+        return None
+    token = os.getenv("TASKHUB_LEGACY_TOKEN", config.get("TASKHUB_LEGACY_TOKEN") or "").strip()
+    if not token:
+        raise HTTPException(503, "未配置旧队列网关口令")
+    try:
+        return TaskHubClient(base_url=legacy_url, token=token, default_timeout=10)
+    except TaskHubError as exc:
+        raise HTTPException(502, "旧队列网关配置无效") from exc
+
+
+def _list_legacy_products(legacy, channel, shop, status, limit):
+    """复用只读查询，空筛选由客户端省略。"""
+    try:
+        return legacy.list_statuses(channel or "", shop or "", status=status, limit=limit)
+    except (TaskHubError, ValueError) as exc:
+        raise HTTPException(502, "旧队列查询失败，请检查网关连通性和口令") from exc
+
+
 @router.get("/product-tasks", dependencies=[Depends(require_perm("product:read"))])
 def admin_list_product(
     request: Request,
@@ -296,6 +337,10 @@ def admin_list_product(
     status: str | None = None,
     limit: int = Query(200, ge=1, le=1000),
 ):
+    legacy = _legacy_product_client()
+    if legacy:
+        items = _list_legacy_products(legacy, channel, shop, status, limit)
+        return {"items": items, "source": "legacy"}
     items = store.list_product_tasks(
         _db(request).conn,
         channel=channel,
@@ -303,7 +348,104 @@ def admin_list_product(
         status=status,
         limit=limit,
     )
-    return {"items": items}
+    return {"items": items, "source": "local"}
+
+
+@router.post(
+    "/product-tasks/copy-legacy",
+    dependencies=[Depends(require_perm("product:read")), Depends(require_perm("dispatch:write"))],
+)
+def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
+    """从查询结果复制选中的抖音任务，只写本地调度队列。"""
+    legacy = _legacy_product_client()
+    if not legacy:
+        raise HTTPException(503, "尚未配置旧队列网关")
+    task_ids = set(body.task_ids)
+    items = _list_legacy_products(legacy, body.channel, body.shop, body.status, 200)
+    db = _db(request)
+    copied = []
+    # 在同一写事务内检查来源 ID 并创建副本，防止重试或并发点击重复入队。
+    with db.lock, session(db.path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        app = store.get_app_by_job(conn, "doudian_publish")
+        if not app or not app.get("enabled"):
+            raise HTTPException(400, "请先在「应用」中添加并启用 doudian_publish")
+        registered_shops = catalog.list_shops(conn)
+        for item in items:
+            source_id = item.get("task_id")
+            record_id = str(item.get("record_id") or "").strip()
+            shop = str(item.get("shop") or "").strip()
+            if source_id not in task_ids or item.get("channel") != "抖音" or not record_id or not shop:
+                continue
+            already_copied = conn.execute(
+                """SELECT 1 FROM dispatch_tasks
+                   WHERE job = ? AND json_extract(payload_json, '$.legacy_source_id') = ? LIMIT 1""",
+                ("doudian_publish", source_id),
+            ).fetchone()
+            if already_copied:
+                continue
+            source = {
+                "task_id": source_id,
+                "record_id": record_id,
+                "link_no": item.get("link_no") or "",
+                "channel": item["channel"],
+                "shop": shop,
+            }
+            matches = [
+                entry for entry in registered_shops
+                if entry["name"] == shop and entry["channel"] == source["channel"]
+            ]
+            # 同名同渠道必须唯一，找不到时保留旧任务店名，登录信息标记为未匹配。
+            registered = matches[0] if len(matches) == 1 else None
+            accounts = registered["accounts"] if registered else []
+            enabled_accounts = [account for account in accounts if account["enabled"]]
+            # 只有唯一启用账号带有绑定时才自动指定；多个设备由该账号的领取规则筛选。
+            account = enabled_accounts[0] if registered and registered["enabled"] and len(enabled_accounts) == 1 else None
+            login_devices = account["login_device_ids"] if account else []
+            account_name = account["account_name"] if account and login_devices else ""
+            run_device = login_devices[0] if len(login_devices) == 1 else ""
+            shop_info = {
+                "shop_key": registered["shop_key"] if registered else None,
+                "name": shop,
+                "channel": source["channel"],
+                "platform": registered["platform"] if registered else None,
+                "accounts": [
+                    {key: item[key] for key in ("account_name", "login_id", "enabled", "login_device_ids")}
+                    for item in enabled_accounts
+                    if len(enabled_accounts) == 1
+                ],
+            }
+            task = store.create_dispatch_task(
+                conn,
+                job="doudian_publish",
+                payload={
+                    "mode": "once",
+                    "shop": shop,
+                    "legacy_source_id": source_id,
+                    "channel_task": source,
+                    # 旧网关有独立业务对象时完整保留，缺省使用来源商品信息。
+                    "task_param": next(
+                        (item[key] for key in ("task_param", "task_params", "payload") if isinstance(item.get(key), dict)),
+                        {key: value for key, value in source.items() if key != "task_id"},
+                    ),
+                    "shop_info": shop_info,
+                    "account_name": account_name or None,
+                },
+                env_packages=app.get("env_packages") or [],
+                shop_key=registered["shop_key"] if registered and registered["enabled"] else "",
+                account_name=account_name,
+                device_id=run_device,
+            )
+            # 调度 ID 由本地队列生成，在提交前写回 JSON，Worker 领取时即可获得完整参数。
+            task["payload"]["task_id"] = task["task_id"]
+            conn.execute(
+                "UPDATE dispatch_tasks SET payload_json = ? WHERE task_id = ?",
+                (json.dumps(task["payload"], ensure_ascii=False), task["task_id"]),
+            )
+            copied.append(task)
+    for task in copied:
+        publish_task_event(kind="task_created", task=task)
+    return {"imported": len(copied), "skipped": len(task_ids) - len(copied)}
 
 
 @router.post("/product-tasks", dependencies=[Depends(require_perm("product:write"))])
@@ -319,6 +461,67 @@ def admin_create_product(request: Request, body: AdminCreateProduct):
     )
     db.conn.commit()
     return row
+
+
+@router.post(
+    "/product-tasks/import",
+    dependencies=[Depends(require_perm("product:write")), Depends(require_perm("dispatch:write"))],
+)
+def admin_import_product(request: Request, body: AdminImportProduct):
+    """导入排队商品，或导入用户明确选中的排队、失败商品。"""
+    channel, shop = body.channel.strip(), body.shop.strip()
+    task_ids = list(dict.fromkeys(body.task_ids or []))
+    if task_ids and (channel or shop):
+        raise HTTPException(400, "请按任务选择或按渠道和店铺导入")
+    if not task_ids and (not channel or not shop):
+        raise HTTPException(400, "请填写渠道和店铺")
+    db = _db(request)
+    imported = []
+    skipped = 0
+    # 新连接隔离请求事务；先取得 SQLite 写锁，再读来源，避免重复点击导入同一批。
+    with db.lock, session(db.path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        app = store.get_app_by_job(conn, "doudian_publish")
+        if not app or not app.get("enabled"):
+            raise HTTPException(400, "请先在「应用」中添加并启用 doudian_publish")
+        if task_ids:
+            # SQLite 占位符按选择数生成，任务 ID 始终作为绑定参数传入。
+            placeholders = ", ".join("?" for _ in task_ids)
+            items = conn.execute(
+                f"""SELECT task_id, record_id, link_no, channel, shop FROM product_tasks
+                    WHERE task_id IN ({placeholders}) AND status IN (?, ?) ORDER BY id""",
+                (*task_ids, STATUS_QUEUED, STATUS_FAIL),
+            ).fetchall()
+            skipped = len(task_ids) - len(items)
+        else:
+            items = conn.execute(
+                """SELECT task_id, record_id, link_no, channel, shop FROM product_tasks
+                   WHERE channel = ? AND shop = ? AND status = ? ORDER BY id""",
+                (channel, shop, STATUS_QUEUED),
+            ).fetchall()
+        for item in items:
+            record_id = (item["record_id"] or "").strip()
+            if not record_id:
+                skipped += 1
+                continue
+            source = dict(item)
+            source["record_id"] = record_id
+            task = store.create_dispatch_task(
+                conn,
+                job="doudian_publish",
+                payload={"mode": "once", "shop": item["shop"], "channel_task": source},
+                env_packages=app.get("env_packages") or [],
+            )
+            # 在同一事务标记来源，创建失败时两边一并回滚。
+            conn.execute(
+                """UPDATE product_tasks SET status = ?, note = ?, updated_at = ?
+                   WHERE task_id = ?""",
+                (STATUS_IMPORTED, task["task_id"], task["updated_at"], item["task_id"]),
+            )
+            imported.append(task)
+    for task in imported:
+        publish_task_event(kind="task_created", task=task)
+    return {"imported": len(imported), "skipped": skipped}
 
 
 @router.post(
@@ -390,6 +593,7 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
                 payload=payload,
                 env_packages=pkgs,
                 device_id=body.device_id,
+                device_ids=body.device_ids,
                 assign_device=body.assign_device,
                 priority=body.priority,
                 schedule_type=body.schedule_type,

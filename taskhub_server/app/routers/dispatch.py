@@ -32,7 +32,8 @@ async def dispatch_next(
 ):
     """按 device_id 取一条调度任务；空则长轮询，仍空 204。
 
-    领取带租约；同一 task 只会被一个消费者占坑。
+    优先领取明确指定给本机的任务，再领取本机有资格执行的未指定任务。
+    每组按任务优先级和入队顺序领取。租约保证同一任务只会被一个消费者占坑。
     """
     db = _db(request)
     deadline = time.monotonic() + float(timeout)
