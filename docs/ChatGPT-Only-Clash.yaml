@@ -3,10 +3,10 @@
 # 只有 ChatGPT / OpenAI 走代理，其余（含飞书）全部直连
 #
 # 导入步骤（Clash Plus / MyClash）：
-# 1. 把下面 proxy-providers.main.url 换成你的订阅链接
-# 2. 配置 → 导入 / 新建配置 → 选本文件
-# 3. 运行模式必须是「规则 / Rule」，不要「全局 / Global」
-# 4. 系统代理开启即可；尽量不要开 TUN/增强模式（易把飞书也劫持）
+# 1. 复制本模板到本地，在副本的 proxy-providers.main.url 填入 Clash / Mihomo 订阅链接。
+# 2. 导入副本并切换为当前配置，在 GPT 组选择节点。
+# 3. 将代理模式设为「规则 / Rule」，按下方域名规则分流。
+# 4. 浏览器使用系统代理即可，未匹配的流量由 MATCH,DIRECT 直连。
 # ============================================================
 
 mixed-port: 7890
@@ -82,7 +82,7 @@ dns:
     - https://223.5.5.5/dns-query
     - 223.5.5.5
   nameserver-policy:
-    "+.openai.com,+.chatgpt.com,+.chat.com,+.oaistatic.com,+.oaiusercontent.com,+.sora.com,+.livekit.cloud,+.openai.azure.com":
+    "+.openai.com,+.chatgpt.com,+.chat.com,+.oaistatic.com,+.oaiusercontent.com":
       - https://1.1.1.1/dns-query
       - https://8.8.8.8/dns-query
 
@@ -103,40 +103,16 @@ rules:
   - DOMAIN-SUFFIX,larksuite.com,DIRECT
   - DOMAIN-SUFFIX,larkoffice.com,DIRECT
   - DOMAIN-SUFFIX,larksuitecdn.com,DIRECT
-  - DOMAIN-SUFFIX,bitable.feishu.cn,DIRECT
-  - DOMAIN-KEYWORD,feishu,DIRECT
-  - DOMAIN-KEYWORD,lark,DIRECT
 
   # ======== 只有 ChatGPT / OpenAI 走代理 ========
   - DOMAIN-SUFFIX,chatgpt.com,GPT
   - DOMAIN-SUFFIX,chat.com,GPT
   - DOMAIN-SUFFIX,openai.com,GPT
-  - DOMAIN-SUFFIX,openai.azure.com,GPT
   - DOMAIN-SUFFIX,oaistatic.com,GPT
   - DOMAIN-SUFFIX,oaiusercontent.com,GPT
-  - DOMAIN-SUFFIX,sora.com,GPT
-  - DOMAIN-SUFFIX,livekit.cloud,GPT
 
+  # ChatGPT 登录可能使用此验证主机。该主机也由其他网站共享。
   - DOMAIN,challenges.cloudflare.com,GPT
-  - DOMAIN-SUFFIX,cloudflarechallenge.com,GPT
-  - DOMAIN-SUFFIX,hcaptcha.com,GPT
-
-  - DOMAIN-SUFFIX,statsig.com,GPT
-  - DOMAIN-SUFFIX,statsigapi.net,GPT
-  - DOMAIN-SUFFIX,featuregates.org,GPT
-
-  - DOMAIN-SUFFIX,intercom.io,GPT
-  - DOMAIN-SUFFIX,intercomcdn.com,GPT
-  - DOMAIN-SUFFIX,stripe.com,GPT
-  - DOMAIN-SUFFIX,sentry.io,GPT
-  - DOMAIN-SUFFIX,datadoghq.com,GPT
-
-  # 用 Google / Apple 登录 ChatGPT 时再取消注释
-  # - DOMAIN-SUFFIX,accounts.google.com,GPT
-  # - DOMAIN-SUFFIX,gstatic.com,GPT
-
-  # 国内直连兜底
-  - GEOIP,CN,DIRECT
 
   # ★ 关键：其余全部直连（不要写成代理组名）
   - MATCH,DIRECT
