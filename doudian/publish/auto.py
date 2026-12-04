@@ -141,8 +141,9 @@ def _verify_publish_shop(
 
         # 店名做完整比对，避免同品牌、不同后缀的门店被当作同一家。
         current = current_shop()
-        if current and current != target and login:
-            log.info("步骤:当前店铺与任务不符，退出后重新登录 current=%s target=%s", current, target)
+        if current != target and login:
+            # 店铺无法识别也需要重新建立登录态，随后仍须核对实际店铺。
+            log.info("步骤:无法确认当前为任务店铺，退出后重新登录 current=%s target=%s", current or "未识别", target)
             try:
                 doudian_logout(page)
             except BrowserLoginError as exc:

@@ -103,3 +103,35 @@ def test_doudian_login_rejects_ambiguous_accounts():
     assert _task_login_phone(
         {"_worker_device_id": "box-a", "account_name": "13900000002"}, accounts,
     ) == "13900000002"
+
+
+def test_prepared_doudian_task_uses_one_business_payload(monkeypatch):
+    from apps import doudian_publish
+
+    product = {"记录id": "rec1", "上架属性": {"品牌": "示例"}, "规格模板_list": {"颜色": ["红"]}}
+    def publish(params, **options):
+        assert params == product
+        return {"block": []}
+    monkeypatch.setattr(doudian_publish, "publish_from_task_params", publish)
+    assert doudian_publish.run({
+        "mode": "once", "shop": "店A", "source_task_id": "old-1",
+        "prepared_upstream_task_id": "prep-1", "task_param": product,
+    })["ok"]
+
+
+def test_repeat_publish_uses_prepared_record_and_defaults_to_dry_run(monkeypatch):
+    from apps import doudian_publish
+
+    product = {"记录id": "rec-correct", "链接编号": "飞书编号", "上架状态": "已上架", "force_republish": True}
+
+    def publish(params, **options):
+        assert params["记录id"] == "rec-correct"
+        assert params["上架状态"] == "待上架"
+        assert options["do_submit"] is False
+        return {"block": []}
+
+    monkeypatch.setattr(doudian_publish, "publish_from_task_params", publish)
+    assert doudian_publish.run({
+        "shop": "店A", "link_no": "旧队列编号", "task_param": product, "prepared_upstream_task_id": "prep-1",
+    })["ok"]
+    assert product["上架状态"] == "已上架"

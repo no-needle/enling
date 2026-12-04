@@ -76,7 +76,8 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     log = get_logger(JOB_NAME)
 
     data = dict(payload or {})
-    task_params = data.get("task_params")
+    # 飞书准备应用统一输出单数 task_param，兼容原有拼多多任务文件。
+    task_params = data.get("task_param") or data.get("task_params")
     record_id = str(data.get("record_id") or "").strip()
     feishu_filter = str(data.get("feishu_filter") or "").strip()
     do_submit = bool(data.get("do_submit", True))

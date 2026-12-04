@@ -185,10 +185,10 @@
             />
           </el-select>
         </el-form-item>
-        <el-form-item label="env_packages">
+        <el-form-item v-if="!form.downstream_job" label="env_packages">
           <el-input v-model="form.env_packages_text" placeholder="选应用后自动填充，可改" />
         </el-form-item>
-        <el-form-item label="店铺">
+        <el-form-item :label="form.downstream_job ? '下游店铺' : '店铺'">
           <el-select
             v-model="form.shop_key"
             clearable
@@ -205,7 +205,7 @@
             />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="form.shop_key" label="子账号">
+        <el-form-item v-if="form.shop_key" :label="form.downstream_job ? '下游子账号' : '子账号'">
           <el-select
             v-model="form.account_name"
             clearable
@@ -247,11 +247,11 @@
             />
           </el-select>
         </el-form-item>
-        <el-form-item label="定时计划" required>
+        <el-form-item :label="form.downstream_job ? '下游定时计划' : '定时计划'" required>
           <el-radio-group v-model="form.schedule_type">
             <el-radio-button value="immediate">立即</el-radio-button>
             <el-radio-button value="once_at">定点一次</el-radio-button>
-            <el-radio-button value="cron">Cron</el-radio-button>
+            <el-radio-button value="cron" :disabled="Boolean(form.upstream_job || form.downstream_job)">Cron</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item v-if="form.schedule_type === 'once_at'" label="执行时间" required>
@@ -266,14 +266,21 @@
         <el-form-item v-if="form.schedule_type === 'cron'" label="Cron 表达式" required>
           <el-input v-model="form.cron_expr" placeholder="*/5 * * * *" />
         </el-form-item>
-        <el-form-item v-if="form.schedule_type !== 'cron'" label="上游应用">
-          <el-select v-model="form.upstream_job" clearable filterable placeholder="可选，成功后创建当前任务">
+        <el-form-item v-if="form.schedule_type !== 'cron' && !form.downstream_job" label="上游应用">
+          <el-select v-model="form.upstream_job" clearable filterable placeholder="可选，成功后创建当前任务"
+            @change="form.upstream_result_key = form.upstream_job === 'feishu_prepare_product' ? 'task_param' : ''">
             <el-option v-if="form.job === 'doudian_publish'" label="飞书上架数据准备" value="doudian_prepare_feishu" />
             <el-option v-for="app in apps.filter((item) => item.job_name !== 'doudian_prepare_feishu')" :key="app.job_name"
               :label="app.display_name || app.job_name" :value="app.job_name" />
           </el-select>
         </el-form-item>
         <template v-if="form.schedule_type !== 'cron' && form.upstream_job && form.upstream_job !== 'doudian_prepare_feishu'">
+          <el-form-item label="上游运行设备">
+            <el-select v-model="form.upstream_device_ids" multiple filterable clearable placeholder="可选，留空由可用 Worker 领取">
+              <el-option v-for="device in devices" :key="device.device_id"
+                :label="device.display_name || device.device_id" :value="device.device_id" />
+            </el-select>
+          </el-form-item>
           <el-form-item label="上游参数 JSON">
             <el-input v-model="form.upstream_payload_text" type="textarea" :rows="3" placeholder="留空使用上游应用默认参数" />
           </el-form-item>
@@ -282,6 +289,30 @@
           </el-form-item>
           <el-form-item label="写入下游字段">
             <el-input v-model="form.upstream_target_key" placeholder="task_param" />
+            <div class="mapping-hint">上方填写从上游结果取哪个字段，这里填写写入下游参数 JSON 的键名（默认 task_param）。</div>
+          </el-form-item>
+        </template>
+        <el-form-item v-if="form.schedule_type !== 'cron' && !form.upstream_job" label="下游应用">
+          <el-select v-model="form.downstream_job" clearable filterable placeholder="可选，当前任务成功后创建">
+            <el-option v-for="app in apps" :key="app.job_name" :label="app.display_name || app.job_name" :value="app.job_name" />
+          </el-select>
+        </el-form-item>
+        <template v-if="form.schedule_type !== 'cron' && form.downstream_job">
+          <el-form-item label="下游运行设备">
+            <el-select v-model="form.downstream_device_ids" multiple filterable clearable placeholder="留空由可用 Worker 领取">
+              <el-option v-for="device in devices" :key="device.device_id"
+                :label="device.display_name || device.device_id" :value="device.device_id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="下游参数 JSON">
+            <el-input v-model="form.downstream_payload_text" type="textarea" :rows="3" placeholder="留空使用下游应用默认参数" />
+          </el-form-item>
+          <el-form-item label="输出字段">
+            <el-input v-model="form.upstream_result_key" :placeholder="form.job === 'feishu_prepare_product' ? 'task_param（默认）' : '留空使用整个上游结果'" />
+          </el-form-item>
+          <el-form-item label="写入下游字段">
+            <el-input v-model="form.upstream_target_key" placeholder="task_param" />
+            <div class="mapping-hint">上方填写从上游结果取哪个字段，这里填写写入下游参数 JSON 的键名（默认 task_param）。</div>
           </el-form-item>
         </template>
         <el-form-item label="任务参数 JSON" required>
@@ -316,7 +347,7 @@ import {
   updateDispatchPayload,
 } from '../api'
 
-const statuses = ['计划中', '等待上游', '等待重试', '排队中', '已暂停', '执行中', '成功', '失败']
+const statuses = ['计划中', '等待上游', '等待重试', '排队中', '已暂停', '执行中', '成功', '已跳过', '失败']
 const loading = ref(false)
 const creating = ref(false)
 const showCreate = ref(false)
@@ -346,6 +377,10 @@ const form = reactive({
   priority: 0,
   assign_device: false,
   upstream_job: '',
+  downstream_job: '',
+  downstream_device_ids: [],
+  downstream_payload_text: '',
+  upstream_device_ids: [],
   upstream_payload_text: '',
   upstream_result_key: '',
   upstream_target_key: 'task_param',
@@ -667,6 +702,8 @@ async function onCreate() {
   }
 
   const upstreamJob = form.schedule_type === 'cron' ? '' : form.upstream_job
+  const downstreamJob = form.schedule_type === 'cron' ? '' : form.downstream_job
+  let downstreamPayload = payload
   let upstream
   if (upstreamJob && upstreamJob !== 'doudian_prepare_feishu') {
     try {
@@ -674,7 +711,7 @@ async function onCreate() {
       const payload = raw ? JSON.parse(raw) : null
       if (raw && (!payload || typeof payload !== 'object' || Array.isArray(payload))) throw new Error()
       upstream = {
-        job: upstreamJob, payload, result_key: form.upstream_result_key.trim(),
+        job: upstreamJob, payload, device_ids: form.upstream_device_ids, result_key: form.upstream_result_key.trim(),
         target_key: form.upstream_target_key.trim() || 'task_param',
       }
     } catch {
@@ -682,17 +719,33 @@ async function onCreate() {
       return
     }
   }
+  if (downstreamJob) {
+    try {
+      const raw = form.downstream_payload_text.trim()
+      downstreamPayload = raw ? JSON.parse(raw) : {}
+      if (!downstreamPayload || typeof downstreamPayload !== 'object' || Array.isArray(downstreamPayload)) throw new Error()
+    } catch {
+      ElMessage.warning('下游参数必须是 JSON 对象')
+      return
+    }
+    // 将当前应用作为上游提交，复用已有的单一依赖创建接口。
+    upstream = {
+      job: form.job.trim(), payload, device_ids: form.assign_device ? form.device_ids : [],
+      result_key: form.upstream_result_key.trim() || (form.job === 'feishu_prepare_product' ? 'task_param' : ''),
+      target_key: form.upstream_target_key.trim() || 'task_param',
+    }
+  }
   creating.value = true
   try {
     await createDispatch({
-      job: form.job.trim(),
-      payload,
-      env_packages: form.env_packages_text
+      job: downstreamJob || form.job.trim(),
+      payload: downstreamPayload,
+      env_packages: downstreamJob ? [] : form.env_packages_text
         .split(/[,，\s]+/)
         .map((x) => x.trim())
         .filter(Boolean),
-      assign_device: !!form.assign_device,
-      device_ids: form.assign_device ? form.device_ids : [],
+      assign_device: downstreamJob ? form.downstream_device_ids.length > 0 : !!form.assign_device,
+      device_ids: downstreamJob ? form.downstream_device_ids : form.assign_device ? form.device_ids : [],
       shop_key: form.shop_key || '',
       account_name: form.account_name || '',
       priority: Number(form.priority) || 0,
@@ -887,6 +940,13 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.mapping-hint {
+  width: 100%;
+  margin-top: 4px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
 .task-error {
   display: flex;
   align-items: center;

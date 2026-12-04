@@ -30,6 +30,7 @@ from .db import (
     STATUS_QUEUED,
     STATUS_RUNNING,
     STATUS_SCHEDULED,
+    STATUS_SKIPPED,
     lease_seconds,
 )
 from .schedule_util import (
@@ -445,6 +446,11 @@ def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
     devices = json.loads(d.get("device_ids_json") or "[]") or ([did] if did else [])
     consumer = (d.get("consumer") or "").strip()
     payload["run_device_id"] = devices or ([consumer] if consumer else [])
+    if payload.get("prepared_upstream_task_id"):
+        # 旧任务的双字段在接口侧收敛为 task_param。
+        old_params = payload.pop("task_params", None)
+        if old_params is not None:
+            payload.setdefault("task_param", old_params)
     source = payload.get("channel_task")
     if isinstance(source, dict):
         # 任务标识和路由信息在外层，业务对象按原结构传递。旧引用继续供 Worker 兼容读取。
@@ -551,6 +557,10 @@ def take_dispatch_task(
                 SELECT * FROM dispatch_tasks
                 WHERE status = ?
                   AND job != 'doudian_prepare_feishu'
+                  AND (job != 'feishu_prepare_product' OR NOT EXISTS (
+                      SELECT 1 FROM dispatch_tasks AS preparation
+                      WHERE preparation.job = 'feishu_prepare_product' AND preparation.status = '执行中'
+                  ))
                   AND (device_id = '' OR device_id = ?)
                   AND (device_ids_json = '[]' OR ? IN (SELECT value FROM json_each(device_ids_json)))
                   AND (next_run_at IS NULL OR next_run_at <= ?)
@@ -612,6 +622,7 @@ def ack_dispatch_task(
     error: str = "",
     result: Any = None,
     leased_until: str | None = None,
+    skipped: bool = False,
 ) -> dict[str, Any] | None:
     """确认完成；对终态幂等（重复 ack 不改 cron 下次时间）。
 
@@ -639,12 +650,33 @@ def ack_dispatch_task(
         now = _now()
         body = json.loads(row["payload_json"] or "{}")
         config = body.get("_downstream_config") if isinstance(body, dict) else None
-        if config:
+        is_preparation = row["job"] == "feishu_prepare_product"
+        if config or is_preparation:
             # 旧租约的晚到回报不能为新一轮执行创建下游。
             if not leased_until or leased_until != row["leased_until"] or leased_until <= now:
                 conn.commit()
                 return _dispatch_public(_row_to_dict(row))
-            if ok and not body.get("downstream_task_id"):
+        if is_preparation and isinstance(result, dict):
+            if not ok:
+                error = result.get("error") or error
+                if result.get("retryable") is True:
+                    # 释放设备，使用既有定时队列做有上限的指数退避。
+                    attempts = int(body.get("_prepare_attempts") or 0) + 1
+                    body["_prepare_attempts"] = attempts
+                    retry_at = format_iso(utc_now() + timedelta(seconds=min(300, 5 * 2 ** min(attempts - 1, 6))))
+                    conn.execute(
+                        """UPDATE dispatch_tasks SET status = ?, error = ?, next_run_at = ?,
+                           consumer = '', leased_until = NULL, updated_at = ?, payload_json = ? WHERE task_id = ?""",
+                        (STATUS_SCHEDULED, error, retry_at, now, json.dumps(body, ensure_ascii=False), tid),
+                    )
+                    out = get_dispatch_by_id(conn, tid)
+                    conn.commit()
+                    return out
+            elif not config:
+                body["task_param"] = result.get("task_param")
+                conn.execute("UPDATE dispatch_tasks SET payload_json = ? WHERE task_id = ?", (json.dumps(body, ensure_ascii=False), tid))
+        if config:
+            if ok and not skipped and not body.get("downstream_task_id"):
                 try:
                     target = dict(config["task"])
                     app = get_app_by_job(conn, target["job"])
@@ -659,6 +691,16 @@ def ack_dispatch_task(
                     target_payload = dict(target["payload"])
                     target_payload[config["target_key"]] = value
                     target_payload["upstream_task_id"] = tid
+                    if is_preparation and target["job"] == "doudian_publish" and config["target_key"] == "task_param":
+                        target_payload["prepared_upstream_task_id"] = tid
+                        target_payload.pop("task_params", None)
+                        # 上游可能修正过飞书记录，外层标识和旧渠道引用同步以查询结果为准。
+                        for key, field in (("record_id", "记录id"), ("link_no", "链接编号")):
+                            if isinstance(value, dict) and value.get(field):
+                                target_payload[key] = value[field]
+                                source = target_payload.get("channel_task")
+                                if isinstance(source, dict):
+                                    target_payload["channel_task"] = {**source, key: value[field]}
                     downstream = create_dispatch_task(conn, **{**target, "payload": target_payload})
                     body["downstream_task_id"] = downstream["task_id"]
                     conn.execute(
@@ -697,7 +739,7 @@ def ack_dispatch_task(
             except ValueError:
                 pass
 
-        status = STATUS_OK if ok else STATUS_FAIL
+        status = (STATUS_SKIPPED if skipped else STATUS_OK) if ok else STATUS_FAIL
         cur = conn.execute(
             """
             UPDATE dispatch_tasks
@@ -756,14 +798,24 @@ def list_dispatch_tasks(
 def requeue_dispatch_by_id(
     conn: sqlite3.Connection, task_id: str
 ) -> dict[str, Any] | None:
-    """重启/恢复：暂停、失败、执行中、计划中 → 排队中；清租约。"""
+    """重启任务。已成功的上游只有在下游不存在时才能再次排队。"""
     now = _now()
     conn.execute(
         """
         UPDATE dispatch_tasks
         SET status = ?, error = '', next_run_at = ?,
-            consumer = '', leased_until = NULL, updated_at = ?
-        WHERE task_id = ? AND status IN (?, ?, ?, ?)
+            consumer = '', leased_until = NULL, updated_at = ?,
+            payload_json = json_remove(payload_json, '$.downstream_task_id')
+        WHERE task_id = ? AND status IN (?, ?, ?, ?, ?)
+          AND NOT EXISTS (
+              SELECT 1 FROM dispatch_tasks AS downstream
+              WHERE downstream.task_id = json_extract(dispatch_tasks.payload_json, '$.downstream_task_id')
+          )
+          AND (
+              job != 'doudian_prepare_feishu'
+              OR status != '成功'
+              OR json_type(payload_json, '$.downstream') = 'object'
+          )
         """,
         (
             STATUS_QUEUED,
@@ -774,6 +826,7 @@ def requeue_dispatch_by_id(
             STATUS_FAIL,
             STATUS_SCHEDULED,
             STATUS_PAUSED,
+            STATUS_OK,
         ),
     )
     return get_dispatch_by_id(conn, task_id)
@@ -786,6 +839,9 @@ def run_now_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] |
     不适用：执行中（已在跑，请用重启回收）。
     会把 next_run_at 置为当前时刻，清空 error/租约，供 scheduler 尽快 take。
     """
+    current = get_dispatch_by_id(conn, task_id)
+    if current and current["status"] == STATUS_OK:
+        return requeue_dispatch_by_id(conn, task_id)
     now = _now()
     cur = conn.execute(
         """

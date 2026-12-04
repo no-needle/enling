@@ -110,11 +110,14 @@ def process_one_dispatch(
 
     if task_id:
         try:
-            if raw.get("has_downstream"):
+            report = result.get("report") if isinstance(result, dict) else None
+            skipped = job == "doudian_publish" and ok and isinstance(report, dict) and report.get("skipped") is True
+            if raw.get("report_result") or raw.get("has_downstream") or skipped:
                 # 带结果和租约回报，网关在同一事务创建下游并结束上游。
                 ack = hub._call("POST", "/dispatch/ack", body={
-                    "task_id": task_id, "ok": ok, "error": err,
-                    "result": result if ok else None, "leased_until": raw.get("leased_until"),
+                    "task_id": task_id, "ok": ok, "skipped": skipped,
+                    "error": "商品已上架，本次跳过提交" if skipped else err,
+                    "result": result, "leased_until": raw.get("leased_until"),
                 })
                 if ack and ack.get("status") == "失败":
                     ok, err = False, ack.get("error") or "下游生成失败"

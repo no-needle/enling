@@ -10,7 +10,10 @@
 
     client = JfbymClient()
     text = client.recognize(img_bytes, type_id=types.COMMON_ALPHA_5_8)
-    distance = client.recognize_slider_distance(bg_png, type_id=types.DOUYIN_SLIDER_DISTANCE)
+    # 官方双图（推荐）：拼图块 + 还原背景
+    distance = client.recognize_slider_pair_distance(
+        slide_image=piece_png, background_image=bg_png
+    )
 
 浏览器内截图、拖滑块由各业务包自行驱动；本包只负责 **HTTP 识别**。
 """

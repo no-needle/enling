@@ -15,6 +15,7 @@ class AckBody(BaseModel):
 
     task_id: str
     ok: bool = True
+    skipped: bool = False
     error: str = ""
     result: Any = None
     leased_until: str | None = None
@@ -64,6 +65,7 @@ class AdminUpstreamConfig(BaseModel):
 
     job: str = Field(min_length=1)
     payload: dict[str, Any] | None = None
+    device_ids: list[str] = Field(default_factory=list)
     result_key: str = ""
     target_key: str = Field(default="task_param", pattern=r"^[a-zA-Z][a-zA-Z0-9_]*$")
 

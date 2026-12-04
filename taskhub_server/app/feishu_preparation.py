@@ -3,24 +3,15 @@
 
 from __future__ import annotations
 
-# json 保存任务参数，os 读取部署配置，Path 定位本地环境文件。
+# json 保存任务参数，secrets 生成领取标识，datetime 计算租约和退避时间。
 import json
-import os
-from pathlib import Path
-# secrets 生成每次领取的唯一标识，datetime 计算租约和退避时间。
 from secrets import token_hex
 from datetime import timedelta
 
-# python-dotenv 只读取配置，requests 提供可重试的 HTTP 错误类型。
-from dotenv import dotenv_values
-from requests import exceptions
-
-from common.feishu.auth import FeishuApiError
-from doudian.publish.feishu.load import (
-    DoudianFeishuLoader,
-    build_bitable_client,
-    build_task_params_from_queue_task,
-)
+# 旧版上游继续复用同一应用的查询代码，直到已经入队的历史任务处理完。
+from apps.feishu.prepare_product import describe_prepare_error as _prepare_error
+from apps.feishu.prepare_product import load_doudian_product as _load_product
+from apps.feishu.prepare_product import JOB_NAME as PREPARE_PRODUCT_JOB
 
 from . import store
 from .db import (
@@ -43,53 +34,29 @@ def create_feishu_preparation(conn, **downstream):
         if value:
             reference[key] = value
     return store.create_dispatch_task(
-        conn, job=FEISHU_PREP_JOB,
+        conn, job=PREPARE_PRODUCT_JOB, env_packages=["doudian"],
         priority=downstream.get("priority", 0),
-        payload={"downstream": downstream, "source": reference, "attempts": 0},
+        payload={
+            "platform": "doudian",
+            "source": reference,
+            "_downstream_config": {"task": downstream, "result_key": "task_param", "target_key": "task_param"},
+        },
     )
 
 
 def _apply_prepared_product(body, source, product, upstream_id):
     """只写商品查询结果，保留下游配置的店铺、账号和设备。"""
     body["task_param"] = product
-    body["task_params"] = product
+    body.pop("task_params", None)
     body["upstream_task_id"] = upstream_id
     body["prepared_upstream_task_id"] = upstream_id
-    body["record_id"] = source["record_id"]
+    body["record_id"] = product.get("记录id") or source["record_id"]
+    if product.get("链接编号"):
+        body["link_no"] = product["链接编号"]
     if isinstance(body.get("channel_task"), dict):
         body["channel_task"]["record_id"] = body["record_id"]
-
-
-def _load_product(source):
-    root = Path(__file__).resolve().parents[2]
-    config = {**dotenv_values(root / ".env"), **dotenv_values(root / "doudian" / ".env"), **os.environ}
-    loader = DoudianFeishuLoader(
-        client=build_bitable_client(app_id=config.get("FEISHU_APP_ID"), app_secret=config.get("FEISHU_APP_SECRET")),
-        app_token=config.get("DOUDIAN_FEISHU_APP_TOKEN"),
-        product_table=config.get("DOUDIAN_FEISHU_PRODUCT_TABLE"),
-        spec_table=config.get("DOUDIAN_FEISHU_SPEC_TABLE"),
-    )
-    product = build_task_params_from_queue_task(source, loader=loader)
-    if not product.get("上架属性") or not product.get("规格模板_list"):
-        raise ValueError("商品缺少上架属性或规格")
-    return product
-
-
-def _prepare_error(error):
-    """检查包装异常的原始业务码，只对临时性错误做退避重试。"""
-    for_error = error
-    while for_error is not None:
-        if isinstance(for_error, FeishuApiError):
-            code = for_error.code
-            if code is not None:
-                return str(code) in {"1254290", "1255001", "1255002", "1255040"}, f"飞书查询失败（业务码 {code}）"
-        if isinstance(for_error, exceptions.HTTPError) and for_error.response is not None:
-            status = for_error.response.status_code
-            return status == 429 or status >= 500, f"飞书查询失败（HTTP {status}）"
-        if isinstance(for_error, (exceptions.ConnectionError, exceptions.Timeout)):
-            return True, "飞书连接异常或超时"
-        for_error = for_error.__cause__
-    return False, f"飞书参数不完整或配置有误（{type(error).__name__}）"
+        if body.get("link_no"):
+            body["channel_task"]["link_no"] = body["link_no"]
 
 
 def prepare_next(db_path):

@@ -77,5 +77,7 @@ def ensure_builtin_jobs_loaded() -> None:
     """导入内置 app 模块以触发 register（避免循环 import 时漏注册）。"""
     # 延迟 import：registry 被 apps/__init__ 引用时，子模块再回挂注册表
     from . import doudian_publish as _doudian_publish  # noqa: F401
+    from . import pdd_publish as _pdd_publish  # noqa: F401
+    from .feishu import prepare_product as _prepare_product  # noqa: F401
 
     _ = _doudian_publish

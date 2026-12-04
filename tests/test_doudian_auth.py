@@ -113,6 +113,8 @@ def test_ensure_login_picks_shop_modal_before_phone(
 
     def fake_select(page_obj, shop):
         calls.append(shop)
+        # 选店成功后页面会离开 /login，进入商家主页
+        page.url = "https://fxg.jinritemai.com/ffa/mshop/homepage/index"
         return {
             "ok": True,
             "skipped": False,
@@ -125,9 +127,11 @@ def test_ensure_login_picks_shop_modal_before_phone(
         "doudian.browser.auth.account_shop_modal_visible", fake_modal
     )
     monkeypatch.setattr("doudian.browser.auth.select_account_shop", fake_select)
+    # 选店后靠 Cookie + 非登录 URL 判定已进主页（不再依赖 modal 调用次数）
     monkeypatch.setattr(
         "doudian.browser.auth.on_merchant_homepage",
-        lambda *a, **k: modal_checks["n"] >= 2,
+        lambda page_obj, cookies, **k: bool(cookies)
+        and "login" not in (getattr(page_obj, "url", "") or ""),
     )
     monkeypatch.setattr(
         "doudian.browser.auth.cookies_indicate_logged_in",
@@ -197,6 +201,98 @@ def test_ensure_login_homepage_branch_switches(
     )
     assert got["branch"] == "homepage"
     assert got["shop_switch"]["switched"] is True
+
+
+def test_ensure_login_retries_when_phone_input_missing(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """找不到手机号输入框时不得标 phone_login_done，应刷新重试。"""
+    page = MagicMock()
+    page.url = "https://fxg.jinritemai.com/login/common"
+    attempts = {"n": 0}
+    reloads = {"n": 0}
+
+    class _Browser:
+        def __init__(self) -> None:
+            self.page = page
+            self.home_url = page.url
+            self.user_data_dir = "/tmp/p"
+            self._last_sync = None
+
+        def collect_cookies(self):
+            # 第 3 轮起假装已登录进主页，结束循环
+            if attempts["n"] >= 2:
+                return [{"name": "sessionid", "value": "abc"}]
+            return []
+
+        def sync_session(self, session_path=None):
+            return {"cookies": self.collect_cookies(), "token": "abc"}
+
+    def fake_phone_login(*_a, **_k):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise BrowserLoginError(
+                "未找到手机号输入框。请确认当前页是抖店登录（手机登录 Tab）。"
+            )
+        return {
+            "attempted": True,
+            "sent_code": True,
+            "code_filled": True,
+            "account_shop": {"switched": True, "mode": "process36"},
+        }
+
+    def fake_reload(**_k):
+        reloads["n"] += 1
+
+    page.reload.side_effect = fake_reload
+
+    monkeypatch.setattr(
+        "doudian.browser.auth.account_shop_modal_visible", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        "doudian.browser.auth.on_merchant_homepage",
+        lambda *a, **k: attempts["n"] >= 2,
+    )
+    monkeypatch.setattr(
+        "doudian.browser.auth.cookies_indicate_logged_in",
+        lambda c: bool(c),
+    )
+    monkeypatch.setattr(
+        "doudian.browser.auth.url_looks_like_login",
+        lambda u: "login" in (u or ""),
+    )
+    monkeypatch.setattr(
+        "doudian.browser.phone_login.phone_login_enabled",
+        lambda **k: True,
+    )
+    monkeypatch.setattr(
+        "doudian.browser.phone_login.login_form_visible",
+        lambda *a, **k: True,
+    )
+    monkeypatch.setattr(
+        "doudian.browser.phone_login.login_controls_ready",
+        lambda *a, **k: True,
+    )
+    monkeypatch.setattr(
+        "doudian.browser.phone_login.ensure_phone_sms_login",
+        fake_phone_login,
+    )
+    monkeypatch.setattr(
+        "doudian.browser.auth.switch_shop",
+        lambda _p, shop: {"ok": True, "switched": False, "shop": shop},
+    )
+
+    got = ensure_login(
+        _Browser(),
+        shop="哇爱映辰婴童用品专卖店",
+        phone="13097915714",
+        navigate=False,
+        timeout_sec=8,
+        poll_sec=0.05,
+    )
+    assert attempts["n"] >= 2
+    assert reloads["n"] >= 1
+    assert got["ok"] is True
 
 
 def test_package_exports_auth_api():

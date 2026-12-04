@@ -93,6 +93,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
       设备级常驻请用 ``python -m scheduler``）
     - ``cdp_url``：可选；默认 ``CHROME_CDP`` / ``DOUDIAN_CHROME_CDP`` / ``127.0.0.1:9222``
     - ``do_submit`` / ``asset_dir`` / ``update_feishu`` 等
+    - ``force_republish``：单条测试时允许已上架商品再走流程，默认只试跑。
     - ``ensure_login``：默认 True；上架前先开浏览器并等待登录
     - ``shop_info``：任务携带的店铺资料，用于确认上架目标
     - ``shop``：没有 ``shop_info.name`` 时使用的目标店铺
@@ -114,6 +115,10 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     if "task_param" in data and not isinstance(business, dict):
         raise AutoPublishError("task_param 必须是 JSON 对象")
     business = business or {}
+    # 渠道任务的编辑入口只修改 task_param，因此也接受其中的测试开关。
+    force_republish = data.get("force_republish", business.get("force_republish")) is True
+    if force_republish:
+        do_submit = data.get("do_submit", business.get("do_submit")) is True
     shop_info = data.get("shop_info")
     shop_info = shop_info if isinstance(shop_info, dict) else {}
     task_shop = str(shop_info.get("name") or "").strip()
@@ -138,8 +143,16 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         or bool(data.get("source_task_id") or data.get("legacy_source_id"))
         or bool(business and record_id and business.keys() <= reference_keys)
     )
-    prepared = bool(data.get("prepared_upstream_task_id") and task_params)
-    if queue_reference and not prepared and ("channel_task" in data or not task_params):
+    prepared = bool(data.get("prepared_upstream_task_id"))
+    if prepared:
+        # 上游已组装完整商品，新格式直接使用 task_param，旧格式可以回退。
+        task_params = business or task_params
+        if not isinstance(task_params, dict) or not task_params:
+            raise AutoPublishError("已准备任务缺少可用的 task_param")
+    if not prepared and (
+        (queue_reference and ("channel_task" in data or not task_params))
+        or (force_republish and record_id and not task_params and not business.get("上架属性"))
+    ):
         # 复用原渠道任务的参数构建逻辑。飞书读取发生在 Worker 执行时。
         from doudian.publish.feishu.load import build_task_params_from_queue_task
 
@@ -178,6 +191,10 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         # 使用账号名进入原短信登录流程，跳过登录时只执行现有店铺核对。
         login_phone = _task_login_phone(data, shop_info) if ensure_login else None
         if isinstance(task_params, dict) and task_params:
+            if force_republish and task_params.get("上架状态") == "已上架":
+                # 仅调整本次运行传给上架入口的副本，飞书原始状态由现有提交回写流程维护。
+                log.info("步骤:重复上架测试，继续执行已上架商品 do_submit=%s", do_submit)
+                task_params = {**task_params, "上架状态": "待上架"}
             if task_shop:
                 # 店铺与渠道由任务携带的目录资料决定，同步给后续上架和回写步骤。
                 # 飞书商品中的店铺字段可能是旧值，不能覆盖任务指定的上架目标。

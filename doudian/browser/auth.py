@@ -376,6 +376,7 @@ def ensure_login(
         if not phone_login_done:
             from .phone_login import (
                 ensure_phone_sms_login,
+                login_controls_ready,
                 login_form_visible,
                 phone_login_enabled,
             )
@@ -385,9 +386,21 @@ def ensure_login(
                 time.sleep(max(0.5, float(poll_sec)))
                 continue
 
-            on_login_ui = url_looks_like_login(last_url) or login_form_visible(page)
+            on_login_ui = (
+                url_looks_like_login(last_url)
+                or login_form_visible(page)
+                or login_controls_ready(page, timeout_ms=300)
+            )
             if on_login_ui and phone_login_enabled(phone=phone):
-                phone_login_done = True
+                # 控件未就绪时先别硬填：等下一轮，避免「未找到输入框」后误标完成。
+                if url_looks_like_login(last_url) and not (
+                    login_controls_ready(page, timeout_ms=300)
+                    or login_form_visible(page, timeout_ms=300)
+                ):
+                    log.info("步骤:已在登录 URL，等待登录控件渲染")
+                    time.sleep(max(0.5, float(poll_sec)))
+                    continue
+
                 log.info("步骤:判定未登录，走短信登录流程")
                 try:
                     phone_login_summary = ensure_phone_sms_login(
@@ -400,16 +413,45 @@ def ensure_login(
                         "switched"
                     ) or (phone_login_summary.get("reason") == "already-on-account-shop-modal"):
                         account_shop_done = True
+                    # 只有真正走完（或明确跳过）才禁止重试；控件未找到要允许再试
+                    if phone_login_summary.get("skipped") or phone_login_summary.get(
+                        "code_filled"
+                    ) or phone_login_summary.get("sent_code"):
+                        phone_login_done = True
+                    else:
+                        phone_login_done = False
                     log.info(
-                        "步骤:短信登录结束 sent=%s filled=%s account_shop=%s",
+                        "步骤:短信登录结束 sent=%s filled=%s done=%s account_shop=%s",
                         phone_login_summary.get("sent_code"),
                         phone_login_summary.get("code_filled"),
+                        phone_login_done,
                         (phone_login_summary.get("account_shop") or {}).get(
                             "mode", "-"
                         ),
                     )
                 except BrowserLoginError as exc:
-                    phone_login_summary = {"attempted": True, "error": str(exc)}
+                    err = str(exc)
+                    phone_login_summary = {"attempted": True, "error": err}
+                    # 输入框/填号失败：控件多半还在加载或仍停在扫码态 → 刷新后重试
+                    recoverable = any(
+                        key in err
+                        for key in (
+                            "未找到手机号输入框",
+                            "填写手机号失败",
+                            "未点到「发送验证码」",
+                        )
+                    )
+                    if recoverable:
+                        phone_login_done = False
+                        log.warning("步骤:短信登录控件未就绪，刷新后重试: %s", exc)
+                        try:
+                            page.reload(wait_until="domcontentloaded", timeout=30_000)
+                        except Exception as reload_exc:  # noqa: BLE001
+                            log.warning("步骤:登录页刷新失败: %s", reload_exc)
+                        time.sleep(max(1.0, float(poll_sec)))
+                        continue
+                    # 接码失败等：不再自动重打整段填号，转人工
+                    phone_login_done = True
                     log.warning("步骤:短信登录失败，继续等待人工: %s", exc)
             elif on_login_ui:
                 log.info(

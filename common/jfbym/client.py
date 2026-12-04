@@ -203,16 +203,26 @@ class JfbymClient:
         extra: str | bool | None = None,
         token: str | None = None,
     ) -> float:
-        """单图滑块：识别缺口距离（像素）。默认 type=``20225``（影刀抖店）。
+        """单图滑块截图：识别「滑块 → 正确缺口」的像素拖动距离。
 
-        ``extra=True`` / ``"true"`` 时对齐影刀 ``gap_left`` 模式。
+        默认 type=``20225``（影刀抖店 / 双缺口截图）。
+
+        约定（截图识别）
+        ----------------
+        - **不要传 ``extra``**（保持默认 ``None``）。请求体不带 ``extra`` 字段。
+        - 返回值是**提交截图坐标系**下，滑块到正确缺口的水平像素距离，
+          业务侧按截图宽 / CSS 宽缩放后即可 ``mouse`` 拖动。
+        - ``extra=True`` / ``"true"`` 会切到影刀 ``gap_left`` 另一套语义，
+          抖店页面截图过码**不要**用，容易得到错误距离。
         """
+        # 截图过码：extra 一律不进 payload（False/None 都视为「不传」）
         extra_val: str | None
         if extra is True:
             extra_val = "true"
         elif extra is False or extra is None:
             extra_val = None
         else:
+            # 显式字符串仍透传，供少数非截图定制；调用方需自知语义
             extra_val = str(extra)
         text = self.recognize(
             image, type_id=type_id, extra=extra_val, token=token
@@ -230,11 +240,19 @@ class JfbymClient:
         *,
         slide_image: str | bytes | Path,
         background_image: str | bytes | Path,
-        type_id: str = captcha_types.SLIDER_DOUBLE,
+        type_id: str = captcha_types.SLIDER_GAP_PAIR,
         token: str | None = None,
     ) -> str:
-        """双图滑块缺口：``slide_image`` + ``background_image``。返回原始答案串。"""
-        tid = str(type_id or "").strip() or captcha_types.SLIDER_DOUBLE
+        """滑块缺口类（官方双图）：``slide_image`` + ``background_image``。
+
+        对照云码文档「滑块缺口类验证码」：
+        - ``slide_image``：缺口小图（拼图块）base64
+        - ``background_image``：背景大图 base64（**背景图需还原**，不要叠着拼图块）
+        - ``type``：默认 ``22222``（``SLIDER_GAP_PAIR``）
+
+        返回原始 ``data.data`` 字符串（常见为距离数字，或 ``[x,y]``）。
+        """
+        tid = str(type_id or "").strip() or captcha_types.SLIDER_GAP_PAIR
         payload = {
             "token": (token or require_token(self._cfg)),
             "type": tid,
@@ -243,6 +261,47 @@ class JfbymClient:
         }
         raw = self.custom_api(payload)
         return parse_result_data(raw)
+
+    def recognize_slider_pair_distance(
+        self,
+        *,
+        slide_image: str | bytes | Path,
+        background_image: str | bytes | Path,
+        type_id: str = captcha_types.SLIDER_GAP_PAIR,
+        token: str | None = None,
+    ) -> float:
+        """双图滑块：返回水平拖动距离（像素，相对 ``background_image`` 坐标系）。
+
+        默认 type=``22222``。解析答案：纯数字，或 ``[x, y]`` / ``[x]`` 取首项为 dx。
+        """
+        # json：标准库，解析 ``[x,y]`` 形答案。
+        import json
+
+        text = self.recognize_slider_pair(
+            slide_image=slide_image,
+            background_image=background_image,
+            type_id=type_id,
+            token=token,
+        )
+        raw = str(text or "").strip()
+        if not raw:
+            raise JfbymError("双图滑块答案为空")
+        try:
+            if raw.startswith("["):
+                arr = json.loads(raw)
+                if isinstance(arr, (list, tuple)) and arr:
+                    distance = float(arr[0])
+                else:
+                    raise ValueError(f"列表答案无效: {raw!r}")
+            else:
+                # 偶发 "66,0" / "66 0"
+                head = raw.replace("，", ",").split(",")[0].split()[0]
+                distance = float(head)
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise JfbymError(f"双图滑块距离不是数值: {text!r}") from exc
+        if not (distance == distance) or distance <= 0:
+            raise JfbymError(f"双图滑块距离无效: {distance!r}")
+        return distance
 
     def recognize_click(
         self,

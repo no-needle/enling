@@ -69,10 +69,29 @@ def test_recognize_slider_distance(monkeypatch: pytest.MonkeyPatch):
         status=200,
     )
     client = JfbymClient()
+    # 截图过码：默认不传 extra；返回值=截图上滑块到缺口的像素距离
     dist = client.recognize_slider_distance(b"bg")
     assert dist == 128.5
     body = json.loads(responses.calls[0].request.body.decode("utf-8"))
     assert body["type"] == types.DOUYIN_SLIDER_DISTANCE
+    assert "extra" not in body
+
+
+@responses.activate
+def test_recognize_slider_distance_omits_extra_when_none(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("JFBYM_TOKEN", "test-token-xyz")
+    responses.add(
+        responses.POST,
+        "http://api.jfbym.com/api/YmServer/customApi",
+        json={"code": 10000, "msg": "识别成功", "data": {"data": "90"}},
+        status=200,
+    )
+    client = JfbymClient()
+    assert client.recognize_slider_distance(b"bg", extra=None) == 90.0
+    body = json.loads(responses.calls[0].request.body.decode("utf-8"))
+    assert "extra" not in body
 
 
 @responses.activate
@@ -90,7 +109,29 @@ def test_recognize_slider_pair(monkeypatch: pytest.MonkeyPatch):
     )
     assert ans == "66"
     body = json.loads(responses.calls[0].request.body.decode("utf-8"))
+    assert body["type"] == types.SLIDER_GAP_PAIR == "22222"
     assert "slide_image" in body and "background_image" in body
+    assert "image" not in body  # 双图接口不走单图 image 字段
+
+
+@responses.activate
+def test_recognize_slider_pair_distance_parses_list(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("JFBYM_TOKEN", "test-token-xyz")
+    responses.add(
+        responses.POST,
+        "http://api.jfbym.com/api/YmServer/customApi",
+        json={"code": 10000, "msg": "识别成功", "data": {"data": "[128, 0]"}},
+        status=200,
+    )
+    client = JfbymClient()
+    assert (
+        client.recognize_slider_pair_distance(
+            slide_image=b"s", background_image=b"b"
+        )
+        == 128.0
+    )
 
 
 def test_recognize_requires_token(monkeypatch: pytest.MonkeyPatch):

@@ -383,8 +383,9 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 """SELECT 1 FROM dispatch_tasks
                    WHERE (job = 'doudian_publish' AND json_extract(payload_json, '$.legacy_source_id') = ?)
                       OR (job = ? AND json_extract(payload_json, '$.downstream.payload.legacy_source_id') = ?)
+                      OR (job = 'feishu_prepare_product' AND json_extract(payload_json, '$._downstream_config.task.payload.legacy_source_id') = ?)
                    LIMIT 1""",
-                (source_id, FEISHU_PREP_JOB, source_id),
+                (source_id, FEISHU_PREP_JOB, source_id, source_id),
             ).fetchone()
             if already_copied:
                 continue
@@ -625,6 +626,7 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
                 }
                 row = store.create_dispatch_task(
                     conn, job=upstream.job.strip(), payload=upstream_payload,
+                    device_ids=upstream.device_ids,
                     env_packages=upstream_app.get("env_packages") or [], priority=body.priority,
                 )
             else:
@@ -693,7 +695,7 @@ def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpd
             if current.get("prepared_upstream_task_id"):
                 if not editable.get("上架属性") or not editable.get("规格模板_list"):
                     raise HTTPException(400, "已准备的任务需要保留上架属性和规格")
-                current["task_params"] = editable
+                current.pop("task_params", None)
             current["record_id"] = editable["record_id"]
             source["record_id"] = editable["record_id"]
             if isinstance(editable.get("link_no"), str):
@@ -756,9 +758,15 @@ def admin_requeue_dispatch(request: Request, task_id: str):
     db = _db(request)
     with db.lock:
         row = store.requeue_dispatch_by_id(db.conn, task_id)
+        downstream_id = (row or {}).get("payload", {}).get("downstream_task_id")
+        downstream_exists = downstream_id and store.get_dispatch_by_id(db.conn, downstream_id)
         db.conn.commit()
     if not row:
         raise HTTPException(404, "task not found")
+    if row["status"] != STATUS_QUEUED:
+        if downstream_exists:
+            raise HTTPException(409, f"下游任务 {downstream_id} 仍存在。请先确认是否在任务管理中删除它，再重启上游。")
+        raise HTTPException(409, "当前状态或历史下游配置不支持重启")
     publish_task_event(kind="task_updated", task=row)
     return row
 
