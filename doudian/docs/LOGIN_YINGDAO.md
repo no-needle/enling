@@ -12,7 +12,7 @@
 | 切到「手机登录」 | ✅ | **`phone_login`**：扫码切换 / 点手机登录 Tab |
 | 勾选协议、填手机号 | ✅ | **`phone_login`** + `DOUDIAN_LOGIN_PHONE` |
 | 滑块验证码 | ✅ jfbym type=20225 | 识别用 **`common.jfbym`**；未接自动拖时仍可 `human_gate` |
-| 短信验证码 | ✅ process37 查 MySQL | 公共 **`common.sms.wait_sms_code`**（`MYSQL_*` / `SMS_*`） |
+| 短信验证码 | ✅ process37 查 MySQL | **`DOUDIAN_SMS_PROVIDER`**：默认 **`mysql`**（`common.sms`）；可选 **`fnyunhao`**（先换票，再取点击发送后最早一条） |
 | 选择/切换店铺 | ✅ process44 / 35 / 36 | 公共 **`switch_shop`** / **`ensure_login(shop=...)`** |
 | 登录成功后导出 Cookie | 影刀 get_cookies | Session 落盘（`ensure_login` / CDP ensure-login） |
 
@@ -35,7 +35,7 @@ switch_shop(browser.page, "哇爱昶安母婴专卖店")
 1. **未登录**：填手机号 → 获取验证码（其后可能滑块）→ 填验证码 → 点登录 → 需要则选店  
 2. **已进账号主页**（顶栏店名等关键元素 / Cookie+URL）：当前店 ≠ 任务 `shop` → `switch_shop`
 
-配置：`doudian/.env` 的 `DOUDIAN_LOGIN_PHONE`；根 `.env` 的 `MYSQL_HOST/USER/PASSWORD/DATABASE`（库名多为 `operation`）。
+配置：`doudian/.env` 的 `DOUDIAN_LOGIN_PHONE`、可选 `DOUDIAN_SMS_PROVIDER=mysql|fnyunhao`；根 `.env` 的 `MYSQL_*`（默认接码 / 蜂鸟换票短信）与可选 `FNYUNHAO_*`（蜂鸟业务接码）。
 
 单独调接通码（不打开浏览器）::
 
