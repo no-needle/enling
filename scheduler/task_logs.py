@@ -77,6 +77,9 @@ class TaskLogSpool:
 
 
 class TaskLogHandler(logging.Handler):
+    # ensure_run_log 换应用日志文件时勿摘掉本 Handler，否则业务步骤进不了管理端运行日志。
+    preserve_on_reset = True
+
     def __init__(self, spool, run_id):
         super().__init__()
         self.connection = sqlite3.connect(spool.path, check_same_thread=False)

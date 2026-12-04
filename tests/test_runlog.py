@@ -40,6 +40,32 @@ def test_ensure_reuses_same_run():
     assert p1 == p2
 
 
+def test_ensure_preserves_marked_handlers():
+    """换应用日志文件时保留 preserve_on_reset Handler（任务运行日志采集依赖此行为）。"""
+    root = logging.getLogger("app")
+    runlog.ensure_run_log("scheduler_like", also_console=False)
+
+    class Keep(logging.Handler):
+        preserve_on_reset = True
+
+        def __init__(self):
+            super().__init__()
+            self.records = []
+
+        def emit(self, record):
+            self.records.append(record.getMessage())
+
+    keep = Keep()
+    root.addHandler(keep)
+    # 切到业务 app 名会清空并重建 FileHandler，但应保留 keep。
+    runlog.ensure_run_log("doudian_publish_like", also_console=False)
+    assert keep in root.handlers
+    runlog.get_logger("job").info("captured-by-task-log")
+    for h in root.handlers:
+        h.flush()
+    assert any("captured-by-task-log" in m for m in keep.records)
+
+
 def test_cleanup_expired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     root = tmp_path / "logs"
     app_dir = root / "oldapp"

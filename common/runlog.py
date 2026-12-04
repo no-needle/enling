@@ -124,6 +124,11 @@ def ensure_run_log(
     path = day_dir / f"{stamp}_{os.getpid()}.log"
 
     root = logging.getLogger(_ROOT_LOGGER_NAME)
+    # 保留跨任务挂载的 Handler（如 scheduler 的 TaskLogHandler）。
+    # 否则 run_job → ensure_run_log 一清 handlers，管理端运行日志就只剩「开始执行」一行。
+    preserved = [
+        h for h in list(root.handlers) if getattr(h, "preserve_on_reset", False)
+    ]
     root.handlers.clear()
     root.setLevel(level if isinstance(level, int) else getattr(logging, str(level).upper(), logging.INFO))
     root.propagate = False
@@ -140,6 +145,9 @@ def ensure_run_log(
         sh = logging.StreamHandler()
         sh.setFormatter(fmt)
         root.addHandler(sh)
+
+    for handler in preserved:
+        root.addHandler(handler)
 
     _current_app = safe
     _current_log_path = path
