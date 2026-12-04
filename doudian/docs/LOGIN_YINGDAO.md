@@ -14,7 +14,9 @@ python -m doudian login --shop 哇爱昶安母婴专卖店 --sms-provider fnyunh
 ```
 
 流程：`DoudianPublishBrowser.open` → `ensure_login`（未登录则短信+滑块+选店）→ Session 落盘。  
-默认**不关**自动化窗（Cookie 写在 `.chrome_automation_profile`）；脚本收尾可加 `--close`。
+默认**不关**自动化窗（Cookie 写在 `.chrome_automation_profile`，并暴露 `CHROME_CDP` 调试口）；脚本收尾可加 `--close`。
+
+接码走 `fnyunhao` 且需换票时：蜂鸟登录页 **附着同一自动化 Chrome**（`ensure_automation_chrome_cdp` → 同进程新标签），不另开 profile。
 
 与 `session ensure-login` 的区别：后者只**等待**已有 CDP 页出现 `sessionid`；`login` 会主动跑完整短信登录。
 
@@ -108,7 +110,7 @@ python -m doudian session keepalive --cdp http://127.0.0.1:9222
 ### D. CDP 前提
 
 Chrome 需带调试端口（**非默认 user-data-dir** 时新版 Chrome 才稳定认端口），见 `browser` 包说明。  
-`login` 使用仓库根 `.chrome_automation_profile`（可用 `CHROME_USER_DATA_DIR` 覆盖）。
+`login` 使用仓库根 `.chrome_automation_profile`（可用 `CHROME_USER_DATA_DIR` 覆盖），并带统一 CDP 口；蜂鸟换票同窗附着。
 
 ## 代码入口
 

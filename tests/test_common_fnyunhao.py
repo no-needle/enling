@@ -283,3 +283,54 @@ def test_ensure_token_reuses_valid(monkeypatch: pytest.MonkeyPatch):
         status=200,
     )
     assert ensure_token(token="live-token") == "live-token"
+
+
+def test_client_ignores_system_proxy_by_default():
+    """默认 Session 不读 HTTP(S)_PROXY，避免 Clash 下 SSL EOF。"""
+    client = FnyunhaoClient(token="x" * 20)
+    assert client._session.trust_env is False
+
+
+def test_ensure_token_network_error_skips_cdp(monkeypatch: pytest.MonkeyPatch):
+    """SSL/网络类探活失败应直接报错，不误开 CDP 换票。"""
+    from common.fnyunhao import ensure_token
+
+    called: list[str] = []
+
+    def _boom(*_a, **_k):
+        called.append("cdp")
+        return "new"
+
+    monkeypatch.setattr("common.fnyunhao.auth.refresh_token_via_cdp", _boom)
+
+    class _Bad:
+        _cfg = {"token": "live-token"}
+
+        def fetch_sms_page(self, *_a, **_k):
+            raise FnyunhaoError(
+                "蜂鸟云号 HTTP 请求失败: SSLError(SSLEOFError(8, 'EOF'))"
+            )
+
+    with pytest.raises(FnyunhaoError, match="跳过换票"):
+        ensure_token(token="live-token", client=_Bad())  # type: ignore[arg-type]
+    assert called == []
+
+
+def test_capture_get_code_ensures_automation_cdp_first(monkeypatch: pytest.MonkeyPatch):
+    """换票前必须 ensure_automation_chrome_cdp（同自动化 profile / CDP）。"""
+    from common.browser import ChromeLaunchError
+    from common.fnyunhao.auth import capture_get_code_via_cdp
+
+    ensured: list[bool] = []
+
+    def _ensure(url=None, **_k):
+        ensured.append(True)
+        raise ChromeLaunchError("test-stop-after-ensure")
+
+    monkeypatch.setattr(
+        "common.browser.ensure_automation_chrome_cdp",
+        _ensure,
+    )
+    with pytest.raises(FnyunhaoError, match="无法准备自动化"):
+        capture_get_code_via_cdp(mobile="19179655345", timeout_s=1)
+    assert ensured == [True]

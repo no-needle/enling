@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-"""蜂鸟云号登录换票：CDP 过人机 → getCode → MySQL 抽短信 → **页面填码点登录**。
+"""蜂鸟云号登录换票：自动化 CDP 过人机 → getCode → MySQL 抽短信 → **页面填码点登录**。
 
 对齐抓包 / 影刀
 --------------
 1. 腾讯验证码（浏览器内完成；本包不逆向 ``cap_union_new_verify``）
 2. ``GET /kuka-pro/common/getCode?...``（点获取验证码 + 滑块后由页面发出）
 3. 查库抽码后填「请输入验证码」→ 点「登录」→ 截获 ``POST /kuka-pro/web/login`` 的 ``data.token``
+
+浏览器：``ensure_automation_chrome_cdp`` → ``connect_over_cdp``，与抖店共用
+``.chrome_automation_profile`` 同一 Chrome 进程（新开标签，不另起 profile）。
 
 登录短信走 ``common.sms``（默认手机 ``19179655345``），**不**走蜂鸟短信列表
 （换票时可能还没有有效 token）。
@@ -291,8 +294,20 @@ def capture_get_code_via_cdp(
             "缺少 playwright。请执行: pip install playwright"
         ) from exc
 
+    # 运行期硬性规定：自动化 profile + 统一 CDP（与抖店同窗）
+    from common.browser import ChromeLaunchError, ensure_automation_chrome_cdp
+
+    try:
+        ensured = ensure_automation_chrome_cdp(url)
+        url = str(ensured.get("cdp_url") or url).rstrip("/")
+    except ChromeLaunchError as exc:
+        raise FnyunhaoError(
+            f"无法准备自动化 Chrome CDP：{exc}。"
+            "请确认 .chrome_automation_profile 可用，或抖店自动化窗已开并暴露调试口。"
+        ) from exc
+
     log.info(
-        "步骤:蜂鸟 CDP 登录页 mobile=%s cdp=%s timeout=%ss",
+        "步骤:蜂鸟 CDP 登录页 mobile=%s cdp=%s timeout=%ss profile=automation",
         f"***{phone[-4:]}" if len(phone) >= 4 else "***",
         url,
         wait_s,
@@ -305,7 +320,8 @@ def capture_get_code_via_cdp(
             browser = pw.chromium.connect_over_cdp(url)
         except Exception as exc:
             raise FnyunhaoError(
-                f"无法连接 CDP {url!r}：{exc}。请先启动带调试端口的 Chrome。"
+                f"无法连接自动化 CDP {url!r}：{exc}。"
+                "请确认抖店自动化窗已带调试口，或 ensure_automation_chrome_cdp 已拉起。"
             ) from exc
 
         contexts = list(browser.contexts or [])
@@ -778,6 +794,80 @@ def refresh_token_via_cdp(
     return tok
 
 
+def _fnyunhao_error_looks_like_network(exc: BaseException) -> bool:
+    """探活失败是否更像网络/代理，而非 token 过期（避免误开 CDP 换票）。"""
+    text = str(exc).lower()
+    needles = (
+        "ssl",
+        "eof",
+        "connection",
+        "max retries",
+        "timed out",
+        "timeout",
+        "proxy",
+        "name or service not known",
+        "getaddrinfo",
+        "网络",
+    )
+    return any(n in text for n in needles)
+
+
+def _fnyunhao_error_looks_like_auth(exc: BaseException) -> bool:
+    """是否像 JWT 失效（应走 CDP 换票）。"""
+    text = str(exc)
+    lower = text.lower()
+    if "50004" in text or "401" in text or "403" in text:
+        return True
+    if "token" in lower and ("无效" in text or "过期" in text or "登录" in text):
+        return True
+    if "疑似 FNYUNHAO_TOKEN" in text:
+        return True
+    return False
+
+
+def _run_sync_cdp_refresh(
+    *,
+    mobile: str | None,
+    cdp_url: str | None,
+    captcha_timeout_s: float | None,
+    persist: bool,
+) -> str:
+    """执行 CDP 换票；若当前线程已在 asyncio loop 内，改到工作线程跑 Sync Playwright。
+
+    知识点：抖店上架/调度常在 asyncio 里调 Sync Playwright 登录页；
+    同线程再 ``sync_playwright().start()`` 会报
+    「using Playwright Sync API inside the asyncio loop」。
+    """
+    # concurrent.futures：把 Sync Playwright 丢到无事件循环的线程。
+    from concurrent.futures import ThreadPoolExecutor
+
+    # asyncio：探测「当前是否已在跑事件循环」。
+    import asyncio
+
+    def _do() -> str:
+        return refresh_token_via_cdp(
+            mobile=mobile,
+            cdp_url=cdp_url,
+            captcha_timeout_s=captcha_timeout_s,
+            persist=persist,
+        )
+
+    try:
+        asyncio.get_running_loop()
+        in_async = True
+    except RuntimeError:
+        in_async = False
+
+    if not in_async:
+        return _do()
+
+    log = get_logger("common.fnyunhao")
+    log.info("步骤:检测到 asyncio loop，蜂鸟 CDP 换票改到工作线程执行")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # 换票含滑块+接码，可能数分钟；不设短 timeout
+        return pool.submit(_do).result()
+
+
 def ensure_token(
     *,
     token: str | None = None,
@@ -791,16 +881,37 @@ def ensure_token(
     """保证有可用 JWT：探活通过则复用，否则 CDP 换票。
 
     返回当前有效 token（已写入本地文件，除非 ``persist=False``）。
+    网络/代理类探活失败**不会**误触发换票（直连修复见 Client ``trust_env=False``）。
     """
     log = get_logger("common.fnyunhao")
     cli = client or FnyunhaoClient(token=token)
     current = (token if token is not None else str(cli._cfg.get("token") or "")).strip()
 
-    if not force_refresh and current and probe_token(current, client=cli):
-        return current
+    if not force_refresh and current:
+        # 细粒度探活：网络失败与鉴权失败分流，避免 SSL EOF 时去开 CDP
+        phone = (mobile or resolve_login_mobile() or "10000000000").strip()
+        try:
+            cli.fetch_sms_page(phone)
+            log.info(
+                "步骤:蜂鸟 token 探活成功 token=%s",
+                mask_token(current),
+            )
+            return current
+        except FnyunhaoError as exc:
+            if _fnyunhao_error_looks_like_network(exc) and not _fnyunhao_error_looks_like_auth(
+                exc
+            ):
+                raise FnyunhaoError(
+                    "蜂鸟云号 HTTP 网络失败（未判定 token 过期，跳过换票；"
+                    "请确认可直连 fnyunhao.com，Python 请求已忽略系统代理）。"
+                    f" 原始错误: {exc}"
+                ) from exc
+            log.info("步骤:蜂鸟 token 探活失败 err=%s", exc)
+        except FnyunhaoConfigError:
+            pass
 
     log.info("步骤:蜂鸟 token 需换票 force=%s had_token=%s", force_refresh, bool(current))
-    new_tok = refresh_token_via_cdp(
+    new_tok = _run_sync_cdp_refresh(
         mobile=mobile,
         cdp_url=cdp_url,
         captcha_timeout_s=captcha_timeout_s,

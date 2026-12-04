@@ -11,6 +11,7 @@ import pytest
 from common.browser.launch import (
     ChromeLaunchError,
     chrome_profile_locked,
+    ensure_automation_chrome_cdp,
     ensure_chrome_cdp,
     launch_chrome_with_cdp,
     parse_cdp_port,
@@ -125,3 +126,33 @@ def test_launch_chrome_missing_exe():
     ):
         with pytest.raises(ChromeLaunchError, match="找不到"):
             launch_chrome_with_cdp(cdp_url="http://127.0.0.1:9222")
+
+
+def test_ensure_automation_chrome_cdp_uses_automation_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """运行期入口固定 automation profile，且 prefer_default_profile=False。"""
+    auto = tmp_path / ".chrome_automation_profile"
+    auto.mkdir()
+    monkeypatch.setenv("CHROME_USER_DATA_DIR", str(auto))
+    monkeypatch.delenv("CHROME_CDP", raising=False)
+    called: dict = {}
+
+    def _fake_ensure(url, **kwargs):
+        called["url"] = url
+        called["kwargs"] = kwargs
+        return {
+            "ok": True,
+            "launched": False,
+            "cdp_url": url.rstrip("/"),
+            "ready": True,
+            "user_data_dir": str(auto),
+        }
+
+    with patch("common.browser.launch.ensure_chrome_cdp", side_effect=_fake_ensure):
+        out = ensure_automation_chrome_cdp("http://127.0.0.1:9222")
+
+    assert out["ok"] is True
+    assert called["url"] == "http://127.0.0.1:9222"
+    assert called["kwargs"]["prefer_default_profile"] is False
+    assert Path(called["kwargs"]["user_data_dir"]) == auto

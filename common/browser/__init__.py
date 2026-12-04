@@ -12,6 +12,7 @@ from .cookies import BrowserSessionError, filter_cookies_by_domain, parse_cookie
 from .launch import (
     ChromeLaunchError,
     chrome_profile_locked,
+    ensure_automation_chrome_cdp,
     ensure_chrome_cdp,
     find_chrome_executable,
     isolated_debug_user_data_dir,
@@ -56,6 +57,7 @@ __all__ = [
     "build_session_payload",
     "chrome_profile_locked",
     "default_chrome_user_data_dir",
+    "ensure_automation_chrome_cdp",
     "ensure_chrome_cdp",
     "fetch_cookies_via_cdp",
     "filter_cookies_by_domain",

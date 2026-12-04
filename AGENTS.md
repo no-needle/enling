@@ -148,13 +148,18 @@ tmall/.tmall_session.json              # 天猫 Cookie，gitignore
 - **分层**：业务库顶层；公共能力进 `common.*`；可调度任务进 `apps/`。任务**一键运行**约定：唯一入参为一个 JSON（`apps/jobs/*.json`），`python -m apps path/to/job.json`；调度器消费同形消息（多 `task_id` / `device_id`）。公共 API 增改见上文「公共方法」节。
 - **设备调度 vs 业务 once**：本机常驻用 `python -m scheduler`（根 `.env` 的 `DEVICE_ID` + `TASKHUB_*`），`GET /dispatch/next` 按设备拉 `{job,payload}` 再 `run_job`。业务脚本（如 `doudian_publish`）默认 `mode=once`；`mode=loop` 只兼容旧商品队列（channel+shop），勿当作多脚本调度。
 - **CDP 默认**：任务未写 `cdp_url` 时用 `common.defaults.resolve_cdp_url`（`CHROME_CDP` → 各业务 `*_CHROME_CDP` → `http://127.0.0.1:9222`）。
-- **自动化浏览器（单一 profile）**：全项目共用仓库根 `.chrome_automation_profile`（`common.browser.automation_user_data_dir`；可用 `CHROME_USER_DATA_DIR` 覆盖）。禁止再为抖店/蜂鸟等各开一套专属目录。旧名（如 `.doudian_chrome_profile`）若仍在且新目录不存在，启动时会尝试改名迁过去。
-- **抖店上架顺序**：先同步日常 Chrome `Default` 登录态到 `.chrome_automation_profile`，再 `DoudianPublishBrowser` 打开（Chrome 禁止默认目录 DevTools）→ 等人登录（若 Cookie 有效会很快过）→ 补属性/规格/素材 → 同窗采签提交。日常 Chrome 须先完全退出。可用 `ensure_login=false` / `--skip-login` 跳过登录等待。
+- **自动化浏览器（单一 profile + 同 CDP，硬性规定）**：
+  - **运行期**所有浏览器操作必须走仓库根 `.chrome_automation_profile`（`common.browser.automation_user_data_dir`；可用 `CHROME_USER_DATA_DIR` 覆盖）。禁止再为抖店/蜂鸟等各开一套专属目录。旧名（如 `.doudian_chrome_profile`）若仍在且新目录不存在，启动时会尝试改名迁过去。
+  - 自动化 Chrome **必须**暴露统一 CDP（`CHROME_CDP` / 业务 `*_CHROME_CDP`，默认 `http://127.0.0.1:9222`）。抖店 `DoudianPublishBrowser` 启动即带 `--remote-debugging-port`；蜂鸟换票等用 `ensure_automation_chrome_cdp` + `connect_over_cdp` **附着同一进程**开新标签，禁止再起第二份抢同一 `user-data-dir`。
+  - 仅「从日常 Chrome **拷贝**登录态 / 一次性 Cookie 同步」可读日常 User Data；**运行期操作窗**不得落日常目录。
+  - **暂留例外**：拼多多多账号 `.chrome_profiles/<账号>`；本轮不迁入单一 automation profile。
+- **抖店上架顺序**：先同步日常 Chrome `Default` 登录态到 `.chrome_automation_profile`，再 `DoudianPublishBrowser` 打开（含 CDP 口；Chrome 禁止默认目录 DevTools）→ 等人登录（若 Cookie 有效会很快过）→ 补属性/规格/素材 → 同窗采签提交。日常 Chrome 须先完全退出。可用 `ensure_login=false` / `--skip-login` 跳过登录等待。
+- **蜂鸟换票与抖店同窗**：`ensure_token` / CDP 登录页附着上述自动化 CDP；抖店已开窗时在同一 Chrome 内新开蜂鸟标签，不另起 profile。
 - **抖店上架入参**：`payload.task_params` = 队列商品字段；素材路径与 `规格模板_list` 用时从压缩包/飞书关联表补齐，不必预写。`record_id` 仅作兼容（从飞书拉单）。
 - **运行日志**：`apps.run_job` 自动 `common.runlog.ensure_run_log`；文件在 `logs/{job}/`，默认保留 48h（`APP_LOG_RETENTION_HOURS`）。写应用时关键步骤用 `get_logger(JOB_NAME).info("步骤:…")`，勿把 token/整包凭据打进日志。
 - **验证码识别**：图像类走公共包 `common.jfbym`（云码 https://www.jfbym.com，根 `.env` 的 `JFBYM_TOKEN`）。腾讯/蜂鸟滑块与抖店一致：`solve_tencent_slider_with_jfbym` 优先双图 `22222`，失败再单图 `20225`（不传 `extra`）+ 本地纠偏。抖店上架页 `human_gate` 同约定。
 - **短信接码**：登录发码后查库抽码走公共包 `common.sms`（`wait_sms_code` / `extract_sms_code`；根 `.env` 的 `MYSQL_*` + 可选 `SMS_*`）。各业务（抖店等）不要再各自复制轮询逻辑；`doudian.browser.sms_code` 仅为兼容再导出。
-- **蜂鸟云号接码**：HTTP 查短信走公共包 `common.fnyunhao`（`wait_sms_code` / `fetch_latest_sms`；根 `.env` 的 `FNYUNHAO_TOKEN` 或本地 `.fnyunhao_token`）；只取最新一条；抽码复用 `common.sms.extract_sms_code`。Token 失效（`50004`）用 `ensure_token()`：CDP → **云码双缺口过腾讯滑块**（对齐抖店；失败回退本地）→ `common.sms` 抽登录短信（默认 `19179655345`）→ `web/login` 换票落盘。与 MySQL 业务接码并列，不替换默认登录接码源。
+- **蜂鸟云号接码**：HTTP 查短信走公共包 `common.fnyunhao`（`wait_sms_code` / `fetch_latest_sms`；根 `.env` 的 `FNYUNHAO_TOKEN` 或本地 `.fnyunhao_token`）；只取最新一条；抽码复用 `common.sms.extract_sms_code`。Token 失效（`50004`）用 `ensure_token()`：`ensure_automation_chrome_cdp` → 同窗 CDP → **云码双缺口过腾讯滑块**（对齐抖店；失败回退本地）→ `common.sms` 抽登录短信（默认 `19179655345`）→ `web/login` 换票落盘。与 MySQL 业务接码并列，不替换默认登录接码源。
 - 登录接口字段、加密参数必须与前端/抓包对齐，不要擅自“优化”算法模式（例如把 ECB 改成 GCM）
 - deviceId 按 `(machine, browser)` 落库；解析顺序：`BIANJIE_DEVICE_ID` > 设备库 > **自动采集并落库**（`ensure_device_id`，登录前执行）
 - 改协议相关逻辑时，优先补/改单测，再改实现

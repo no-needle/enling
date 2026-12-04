@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""上架用浏览器运行时：同步日常登录态 → 非默认目录拉起 Chrome。
+"""上架用浏览器运行时：同步日常登录态 → 自动化 profile 拉起 Chrome（含 CDP）。
 
 为什么
 ------
@@ -7,8 +7,9 @@ Chrome 136+ 对**默认 User Data** 禁用 DevTools（含 Playwright
 ``remote-debugging-pipe``），不能直接 ``launch_persistent_context`` 日常目录。
 
 做法：首次（或显式强制）把日常 ``Default`` 拷到 ``.chrome_automation_profile``，
-再用 Playwright 持久打开这份拷贝。登录态写在该目录里，**下次应复用**，
-不要每次强制从日常 Chrome 覆盖（否则会冲掉自动化窗口刚登好的 Cookie）。
+再用 Playwright 持久打开这份拷贝，并带 ``--remote-debugging-port``（与
+``CHROME_CDP`` 对齐），供蜂鸟换票等 ``connect_over_cdp`` 附着同一进程。
+登录态写在该目录里，**下次应复用**，不要每次强制从日常 Chrome 覆盖。
 
 同步开关 ``DOUDIAN_CHROME_SYNC_PROFILE``：
 - 默认 / ``0``：仅当自动化目录尚无 ``Default`` 时同步一次
@@ -45,7 +46,12 @@ from pathlib import Path
 # typing：摘要。
 from typing import Any
 
-from common.browser.launch import chrome_profile_locked, find_chrome_executable
+from common.browser.launch import (
+    chrome_profile_locked,
+    find_chrome_executable,
+    parse_cdp_port,
+    probe_cdp,
+)
 from common.browser.profile_sync import (
     ProfileSyncError,
     automation_user_data_dir,
@@ -66,6 +72,7 @@ from ..session.import_cookies import (
 from .login import (
     DEFAULT_HOME_URL,
     BrowserLoginError,
+    resolve_cdp_url,
     resolve_home_url,
 )
 
@@ -97,14 +104,23 @@ def build_persistent_launch_kwargs(
     headless: bool = False,
     chrome_exe: str | Path | None = None,
     stealth: bool | None = None,
+    cdp_url: str | None = None,
 ) -> dict[str, Any]:
-    """拼 ``launch_persistent_context`` 参数（含反「被控制」相关开关）。"""
+    """拼 ``launch_persistent_context`` 参数（含反「被控制」相关开关）。
+
+    默认带 ``--remote-debugging-port``（来自 ``resolve_cdp_url``），
+    供蜂鸟换票等 ``connect_over_cdp`` 附着**同一**自动化 Chrome。
+    """
     use_stealth = stealth_enabled() if stealth is None else bool(stealth)
     profile = Path(user_data_dir)
+    cdp = resolve_cdp_url(cdp_url)
+    port = parse_cdp_port(cdp)
 
-    # 基础参数：稳定打开 Default；关掉崩溃恢复气泡以免挡住登录
+    # 基础参数：稳定打开 Default；关掉崩溃恢复气泡以免挡住登录；
+    # 暴露 CDP 口，与全项目 CHROME_CDP 对齐。
     args = [
         "--profile-directory=Default",
+        f"--remote-debugging-port={port}",
         "--disable-popup-blocking",
         "--disable-session-crashed-bubble",
         "--hide-crash-restore-bubble",
@@ -170,6 +186,9 @@ class DoudianPublishBrowser:
         self._pw: Any = None
         self._context: Any = None
         self._page: Any = None
+        self._browser_cdp: Any = None  # connect_over_cdp 时持有 browser，close 时断开
+        self._attached_via_cdp = False
+        self.cdp_url = resolve_cdp_url()
         self._last_sync: dict[str, Any] | None = None
 
     @property
@@ -201,10 +220,22 @@ class DoudianPublishBrowser:
                 self._last_sync.get("elapsed_sec"),
             )
 
-        if chrome_profile_locked(profile):
+        cdp = resolve_cdp_url()
+        self.cdp_url = cdp
+        locked = chrome_profile_locked(profile)
+        if locked:
+            # 同目录已被占用：若统一 CDP 已通，附着同一进程（勿再 launch 抢锁）
+            if probe_cdp(cdp):
+                log.info(
+                    "步骤:自动化 profile 已占用且 CDP 可用，改为附着 cdp=%s profile=%s",
+                    cdp,
+                    profile,
+                )
+                return self._open_via_cdp(cdp)
             raise BrowserLoginError(
-                "自动化 Chrome 目录仍被占用，请关闭相关 Chrome 后重试。"
-                f"\nuser_data_dir={profile}"
+                "自动化 Chrome 目录仍被占用，且统一 CDP 不可用，无法附着。"
+                "请关闭相关 Chrome 后重试，或确认 CHROME_CDP / DOUDIAN_CHROME_CDP "
+                f"指向已开调试口的自动化窗。\nuser_data_dir={profile}\ncdp={cdp}"
             )
 
         try:
@@ -216,11 +247,13 @@ class DoudianPublishBrowser:
 
         exe = find_chrome_executable()
         use_stealth = stealth_enabled()
+        port = parse_cdp_port(cdp)
         log.info(
-            "步骤:拉起自动化Chrome(含日常登录拷贝) profile=%s chrome=%s stealth=%s",
+            "步骤:拉起自动化Chrome(含日常登录拷贝) profile=%s chrome=%s stealth=%s cdp_port=%s",
             profile,
             exe or "(channel=chrome)",
             use_stealth,
+            port,
         )
 
         self._pw = sync_playwright().start()
@@ -231,11 +264,13 @@ class DoudianPublishBrowser:
                 headless=self.headless,
                 chrome_exe=exe,
                 stealth=use_stealth,
+                cdp_url=cdp,
             )
             # locale=None 对 Playwright 无意义时去掉，避免传参报错
             if kwargs.get("locale") is None:
                 kwargs.pop("locale", None)
             self._context = self._pw.chromium.launch_persistent_context(**kwargs)
+            self._attached_via_cdp = False
             if use_stealth:
                 # 每个 document 注入：弱化 webdriver；不替代人机行为
                 self._context.add_init_script(STEALTH_INIT_SCRIPT)
@@ -249,7 +284,50 @@ class DoudianPublishBrowser:
         self._page = pages[0] if pages else self._context.new_page()
         return self
 
+    def _open_via_cdp(self, cdp: str) -> "DoudianPublishBrowser":
+        """profile 已由带调试口的自动化 Chrome 占用时，CDP 附着复用。"""
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as exc:  # pragma: no cover
+            raise BrowserLoginError(
+                "缺少 playwright。请执行: pip install playwright"
+            ) from exc
+
+        self._pw = sync_playwright().start()
+        try:
+            self._browser_cdp = self._pw.chromium.connect_over_cdp(cdp)
+            contexts = list(self._browser_cdp.contexts or [])
+            if not contexts:
+                raise BrowserLoginError(
+                    f"CDP {cdp!r} 无可用 context，请先打开自动化 Chrome 标签页。"
+                )
+            self._context = contexts[0]
+            self._attached_via_cdp = True
+            pages = list(self._context.pages)
+            self._page = pages[0] if pages else self._context.new_page()
+        except BrowserLoginError:
+            self.close()
+            raise
+        except Exception as exc:
+            self.close()
+            raise BrowserLoginError(f"附着自动化 CDP 失败 {cdp!r}: {exc}") from exc
+        return self
+
     def close(self) -> None:
+        # CDP 附着：只断开 Playwright，不关用户/自动化 Chrome 进程
+        if self._attached_via_cdp:
+            self._context = None
+            self._browser_cdp = None
+            if self._pw is not None:
+                try:
+                    self._pw.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._pw = None
+            self._page = None
+            self._attached_via_cdp = False
+            return
+
         if self._context is not None:
             try:
                 self._context.close()

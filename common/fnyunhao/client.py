@@ -124,8 +124,14 @@ class FnyunhaoClient:
             poll_interval_sec=poll_interval_sec,
             lookback_seconds=lookback_seconds,
         )
-        # Session：连接复用；单测可注入 mock session
-        self._session = session or requests.Session()
+        # Session：连接复用；单测可注入 mock session。
+        # trust_env=False：忽略 HTTP(S)_PROXY。本机经系统/Clash 代理访问
+        # fnyunhao.com 常 SSL EOF；直连正常（见 docs/ChatGPT-Only-Clash.yaml）。
+        if session is not None:
+            self._session = session
+        else:
+            self._session = requests.Session()
+            self._session.trust_env = False
 
     @property
     def token_configured(self) -> bool:

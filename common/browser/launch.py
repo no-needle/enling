@@ -353,3 +353,36 @@ def ensure_chrome_cdp(
         "请先完全退出 Chrome 再重试；或设置 DOUDIAN_CHROME_USER_DATA_DIR "
         "指向可开调试口的配置目录。"
     )
+
+
+def ensure_automation_chrome_cdp(
+    cdp_url: str | None = None,
+    *,
+    chrome_path: str | Path | None = None,
+    wait_sec: float = 45,
+    poll_sec: float = 0.5,
+    auto_launch: bool = True,
+) -> dict[str, Any]:
+    """确保**自动化 profile** 上的 CDP 可用（全项目运行期浏览器硬性入口）。
+
+    与 ``ensure_chrome_cdp(..., prefer_default_profile=True)`` 区分：
+    后者可拉日常 User Data（Cookie 同步等）；本函数固定
+    ``automation_user_data_dir()`` + ``prefer_default_profile=False``，
+    供抖店上架窗、蜂鸟换票等同进程附着。
+
+    CDP：``cdp_url`` → ``common.defaults.resolve_cdp_url``（含 ``CHROME_CDP``）。
+    """
+    from common.defaults import resolve_cdp_url
+    from .profile_sync import automation_user_data_dir
+
+    url = resolve_cdp_url(cdp_url)
+    profile = automation_user_data_dir()
+    return ensure_chrome_cdp(
+        url,
+        user_data_dir=profile,
+        chrome_path=chrome_path,
+        wait_sec=wait_sec,
+        poll_sec=poll_sec,
+        auto_launch=auto_launch,
+        prefer_default_profile=False,
+    )
