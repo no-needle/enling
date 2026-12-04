@@ -95,6 +95,30 @@ def test_recognize_slider_distance_omits_extra_when_none(
 
 
 @responses.activate
+def test_recognize_slider_distance_extra_true(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """单缺口：extra=True → 请求体 extra=\"true\"。"""
+    monkeypatch.setenv("JFBYM_TOKEN", "test-token-xyz")
+    responses.add(
+        responses.POST,
+        "http://api.jfbym.com/api/YmServer/customApi",
+        json={"code": 10000, "msg": "识别成功", "data": {"data": "110"}},
+        status=200,
+    )
+    client = JfbymClient()
+    assert (
+        client.recognize_slider_distance(
+            b"bg", type_id=types.SLIDER_SINGLE_SCREENSHOT, extra=True
+        )
+        == 110.0
+    )
+    body = json.loads(responses.calls[0].request.body.decode("utf-8"))
+    assert body["type"] == types.SLIDER_SINGLE_SCREENSHOT
+    assert body["extra"] == "true"
+
+
+@responses.activate
 def test_recognize_slider_pair(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("JFBYM_TOKEN", "test-token-xyz")
     responses.add(

@@ -1,20 +1,35 @@
 # 抖店真实浏览器登录（对照影刀「全渠道登录指令」）
 
 来源：影刀应用 `全渠道登录指令`（`activity_5639cd3f`）流程 **抖店登录 / process8**  
-本仓定位：用**真实 Chrome**保持/恢复登录，并把 Cookie 同步到 `.doudian_session.json`。
+本仓定位：用**真实 Chrome**完成手机号短信登录（含滑块、接码、选店），并把 Cookie 同步到 `.doudian_session.json`。
+
+## 一键完整登录（推荐）
+
+```bash
+# 根 .env：MYSQL_* / JFBYM_TOKEN；可选 FNYUNHAO_*（蜂鸟接码）
+# doudian/.env：DOUDIAN_LOGIN_PHONE、可选 DOUDIAN_SMS_PROVIDER、DOUDIAN_PUBLISH_SHOP
+python -m doudian login --shop 哇爱昶安母婴专卖店
+# 蜂鸟接码：
+python -m doudian login --shop 哇爱昶安母婴专卖店 --sms-provider fnyunhao
+```
+
+流程：`DoudianPublishBrowser.open` → `ensure_login`（未登录则短信+滑块+选店）→ Session 落盘。  
+默认**不关**自动化窗（Cookie 写在 `.chrome_automation_profile`）；脚本收尾可加 `--close`。
+
+与 `session ensure-login` 的区别：后者只**等待**已有 CDP 页出现 `sessionid`；`login` 会主动跑完整短信登录。
 
 ## 分工
 
 | 环节 | 影刀 process34 / 37 | 本仓 `doudian` |
 |------|---------------------|----------------|
-| 打开/刷新商家页 | ✅ | 上架浏览器导航首页 |
-| 判断是否已登录 | ✅ UI 选择器 | Cookie `sessionid` + URL 非 passport |
+| 打开/刷新商家页 | ✅ | `login` / 上架浏览器导航首页 |
+| 判断是否已登录 | ✅ UI 选择器 | Cookie `sessionid` + URL 非 passport / 主页关键元素 |
 | 切到「手机登录」 | ✅ | **`phone_login`**：扫码切换 / 点手机登录 Tab |
 | 勾选协议、填手机号 | ✅ | **`phone_login`** + `DOUDIAN_LOGIN_PHONE` |
-| 滑块验证码 | ✅ jfbym type=20225 | 识别用 **`common.jfbym`**；未接自动拖时仍可 `human_gate` |
-| 短信验证码 | ✅ process37 查 MySQL | **`DOUDIAN_SMS_PROVIDER`**：默认 **`mysql`**（`common.sms`）；可选 **`fnyunhao`**（先换票，再取点击发送后最早一条） |
-| 选择/切换店铺 | ✅ process44 / 35 / 36 | 公共 **`switch_shop`** / **`ensure_login(shop=...)`** |
-| 登录成功后导出 Cookie | 影刀 get_cookies | Session 落盘（`ensure_login` / CDP ensure-login） |
+| 滑块验证码 | ✅ jfbym | **`human_gate`**：云码双缺口 `22222` → 单缺口 `20225`，失败再人工 |
+| 短信验证码 | ✅ process37 查 MySQL | **`DOUDIAN_SMS_PROVIDER`**：默认 **`mysql`**（`sent_at`→`since`/`not_before`）；可选 **`fnyunhao`**（先换票，再取点击发送后最早一条） |
+| 选择/切换店铺 | ✅ process44 / 35 / 36 | 填码后 **`select_account_shop`**；主页再 **`switch_shop`** |
+| 登录成功后导出 Cookie | 影刀 get_cookies | Session 落盘（`ensure_login` / `login` / CDP ensure-login） |
 
 包内公共 API（上架及其他业务共用）::
 
@@ -35,7 +50,7 @@ switch_shop(browser.page, "哇爱昶安母婴专卖店")
 1. **未登录**：填手机号 → 获取验证码（其后可能滑块）→ 填验证码 → 点登录 → 需要则选店  
 2. **已进账号主页**（顶栏店名等关键元素 / Cookie+URL）：当前店 ≠ 任务 `shop` → `switch_shop`
 
-配置：`doudian/.env` 的 `DOUDIAN_LOGIN_PHONE`、可选 `DOUDIAN_SMS_PROVIDER=mysql|fnyunhao`；根 `.env` 的 `MYSQL_*`（默认接码 / 蜂鸟换票短信）与可选 `FNYUNHAO_*`（蜂鸟业务接码）。
+配置：`doudian/.env` 的 `DOUDIAN_LOGIN_PHONE`、可选 `DOUDIAN_SMS_PROVIDER=mysql|fnyunhao`；根 `.env` 的 `MYSQL_*`（默认接码 / 蜂鸟换票短信）与可选 `FNYUNHAO_*`（蜂鸟业务接码）、`JFBYM_TOKEN`（滑块云码）。
 
 单独调接通码（不打开浏览器）::
 
@@ -56,7 +71,7 @@ python -m doudian sms fetch --phone 19179655345 --wait
 3. 手机号登录支路：
    - 轮询点「商家」/ 从「扫码」切到「手机登录」
    - 勾选协议 → 输入手机号 → 点获取验证码
-   - 若有滑块 → slider_captcha
+   - 若有滑块 → slider_captcha（本仓 human_gate 云码自动拖）
    - 接码扩展取验证码 → 填入 → 点登录
    - 出现选店 UI → process9(选择店铺, 原网址)
 4. 已登录但店铺不对：点店铺名 → 切换店铺 → process9/process11
@@ -66,7 +81,13 @@ python -m doudian sms fetch --phone 19179655345 --wait
 
 ## 本仓推荐用法
 
-### A. 影刀登完后同步 Session
+### A. 完整自动登录（短信 + 滑块 + 选店）
+
+```bash
+python -m doudian login --shop 哇爱昶安母婴专卖店
+```
+
+### B. 影刀登完后同步 Session
 
 影刀登录成功后：
 
@@ -76,9 +97,7 @@ python -m doudian session ensure-login --cdp http://127.0.0.1:9222
 python -m doudian session import-cookie --from-json cookies.json
 ```
 
-### B. 定时保活（浏览器真源）
-
-影刀定时：激活已登录抖店标签 → 刷新商家首页 → 再调：
+### C. 定时保活（浏览器真源）
 
 ```bash
 python -m doudian session keepalive --cdp http://127.0.0.1:9222
@@ -86,15 +105,16 @@ python -m doudian session keepalive --cdp http://127.0.0.1:9222
 
 会：CDP 刷新/打开首页 → 检查仍登录 → 重写 `.doudian_session.json` → 可选探活 `__token`。
 
-### C. CDP 前提
+### D. CDP 前提
 
 Chrome 需带调试端口（**非默认 user-data-dir** 时新版 Chrome 才稳定认端口），见 `browser` 包说明。  
-影刀自带浏览器若已开 CDP，把地址传给 `--cdp` / `DOUDIAN_CHROME_CDP`。
+`login` 使用仓库根 `.chrome_automation_profile`（可用 `CHROME_USER_DATA_DIR` 覆盖）。
 
 ## 代码入口
 
 | 能力 | 模块 / CLI |
 |------|------------|
+| **完整短信登录** | `auth.ensure_login` → **`python -m doudian login`** |
 | 等待登录 + 落盘 | `doudian.browser.login.ensure_browser_login` → `session ensure-login` |
 | 登完立刻同步 | `sync_session_from_cdp_once` → `session sync-once` |
 | 定时保活 | `keepalive_browser_session` → `session keepalive` |
@@ -115,9 +135,8 @@ Chrome 需带调试端口（**非默认 user-data-dir** 时新版 Chrome 才稳�
 分支 1 且配置了 `DOUDIAN_LOGIN_PHONE` 时：
 
 1. 切到手机登录 → 勾选协议 → 填号 → 点发送/获取验证码  
-2. 若出滑块 → 人工在 Chrome 完成  
-3. `common.sms.wait_sms_code` 轮询接码表  
-
+2. 若出滑块 → **`human_gate` 云码自动过**（失败再人工）  
+3. 接码：`mysql` 用点击时刻作 `not_before`；`fnyunhao` 取点击后最早一条  
 4. 填验证码 → 点登录 → 若有「请选择店铺」则按 `shop` 选店  
 5. 进入主页后若仍带 `shop` → 再 `switch_shop` 核对顶栏  
 
@@ -126,5 +145,4 @@ Chrome 需带调试端口（**非默认 user-data-dir** 时新版 Chrome 才稳�
 ## 明确不做
 
 - 纯 HTTP 账密登录（无浏览器）
-- 浏览器内自动拖滑块轨迹（影刀 dy_slider 有；识别已在 `common.jfbym`，拖动待业务接）
 - 飞书「验证码获取次数」配额计数（影刀 process34 有；本仓暂不接）

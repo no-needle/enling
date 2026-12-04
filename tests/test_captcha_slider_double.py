@@ -12,6 +12,7 @@ from pathlib import Path
 
 from common.captcha.slider_double import (  # noqa: E402
     SliderCaptchaError,
+    build_human_drag_path,
     drag_dx_by_centers,
     find_gap_box,
     find_gap_x,
@@ -30,6 +31,28 @@ def test_drag_dx_by_centers():
     assert abs(drag_dx_by_centers(160, 30, gap_w=40, piece_w=40) - 130) < 1e-6
     # 缺口更宽：中心比左缘更靠右 → dx 更大
     assert drag_dx_by_centers(160, 30, gap_w=50, piece_w=40) > 130
+
+
+def test_build_human_drag_path_overshoot_then_return():
+    """先越过目标再拉回；终点精确落在 (dx, dy)。"""
+    path = build_human_drag_path(100.0, 0.0, steps=40, overshoot_px=8.0, jitter_y=0.0)
+    assert path
+    assert path[-1] == (100.0, 0.0)
+    xs = [p[0] for p in path]
+    assert max(xs) > 100.0  # 有过冲
+    # 过冲出现在终点之前（不是最后一点）
+    assert xs.index(max(xs)) < len(xs) - 1
+    # 前段平均步长大于后段 → 先快后慢（位移增量）
+    mid = len(xs) // 2
+    early = [xs[i] - xs[i - 1] for i in range(1, mid)]
+    late = [abs(xs[i] - xs[i - 1]) for i in range(mid, len(xs))]
+    assert sum(early) / len(early) > sum(late) / len(late)
+
+
+def test_build_human_drag_path_no_overshoot_when_tiny():
+    path = build_human_drag_path(5.0, 0.0, steps=20, jitter_y=0.0)
+    assert path[-1] == (5.0, 0.0)
+    assert max(p[0] for p in path) <= 5.0 + 1e-6
 
 
 def test_find_slider_offset_synthetic():

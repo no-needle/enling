@@ -74,8 +74,9 @@ def test_wait_login_sms_code_mysql_path(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("DOUDIAN_SMS_PROVIDER", raising=False)
     called: dict[str, Any] = {}
 
-    def fake_mysql(phone, *, attempts=None, interval_sec=None):
+    def fake_mysql(phone, *, attempts=None, interval_sec=None, **kwargs):
         called["phone"] = phone
+        called["kwargs"] = kwargs
         return "654321"
 
     code = doudian_sms.wait_login_sms_code(
@@ -85,6 +86,31 @@ def test_wait_login_sms_code_mysql_path(monkeypatch: pytest.MonkeyPatch):
     )
     assert code == "654321"
     assert called["phone"] == "19179655345"
+    # 未传 sent_at：不强制 since/not_before
+    assert "since" not in called["kwargs"]
+    assert "not_before" not in called["kwargs"]
+
+
+def test_wait_login_sms_code_mysql_passes_sent_at_window():
+    """点击发送后：宽查 since=sent_at-1min，not_before=sent_at 丢掉旧码。"""
+    sent_at = datetime(2026, 12, 4, 14, 0, 0)
+    called: dict[str, Any] = {}
+
+    def fake_mysql(phone, *, attempts=None, interval_sec=None, **kwargs):
+        called["phone"] = phone
+        called.update(kwargs)
+        return "112233"
+
+    code = doudian_sms.wait_login_sms_code(
+        "19179655345",
+        provider="mysql",
+        sent_at=sent_at,
+        mysql_wait=fake_mysql,
+    )
+    assert code == "112233"
+    assert called["phone"] == "19179655345"
+    assert called["not_before"] == sent_at
+    assert called["since"] == datetime(2026, 12, 4, 13, 59, 0)
 
 
 def test_wait_login_sms_code_fnyunhao_path():

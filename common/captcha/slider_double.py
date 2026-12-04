@@ -18,7 +18,8 @@
 - 滑块小图常带透明通道：双图路径只用 alpha>阈值区域做模板
 - Playwright ``locator.screenshot`` 是设备像素；拖动用 CSS 像素，
   需按 ``css_width / img_width`` 缩放
-- 拖动轨迹用缓动插值，降低「瞬移」被风控的概率（非对抗加密，仅行为近似）
+- 拖动轨迹：``build_human_drag_path``（先快后慢 + 略超再回）→ ``human_drag`` 落鼠表；
+  降低匀速/过快被风控的概率（非对抗加密，仅行为近似）
 
 标准库 / 第三方
 --------------
@@ -44,6 +45,7 @@ import cv2
 
 __all__ = [
     "SliderCaptchaError",
+    "build_human_drag_path",
     "find_gap_box",
     "find_gap_x",
     "find_slider_offset",
@@ -171,7 +173,91 @@ def find_slider_offset(
 
 
 def _ease_out_cubic(t: float) -> float:
+    """先快后慢（靠近终点减速）。``t∈[0,1]`` → ``[0,1]``。"""
+    t = max(0.0, min(1.0, float(t)))
     return 1.0 - (1.0 - t) ** 3
+
+
+def _ease_in_out_quad(t: float) -> float:
+    """回拉段用：中间稍快、两端更柔。``t∈[0,1]`` → ``[0,1]``。"""
+    t = max(0.0, min(1.0, float(t)))
+    if t < 0.5:
+        return 2.0 * t * t
+    return 1.0 - (-2.0 * t + 2.0) ** 2 / 2.0
+
+
+def build_human_drag_path(
+    dx: float,
+    dy: float = 0.0,
+    *,
+    steps: int = 40,
+    overshoot_px: float | None = None,
+    overshoot_ratio: float = 0.06,
+    jitter_y: float = 1.15,
+) -> list[tuple[float, float]]:
+    """生成相对起点的人手滑块轨迹（CSS 像素偏移序列）。
+
+    行为约定（各业务滑块共用，勿再平行实现）
+    ----------------------------------------
+    1. **先快后慢**：主行程用 cubic ease-out，起步快、贴近目标时减速。
+    2. **略超再回**：水平方向先越过目标一小段，再柔和拉回 ``dx``
+       （模拟人手校正；过冲默认约 ``|dx|*6%``，夹在 4～14px）。
+    3. **微抖动**：中间点加少量纵向噪声，首末点贴目标、无抖动。
+
+    返回 ``[(ox, oy), ...]``，最后一点精确为 ``(dx, dy)``。
+    纯函数，便于单测；真正落鼠表由 ``human_drag`` 调用。
+    """
+    target_x = float(dx)
+    target_y = float(dy)
+    n = max(16, int(steps))
+    # 过冲：显式像素优先；否则按路程比例，并限制上下界避免大位移甩飞
+    if overshoot_px is not None:
+        osh = float(overshoot_px)
+    else:
+        mag = abs(target_x)
+        osh = mag * float(overshoot_ratio)
+        osh = max(4.0, min(14.0, osh)) if mag >= 8 else min(3.0, mag * 0.2)
+    if target_x < 0:
+        osh = -osh
+    elif target_x == 0:
+        osh = 0.0
+
+    # 约 78% 步走到「目标+过冲」，其余步拉回；太短路程则不过冲
+    if abs(osh) < 0.5 or abs(target_x) < 8:
+        osh = 0.0
+        n_go = n
+        n_back = 0
+    else:
+        n_back = max(4, int(round(n * 0.22)))
+        n_go = max(8, n - n_back)
+
+    tip_x = target_x + osh
+    tip_y = target_y
+    points: list[tuple[float, float]] = []
+
+    for i in range(1, n_go + 1):
+        t = _ease_out_cubic(i / n_go)
+        ox = tip_x * t
+        oy = tip_y * t
+        # 中间点微抖；首点与「无回拉时的末点」贴目标轴线
+        if 1 < i < n_go or (n_back > 0 and i == n_go):
+            oy += random.uniform(-jitter_y, jitter_y)
+        points.append((ox, oy))
+
+    for i in range(1, n_back + 1):
+        t = _ease_in_out_quad(i / n_back)
+        # tip → target
+        ox = tip_x + (target_x - tip_x) * t
+        oy = tip_y + (target_y - tip_y) * t
+        if i != n_back:
+            oy += random.uniform(-jitter_y * 0.6, jitter_y * 0.6)
+        points.append((ox, oy))
+
+    if not points:
+        points.append((target_x, target_y))
+    else:
+        points[-1] = (target_x, target_y)
+    return points
 
 
 def drag_dx_by_centers(
@@ -203,12 +289,17 @@ def human_drag(
     dx: float,
     dy: float = 0.0,
     *,
-    steps: int = 28,
-    hold_ms: int = 80,
+    steps: int = 40,
+    hold_ms: int = 120,
+    overshoot_px: float | None = None,
+    overshoot_ratio: float = 0.06,
 ) -> None:
     """在 Playwright page 上把 ``slider`` 元素拖动 ``(dx, dy)`` CSS 像素。
 
-    ``slider`` 可为 Locator / ElementHandle；优先 ``page.mouse`` 轨迹拖动。
+    轨迹走公共 ``build_human_drag_path``：**先快后慢、略超再回**，步间延时前短后长，
+    避免匀速/过快被风控。腾讯码 / 抖店 human_gate 等一律复用本入口。
+
+    ``slider`` 可为 Locator / ElementHandle；优先 ``page.mouse`` 逐步 ``move``。
 
     知识点：CDP 连接的多标签场景下，必须先 ``bring_to_front`` +
     ``locator.hover()`` 再 ``mouse.down``，否则按下落在错误页面，
@@ -225,8 +316,6 @@ def human_drag(
 
     start_x = box["x"] + box["width"] / 2
     start_y = box["y"] + box["height"] / 2
-    end_x = start_x + float(dx)
-    end_y = start_y + float(dy)
 
     # 先 hover 再显式 move 到中心（CDP 下只 hover 偶发未真正落入 iframe）
     mouse = page.mouse
@@ -238,41 +327,46 @@ def human_drag(
     if box2:
         start_x = box2["x"] + box2["width"] / 2
         start_y = box2["y"] + box2["height"] / 2
-        end_x = start_x + float(dx)
-        end_y = start_y + float(dy)
+
+    path = build_human_drag_path(
+        float(dx),
+        float(dy),
+        steps=max(16, int(steps)),
+        overshoot_px=overshoot_px,
+        overshoot_ratio=overshoot_ratio,
+    )
+
     mouse.move(start_x, start_y)
-    time.sleep(0.08)
+    time.sleep(0.10)
     mouse.down()
     time.sleep(max(0.0, hold_ms) / 1000.0)
 
-    n = max(12, int(steps))
-    for i in range(1, n + 1):
-        t = _ease_out_cubic(i / n)
-        # 轻微纵向抖动，模拟人手
-        jitter_y = random.uniform(-1.2, 1.2) if i not in (1, n) else 0.0
-        x = start_x + (end_x - start_x) * t
-        y = start_y + (end_y - start_y) * t + jitter_y
+    total = len(path)
+    for i, (ox, oy) in enumerate(path, start=1):
         # steps=1：每步一次事件，避免合成插值被 iframe 吃掉
-        mouse.move(x, y, steps=1)
-        time.sleep(random.uniform(0.010, 0.024))
+        mouse.move(start_x + ox, start_y + oy, steps=1)
+        # 前半稍快、后半（含回拉）更慢，整体勿过快
+        progress = i / float(total)
+        base = 0.016 + 0.032 * (progress ** 1.4)
+        time.sleep(base + random.uniform(0.0, 0.012))
 
     mouse.up()
-    time.sleep(0.05)
+    time.sleep(0.08)
 
 
 def _screenshot_bytes(locator: Any) -> tuple[bytes, float, float]:
-    """截元素图，返回 (png_bytes, css_width, css_height)。
+    """截**指定元素**图，返回 (png_bytes, css_width, css_height)。
 
-    腾讯码背景常有循环动画，``locator.screenshot`` 会卡在
-    「waiting for element to be stable」。失败时回退为按
-    ``bounding_box`` 对 ``page.screenshot(clip=...)`` 裁切——
-    不要求元素稳定，只要框还在。
+    约定：只用 ``locator.screenshot`` / ``page.screenshot(clip=元素框)``，
+    **禁止**无 clip 的整页截图。腾讯 ``#slideBg`` 等有动画时
+    ``locator.screenshot`` 可能卡在 stable；失败再按 bounding_box clip 裁切。
     """
     box = locator.bounding_box()
     if not box or box["width"] <= 1 or box["height"] <= 1:
         raise SliderCaptchaError("截图目标不可见或尺寸过小")
 
-    def _clip_page() -> bytes:
+    def _clip_element_box() -> bytes:
+        """仅截元素矩形，不是整屏。"""
         page = locator.page
         clip = {
             "x": float(box["x"]),
@@ -291,7 +385,7 @@ def _screenshot_bytes(locator: Any) -> tuple[bytes, float, float]:
             return page.screenshot(type="png", clip=clip, timeout=8_000)
 
     try:
-        # animations=disabled：尽量压动画；仍可能因 stable 检查失败
+        # 优先元素自身截图（含 iframe 内 #slideBg）
         png = locator.screenshot(
             type="png", timeout=5_000, animations="disabled"
         )
@@ -299,10 +393,10 @@ def _screenshot_bytes(locator: Any) -> tuple[bytes, float, float]:
         try:
             png = locator.screenshot(type="png", timeout=5_000)
         except Exception:
-            png = _clip_page()
+            png = _clip_element_box()
     except Exception:
         try:
-            png = _clip_page()
+            png = _clip_element_box()
         except Exception as exc:
             raise SliderCaptchaError(f"元素截图失败: {exc}") from exc
     return png, float(box["width"]), float(box["height"])

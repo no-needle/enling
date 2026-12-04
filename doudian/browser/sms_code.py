@@ -20,8 +20,8 @@
 
 from __future__ import annotations
 
-# datetime：sent_at 与短信 time 比较；筛选点击后最早一条。
-from datetime import datetime
+# datetime / timedelta：sent_at 与短信 time 比较；mysql 宽查窗 = sent_at − 1 分钟。
+from datetime import datetime, timedelta
 
 # logging 走 common.runlog；os 读 DOUDIAN_SMS_PROVIDER。
 import os
@@ -158,7 +158,9 @@ def wait_login_sms_code(
 ) -> str:
     """按 provider 轮询登录短信验证码；超时返回空串（与两侧 wait 语义一致）。
 
-    - ``mysql``：``common.sms.wait_sms_code``
+    - ``mysql``：``common.sms.wait_sms_code``；有 ``sent_at`` 时传
+      ``since=sent_at-1min`` + ``not_before=sent_at``，避免吃到点击前旧码
+      （对齐蜂鸟换票接码口径，防服务端拒旧验证码）
     - ``fnyunhao``：先 ``ensure_token``，再 ``common.fnyunhao.wait_sms_code`` +
       「点击后最早一条」的 ``fetch_row``（需传入 ``sent_at``）
     """
@@ -172,11 +174,20 @@ def wait_login_sms_code(
 
     if kind == _PROVIDER_MYSQL:
         waiter = mysql_wait or wait_sms_code
-        return waiter(
-            phone,
-            attempts=attempts,
-            interval_sec=interval_sec,
-        )
+        wait_kwargs: dict[str, Any] = {
+            "attempts": attempts,
+            "interval_sec": interval_sec,
+        }
+        # 点发送之后才算新码：宽查 1 分钟，再用 not_before 丢掉更早的旧短信
+        if isinstance(sent_at, datetime):
+            wait_kwargs["since"] = sent_at - timedelta(minutes=1)
+            wait_kwargs["not_before"] = sent_at
+            log.info(
+                "步骤:mysql 接码时间窗 since=%s not_before=%s",
+                wait_kwargs["since"].strftime("%Y-%m-%d %H:%M:%S"),
+                sent_at.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+        return waiter(phone, **wait_kwargs)
 
     # —— 蜂鸟路径 ——
     if sent_at is None:

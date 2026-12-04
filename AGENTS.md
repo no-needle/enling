@@ -129,7 +129,7 @@ common/                # 公共能力命名空间
   browser/             # Cookie/CDP/网络监听
   db/                  # MySQL
   jfbym/               # 云码图像验证码识别（JFBYM_TOKEN）
-  captcha/             # 本地图形验证码（双缺口滑块；OpenCV，不接打码）
+  captcha/             # 图形验证码：本地双缺口 + 腾讯滑块云码双图/单图（对齐抖店 human_gate）
   sms/                 # 短信验证码接码轮询（MYSQL_* / SMS_*；多平台登录共用）
   fnyunhao/            # 蜂鸟云号 HTTP 接码（FNYUNHAO_TOKEN；只取最新一条短信）
   taskhub/             # 任务队列网关客户端
@@ -152,9 +152,9 @@ tmall/.tmall_session.json              # 天猫 Cookie，gitignore
 - **抖店上架顺序**：先同步日常 Chrome `Default` 登录态到 `.chrome_automation_profile`，再 `DoudianPublishBrowser` 打开（Chrome 禁止默认目录 DevTools）→ 等人登录（若 Cookie 有效会很快过）→ 补属性/规格/素材 → 同窗采签提交。日常 Chrome 须先完全退出。可用 `ensure_login=false` / `--skip-login` 跳过登录等待。
 - **抖店上架入参**：`payload.task_params` = 队列商品字段；素材路径与 `规格模板_list` 用时从压缩包/飞书关联表补齐，不必预写。`record_id` 仅作兼容（从飞书拉单）。
 - **运行日志**：`apps.run_job` 自动 `common.runlog.ensure_run_log`；文件在 `logs/{job}/`，默认保留 48h（`APP_LOG_RETENTION_HOURS`）。写应用时关键步骤用 `get_logger(JOB_NAME).info("步骤:…")`，勿把 token/整包凭据打进日志。
-- **验证码识别**：图像类走公共包 `common.jfbym`（云码 https://www.jfbym.com，根 `.env` 的 `JFBYM_TOKEN`）；本包只返回识别结果，不自动拖滑块。抖店上架页滑块默认仍可 `human_gate` 等人；登录等场景由业务截图后调 `JfbymClient` 再自行拖动。
+- **验证码识别**：图像类走公共包 `common.jfbym`（云码 https://www.jfbym.com，根 `.env` 的 `JFBYM_TOKEN`）。腾讯/蜂鸟滑块与抖店一致：`solve_tencent_slider_with_jfbym` 优先双图 `22222`，失败再单图 `20225`（不传 `extra`）+ 本地纠偏。抖店上架页 `human_gate` 同约定。
 - **短信接码**：登录发码后查库抽码走公共包 `common.sms`（`wait_sms_code` / `extract_sms_code`；根 `.env` 的 `MYSQL_*` + 可选 `SMS_*`）。各业务（抖店等）不要再各自复制轮询逻辑；`doudian.browser.sms_code` 仅为兼容再导出。
-- **蜂鸟云号接码**：HTTP 查短信走公共包 `common.fnyunhao`（`wait_sms_code` / `fetch_latest_sms`；根 `.env` 的 `FNYUNHAO_TOKEN` 或本地 `.fnyunhao_token`）；只取最新一条；抽码复用 `common.sms.extract_sms_code`。Token 失效（`50004`）用 `ensure_token()`：CDP 过腾讯验证码 → `common.sms` 抽登录短信（默认 `19179655345`）→ `web/login` 换票落盘。与 MySQL 业务接码并列，不替换默认登录接码源。
+- **蜂鸟云号接码**：HTTP 查短信走公共包 `common.fnyunhao`（`wait_sms_code` / `fetch_latest_sms`；根 `.env` 的 `FNYUNHAO_TOKEN` 或本地 `.fnyunhao_token`）；只取最新一条；抽码复用 `common.sms.extract_sms_code`。Token 失效（`50004`）用 `ensure_token()`：CDP → **云码双缺口过腾讯滑块**（对齐抖店；失败回退本地）→ `common.sms` 抽登录短信（默认 `19179655345`）→ `web/login` 换票落盘。与 MySQL 业务接码并列，不替换默认登录接码源。
 - 登录接口字段、加密参数必须与前端/抓包对齐，不要擅自“优化”算法模式（例如把 ECB 改成 GCM）
 - deviceId 按 `(machine, browser)` 落库；解析顺序：`BIANJIE_DEVICE_ID` > 设备库 > **自动采集并落库**（`ensure_device_id`，登录前执行）
 - 改协议相关逻辑时，优先补/改单测，再改实现

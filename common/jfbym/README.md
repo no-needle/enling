@@ -29,8 +29,12 @@ px = client.recognize_slider_pair_distance(
     background_image=bg_png,     # 背景需还原（不要叠拼图块）
 )
 
-# 单图截图距离（type=20225，不要传 extra；双缺口易咬干扰口，优先双图）
+# 双缺口截图距离（type=20225，不要传 extra；易咬干扰口时优先双图 22222）
 px2 = client.recognize_slider_distance(bg_bytes)
+# 单缺口（如腾讯 20110）：extra=True → 请求体 extra=true
+px3 = client.recognize_slider_distance(
+    bg_bytes, type_id=types.SLIDER_SINGLE_SCREENSHOT, extra=True
+)
 
 # 点选
 coords = client.recognize_click(shot, extra="请依次点击：云、码")

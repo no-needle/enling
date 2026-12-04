@@ -1,7 +1,8 @@
-"""抖店 CLI：Session 导入 + 真实浏览器登录同步 + 商品上架步骤。
+"""抖店 CLI：完整浏览器登录 + Session 导入/保活 + 商品上架步骤。
 
 用法
 ----
+    python -m doudian login [--shop 店名] [--phone 手机号] [--sms-provider mysql|fnyunhao]
     python -m doudian session import-cookie --cookie "sessionid=..."
     python -m doudian session ensure-login --cdp http://127.0.0.1:9222
     python -m doudian session keepalive --cdp http://127.0.0.1:9222
@@ -167,11 +168,101 @@ def cmd_session_show(session_file: Path) -> int:
 
 
 def _print_browser_login_ok(summary: dict) -> None:
-    """打印 ensure-login / keepalive / sync-once 摘要（脱敏）。"""
+    """打印 ensure-login / keepalive / sync-once / login 摘要（脱敏）。"""
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     path = summary.get("path")
     if path:
         print(f"Session 已同步 → {path}；勿提交 Session 文件。")
+
+
+def cmd_login(args: argparse.Namespace, session_file: Path) -> int:
+    """完整抖店登录：开自动化 Chrome → 短信/滑块/选店 → Session 落盘。
+
+    对照影刀 process8 / process34/37/36。与 ``session ensure-login`` 不同：
+    后者只**等待**已有 CDP 页出现 Cookie；本命令主动跑 ``ensure_login``。
+    """
+    # 接码通道：CLI 显式覆盖环境变量，避免改 ensure_login 公共签名
+    provider = (getattr(args, "sms_provider", None) or "").strip()
+    if provider:
+        os.environ["DOUDIAN_SMS_PROVIDER"] = provider
+
+    phone = (getattr(args, "phone", None) or "").strip() or None
+    shop = (getattr(args, "shop", None) or "").strip() or None
+    timeout = getattr(args, "timeout", None)
+    # 默认允许按 DOUDIAN_CHROME_SYNC_PROFILE 做首次同步；显式 flag 同样为 True
+    # （强制覆盖请设环境变量 DOUDIAN_CHROME_SYNC_PROFILE=1）
+    do_sync = True
+    if bool(getattr(args, "sync_from_daily", False)):
+        os.environ["DOUDIAN_CHROME_SYNC_PROFILE"] = "1"
+        do_sync = True
+
+    from .browser.auth import ensure_login
+    from .browser.runtime import DoudianPublishBrowser
+
+    phone_hint = (
+        f"***{phone[-4:]}" if phone and len(phone) >= 4 else (phone or "env")
+    )
+    print(
+        "login: 打开自动化 Chrome → ensure_login"
+        f" shop={shop or '-'} phone={phone_hint}"
+        f" sms={os.getenv('DOUDIAN_SMS_PROVIDER') or 'mysql'}"
+        f" session={session_file}"
+    )
+    browser = DoudianPublishBrowser(sync_from_daily=do_sync)
+    summary: dict | None = None
+    try:
+        browser.open()
+        summary = ensure_login(
+            browser,
+            shop=shop,
+            phone=phone,
+            timeout_sec=float(timeout) if timeout is not None else None,
+            navigate=not bool(getattr(args, "no_navigate", False)),
+            session_path=session_file,
+        )
+    except BrowserLoginError as exc:
+        print(f"login failed: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 — CLI 统一出口
+        print(f"login error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        # 默认保持窗口：登录态写在 automation profile；--close 才关
+        if bool(getattr(args, "close", False)):
+            try:
+                browser.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    if not summary:
+        return 1
+
+    # 脱敏摘要：不把整段 token / 完整验证码打到 stdout
+    pl = summary.get("phone_login") or {}
+    ash = pl.get("account_shop") if isinstance(pl.get("account_shop"), dict) else {}
+    safe = {
+        "ok": summary.get("ok"),
+        "branch": summary.get("branch"),
+        "final_url": (summary.get("final_url") or "")[:160],
+        "cookie_count": summary.get("cookie_count"),
+        "token_present": summary.get("token_present"),
+        "phone_login": {
+            "attempted": pl.get("attempted"),
+            "skipped": pl.get("skipped"),
+            "reason": pl.get("reason"),
+            "sms_provider": pl.get("sms_provider"),
+            "sent_code": pl.get("sent_code"),
+            "code_filled": pl.get("code_filled"),
+            "clicked_login": pl.get("clicked_login"),
+            "sent_at": pl.get("sent_at"),
+            "account_shop": ash.get("mode") if ash else None,
+            "error": (pl.get("error") or "")[:200] or None,
+        },
+        "shop_switch": summary.get("shop_switch"),
+        "path": str(session_file),
+    }
+    _print_browser_login_ok(safe)
+    return 0 if summary.get("ok") else 1
 
 
 def cmd_session_ensure_login(args: argparse.Namespace, session_file: Path) -> int:
@@ -476,6 +567,48 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Session 文件路径（默认 {_session_path()}）",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    login_p = sub.add_parser(
+        "login",
+        help="完整登录：自动化 Chrome + 短信/滑块/选店 + Session 落盘",
+    )
+    login_p.add_argument(
+        "--shop",
+        default=None,
+        help="目标店铺名（填码后选店 / 主页切店）；默认 DOUDIAN_PUBLISH_SHOP",
+    )
+    login_p.add_argument(
+        "--phone",
+        default=None,
+        help="登录手机号；默认 DOUDIAN_LOGIN_PHONE",
+    )
+    login_p.add_argument(
+        "--sms-provider",
+        default=None,
+        choices=("mysql", "fnyunhao"),
+        help="接码来源；默认 DOUDIAN_SMS_PROVIDER 或 mysql",
+    )
+    login_p.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="等待登录秒数；默认 DOUDIAN_LOGIN_TIMEOUT_SEC 或 600",
+    )
+    login_p.add_argument(
+        "--sync-from-daily",
+        action="store_true",
+        help="启动前强制从日常 Chrome Default 同步 profile（会冲掉已登录态）",
+    )
+    login_p.add_argument(
+        "--no-navigate",
+        action="store_true",
+        help="不主动打开商家首页，只在当前页判定/登录",
+    )
+    login_p.add_argument(
+        "--close",
+        action="store_true",
+        help="结束后关闭自动化 Chrome（默认保持窗口以便复用 Cookie）",
+    )
 
     session_p = sub.add_parser("session", help="Session 导入 / 查看")
     session_sub = session_p.add_subparsers(dest="session_command", required=True)
@@ -786,6 +919,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     session_file = Path(args.session) if args.session else _session_path()
 
+    if args.command == "login":
+        return cmd_login(args, session_file)
     if args.command == "session":
         if args.session_command == "import-cookie":
             if not args.cookie and not args.from_json:

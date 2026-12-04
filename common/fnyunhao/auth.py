@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""蜂鸟云号登录换票：CDP 过人机 → getCode → MySQL 抽短信 → web/login。
+"""蜂鸟云号登录换票：CDP 过人机 → getCode → MySQL 抽短信 → **页面填码点登录**。
 
-对齐抓包
---------
+对齐抓包 / 影刀
+--------------
 1. 腾讯验证码（浏览器内完成；本包不逆向 ``cap_union_new_verify``）
-2. ``GET /kuka-pro/common/getCode?type=1&mobile=&ticket=&randstr=``
-3. ``POST /kuka-pro/web/login`` ``{"code","mobile","type":2}`` → ``data.token``
+2. ``GET /kuka-pro/common/getCode?...``（点获取验证码 + 滑块后由页面发出）
+3. 查库抽码后填「请输入验证码」→ 点「登录」→ 截获 ``POST /kuka-pro/web/login`` 的 ``data.token``
 
 登录短信走 ``common.sms``（默认手机 ``19179655345``），**不**走蜂鸟短信列表
 （换票时可能还没有有效 token）。
@@ -23,6 +23,12 @@ from __future__ import annotations
 
 # os：读 CDP / 超时等环境变量。
 import os
+
+# datetime：getCode 通过时刻；接码 since = 通过时刻 − 1 分钟。
+from datetime import datetime, timedelta
+
+# time：等 getCode 落袋短轮询。
+import time
 
 # typing：配置与返回。
 from typing import Any
@@ -81,7 +87,17 @@ SEL_SMS_CODE_INPUT = (
     'form.el-form.right-form input.el-input__inner'
     '[placeholder="请输入验证码"]'
 )
+SEL_SMS_CODE_INPUT_FALLBACKS = (
+    'input.el-input__inner[placeholder="请输入验证码"]',
+    'input[placeholder*="验证码"]',
+)
+# 线上 class 为 submit-btn el-button--primary；不一定带 form 前缀也能点到
 SEL_LOGIN_BTN = "form.el-form.right-form button.submit-btn.el-button--primary"
+SEL_LOGIN_BTN_FALLBACKS = (
+    "button.submit-btn.el-button--primary",
+    'button.submit-btn:has-text("登录")',
+    'button.el-button--primary:has-text("登录")',
+)
 # 腾讯滑块 iframe / 背景（影刀 块元素_slideBg / slideBg_1）
 SEL_TCAPTCHA_IFRAME = "#tcaptcha_iframe_dy"
 SEL_SLIDE_BG = "#slideBg"
@@ -245,11 +261,13 @@ def capture_get_code_via_cdp(
     mobile: str | None = None,
     cdp_url: str | None = None,
     timeout_s: float | None = None,
+    after_get_code: Any | None = None,
 ) -> dict[str, str]:
-    """CDP 打开登录页，等人过腾讯验证码；截获 ``getCode`` 成功请求。
+    """CDP 打开登录页，过人机并截获 ``getCode``。
 
-    返回 ``{"mobile","ticket","randstr"}``。页面若已自动发码，调用方勿再调
-    ``request_login_sms``（ticket 一次性）。
+    返回 ``{"mobile","ticket","randstr","verified_at",...}``。
+    若传入 ``after_get_code(page, captured)``，在**同一标签页未关闭前**回调
+   （供填短信码 + 点登录）；回调返回值若为 dict 则作为本函数返回值。
     """
     from common.browser.listen import parse_query
 
@@ -409,52 +427,124 @@ def capture_get_code_via_cdp(
                 "（线上 placeholder 多为「请输入手机号码」）。"
             )
 
-        def _is_get_code(resp: Any) -> bool:
-            u = getattr(resp, "url", "") or ""
-            return GET_CODE_PATH in u
+        # 用 response 监听而非 expect_response 包住整段滑块：
+        # 否则 getCode 已成功时仍会卡在云码/本地重试里继续拖、刷。
+        from common.captcha.tcaptcha_slider import _iframe_gone as _tcaptcha_iframe_gone
 
-        # 必须先挂 expect_response，再点获取验证码/拖滑块，否则会漏掉已发出的 getCode
+        get_code_holder: dict[str, Any] = {}
+        # 滑块 iframe 必须「出现过再消失」才算过码；尚未弹出不能当通过
+        slider_seen = {"v": False}
+
+        def _on_response(resp: Any) -> None:
+            try:
+                u = getattr(resp, "url", "") or ""
+                if GET_CODE_PATH not in u:
+                    return
+                if "resp" in get_code_holder:
+                    return
+                get_code_holder["resp"] = resp
+                log.info("步骤:监听到 getCode，后续停止滑块操作")
+            except Exception:
+                pass
+
+        def _get_code_done() -> bool:
+            return "resp" in get_code_holder
+
+        def _note_slider_visibility() -> bool:
+            """更新是否见过滑块；返回当前是否仍可见。"""
+            try:
+                gone = bool(_tcaptcha_iframe_gone(page, SEL_TCAPTCHA_IFRAME))
+            except Exception:
+                return False
+            if not gone:
+                slider_seen["v"] = True
+                return True
+            return False
+
+        def _should_abort_slider() -> bool:
+            """停手条件：已收到 getCode，或滑块曾出现后又关闭。"""
+            if _get_code_done():
+                return True
+            visible = _note_slider_visibility()
+            if visible:
+                return False
+            # 不见了：只有曾经出现过才视为过码（避免点完按钮、iframe 未挂上就误判）
+            return bool(slider_seen["v"])
+
+        page.on("response", _on_response)
         try:
-            with page.expect_response(
-                _is_get_code, timeout=max(1.0, wait_s) * 1000
-            ) as resp_info:
-                get_code_clicked = _click_get_code()
-                log.info(
-                    "步骤:蜂鸟登录 UI sms_tab=%s filled_mobile=%s get_code=%s",
-                    sms_tab_clicked,
-                    filled,
-                    get_code_clicked,
+            get_code_clicked = _click_get_code()
+            log.info(
+                "步骤:蜂鸟登录 UI sms_tab=%s filled_mobile=%s get_code=%s",
+                sms_tab_clicked,
+                filled,
+                get_code_clicked,
+            )
+            if not get_code_clicked:
+                log.warning("步骤:未自动点到获取验证码，请在浏览器手动点击")
+
+            # 云码双缺口（对齐抖店 22222→20225）→ 本地
+            # 入口只按 getCode 决定是否跳过；iframe「未出现」绝不跳过
+            try:
+                from common.captcha import (
+                    SliderCaptchaError,
+                    solve_tencent_double_slider,
+                    solve_tencent_slider_with_jfbym,
                 )
-                if not get_code_clicked:
-                    log.warning("步骤:未自动点到获取验证码，请在浏览器手动点击")
 
-                # 本地图像处理过腾讯滑块；失败则等人手拖，仍由 expect 收 getCode
-                try:
-                    from common.captcha import (
-                        SliderCaptchaError,
-                        solve_tencent_double_slider,
-                    )
-
-                    slid = solve_tencent_double_slider(
-                        page,
-                        iframe_selector=SEL_TCAPTCHA_IFRAME,
-                        background_selector=SEL_SLIDE_BG,
-                        retry=5,
-                        wait_iframe_sec=10.0,
-                    )
-                    log.info("步骤:本地滑块已拖动 result=%s", slid)
-                except SliderCaptchaError as exc:
+                if not _get_code_done():
+                    try:
+                        slid = solve_tencent_slider_with_jfbym(
+                            page,
+                            iframe_selector=SEL_TCAPTCHA_IFRAME,
+                            retry=5,
+                            wait_iframe_sec=15.0,
+                            should_abort=_should_abort_slider,
+                        )
+                        log.info("步骤:云码双缺口滑块已过 result=%s", slid)
+                    except SliderCaptchaError as jfbym_exc:
+                        if _should_abort_slider():
+                            log.info(
+                                "步骤:云码未完整过但 getCode/滑块已结束，跳过本地滑块"
+                            )
+                        else:
+                            log.warning(
+                                "步骤:云码双缺口未过，回退本地算法 err=%s",
+                                jfbym_exc,
+                            )
+                            slid = solve_tencent_double_slider(
+                                page,
+                                iframe_selector=SEL_TCAPTCHA_IFRAME,
+                                background_selector=SEL_SLIDE_BG,
+                                retry=3,
+                                wait_iframe_sec=8.0,
+                                should_abort=_should_abort_slider,
+                            )
+                            log.info("步骤:本地滑块已拖动 result=%s", slid)
+                else:
+                    log.info("步骤:getCode 已到，跳过自动过码")
+            except SliderCaptchaError as exc:
+                if not _should_abort_slider():
                     log.warning(
-                        "步骤:本地滑块未自动通过，请人工拖动 err=%s", exc
+                        "步骤:滑块未自动通过，请人工拖动 err=%s", exc
                     )
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("步骤:本地滑块异常，请人工拖动 err=%s", exc)
+            except Exception as exc:  # noqa: BLE001
+                if not _should_abort_slider():
+                    log.warning("步骤:滑块异常，请人工拖动 err=%s", exc)
 
-            resp = resp_info.value
-        except Exception as exc:
-            raise FnyunhaoError(
-                f"等待 getCode 超时（{wait_s}s）。请确认已过腾讯验证码并成功发码。"
-            ) from exc
+            deadline = time.time() + max(1.0, wait_s)
+            while not _get_code_done() and time.time() < deadline:
+                time.sleep(0.25)
+            if not _get_code_done():
+                raise FnyunhaoError(
+                    f"等待 getCode 超时（{wait_s}s）。请确认已过腾讯验证码并成功发码。"
+                )
+            resp = get_code_holder["resp"]
+        finally:
+            try:
+                page.remove_listener("response", _on_response)
+            except Exception:
+                pass
 
         status = int(getattr(resp, "status", 0) or 0)
         try:
@@ -475,18 +565,111 @@ def capture_get_code_via_cdp(
         if not ticket or not randstr:
             # 页面已发码成功即可；ticket 已消费，后续只抽短信 + login
             log.warning("步骤:getCode 成功但 URL 未解析到 ticket/randstr，将仅依赖已发短信")
+        verified_at = datetime.now()
         log.info(
-            "步骤:已截获 getCode mobile=%s ticket_len=%s",
+            "步骤:已截获 getCode mobile=%s ticket_len=%s verified_at=%s",
             f"***{mob[-4:]}" if len(mob) >= 4 else "***",
             len(ticket),
+            verified_at.strftime("%Y-%m-%d %H:%M:%S"),
         )
-        return {"mobile": mob, "ticket": ticket, "randstr": randstr, "sms_sent": "1"}
+        captured = {
+            "mobile": mob,
+            "ticket": ticket,
+            "randstr": randstr,
+            "sms_sent": "1",
+            "verified_at": verified_at.isoformat(timespec="seconds"),
+        }
+        # 同页继续：查库 → 填验证码 → 点登录（浏览器尚未关）
+        if after_get_code is not None:
+            more = after_get_code(page, captured)
+            if isinstance(more, dict):
+                return more
+        return captured
     finally:
         try:
             if browser is not None:
                 browser.close()
         finally:
             pw.stop()
+
+
+def _fill_sms_code_on_page(page: Any, code: str) -> bool:
+    """在登录页填入短信验证码；成功 True。"""
+    log = get_logger("common.fnyunhao")
+    sms = (code or "").strip()
+    if not sms:
+        return False
+    last_err: Exception | None = None
+    for sel in (SEL_SMS_CODE_INPUT, *SEL_SMS_CODE_INPUT_FALLBACKS):
+        try:
+            loc = page.locator(sel)
+            if loc.count() == 0:
+                continue
+            inp = loc.first
+            if not inp.is_visible():
+                continue
+            try:
+                inp.click(timeout=2000, force=True)
+            except Exception:
+                pass
+            inp.fill(sms, timeout=5000, force=True)
+            log.info("步骤:已填短信验证码 selector=%s code_len=%s", sel, len(sms))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            continue
+    log.warning("步骤:填写验证码失败 err=%s", last_err)
+    return False
+
+
+def _click_login_on_page(page: Any) -> bool:
+    """点击登录按钮。"""
+    log = get_logger("common.fnyunhao")
+    # 协议勾选（若有且未勾）
+    try:
+        boxes = page.locator("form.el-form.right-form .el-checkbox")
+        if boxes.count() > 0:
+            box = boxes.first
+            if box.is_visible():
+                cls = box.get_attribute("class") or ""
+                if "is-checked" not in cls:
+                    box.click(timeout=3000, force=True)
+                    log.info("步骤:已勾选登录协议")
+    except Exception:
+        pass
+    last_err: Exception | None = None
+    for sel in (SEL_LOGIN_BTN, *SEL_LOGIN_BTN_FALLBACKS):
+        try:
+            loc = page.locator(sel)
+            if loc.count() == 0:
+                continue
+            btn = loc.first
+            if not btn.is_visible():
+                continue
+            btn.click(timeout=8000)
+            log.info("步骤:已点登录 selector=%s", sel)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            continue
+    log.warning("步骤:点击登录失败 err=%s", last_err)
+    return False
+
+
+def _token_from_login_response(resp: Any) -> str:
+    """从 ``/web/login`` 响应解析 JWT。"""
+    try:
+        body = resp.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict) or int(body.get("code") or 0) != 200:
+        msg = body.get("msg") if isinstance(body, dict) else body
+        raise FnyunhaoError(f"页面登录失败 msg={msg!r}")
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    token = str((data or {}).get("token") or "").strip()
+    if not token:
+        raise FnyunhaoError("页面登录成功但响应无 data.token")
+    return token
 
 
 def refresh_token_via_cdp(
@@ -496,35 +679,103 @@ def refresh_token_via_cdp(
     captcha_timeout_s: float | None = None,
     persist: bool = True,
 ) -> str:
-    """完整换票：CDP 发码 → MySQL 抽码 → login → 落盘。"""
+    """完整换票：CDP 人机发码 → MySQL 抽码 → **页面填码点登录** → 落盘。
+
+    接码时间窗：宽查 ``通过时刻−1分钟``，只采纳 ``created_at >= 通过时刻``。
+    """
     log = get_logger("common.fnyunhao")
     phone = resolve_login_mobile(mobile)
-    captured = capture_get_code_via_cdp(
+    token_box: dict[str, str] = {}
+
+    def _after_get_code(page: Any, captured: dict[str, str]) -> dict[str, str]:
+        # 验证通过时刻
+        verified_raw = str(captured.get("verified_at") or "").strip()
+        try:
+            verified_at = (
+                datetime.fromisoformat(verified_raw)
+                if verified_raw
+                else datetime.now()
+            )
+        except ValueError:
+            verified_at = datetime.now()
+        sms_since = verified_at - timedelta(minutes=1)
+        sms_not_before = verified_at - timedelta(seconds=5)
+        log.info(
+            "步骤:开始查库接码 phone=***%s verified_at=%s since=%s not_before=%s",
+            phone[-4:] if len(phone) >= 4 else "",
+            verified_at.strftime("%Y-%m-%d %H:%M:%S"),
+            sms_since.strftime("%Y-%m-%d %H:%M:%S"),
+            sms_not_before.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        try:
+            sms_code = wait_mysql_sms_code(
+                phone, since=sms_since, not_before=sms_not_before
+            )
+        except SmsCodeError as exc:
+            raise FnyunhaoError(f"登录短信接码失败: {exc}") from exc
+        if not sms_code:
+            raise FnyunhaoError(
+                f"登录短信超时未抽到码 phone=***{phone[-4:] if len(phone) >= 4 else ''} "
+                f"since={sms_since.strftime('%Y-%m-%d %H:%M:%S')}。"
+                "请确认 MySQL 接码表在人机通过后已写入该号新短信。"
+            )
+        log.info("步骤:登录短信已抽出 code_len=%s，准备页面填码登录", len(sms_code))
+
+        if not _fill_sms_code_on_page(page, sms_code):
+            raise FnyunhaoError("未找到或无法填写「请输入验证码」输入框")
+
+        login_holder: dict[str, Any] = {}
+
+        def _on_login(resp: Any) -> None:
+            try:
+                u = getattr(resp, "url", "") or ""
+                if LOGIN_PATH not in u:
+                    return
+                if "resp" in login_holder:
+                    return
+                login_holder["resp"] = resp
+            except Exception:
+                pass
+
+        page.on("response", _on_login)
+        try:
+            if not _click_login_on_page(page):
+                raise FnyunhaoError("未点到「登录」按钮")
+            deadline = time.time() + 60.0
+            while "resp" not in login_holder and time.time() < deadline:
+                time.sleep(0.25)
+            if "resp" not in login_holder:
+                raise FnyunhaoError("等待 /web/login 响应超时")
+            tok = _token_from_login_response(login_holder["resp"])
+        finally:
+            try:
+                page.remove_listener("response", _on_login)
+            except Exception:
+                pass
+
+        if persist:
+            path = write_token_file(tok)
+            log.info(
+                "步骤:蜂鸟 token 已落盘(页面登录) path=%s token=%s",
+                path,
+                mask_token(tok),
+            )
+        token_box["token"] = tok
+        captured = dict(captured)
+        captured["token"] = tok
+        captured["via"] = "page_fill_login"
+        return captured
+
+    capture_get_code_via_cdp(
         mobile=phone,
         cdp_url=cdp_url,
         timeout_s=captcha_timeout_s,
+        after_get_code=_after_get_code,
     )
-    # 页面已调 getCode 成功则不必重复；若只有 ticket 无 sms_sent 再补发
-    if captured.get("sms_sent") != "1" and captured.get("ticket"):
-        request_login_sms(
-            mobile=captured["mobile"] or phone,
-            ticket=captured["ticket"],
-            randstr=captured["randstr"],
-        )
-
-    try:
-        sms_code = wait_mysql_sms_code(phone)
-    except SmsCodeError as exc:
-        raise FnyunhaoError(f"登录短信接码失败: {exc}") from exc
-    if not sms_code:
-        raise FnyunhaoError(
-            f"登录短信超时未抽到码 phone=***{phone[-4:] if len(phone) >= 4 else ''}。"
-            "请确认 MySQL 接码表已写入该号短信。"
-        )
-    log.info("步骤:登录短信已抽出 code_len=%s", len(sms_code))
-    return login_with_sms_code(
-        mobile=phone, code=sms_code, persist=persist
-    )
+    tok = str(token_box.get("token") or "").strip()
+    if not tok:
+        raise FnyunhaoError("页面登录未取得 token")
+    return tok
 
 
 def ensure_token(

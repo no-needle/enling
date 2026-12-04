@@ -63,6 +63,68 @@ def test_fetch_requires_mysql_password(monkeypatch: pytest.MonkeyPatch):
         fetch_latest_sms_row("19179655345")
 
 
+def test_fetch_latest_sms_row_uses_since(monkeypatch: pytest.MonkeyPatch):
+    """since 绝对时间窗：created_at > since。"""
+    from datetime import datetime
+
+    from common.sms import fetch_latest_sms_row
+
+    captured: dict = {}
+
+    class FakeDb:
+        def query(self, *, table, where, params):
+            captured["table"] = table
+            captured["where"] = where
+            captured["params"] = params
+            return [
+                {
+                    "id": 3,
+                    "content": "验证码 112233",
+                    "created_at": "2026-12-04 13:50:00",
+                }
+            ]
+
+    row = fetch_latest_sms_row(
+        "19179655345",
+        since=datetime(2026, 12, 4, 13, 49, 0),
+        client=FakeDb(),
+    )
+    assert row and row["id"] == 3
+    assert captured["where"] == "phone = %s AND created_at > %s"
+    assert captured["params"] == ("19179655345", "2026-12-04 13:49:00")
+
+
+def test_fetch_latest_sms_row_not_before_skips_old():
+    """宽查窗内的旧短信被 not_before 丢掉，只留通过后的。"""
+    from datetime import datetime
+
+    from common.sms import fetch_latest_sms_row
+
+    class FakeDb:
+        def query(self, *, table, where, params):
+            return [
+                {
+                    "id": 1,
+                    "content": "旧码 111111",
+                    "created_at": "2026-12-04 14:07:33",
+                },
+                {
+                    "id": 2,
+                    "content": "新码 222222",
+                    "created_at": "2026-12-04 14:08:01",
+                },
+            ]
+
+    row = fetch_latest_sms_row(
+        "19179655345",
+        since=datetime(2026, 12, 4, 14, 6, 53),
+        not_before=datetime(2026, 12, 4, 14, 7, 53),
+        client=FakeDb(),
+    )
+    assert row and row["id"] == 2
+    assert "222222" in str(row.get("content"))
+
+
 def test_sms_env_fallback_to_doudian(monkeypatch: pytest.MonkeyPatch):
     """未设 SMS_* 时仍可读 DOUDIAN_SMS_POLL_ATTEMPTS。"""
     monkeypatch.delenv("SMS_POLL_ATTEMPTS", raising=False)

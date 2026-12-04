@@ -209,13 +209,12 @@ class JfbymClient:
 
         约定（截图识别）
         ----------------
-        - **不要传 ``extra``**（保持默认 ``None``）。请求体不带 ``extra`` 字段。
-        - 返回值是**提交截图坐标系**下，滑块到正确缺口的水平像素距离，
-          业务侧按截图宽 / CSS 宽缩放后即可 ``mouse`` 拖动。
-        - ``extra=True`` / ``"true"`` 会切到影刀 ``gap_left`` 另一套语义，
-          抖店页面截图过码**不要**用，容易得到错误距离。
+        - **单缺口**（如腾讯 ``20110``）：传 ``extra=True`` → 请求体 ``extra=true``。
+        - **双缺口截图**（如抖店 ``20225``）：**不要传** ``extra``（默认 ``None``），
+          否则易咬干扰口、距离错。
+        - 返回值是**提交截图坐标系**下的水平像素距离，业务侧按宽缩放后拖动。
         """
-        # 截图过码：extra 一律不进 payload（False/None 都视为「不传」）
+        # True → "true"；False/None → 不带 extra 字段
         extra_val: str | None
         if extra is True:
             extra_val = "true"

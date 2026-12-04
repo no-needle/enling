@@ -465,7 +465,7 @@ def ensure_phone_sms_login(
         # 有的文案是「获取验证码」
         if not _click_first(page, 'text="获取验证码"', timeout_ms=3000):
             raise BrowserLoginError("未点到「发送验证码」")
-    # 蜂鸟路径用「点击瞬间」筛 time>=sent_at；mysql 忽略该值
+    # 点击瞬间：蜂鸟筛 time>=sent_at；mysql 作 since/not_before，避免旧码
     sent_at = datetime.now()
     summary["sent_code"] = True
     summary["sent_at"] = sent_at.strftime("%Y-%m-%d %H:%M:%S")

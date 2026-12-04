@@ -1,12 +1,18 @@
 # ============================================================
 # ChatGPT-Only（本机 MyClash / Clash Plus）
-# ChatGPT / OpenAI 和 github.com 走代理，其余（含飞书、云码）直连
+# ChatGPT / OpenAI / github.com / 蜂鸟云号 走代理；飞书、云码等直连
 #
 # 导入步骤（Clash Plus / MyClash）：
 # 1. 复制本模板到本地，在副本的 proxy-providers.main.url 填入 Clash / Mihomo 订阅链接。
 # 2. 导入副本并切换为当前配置，在 GPT 组选择节点。
 # 3. 将代理模式设为「规则 / Rule」，按下方域名规则分流。
 # 4. 浏览器使用系统代理即可，未匹配的流量由 MATCH,DIRECT 直连。
+#
+# 蜂鸟说明（2026-12-04）：
+# - 本机「完全绕过代理」访问 fnyunhao.com 正常；经系统代理 CONNECT 后再 TLS 会 EOF。
+# - 因此规则改为走 GPT 节点，不要写成 DIRECT（DIRECT 仍先进 Clash 混合端口）。
+# - 若节点也打不开：在系统代理「对以下地址不使用代理」加 *.fnyunhao.com;fnyunhao.com
+# - MyClash 实际 mixed 口可能是 7877（以客户端为准），与下方 mixed-port 以你导入的副本为准。
 # ============================================================
 
 mixed-port: 7890
@@ -76,6 +82,8 @@ dns:
     - "+.bytedance.com"
     # 云码控制台和主站使用真实 DNS 地址，避免 fake-ip 影响直连。
     - "+.jfbym.com"
+    # 蜂鸟云号：真实 DNS（规则走 GPT；勿假 IP）。
+    - "+.fnyunhao.com"
   default-nameserver:
     - 223.5.5.5
     - 119.29.29.29
@@ -93,6 +101,8 @@ dns:
 rules:
   # 控制台和页面引用的云码主站都在同一个域名后缀下。
   - DOMAIN-SUFFIX,jfbym.com,DIRECT
+  # 蜂鸟云号：必须走 GPT。经系统代理时 DIRECT 仍会 CONNECT 进 Clash，该站 TLS 会 EOF。
+  - DOMAIN-SUFFIX,fnyunhao.com,GPT
 
   # 本机 / 内网
   - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
