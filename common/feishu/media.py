@@ -211,12 +211,15 @@ class FeishuMediaClient:
                 for chunk in resp.iter_content(chunk_size=1024 * 256):
                     if chunk:
                         fh.write(chunk)
-        except (requests.Timeout, requests.ConnectionError):
+        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
             # 半截文件删掉，交给上层重试
             try:
                 target.unlink(missing_ok=True)
             except OSError:
                 pass
+            if isinstance(exc, requests.exceptions.ChunkedEncodingError):
+                # 响应体提前结束属于传输中断，交给下载入口已有的连接错误重试分支。
+                raise requests.ConnectionError("飞书素材响应体提前结束") from exc
             raise
         if target.stat().st_size <= 0:
             raise FeishuApiError(f"下载文件为空: {target}")

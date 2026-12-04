@@ -60,6 +60,24 @@ def test_download_retries_on_timeout_then_ok(tmp_path: Path):
     assert get.call_count == 2
 
 
+def test_download_retries_when_response_body_ends_early(tmp_path: Path):
+    client = FeishuMediaClient(app_id="id", app_secret="sec", max_retries=1, retry_backoff_sec=0)
+    client.auth.get_tenant_access_token = MagicMock(return_value="tok")
+
+    def broken_stream():
+        yield b"partial"
+        raise requests.exceptions.ChunkedEncodingError("incomplete body")
+
+    broken = MagicMock(status_code=200, headers={"Content-Type": "application/zip"})
+    broken.iter_content.return_value = broken_stream()
+    complete = MagicMock(status_code=200, headers={"Content-Type": "application/zip"})
+    complete.iter_content.return_value = [b"complete"]
+    with patch.object(client.session, "get", side_effect=[broken, complete]) as get:
+        out = client.download_file("ftoken", tmp_path / "zip.bin")
+    assert out.read_bytes() == b"complete"
+    assert get.call_count == 2
+
+
 def test_download_timeout_becomes_feishu_api_error(tmp_path: Path):
     client = FeishuMediaClient(
         app_id="id",

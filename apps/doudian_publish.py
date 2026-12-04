@@ -21,6 +21,10 @@
 
 from __future__ import annotations
 
+# random 取随机等待时长，time.sleep 在回报前等待，等待期间设备心跳由 Scheduler 线程维持。
+import random
+import time
+
 # argparse：独立 CLI。
 import argparse
 
@@ -92,8 +96,9 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     - ``mode``：``once``（推荐）| ``loop``（仅兼容：业务内消费 channel/shop 商品队列；
       设备级常驻请用 ``python -m scheduler``）
     - ``cdp_url``：可选；默认 ``CHROME_CDP`` / ``DOUDIAN_CHROME_CDP`` / ``127.0.0.1:9222``
-    - ``do_submit`` / ``asset_dir`` / ``update_feishu`` 等
-    - ``force_republish``：单条测试时允许已上架商品再走流程，默认只试跑。
+    - ``do_submit``：仅 payload **顶层**可选；默认 True 正式提交。勿写进
+      ``task_param``（误带会剔除）。队列下游创建时不会自动带上该字段。
+    - ``force_republish``：顶层可选；允许已上架商品再走流程，不改变提交开关。
     - ``ensure_login``：默认 True；上架前先开浏览器并等待登录
     - ``shop_info``：任务携带的店铺资料，用于确认上架目标
     - ``shop``：没有 ``shop_info.name`` 时使用的目标店铺
@@ -104,7 +109,6 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     log = get_logger(JOB_NAME)
 
     data = dict(payload or {})
-    do_submit = bool(data.get("do_submit", True))
     enable_spec_code = bool(data.get("enable_spec_code", False))
     use_spec_db = bool(data.get("use_spec_db", False))
     update_feishu = bool(data.get("update_feishu", True))
@@ -114,11 +118,14 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     business = data.get("task_param")
     if "task_param" in data and not isinstance(business, dict):
         raise AutoPublishError("task_param 必须是 JSON 对象")
-    business = business or {}
-    # 渠道任务的编辑入口只修改 task_param，因此也接受其中的测试开关。
-    force_republish = data.get("force_republish", business.get("force_republish")) is True
-    if force_republish:
-        do_submit = data.get("do_submit", business.get("do_submit")) is True
+    # 拷贝后再剔运行开关：do_submit / force_republish 只认 payload 顶层，
+    # 不应混进商品字段（task_param / task_params）。误带入时直接丢弃。
+    business = dict(business or {})
+    business.pop("do_submit", None)
+    business.pop("force_republish", None)
+    # 缺省正式提交；仅顶层显式 false 才试跑。force_republish 只放行已上架，不改提交。
+    do_submit = bool(data.get("do_submit", True))
+    force_republish = data.get("force_republish") is True
     shop_info = data.get("shop_info")
     shop_info = shop_info if isinstance(shop_info, dict) else {}
     task_shop = str(shop_info.get("name") or "").strip()
@@ -135,6 +142,10 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         freight_config["运费模版映射"] = data["freight_name_map"]
 
     task_params = data.get("task_params")
+    if isinstance(task_params, dict):
+        task_params = dict(task_params)
+        task_params.pop("do_submit", None)
+        task_params.pop("force_republish", None)
     record_id = str(data.get("record_id") or business.get("record_id") or "").strip()
     # 来源任务 ID 标识渠道副本。只有引用字段的业务对象也需要先从飞书加载完整商品。
     reference_keys = {"record_id", "link_no", "channel", "shop", "source_task_id"}
@@ -237,6 +248,11 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
                 "或兼容字段 record_id"
             )
         ok = not bool(report.get("block"))
+        if ok and do_submit and report.get("商品ID"):
+            # 提交成功和回报完成之间的等待属于本单。回报后由 Scheduler 立即取下一单。
+            delay = random.uniform(60, 120)
+            log.info("步骤:商品已上架，等待 %.1f 秒后回报任务完成", delay)
+            time.sleep(delay)
         log.info(
             "步骤:once结束 ok=%s block=%s 商品ID=%s",
             ok,

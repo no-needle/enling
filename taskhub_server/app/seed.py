@@ -21,6 +21,8 @@ def maybe_seed(conn: sqlite3.Connection) -> None:
 
     # 应用 / 设备 / 店铺目录始终保证示例底数（与是否 seed 任务无关）
     store.ensure_default_apps(conn)
+    # 清掉历史默认里的 do_submit/force_republish，避免下游被默认为试跑。
+    store.scrub_doudian_publish_run_flags(conn)
     # 内置准备任务由网关执行。按应用名补登记，已有部署也能在应用管理中看到。
     if not store.get_app_by_job(conn, PREPARE_PRODUCT_JOB):
         store.create_app(
@@ -54,7 +56,6 @@ def maybe_seed(conn: sqlite3.Connection) -> None:
         env_packages=["doudian"],
         payload={
             "mode": "once",
-            "do_submit": False,
             "task_params": {
                 "链接编号": "SEED-DEMO-001",
                 "销售渠道": "抖音",
@@ -73,7 +74,6 @@ def maybe_seed(conn: sqlite3.Connection) -> None:
         env_packages=["doudian"],
         payload={
             "mode": "once",
-            "do_submit": False,
             "task_params": {
                 "链接编号": "SEED-DEMO-002",
                 "销售渠道": "抖音",

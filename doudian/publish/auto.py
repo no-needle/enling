@@ -11,7 +11,7 @@
    c. 复用已开页面，核对顶栏店名。店铺不符时退出并重新登录，再核对店名。
    d. 下素材 → 创建页采签 → ``publish_product`` 接口上架
    e. 本单收尾：飞书回写 → MySQL 写本单 → ack（**不关浏览器**）
-   f. 防风控：传图后等 2–4 分钟再上架；命中通道风控阻塞等人 ``continue``；
+   f. 防风控：传图后等 60–120 秒再上架；命中通道风控阻塞等人 ``continue``；
       单间再等 2–4 分钟，下一单上传前随机逛 ``/ffa/g/list`` 或刚上架详情
    g. 单笔异常只记日志/ack「数据异常」，**不退出循环**
    h. 队列空：默认**不退出**，保持浏览器登录，按 ``wait_seconds`` 继续轮询
@@ -51,7 +51,7 @@ from common.runlog import get_logger
 from common.taskhub import TaskHubClient, TaskHubError
 
 from ..browser.auth import ensure_login as doudian_ensure_login
-from ..browser.auth import logout as doudian_logout
+from ..browser.auth import switch_shop as doudian_switch_shop
 from ..browser.login import BrowserLoginError, resolve_home_url
 from ..browser.runtime import DoudianPublishBrowser
 from ..browser.shop_switch import read_current_shop_name, resolve_shop_name
@@ -90,12 +90,11 @@ class AutoPublishError(Exception):
 def _verify_publish_shop(
     browser: DoudianPublishBrowser, target: str, *, login: bool, login_phone: str | None = None
 ) -> None:
-    """优先用商家后台返回的店名核对上架目标，缺少响应时读顶栏。"""
+    """登录后先选店，再用商家后台响应或顶栏确认上架目标。"""
     if not target:
         raise AutoPublishError("未提供上架目标店铺，已停止上架")
 
     page = browser.page
-    log = get_logger("doudian.publish.auto")
     response_shop = ""
     shop_requests = set()
 
@@ -134,29 +133,26 @@ def _verify_publish_shop(
     page.on("response", capture_shop_response)
     try:
         if login:
-            # 关闭公共登录入口的自动切店，让本次上架先核对原有会话的店铺。
+            # 登录和选店分两步，清掉登录阶段的响应，避免旧店铺信息影响校验。
             doudian_ensure_login(browser, shop=target, switch_after=False, phone=login_phone)
+            shop_requests.clear()
+            response_shop = ""
+            doudian_switch_shop(page, target)
         else:
             page.goto(resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
 
-        # 店名做完整比对，避免同品牌、不同后缀的门店被当作同一家。
         current = current_shop()
-        if current != target and login:
-            # 店铺无法识别也需要重新建立登录态，随后仍须核对实际店铺。
-            log.info("步骤:无法确认当前为任务店铺，退出后重新登录 current=%s target=%s", current or "未识别", target)
-            try:
-                doudian_logout(page)
-            except BrowserLoginError as exc:
-                raise AutoPublishError(f"抖店退登失败，已停止上架：{exc}") from exc
-
-            # 退登前发起的请求可能晚到，重登只接收本阶段的新请求。
-            shop_requests.clear()
-            response_shop = ""
-            # 复用已有登录流程处理短信、选店和人工验证码，退出后仅重登一次。
-            doudian_ensure_login(browser, shop=target, switch_after=False, navigate=False, phone=login_phone)
-            current = current_shop()
-
-        if current != target:
+        matches = current == target
+        if not response_shop and not matches:
+            # 页面顶栏可能把店铺类型和营业标签拼在完整店名后，只接受已知的附加文字。
+            display_name = " ".join(current.split())
+            expected = " ".join(target.split())
+            allowed = {expected, f"{expected} 正常营业"}
+            for shop_type in ("旗舰店", "专卖店", "专营店"):
+                if expected.endswith(shop_type):
+                    allowed.update({f"{expected} {shop_type}", f"{expected} {shop_type} 正常营业"})
+            matches = display_name in allowed
+        if not matches:
             raise AutoPublishError(f"无法确认上架店铺，任务店铺={target}，当前店铺={current or '未识别'}")
     finally:
         page.remove_listener("response", capture_shop_response)

@@ -98,6 +98,7 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
   cancelProduct,
@@ -108,6 +109,7 @@ import {
   requeueProduct,
 } from '../api'
 
+const route = useRoute()
 const legacy = ref(false)
 const statuses = computed(() => legacy.value
   ? ['排队中', '执行中', '处理完成', '异常', '超时']
@@ -212,7 +214,12 @@ async function onRequeue(row) {
   }
 }
 
-onMounted(load)
+onMounted(() => {
+  // 总览点状态跳转时带 ?status=，进入后按该状态查询。
+  const status = String(route.query.status || '').trim()
+  if (status) filter.status = status
+  load()
+})
 </script>
 
 <style scoped>

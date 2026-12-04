@@ -11,7 +11,7 @@
    - 每张上传后：``getBadWordHint`` 图片检测 + ``submitPredictTask``
    - **首张电脑主图后**：标题敏感词 → AI 推荐类目 ``predictCategoryN``（软）
      → **立刻 ``getSchema``**
-4. 其余图继续传完 → 随机等 2–4 分钟 → 填属性 / 拼 model → ``addWithSchema``
+4. 其余图继续传完 → 随机等 60–120 秒 → 填属性 / 拼 model → ``addWithSchema``
 5. （``getSchema`` 不再等全部传完；AI 推荐不覆盖飞书类目）
 
 签名策略
@@ -868,7 +868,7 @@ def publish_product(
         k: (len(v) if isinstance(v, list) else v) for k, v in uploaded.items()
     }
 
-    # ---- 3.5) 全部传图成功后随机等 2–4 分钟，再拼 model / addWithSchema ----
+    # ---- 3.5) 全部传图成功后随机等 60–120 秒，再拼 model / addWithSchema ----
     waited = sleep_after_uploads(risk_cfg, do_submit=do_submit)
     if waited > 0:
         report.setdefault("ok", []).append(f"传图后等待提交 {waited:.0f}s")

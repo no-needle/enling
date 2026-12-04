@@ -73,8 +73,8 @@ def test_load_anti_risk_config_defaults(monkeypatch):
     assert cfg.enabled is True
     assert cfg.interval_min_sec == 120.0
     assert cfg.interval_max_sec == 240.0
-    assert cfg.post_upload_min_sec == 120.0
-    assert cfg.post_upload_max_sec == 240.0
+    assert cfg.post_upload_min_sec == 60.0
+    assert cfg.post_upload_max_sec == 120.0
     assert cfg.browse_before_next is True
 
 

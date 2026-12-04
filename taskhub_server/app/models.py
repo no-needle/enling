@@ -19,6 +19,7 @@ class AckBody(BaseModel):
     error: str = ""
     result: Any = None
     leased_until: str | None = None
+    run_id: str | None = None
 
 
 class ProductStatusBody(BaseModel):

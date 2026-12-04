@@ -106,6 +106,71 @@ def test_copy_legacy_product_creates_only_selected_local_tasks(client: TestClien
         ]
 
 
+def test_dispatch_log_is_scoped_to_task(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("APP_LOG_DIR", str(tmp_path))
+    task_id = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"}).json()["task_id"]
+    endpoint = f"/api/admin/dispatch-tasks/{task_id}/logs"
+    assert client.get(endpoint).json()["available"] is False
+    folder = tmp_path / "task_runs"
+    folder.mkdir()
+    (folder / f"{task_id}.log").write_text("本次执行", encoding="utf-8")
+    (folder / "another.log").write_text("另一条任务", encoding="utf-8")
+    assert client.get(endpoint).json()["content"] == "本次执行"
+
+
+def test_task_logs_upload_dedupe_and_expire_without_deleting_task(client: TestClient):
+    # time 提供实际日志时间；直接回填过期时间模拟跨越 72 小时。
+    import time
+    from taskhub_server.app import task_logs
+
+    task_id = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"}).json()["task_id"]
+    claim = client.get("/dispatch/next", params={"device_id": "worker-a", "timeout": 0}).json()
+    run_id = claim["run_id"]
+    upload = f"/dispatch/runs/{run_id}/logs"
+    read = f"/api/admin/dispatch-tasks/{task_id}/logs"
+    initial = client.get(read).json()
+    assert initial["run_id"] == run_id
+    assert "已领取任务" in initial["content"]
+    batch = {"entries": [{"seq": 1, "content": "远端运行记录", "created_at": time.time()}]}
+    assert client.post(upload, json=batch).status_code == 200
+    assert client.post(upload, json=batch).status_code == 200
+    delta = client.get(read, params={"run_id": run_id, "after": initial["cursor"]}).json()
+    assert delta["content"] == "远端运行记录"
+    result = client.post("/dispatch/ack", json={
+        "task_id": task_id, "run_id": run_id, "leased_until": claim["leased_until"],
+        "ok": False, "error": "验证失败",
+    })
+    assert result.json()["status"] == "失败"
+    assert "网关：任务失败。验证失败" in client.get(read).json()["content"]
+    runs_api = f"/api/admin/dispatch-tasks/{task_id}/runs"
+    assert client.post(f"/api/admin/dispatch-tasks/{task_id}/run-now").status_code == 200
+    second = client.get("/dispatch/next", params={"device_id": "worker-b", "timeout": 0}).json()
+    second_id = second["run_id"]
+    assert run_id != second_id
+    assert "远端运行记录" not in client.get(read, params={"run_id": second_id}).json()["content"]
+    assert "远端运行记录" in client.get(read, params={"run_id": run_id}).json()["content"]
+    assert client.get(read, params={"run_id": "unknown-run"}).status_code == 404
+    listed = client.get(runs_api, params={"limit": 1}).json()
+    assert listed["total"] == 2
+    assert listed["items"][0]["id"] == second_id
+    assert listed["items"][0]["status"] == "执行中"
+    first = client.get(runs_api, params={"limit": 1, "offset": 1}).json()["items"][0]
+    assert first["device_id"] == "worker-a"
+    assert first["status"] == "失败"
+    assert first["finished_at"] >= first["started_at"]
+
+    db = client.app.state.db
+    with db.lock, db.conn:
+        old = time.time() - 73 * 3600
+        db.conn.execute("UPDATE dispatch_log_entries SET created_at=?", (old,))
+        db.conn.execute("UPDATE dispatch_log_runs SET started_at=?", (old,))
+        task_logs.cleanup(db.conn)
+        assert db.conn.execute("SELECT COUNT(*) FROM dispatch_log_entries").fetchone()[0] == 0
+        assert db.conn.execute("SELECT COUNT(*) FROM dispatch_log_runs").fetchone()[0] == 2
+    assert client.get(read, params={"run_id": run_id}).json()["available"] is False
+    assert client.get(runs_api).json()["items"][1]["has_logs"] == 0
+
+
 def test_product_next_ack_flow(client: TestClient):
     created = client.post(
         "/api/admin/product-tasks",
@@ -341,7 +406,9 @@ def test_dispatch_prefers_own_device_and_reports_runtime_device(client: TestClie
 def test_worker_upstream_creates_one_mapped_downstream(client: TestClient):
     endpoint = "/api/admin/dispatch-tasks"
     created = client.post(endpoint, json={
-        "job": "doudian_publish", "payload": {"mode": "once"}, "device_ids": ["target"],
+        "job": "doudian_publish",
+        "payload": {"mode": "once", "do_submit": False, "force_republish": True},
+        "device_ids": ["target"],
         "assign_device": True,
         "upstream": {"job": "doudian_publish", "payload": {"do_submit": False},
                      "result_key": "data", "target_key": "task_param"},
@@ -362,6 +429,9 @@ def test_worker_upstream_creates_one_mapped_downstream(client: TestClient):
     downstream = client.get("/dispatch/next", params={"device_id": "target", "timeout": 0}).json()
     assert downstream["payload"]["task_param"] == {"value": 5}
     assert downstream["payload"]["upstream_task_id"] == upstream["task_id"]
+    # 下游不继承模板里的试跑/重上架开关，缺省走正式提交。
+    assert "do_submit" not in downstream["payload"]
+    assert "force_republish" not in downstream["payload"]
     assert len(client.get(endpoint).json()["items"]) == 2
     restart = f"{endpoint}/{upstream['task_id']}/requeue"
     assert client.post(restart).status_code == 409

@@ -12,7 +12,7 @@
 
 1. **风控识别**：`code=10013` 或文案含「非官方」「发品方式」「疑似」「非正规」等 → 标记 `risk_blocked`
 2. **立即阻塞**：本单按失败 ack / 飞书「数据异常」；进程卡住等人输入 `continue`（可选飞书告警）后才继续取下一单；阻塞期间**不再提交**
-3. **传图后等待**：全部图片上传成功后 `random.uniform(120, 240)` 秒再调 getSchema/addWithSchema
+3. **传图后等待**：全部图片上传成功后 `random.uniform(60, 120)` 秒再调 getSchema/addWithSchema
 4. **单间间隔**：每单结束后再等 `120–240` 秒；下一单上传前随机打开 `/ffa/g/list` 或刚上架 `create?product_id=`
 5. **模拟人手请求**（上架接口前）：`canCreateGood` → `list` → 可选 `getAvailableComponent`；失败仅 warn
 

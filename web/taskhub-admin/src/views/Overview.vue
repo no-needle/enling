@@ -2,13 +2,38 @@
   <div v-loading="loading">
     <el-card shadow="never" class="queue-mode-card">
       <template #header>从渠道队列取任务</template>
-      <p class="hint">将指定渠道和店铺的待处理商品加入任务队列。</p>
+      <p class="hint">从店铺目录选择渠道和店铺，将排队中的商品加入任务队列。</p>
       <el-form :inline="true" @submit.prevent="takeTasks">
         <el-form-item label="渠道" required>
-          <el-input v-model="source.channel" placeholder="如 抖音" clearable />
+          <el-select
+            v-model="source.channel"
+            filterable
+            clearable
+            placeholder="选择渠道"
+            style="width: 160px"
+            :loading="shopsLoading"
+            @change="onChannelChange"
+          >
+            <el-option v-for="c in channels" :key="c" :label="c" :value="c" />
+          </el-select>
         </el-form-item>
         <el-form-item label="店铺" required>
-          <el-input v-model="source.shop" placeholder="店铺名" clearable />
+          <el-select
+            v-model="source.shop"
+            filterable
+            clearable
+            placeholder="选择店铺"
+            style="width: 260px"
+            :loading="shopsLoading"
+            :disabled="!source.channel"
+          >
+            <el-option
+              v-for="s in shopsForChannel"
+              :key="s.shop_key"
+              :label="s.name || s.shop_key"
+              :value="s.name || s.shop_key"
+            />
+          </el-select>
         </el-form-item>
         <el-form-item>
           <el-button
@@ -40,7 +65,13 @@
               :key="k"
               :label="k"
             >
-              {{ n }}
+              <button
+                v-if="k !== 'total'"
+                type="button"
+                class="stat-link"
+                @click="goDispatch(k)"
+              >{{ n }}</button>
+              <span v-else>{{ n }}</span>
             </el-descriptions-item>
           </el-descriptions>
         </el-card>
@@ -54,7 +85,13 @@
               :key="k"
               :label="k"
             >
-              {{ n }}
+              <button
+                v-if="k !== 'total'"
+                type="button"
+                class="stat-link"
+                @click="goProduct(k)"
+              >{{ n }}</button>
+              <span v-else>{{ n }}</span>
             </el-descriptions-item>
           </el-descriptions>
         </el-card>
@@ -67,23 +104,58 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { fetchStats, importProductTasks } from '../api'
+import { connectTaskSocket, fetchStats, importProductTasks, listShops } from '../api'
 
+const router = useRouter()
 const loading = ref(false)
+const shopsLoading = ref(false)
 const importing = ref(false)
 const stats = ref({ dispatch: {}, product: {} })
+const shops = ref([])
 const source = reactive({ channel: '', shop: '' })
+let socket
 
 const dispatchEntries = computed(() => stats.value.dispatch || {})
 const productEntries = computed(() => stats.value.product || {})
+
+const channels = computed(() => {
+  const set = new Set()
+  for (const shop of shops.value) {
+    const channel = String(shop.channel || '').trim()
+    if (channel) set.add(channel)
+  }
+  return [...set].sort()
+})
+
+const shopsForChannel = computed(() => {
+  const channel = source.channel.trim()
+  if (!channel) return []
+  return shops.value.filter((shop) => String(shop.channel || '').trim() === channel)
+})
+
+function onChannelChange() {
+  source.shop = ''
+}
+
+function goDispatch(status) {
+  router.push({ path: '/dispatch', query: { status } })
+}
+
+function goProduct(status) {
+  router.push({ path: '/product', query: { status } })
+}
 
 async function takeTasks() {
   if (importing.value || !source.channel.trim() || !source.shop.trim()) return
   importing.value = true
   try {
-    const { imported, skipped } = await importProductTasks(source)
+    const { imported, skipped } = await importProductTasks({
+      channel: source.channel.trim(),
+      shop: source.shop.trim(),
+    })
     if (skipped) {
       ElMessage.warning(`已加入 ${imported} 条，另有 ${skipped} 条缺少飞书记录 ID，仍在渠道队列`)
     } else if (imported) {
@@ -91,7 +163,7 @@ async function takeTasks() {
     } else {
       ElMessage.info('当前渠道和店铺没有待取任务')
     }
-    await load()
+    await loadStats()
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '取任务失败')
   } finally {
@@ -99,18 +171,51 @@ async function takeTasks() {
   }
 }
 
-async function load() {
+async function loadShops() {
+  shopsLoading.value = true
+  try {
+    shops.value = await listShops({ enabled_only: true })
+  } catch (e) {
+    shops.value = []
+    ElMessage.error(e?.response?.data?.detail || e.message || '加载店铺失败')
+  } finally {
+    shopsLoading.value = false
+  }
+}
+
+async function loadStats() {
   loading.value = true
   try {
     stats.value = await fetchStats()
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || e.message || '加载失败')
+    ElMessage.error(e?.response?.data?.detail || e.message || '加载统计失败')
   } finally {
     loading.value = false
   }
 }
 
-onMounted(load)
+async function load() {
+  await Promise.all([loadShops(), loadStats()])
+}
+
+onMounted(() => {
+  load()
+  // 任务变更时刷新统计，避免总览停留在旧计数。
+  socket = connectTaskSocket((msg) => {
+    if (!msg || !msg.type) return
+    if (['task_updated', 'task_created', 'task_batch'].includes(msg.type)) {
+      loadStats()
+    }
+  })
+})
+
+onUnmounted(() => {
+  try {
+    socket?.close()
+  } catch {
+    /* ignore */
+  }
+})
 </script>
 
 <style scoped>
@@ -126,5 +231,16 @@ onMounted(load)
   margin: 0 0 12px;
   color: #606266;
   font-size: 13px;
+}
+.stat-link {
+  border: 0;
+  background: transparent;
+  color: #409eff;
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+}
+.stat-link:hover {
+  text-decoration: underline;
 }
 </style>

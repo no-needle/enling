@@ -22,15 +22,18 @@ from datetime import datetime, timedelta, timezone
 # typing：
 from typing import Any
 
+from . import task_logs
 from .db import (
     STATUS_FAIL,
     STATUS_IMPORTED,
     STATUS_OK,
     STATUS_PAUSED,
+    STATUS_PREP_RETRY,
     STATUS_QUEUED,
     STATUS_RUNNING,
     STATUS_SCHEDULED,
     STATUS_SKIPPED,
+    STATUS_WAIT_UPSTREAM,
     lease_seconds,
 )
 from .schedule_util import (
@@ -485,6 +488,7 @@ def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
 def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
     """租约过期的「执行中」回收为「排队中」，供其它消费者领取。"""
     now = _now()
+    task_logs.mark_timeouts(conn, STATUS_RUNNING, now)
     cur = conn.execute(
         """
         UPDATE dispatch_tasks
@@ -605,6 +609,9 @@ def take_dispatch_task(
             )
             if int(cur.rowcount or 0) == 1:
                 out = get_dispatch_by_id(conn, tid)
+                run_id = uuid.uuid4().hex
+                task_logs.start(conn, tid, run_id, did)
+                out["run_id"] = run_id
                 conn.commit()
                 return out
         conn.commit()
@@ -623,6 +630,7 @@ def ack_dispatch_task(
     result: Any = None,
     leased_until: str | None = None,
     skipped: bool = False,
+    run_id: str | None = None,
 ) -> dict[str, Any] | None:
     """确认完成；对终态幂等（重复 ack 不改 cron 下次时间）。
 
@@ -648,6 +656,13 @@ def ack_dispatch_task(
             return out
 
         now = _now()
+        latest = conn.execute(
+            "SELECT id FROM dispatch_log_runs WHERE task_id=? ORDER BY started_at DESC LIMIT 1", (tid,),
+        ).fetchone()
+        if run_id and (not latest or latest["id"] != run_id or leased_until != row["leased_until"]):
+            # 旧 Worker 的晚到回报不能结束新的领取批次。
+            conn.commit()
+            return _dispatch_public(_row_to_dict(row))
         body = json.loads(row["payload_json"] or "{}")
         config = body.get("_downstream_config") if isinstance(body, dict) else None
         is_preparation = row["job"] == "feishu_prepare_product"
@@ -670,6 +685,8 @@ def ack_dispatch_task(
                         (STATUS_SCHEDULED, error, retry_at, now, json.dumps(body, ensure_ascii=False), tid),
                     )
                     out = get_dispatch_by_id(conn, tid)
+                    if latest:
+                        task_logs.finish(conn, latest["id"], out, status="等待重试")
                     conn.commit()
                     return out
             elif not config:
@@ -701,6 +718,10 @@ def ack_dispatch_task(
                                 source = target_payload.get("channel_task")
                                 if isinstance(source, dict):
                                     target_payload["channel_task"] = {**source, key: value[field]}
+                    # 正式链路不继承试跑/重上架开关；历史模板常误带 do_submit:false。
+                    if target.get("job") == "doudian_publish":
+                        target_payload.pop("do_submit", None)
+                        target_payload.pop("force_republish", None)
                     downstream = create_dispatch_task(conn, **{**target, "payload": target_payload})
                     body["downstream_task_id"] = downstream["task_id"]
                     conn.execute(
@@ -734,6 +755,9 @@ def ack_dispatch_task(
                     conn.commit()
                     return out
                 out = get_dispatch_by_id(conn, tid)
+                if latest:
+                    message = "网关：本次执行失败，已安排下次运行" if not ok else "网关：本次执行完成，已安排下次运行"
+                    task_logs.finish(conn, latest["id"], out, message=message, status="成功" if ok else "失败")
                 conn.commit()
                 return out
             except ValueError:
@@ -754,6 +778,8 @@ def ack_dispatch_task(
             conn.commit()
             return out
         out = get_dispatch_by_id(conn, tid)
+        if latest:
+            task_logs.finish(conn, latest["id"], out)
         conn.commit()
         return out
     except Exception:
@@ -799,8 +825,9 @@ def requeue_dispatch_by_id(
     conn: sqlite3.Connection, task_id: str
 ) -> dict[str, Any] | None:
     """重启任务。已成功的上游只有在下游不存在时才能再次排队。"""
+    previous = get_dispatch_by_id(conn, task_id)
     now = _now()
-    conn.execute(
+    changed = conn.execute(
         """
         UPDATE dispatch_tasks
         SET status = ?, error = '', next_run_at = ?,
@@ -829,6 +856,9 @@ def requeue_dispatch_by_id(
             STATUS_OK,
         ),
     )
+    if changed.rowcount and previous and previous["status"] == STATUS_RUNNING:
+        # 手动结束当前领取，下一次领取将生成独立批次。
+        task_logs.finish_interrupted(conn, task_id, "已重启")
     return get_dispatch_by_id(conn, task_id)
 
 
@@ -892,8 +922,9 @@ def delete_dispatch(conn: sqlite3.Connection, task_id: str) -> bool:
 
 def cancel_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
     """取消：计划中/排队中/执行中/已暂停 → 失败；清租约。"""
+    previous = get_dispatch_by_id(conn, task_id)
     now = _now()
-    conn.execute(
+    changed = conn.execute(
         """
         UPDATE dispatch_tasks
         SET status = ?, error = 'cancelled',
@@ -910,6 +941,9 @@ def cancel_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | 
             STATUS_PAUSED,
         ),
     )
+    if changed.rowcount and previous and previous["status"] == STATUS_RUNNING:
+        # 手动结束当前领取，下一次领取将生成独立批次。
+        task_logs.finish_interrupted(conn, task_id, "已取消")
     return get_dispatch_by_id(conn, task_id)
 
 
@@ -974,31 +1008,43 @@ def batch_dispatch(
     }
 
 def stats(conn: sqlite3.Connection) -> dict[str, Any]:
-    """两套队列按状态计数。"""
+    """两套队列按状态计数（真实 GROUP BY，固定顺序便于总览展示）。"""
 
     def _count(table: str, statuses: tuple[str, ...]) -> dict[str, int]:
         rows = conn.execute(
             f"SELECT status, COUNT(*) AS n FROM {table} GROUP BY status"
         ).fetchall()
-        out = {s: 0 for s in statuses}
-        for r in rows:
-            out[str(r["status"])] = int(r["n"])
-        out["total"] = sum(int(r["n"]) for r in rows)
+        by_status = {str(r["status"]): int(r["n"]) for r in rows}
+        # 先按约定状态排好，再附上库里出现的其它状态，避免漏计。
+        out: dict[str, int] = {s: int(by_status.get(s) or 0) for s in statuses}
+        for status, n in by_status.items():
+            if status not in out:
+                out[status] = n
+        out["total"] = sum(by_status.values())
         return out
 
     return {
         "product": _count(
             "product_tasks",
-            (STATUS_QUEUED, STATUS_RUNNING, STATUS_OK, STATUS_FAIL),
+            (
+                STATUS_QUEUED,
+                STATUS_RUNNING,
+                STATUS_OK,
+                STATUS_FAIL,
+                STATUS_IMPORTED,
+            ),
         ),
         "dispatch": _count(
             "dispatch_tasks",
             (
                 STATUS_SCHEDULED,
+                STATUS_WAIT_UPSTREAM,
+                STATUS_PREP_RETRY,
                 STATUS_QUEUED,
                 STATUS_PAUSED,
                 STATUS_RUNNING,
                 STATUS_OK,
+                STATUS_SKIPPED,
                 STATUS_FAIL,
             ),
         ),
@@ -1179,7 +1225,6 @@ def ensure_default_apps(conn: sqlite3.Connection) -> None:
         env_packages=["doudian"],
         default_payload={
             "mode": "once",
-            "do_submit": False,
             "task_params": {
                 "链接编号": "DEMO",
                 "销售渠道": "抖音",
@@ -1189,3 +1234,24 @@ def ensure_default_apps(conn: sqlite3.Connection) -> None:
         },
         enabled=True,
     )
+
+
+def scrub_doudian_publish_run_flags(conn: sqlite3.Connection) -> None:
+    """去掉应用默认里的 do_submit / force_republish。
+
+    历史版本曾把 ``do_submit: false`` 写进 doudian_publish 默认 payload，
+    管理端「新建任务」和下游模板会原样带上，导致正式上架被默认为试跑。
+    运行开关若需要，由任务 payload 显式填写；缺省时业务侧默认正式提交。
+    """
+    app = get_app_by_job(conn, "doudian_publish")
+    if not app:
+        return
+    payload = dict(app.get("default_payload") or {})
+    changed = False
+    for key in ("do_submit", "force_republish"):
+        if key in payload:
+            payload.pop(key, None)
+            changed = True
+    if not changed:
+        return
+    update_app(conn, job_name="doudian_publish", default_payload=payload)

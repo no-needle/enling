@@ -119,19 +119,59 @@ def test_prepared_doudian_task_uses_one_business_payload(monkeypatch):
     })["ok"]
 
 
-def test_repeat_publish_uses_prepared_record_and_defaults_to_dry_run(monkeypatch):
+def test_repeat_publish_uses_prepared_record_and_defaults_to_submit(monkeypatch):
     from apps import doudian_publish
 
-    product = {"记录id": "rec-correct", "链接编号": "飞书编号", "上架状态": "已上架", "force_republish": True}
+    # force_republish / do_submit 只认顶层；误写进 task_param 的也会被剔除。
+    product = {
+        "记录id": "rec-correct",
+        "链接编号": "飞书编号",
+        "上架状态": "已上架",
+        "do_submit": False,
+        "force_republish": False,
+    }
 
     def publish(params, **options):
         assert params["记录id"] == "rec-correct"
         assert params["上架状态"] == "待上架"
+        assert "do_submit" not in params
+        assert "force_republish" not in params
+        # 未写顶层 do_submit → 默认正式提交；force_republish 不强制试跑。
+        assert options["do_submit"] is True
+        return {"block": [], "商品ID": "123"}
+
+    monkeypatch.setattr(doudian_publish, "publish_from_task_params", publish)
+    assert doudian_publish.run({
+        "shop": "店A",
+        "link_no": "旧队列编号",
+        "task_param": product,
+        "prepared_upstream_task_id": "prep-1",
+        "force_republish": True,
+    })["ok"]
+    assert product["上架状态"] == "已上架"
+
+
+def test_task_param_run_flags_are_ignored(monkeypatch):
+    """task_param 内的 do_submit/force_republish 不生效；仅顶层 false 才试跑。"""
+    from apps import doudian_publish
+
+    product = {
+        "记录id": "rec1",
+        "上架属性": {"品牌": "示例"},
+        "do_submit": True,
+        "force_republish": True,
+    }
+
+    def publish(params, **options):
+        assert "do_submit" not in params
+        assert "force_republish" not in params
         assert options["do_submit"] is False
         return {"block": []}
 
     monkeypatch.setattr(doudian_publish, "publish_from_task_params", publish)
     assert doudian_publish.run({
-        "shop": "店A", "link_no": "旧队列编号", "task_param": product, "prepared_upstream_task_id": "prep-1",
+        "shop": "店A",
+        "task_param": product,
+        "do_submit": False,
+        "force_republish": True,
     })["ok"]
-    assert product["上架状态"] == "已上架"

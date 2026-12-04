@@ -109,32 +109,28 @@
           <span v-else>—</span>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="360" fixed="right">
+      <el-table-column label="操作" width="115" fixed="right">
         <template #default="{ row }">
-          <el-button
-            size="small"
-            type="primary"
-            :disabled="row.status === '执行中' || (row.status === '成功' && (row.job === 'doudian_prepare_feishu' || row.payload?.downstream_task_id))"
-            @click="onRunNow(row)"
-          >
-            立即执行
-          </el-button>
-          <el-button
-            size="small"
-            :disabled="row.status !== '计划中' && row.status !== '排队中'"
-            @click="onPause(row)"
-          >
-            暂停
-          </el-button>
-          <el-button size="small" type="warning" @click="onRequeue(row)">重启</el-button>
-          <el-button
-            size="small"
-            :disabled="row.status === '成功' || row.status === '失败'"
-            @click="onCancel(row)"
-          >
-            取消
-          </el-button>
-          <el-button size="small" type="danger" @click="onDelete(row)">删除</el-button>
+          <el-dropdown trigger="hover" placement="bottom-start" :show-timeout="100" :hide-timeout="180"
+            :persistent="false" popper-class="dispatch-actions-popper">
+            <span class="dispatch-action-trigger" aria-label="任务操作">
+              <el-button
+                size="small"
+                type="primary"
+                :disabled="row.status === '执行中' || (row.status === '成功' && (row.job === 'doudian_prepare_feishu' || row.payload?.downstream_task_id))"
+                @click.stop="onRunNow(row)"
+              >立即执行</el-button>
+            </span>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item @click="openTaskRuns(row)">执行记录</el-dropdown-item>
+                <el-dropdown-item :disabled="!['计划中', '排队中'].includes(row.status)" @click="onPause(row)">暂停</el-dropdown-item>
+                <el-dropdown-item @click="onRequeue(row)">重启</el-dropdown-item>
+                <el-dropdown-item :disabled="['成功', '失败'].includes(row.status)" @click="onCancel(row)">取消</el-dropdown-item>
+                <el-dropdown-item divided class="dispatch-action-delete" @click="onDelete(row)">删除</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </template>
       </el-table-column>
     </el-table>
@@ -164,6 +160,42 @@
           <el-button :disabled="detailLoading" @click="setJsonExpanded(false)">全部收起</el-button>
           <el-button type="primary" :disabled="detailLoading" @click="copyPayload">复制 JSON</el-button>
         </template>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="showTaskRuns" :title="`执行记录 · ${runsTaskId}`" width="min(980px, 94vw)" destroy-on-close>
+      <el-table v-loading="loadingTaskRuns" :data="taskRuns" row-key="id" empty-text="暂无执行记录">
+        <el-table-column prop="id" label="执行批次 ID" min-width="160" show-overflow-tooltip />
+        <el-table-column label="开始时间" min-width="155">
+          <template #default="{ row }">{{ formatRunTime(row.started_at) }}</template>
+        </el-table-column>
+        <el-table-column label="结束时间" min-width="155">
+          <template #default="{ row }">{{ formatRunTime(row.finished_at) }}</template>
+        </el-table-column>
+        <el-table-column prop="device_id" label="执行设备" min-width="90" />
+        <el-table-column prop="status" label="结果" min-width="90" />
+        <el-table-column v-if="canReadTaskLogs" label="操作" width="102">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="openTaskLog(row)">查看日志</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-pagination v-if="taskRunTotal > taskRunPageSize" v-model:current-page="taskRunPage"
+        :page-size="taskRunPageSize" :total="taskRunTotal" layout="prev, pager, next"
+        @current-change="readTaskRuns()" />
+      <template #footer>
+        <el-button v-if="canReadTaskLogs && !taskRunTotal && !loadingTaskRuns" @click="openTaskLog(null)">查看旧日志</el-button>
+        <el-button :loading="loadingTaskRuns" @click="readTaskRuns()">刷新记录</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="showTaskLog" :title="`运行日志 · ${taskLogRunId || logTaskId}`" width="min(960px, 94vw)" destroy-on-close>
+      <div v-loading="loadingTaskLog">
+        <el-button v-if="taskLogHasOlder" text @click="readTaskLog({ older: true })">加载更早日志</el-button>
+        <pre class="json-content" tabindex="0">{{ taskLogContent || (loadingTaskLog ? '正在读取…' : taskLogEmpty) }}</pre>
+      </div>
+      <template #footer>
+        <el-button :loading="loadingTaskLog" @click="readTaskLog()">刷新日志</el-button>
       </template>
     </el-dialog>
 
@@ -329,7 +361,9 @@
 
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { hasPerm, isLoggedIn } from '../auth'
 import JsonNode from '../components/JsonNode.vue'
 import {
   batchDispatch,
@@ -337,6 +371,8 @@ import {
   connectTaskSocket,
   createDispatch,
   deleteDispatch,
+  fetchDispatchLog,
+  fetchDispatchRuns,
   listApps,
   listDevices,
   listDispatch,
@@ -352,6 +388,113 @@ const loading = ref(false)
 const creating = ref(false)
 const showCreate = ref(false)
 const showPayload = ref(false)
+const showTaskLog = ref(false)
+const logTaskId = ref('')
+const taskLogContent = ref('')
+const loadingTaskLog = ref(false)
+const showTaskRuns = ref(false)
+const runsTaskId = ref('')
+const taskRuns = ref([])
+const taskRunTotal = ref(0)
+const taskRunPage = ref(1)
+const taskRunPageSize = 20
+const loadingTaskRuns = ref(false)
+let taskRunsRequest = 0
+const taskLogRunId = ref(null)
+const taskLogHasOlder = ref(false)
+const taskLogEmpty = ref('')
+let taskLogCursor = 0
+let taskLogFirst = 0
+let taskLogRequest = 0
+let taskLogPending = false
+let taskLogTimer
+const canReadTaskLogs = computed(() => !isLoggedIn() || (hasPerm('dispatch:read') && hasPerm('log:read')))
+
+function formatRunTime(value) {
+  return value == null ? '—' : new Date(value * 1000).toLocaleString()
+}
+
+async function openTaskRuns(row) {
+  runsTaskId.value = row.task_id
+  taskRunPage.value = 1
+  taskRuns.value = []
+  taskRunTotal.value = 0
+  showTaskRuns.value = true
+  await readTaskRuns()
+}
+
+async function readTaskRuns() {
+  const request = ++taskRunsRequest
+  loadingTaskRuns.value = true
+  try {
+    const result = await fetchDispatchRuns(runsTaskId.value, {
+      limit: taskRunPageSize,
+      offset: (taskRunPage.value - 1) * taskRunPageSize,
+    })
+    if (request !== taskRunsRequest) return
+    taskRuns.value = result.items
+    taskRunTotal.value = result.total
+  } catch (error) {
+    if (request === taskRunsRequest) ElMessage.error(error?.response?.data?.detail || '读取执行记录失败')
+  } finally {
+    if (request === taskRunsRequest) loadingTaskRuns.value = false
+  }
+}
+
+async function openTaskLog(run) {
+  logTaskId.value = runsTaskId.value
+  taskLogRunId.value = run?.id || null
+  taskLogEmpty.value = run?.status === '执行中' ? '日志同步中…' : '暂无近 72 小时的执行日志'
+  showTaskLog.value = true
+  await switchTaskLogRun()
+}
+
+async function switchTaskLogRun() {
+  taskLogContent.value = ''
+  taskLogHasOlder.value = false
+  taskLogCursor = 0
+  taskLogFirst = 0
+  await readTaskLog()
+}
+
+async function readTaskLog({ quiet = false, older = false } = {}) {
+  if (!showTaskLog.value || (quiet && taskLogPending)) return
+  const request = ++taskLogRequest
+  taskLogPending = true
+  if (!quiet) loadingTaskLog.value = true
+  try {
+    // 两个游标分别用于追加实时日志和向上翻历史，切换批次时重置。
+    const data = await fetchDispatchLog(logTaskId.value, {
+      run_id: taskLogRunId.value,
+      after: older ? undefined : taskLogCursor,
+      before: older ? taskLogFirst : undefined,
+    })
+    if (request !== taskLogRequest || !showTaskLog.value) return
+    if (data.run_id) {
+      taskLogRunId.value = data.run_id
+      if (!taskLogCursor || older) {
+        taskLogFirst = data.first || taskLogFirst
+        taskLogHasOlder.value = !!data.truncated
+      }
+      if (!older) taskLogCursor = data.cursor
+      const parts = older ? [data.content, taskLogContent.value] : [taskLogContent.value, data.content]
+      taskLogContent.value = parts.filter(Boolean).join('\n')
+    } else {
+      taskLogRunId.value = null
+      taskLogCursor = 0
+      taskLogFirst = 0
+      taskLogHasOlder.value = false
+      taskLogContent.value = data.content || ''
+    }
+  } catch (error) {
+    if (!quiet && request === taskLogRequest) ElMessage.error(error?.response?.data?.detail || '读取任务日志失败')
+  } finally {
+    if (request === taskLogRequest) {
+      taskLogPending = false
+      loadingTaskLog.value = false
+    }
+  }
+}
 const editingPayload = ref(false)
 const savingPayload = ref(false)
 const payloadDraft = ref('')
@@ -370,6 +513,7 @@ const devices = ref([])
 const wsOk = ref(false)
 let ws = null
 let wsRetryTimer = null
+const route = useRoute()
 const filter = reactive({ q: '', job: '', device_id: '', status: '' })
 const form = reactive({
   job: '',
@@ -925,6 +1069,10 @@ function stopWs() {
 }
 
 onMounted(async () => {
+  // 总览点状态跳转时带 ?status=，进入后按该状态查询。
+  const status = String(route.query.status || '').trim()
+  if (status) filter.status = status
+  taskLogTimer = setInterval(() => readTaskLog({ quiet: true }), 3000)
   try {
     allApps.value = await listApps()
   } catch {
@@ -935,11 +1083,35 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  clearInterval(taskLogTimer)
   stopWs()
 })
 </script>
 
 <style scoped>
+.dispatch-action-trigger {
+  display: inline-flex;
+}
+
+:global(.dispatch-actions-popper .dispatch-action-delete) {
+  color: var(--el-color-danger);
+}
+
+/* 下拉层挂在 body，通过全局类名限定动画范围。 */
+@media (prefers-reduced-motion: no-preference) {
+  :global(.dispatch-actions-popper .el-dropdown-menu__item) {
+    animation: dispatch-action-enter 130ms ease-out both;
+  }
+  :global(.dispatch-actions-popper .el-dropdown-menu__item:nth-child(2)) { animation-delay: 30ms; }
+  :global(.dispatch-actions-popper .el-dropdown-menu__item:nth-child(3)) { animation-delay: 60ms; }
+  :global(.dispatch-actions-popper .el-dropdown-menu__item:nth-child(4)) { animation-delay: 90ms; }
+  :global(.dispatch-actions-popper .el-dropdown-menu__item:nth-child(5)) { animation-delay: 120ms; }
+}
+
+@keyframes dispatch-action-enter {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
 .mapping-hint {
   width: 100%;
   margin-top: 4px;

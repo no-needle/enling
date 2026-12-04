@@ -98,6 +98,26 @@ def init_schema(conn: sqlite3.Connection) -> None:
     """
     conn.executescript(
         """
+        CREATE TABLE IF NOT EXISTS dispatch_log_runs (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL REFERENCES dispatch_tasks(task_id) ON DELETE CASCADE,
+            started_at REAL NOT NULL,
+            finished_at REAL,
+            device_id TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '状态未知'
+        );
+        CREATE INDEX IF NOT EXISTS dispatch_log_runs_task ON dispatch_log_runs(task_id, started_at);
+        CREATE TABLE IF NOT EXISTS dispatch_log_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL REFERENCES dispatch_log_runs(id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            created_at REAL NOT NULL,
+            content TEXT NOT NULL,
+            UNIQUE(run_id, seq)
+        );
+        CREATE INDEX IF NOT EXISTS dispatch_log_entries_expiry ON dispatch_log_entries(created_at);
+        CREATE INDEX IF NOT EXISTS dispatch_log_entries_run ON dispatch_log_entries(run_id, id);
+
         CREATE TABLE IF NOT EXISTS product_tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id TEXT NOT NULL UNIQUE,
@@ -195,6 +215,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
         """
     )
     _migrate_dispatch_columns(conn)
+    _migrate_dispatch_log_runs(conn)
     _migrate_device_columns(conn)
     # CREATE TABLE IF NOT EXISTS 不会给旧库追加字段，已有子账号默认为未绑定。
     account_columns = {row[1] for row in conn.execute("PRAGMA table_info(shop_accounts)")}
@@ -221,6 +242,38 @@ def init_schema(conn: sqlite3.Connection) -> None:
         """
     )
     conn.commit()
+
+
+def _migrate_dispatch_log_runs(conn: sqlite3.Connection) -> None:
+    """补齐旧批次元数据，从尚存的网关事件恢复可识别的执行结果。"""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(dispatch_log_runs)")}
+    if "status" in columns:
+        return
+    conn.execute("ALTER TABLE dispatch_log_runs ADD COLUMN finished_at REAL")
+    conn.execute("ALTER TABLE dispatch_log_runs ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
+    conn.execute("ALTER TABLE dispatch_log_runs ADD COLUMN status TEXT NOT NULL DEFAULT '状态未知'")
+    conn.execute("""
+        UPDATE dispatch_log_runs SET (finished_at, status) = (
+            SELECT created_at, CASE
+                WHEN content LIKE '网关：任务成功%' OR content LIKE '网关：本次执行完成%' THEN '成功'
+                WHEN content LIKE '网关：任务失败%' OR content LIKE '网关：本次执行失败%' THEN '失败'
+                WHEN content LIKE '网关：任务已跳过%' THEN '已跳过'
+                WHEN content LIKE '网关：执行租约超时%' THEN '超时'
+                WHEN content LIKE '网关：任务计划中%' THEN '等待重试'
+                ELSE '状态未知' END
+            FROM dispatch_log_entries WHERE run_id=dispatch_log_runs.id AND seq=0
+        ) WHERE EXISTS (SELECT 1 FROM dispatch_log_entries WHERE run_id=dispatch_log_runs.id AND seq=0)
+    """)
+    conn.execute("""
+        UPDATE dispatch_log_runs SET device_id = (
+            SELECT substr(content, length('网关：设备 ') + 1,
+                length(content) - length('网关：设备 ') - length(' 已领取任务'))
+            FROM dispatch_log_entries WHERE run_id=dispatch_log_runs.id AND seq=-1
+        ) WHERE EXISTS (
+            SELECT 1 FROM dispatch_log_entries WHERE run_id=dispatch_log_runs.id
+            AND seq=-1 AND content LIKE '网关：设备 % 已领取任务'
+        )
+    """)
 
 
 def _migrate_dispatch_columns(conn: sqlite3.Connection) -> None:

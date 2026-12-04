@@ -6,6 +6,9 @@ from __future__ import annotations
 # os：DEVICE_ID / SCHEDULER_WAIT_SECONDS。
 import os
 
+# sqlite3：处理任务日志暂存不可用的情况。
+import sqlite3
+
 # time：取任务失败后短暂退避。
 import time
 
@@ -27,6 +30,7 @@ from apps.registry import (
 )
 
 from .heartbeat import HeartbeatReporter
+from .task_logs import TaskLogHandler, TaskLogSpool
 
 QUEUE_MODE_DISPATCH = "dispatch"
 
@@ -56,6 +60,7 @@ def process_one_dispatch(
     raw: dict[str, Any],
     *,
     log: Any = None,
+    log_spool: TaskLogSpool | None = None,
 ) -> dict[str, Any]:
     """处理单条调度消息：规范化 → env → run_job → ack。返回执行摘要。"""
     logger = log or get_logger("scheduler")
@@ -86,9 +91,17 @@ def process_one_dispatch(
         env.get("device_id") or "-",
         pkgs or "-",
     )
+    task_log = None
     try:
         if pkgs:
             load_envs(*pkgs)
+        if log_spool and raw.get("run_id"):
+            try:
+                task_log = TaskLogHandler(log_spool, raw["run_id"])
+                get_logger().addHandler(task_log)
+            except sqlite3.Error:
+                logger.warning("步骤:任务日志暂存不可用 task_id=%s", task_id)
+        logger.info("步骤:开始本次执行 task_id=%s", task_id)
         ensure_builtin_jobs_loaded()
         result = run_job(job, payload)
         ok = _job_ok(result)
@@ -107,17 +120,22 @@ def process_one_dispatch(
         result = None
         err = f"{type(exc).__name__}: {exc}"
         logger.exception("步骤:run_job失败 job=%s", job)
+    finally:
+        if task_log:
+            get_logger().removeHandler(task_log)
+            task_log.close()
 
     if task_id:
         try:
             report = result.get("report") if isinstance(result, dict) else None
             skipped = job == "doudian_publish" and ok and isinstance(report, dict) and report.get("skipped") is True
-            if raw.get("report_result") or raw.get("has_downstream") or skipped:
+            if raw.get("report_result") or raw.get("has_downstream") or skipped or raw.get("run_id"):
                 # 带结果和租约回报，网关在同一事务创建下游并结束上游。
                 ack = hub._call("POST", "/dispatch/ack", body={
                     "task_id": task_id, "ok": ok, "skipped": skipped,
                     "error": "商品已上架，本次跳过提交" if skipped else err,
-                    "result": result, "leased_until": raw.get("leased_until"),
+                    "result": result if raw.get("report_result") or raw.get("has_downstream") or skipped else None,
+                    "leased_until": raw.get("leased_until"), "run_id": raw.get("run_id"),
                 })
                 if ack and ack.get("status") == "失败":
                     ok, err = False, ack.get("error") or "下游生成失败"
@@ -176,6 +194,11 @@ def run_worker(
 
     # 双心跳：设备在线 + RPA(scheduler) 进程存活
     hb = HeartbeatReporter(client, did, log=log)
+    try:
+        log_spool = TaskLogSpool(client)
+    except (OSError, sqlite3.Error):
+        log_spool = None
+        log.warning("步骤:任务日志暂存不可用")
     hb.start()
     try:
         while True:
@@ -198,7 +221,7 @@ def run_worker(
                 )
                 continue
 
-            summary = process_one_dispatch(client, raw, log=log)
+            summary = process_one_dispatch(client, raw, log=log, log_spool=log_spool)
             processed += 1
             if summary.get("ok"):
                 ok_count += 1
@@ -206,6 +229,8 @@ def run_worker(
                 fail_count += 1
     finally:
         hb.stop()
+        if log_spool:
+            log_spool.close()
 
     out = {
         "device_id": did,

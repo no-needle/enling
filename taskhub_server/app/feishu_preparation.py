@@ -45,9 +45,15 @@ def create_feishu_preparation(conn, **downstream):
 
 
 def _apply_prepared_product(body, source, product, upstream_id):
-    """只写商品查询结果，保留下游配置的店铺、账号和设备。"""
+    """只写商品查询结果，保留下游配置的店铺、账号和设备。
+
+    同时剔除 do_submit / force_republish：历史应用默认常误带试跑开关，
+    正式上架下游缺省应正式提交（业务侧默认 do_submit=True）。
+    """
     body["task_param"] = product
     body.pop("task_params", None)
+    body.pop("do_submit", None)
+    body.pop("force_republish", None)
     body["upstream_task_id"] = upstream_id
     body["prepared_upstream_task_id"] = upstream_id
     body["record_id"] = product.get("记录id") or source["record_id"]

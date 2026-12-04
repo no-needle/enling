@@ -78,7 +78,7 @@ class AntiRiskConfig:
     # 单间：本单结束后 → 下一单开始上传前（默认 2–4 分钟）
     interval_min_sec: float = 120.0
     interval_max_sec: float = 240.0
-    # 传图全部成功后 → 调 getSchema/addWithSchema 前（默认 2–4 分钟）
+    # 传图全部成功后 → 调 getSchema/addWithSchema 前（默认 60–120 秒）
     post_upload_min_sec: float = 120.0
     post_upload_max_sec: float = 240.0
     simulate_prefetch: bool = True
@@ -137,10 +137,10 @@ def load_anti_risk_config(
     if amax < amin:
         amin, amax = amax, amin
     pumin = _pick_float(
-        "post_upload_min_sec", "DOUDIAN_POST_UPLOAD_WAIT_MIN_SEC", 120.0
+        "post_upload_min_sec", "DOUDIAN_POST_UPLOAD_WAIT_MIN_SEC", 60.0
     )
     pumax = _pick_float(
-        "post_upload_max_sec", "DOUDIAN_POST_UPLOAD_WAIT_MAX_SEC", 240.0
+        "post_upload_max_sec", "DOUDIAN_POST_UPLOAD_WAIT_MAX_SEC", 120.0
     )
     if pumax < pumin:
         pumin, pumax = pumax, pumin

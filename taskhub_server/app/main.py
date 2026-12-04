@@ -22,7 +22,7 @@ from typing import AsyncIterator
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import store
+from . import store, task_logs
 from .db import Database
 from .events import get_event_hub
 from .feishu_preparation import prepare_next
@@ -43,9 +43,16 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
         get_event_hub().bind_loop(asyncio.get_running_loop())
 
         async def _promote_loop() -> None:
+            next_log_cleanup = 0.0
             while True:
                 try:
                     with db.lock:
+                        now = asyncio.get_running_loop().time()
+                        if now >= next_log_cleanup:
+                            # 启动即清理，之后每小时回收，SQLite 复用已释放的页。
+                            next_log_cleanup = now + 3600
+                            task_logs.cleanup(db.conn)
+                            task_logs.cleanup_local()
                         stats = store.maintenance_dispatch(db.conn)
                     if stats.get("reclaimed") or stats.get("promoted"):
                         _log.info(

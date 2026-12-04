@@ -12,10 +12,13 @@ import time
 # fastapi：
 from fastapi import APIRouter, Depends, Query, Request, Response
 
+# Pydantic 限制单批大小，避免过大的上报请求。
+from pydantic import BaseModel, Field
+
 from ..auth import require_token
 from ..events import publish_task_event
 from ..models import AckBody
-from .. import store
+from .. import store, task_logs
 
 router = APIRouter(tags=["dispatch"], dependencies=[Depends(require_token)])
 
@@ -52,6 +55,7 @@ async def dispatch_next(
                 payload.pop("channel_task", None)
             return {
                 "task_id": task["task_id"],
+                "run_id": task["run_id"],
                 "job": task["job"],
                 "device_id": route_device or device_id,
                 "payload": payload,
@@ -68,6 +72,26 @@ async def dispatch_next(
         await asyncio.sleep(0.4)
 
 
+class LogEntry(BaseModel):
+    seq: int = Field(ge=1)
+    created_at: float
+    content: str = Field(max_length=4096)
+
+
+class LogBatch(BaseModel):
+    entries: list[LogEntry] = Field(min_length=1, max_length=100)
+
+
+@router.post("/dispatch/runs/{run_id}/logs")
+def dispatch_append_logs(request: Request, run_id: str, body: LogBatch):
+    """网关令牌与领取时签发的随机批次 ID 共同授权写入。"""
+    db = _db(request)
+    with db.lock:
+        task_logs.append(db.conn, run_id, body.entries)
+    # 已过期或随任务删除的批次也返回成功，以便设备丢弃积压。
+    return {"ok": True}
+
+
 @router.post("/dispatch/ack")
 def dispatch_ack(request: Request, body: AckBody):
     """确认完成；终态重复 ack 幂等。"""
@@ -76,6 +100,7 @@ def dispatch_ack(request: Request, body: AckBody):
         row = store.ack_dispatch_task(
             db.conn, body.task_id, ok=body.ok, error=body.error,
             result=body.result, leased_until=body.leased_until, skipped=body.skipped,
+            run_id=body.run_id,
         )
         child_id = (row or {}).get("payload", {}).get("downstream_task_id")
         child = store.get_dispatch_by_id(db.conn, child_id) if child_id else None

@@ -36,7 +36,7 @@ from ..models import (
     AdminUpdateDispatchPayload,
     AdminUpdateShop,
 )
-from .. import catalog, logs_view, store
+from .. import catalog, logs_view, store, task_logs
 
 router = APIRouter(
     prefix="/api/admin",
@@ -807,9 +807,46 @@ def admin_delete_dispatch(request: Request, task_id: str):
     return {"ok": True, "task_id": task_id}
 
 
+@router.get("/dispatch-tasks/{task_id}/runs", dependencies=[Depends(require_perm("dispatch:read"))])
+def admin_dispatch_runs(
+    request: Request, task_id: str, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
+):
+    """执行记录分页独立于日志保留期，用于定位重跑与定时执行。"""
+    db = _db(request)
+    with db.lock:
+        if not store.get_dispatch_by_id(db.conn, task_id):
+            raise HTTPException(404, "任务不存在")
+        return task_logs.list_runs(db.conn, task_id, limit, offset)
+
+
+@router.get(
+    "/dispatch-tasks/{task_id}/logs",
+    dependencies=[Depends(require_perm("dispatch:read")), Depends(require_perm("log:read"))],
+)
+def admin_dispatch_logs(
+    request: Request, task_id: str, run_id: str | None = None, after: int = Query(0, ge=0),
+    before: int | None = Query(None, ge=1),
+):
+    """按任务 ID 读取执行日志，尚无落盘日志时仍返回已有任务错误。"""
+    db = _db(request)
+    with db.lock:
+        task = store.get_dispatch_by_id(db.conn, task_id)
+        if not task:
+            raise HTTPException(404, "任务不存在")
+        result = task_logs.read(db.conn, task_id, run_id, after, before)
+    if run_id and not result["run_id"]:
+        raise HTTPException(404, "该任务没有此执行批次")
+    if result["runs"]:
+        return result
+    try:
+        return logs_view.read_log_file("task_runs", f"{task_id}.log")
+    except (FileNotFoundError, ValueError):
+        return {"content": task["error"] or "", "truncated": False, "available": False}
+
+
 @router.get("/logs/apps", dependencies=[Depends(require_perm("log:read"))])
 def admin_log_apps():
-    return {"items": logs_view.list_log_apps()}
+    return {"items": [name for name in logs_view.list_log_apps() if name.rstrip(".").lower() != "task_runs"]}
 
 
 @router.get("/logs", dependencies=[Depends(require_perm("log:read"))])
@@ -817,6 +854,8 @@ def admin_log_files(
     app: str = Query(..., description="日志子目录名，如 doudian_publish"),
     limit: int = Query(100, ge=1, le=500),
 ):
+    if app.strip().rstrip(".").lower() == "task_runs":
+        raise HTTPException(404, "日志目录不存在")
     try:
         return {"items": logs_view.list_log_files(app, limit=limit)}
     except ValueError as exc:
@@ -829,6 +868,8 @@ def admin_log_content(
     file: str = Query(..., description="文件名 *.log"),
     tail_lines: int = Query(500, ge=1, le=5000),
 ):
+    if app.strip().rstrip(".").lower() == "task_runs":
+        raise HTTPException(404, "日志目录不存在")
     try:
         return logs_view.read_log_file(app, file, tail_lines=tail_lines)
     except FileNotFoundError:

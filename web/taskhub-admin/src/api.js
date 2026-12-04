@@ -178,6 +178,16 @@ export async function createDispatch(body) {
   return data
 }
 
+export async function fetchDispatchRuns(taskId, params) {
+  const { data } = await client().get(`/api/admin/dispatch-tasks/${encodeURIComponent(taskId)}/runs`, { params })
+  return data
+}
+
+export async function fetchDispatchLog(taskId, params) {
+  const { data } = await client().get(`/api/admin/dispatch-tasks/${encodeURIComponent(taskId)}/logs`, { params })
+  return data
+}
+
 export async function updateDispatchPayload(taskId, body) {
   const { data } = await client().put(`/api/admin/dispatch-tasks/${encodeURIComponent(taskId)}/payload`, body)
   return data
