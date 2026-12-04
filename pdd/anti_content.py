@@ -1,0 +1,430 @@
+# -*- coding: utf-8 -*-
+"""拼多多 ``anti-content`` 反爬头的凭证对象与生成入口。
+
+为什么单独一个模块
+------------------
+``anti-content`` 不是普通 token，它是**和同一次页面访问绑定的三元组**：
+
+====================  ========================================================
+字段                   说明
+====================  ========================================================
+``anti-content``      前端 JS 现算的密文（约 560 字符），服务端会校验
+``x-visit-time``      该次页面访问的毫秒时间戳，**必须与密文内部时间一致**
+``referer``           生成密文时所在的页面，服务端会校验来源页
+====================  ========================================================
+
+三者任一对不上，接口就返回 ``48143 非法请求``。三者也都有时效（实测几分钟到
+半小时），且服务端**防重放**：同一个 ``anti-content`` 成功过一次后再用，
+同样报 ``48143``。
+
+因此本模块只做两件事：
+
+1. ``AntiContent``：把三者打包成一个对象，避免调用方只传密文、忘了配对的
+   时间戳和来源页。
+2. ``parse_devtools()``：把从浏览器 DevTools 复制的请求头解析成对象——这是
+   手工排查时的来源。
+
+自动化场景的来源：``capture_via_cdp()``
+---------------------------------------
+既然密文只能由前端 JS 算，那就**借**浏览器已经算好的那一份，而不是自己实现算法：
+
+1. 用 Playwright 附着已登录的 Chrome（``PDD_CHROME_CDP``，默认 9222）；
+2. 新开一个后台页签打开 ``mms.pinduoduo.com/goods/list``；
+3. 页面自己会发几十个 XHR，每个都带 ``anti-content``——监听请求头抄下来；
+4. 缓存到 ``pdd/.tmp/.anti_content.json``（带采集时间），几分钟内可直接复用。
+
+这样被风控的查询类接口（商品列表 / 改价 / 上下架 / 素材中心）用纯 HTTP 也能调，
+不必开浏览器常驻。**主上架链路（create_new → edit → submit）实测不需要它**，
+所以没有缓存时业务照常跑，只有查询类功能会提示先 ``pdd anti capture``。
+
+本地生成为什么不直接实现
+------------------------
+``anti-content`` 由 ``mms.pinduoduo.com`` 页面里的 webpack 反爬模块生成，
+混淆程度高、随前端发版变化。开源社区流传的复现基本针对移动端
+``yangkeduo.com``，与商家后台（MMS）不是同一套算法，直接搬过来会得到
+``48143``。所以本模块选择「采集 + 缓存」；生成器 ``generate_anti_content()``
+保留占位，将来若移植成功，调用方代码不用改。
+
+标准库 / 第三方依赖
+------------------
+- ``re``：从 DevTools 头文本里抽字段。
+- ``json`` / ``time`` / ``os`` / ``pathlib``：缓存文件读写与时效判断。
+- ``dataclasses``：三元组与缓存条目。
+- ``playwright``（延迟导入）：附着 CDP 抓取前端现算的 ``anti-content``。
+"""
+
+from __future__ import annotations
+
+# json：缓存文件读写（含采集时间、来源页）。
+import json
+
+# os：读 ``PDD_CHROME_CDP`` / ``PDD_ANTI_FILE`` 等环境变量。
+import os
+
+# re：从 DevTools 复制的头文本里抽取字段，容忍大小写与多余空白。
+import re
+
+# time：缓存时效判断（毫秒）与采集耗时统计。
+import time
+
+# dataclass：把三元组做成不可变值对象，避免调用方零散传参传漏。
+from dataclasses import dataclass, field
+
+# Path：缓存文件路径。
+from pathlib import Path
+
+# typing：类型标注。
+from typing import Any
+
+__all__ = [
+    "AntiContent",
+    "AntiContentMissing",
+    "CAPTURE_PAGE_URL",
+    "DEFAULT_ANTI_TTL_MS",
+    "capture_via_cdp",
+    "ensure_anti_content",
+    "load_cached_anti",
+    "parse_devtools",
+    "resolve_anti_cache_path",
+    "save_cached_anti",
+    "DEFAULT_REFERER",
+]
+
+# 采集 anti-content 时打开的页面：商品列表页请求最密集（一次加载几十个 XHR），
+# 几乎必带 anti-content，成功率最高。
+CAPTURE_PAGE_URL = "https://mms.pinduoduo.com/goods/list"
+
+# 缓存默认有效期（毫秒）。实测同一份 anti-content 约 10 分钟后开始报 48143，
+# 取 8 分钟留出余量；过期就重新抓（抓一次约 8 秒）。
+DEFAULT_ANTI_TTL_MS = 8 * 60 * 1000
+
+# 缓存文件默认位置：pdd/.tmp 已 gitignore，不会把凭证带进仓库。
+_PACKAGE_DIR = Path(__file__).resolve().parent
+DEFAULT_ANTI_CACHE_PATH = _PACKAGE_DIR / ".tmp" / ".anti_content.json"
+
+# 素材/商品页的默认来源页。第一版按抓包固定，将来可按业务动作切换。
+DEFAULT_REFERER = "https://mms.pinduoduo.com/"
+
+
+class AntiContentMissing(Exception):
+    """调用需要 ``anti-content`` 的接口，但没注入任何凭证。"""
+
+
+@dataclass(frozen=True)
+class AntiContent:
+    """一次页面访问的反爬凭证三元组。
+
+    用法::
+
+        anti = parse_devtools(devtools_text)
+        client.apply_anti_content(anti)      # 同时注入头和 x-visit-time
+        client.api_post("/galerie/business/get_signature", json_body={...})
+    """
+
+    # 前端算出的密文，原样回传，不要做任何 URL 编码或截断。
+    value: str
+    # 与密文配对的毫秒时间戳，字符串形态（后端按字符串比较）。
+    visit_time: str
+    # 生成密文时所在的页面地址。
+    referer: str = DEFAULT_REFERER
+    # 预留：来源标记（devtools / generator），便于日志区分。
+    source: str = "devtools"
+    # 预留：附加头（将来若算法要求更多配对头，放这里，不用改调用方）。
+    extra_headers: dict[str, str] = field(default_factory=dict)
+
+    def headers(self) -> dict[str, str]:
+        """返回这次凭证需要追加到请求上的头。
+
+        ``x-visit-time`` 只在真有值时才带：CDP 采集到的那些 XHR 里，部分接口
+        根本不带这个头（例如商品列表），硬塞一个空串反而会被判非法请求。
+        """
+        out: dict[str, str] = {"anti-content": self.value}
+        if self.visit_time:
+            out["x-visit-time"] = self.visit_time
+        if self.referer:
+            out["referer"] = self.referer
+        out.update(self.extra_headers)
+        return out
+
+
+# 兼容 DevTools 的三种粘贴形态：cURL 全文、逐行头列表、只有密文。
+# 逐行匹配而不是整段正则：cURL 有续行反斜杠、有无引号都可能出现，行内抽取更稳。
+_HEADER_LINE = re.compile(
+    r"(?i)\b(anti-content|x-visit-time|referer)\s*:\s*(\S+)"
+)
+
+# cURL 的续行写法 ``\`` + 换行，先摊平成单行再逐行扫。
+_CONTINUATION = re.compile(r"\\\s*\n")
+
+# 值两侧可能残留的引号与反斜杠。
+_TRIM = "'\"\\ \t"
+
+
+def parse_devtools(text: str) -> AntiContent:
+    """从 DevTools 请求头文本里解析出 ``AntiContent``。
+
+    支持三种粘贴形态：
+
+    1. cURL 全文（``curl --url ... -H 'anti-content: ...'``）
+    2. 逐行的 ``Name: Value`` 头列表
+    3. 只有 ``anti-content`` 密文本身（此时 ``visit_time`` 必须另外给）
+
+    ``x-visit-time`` 缺失时抛 ``AntiContentMissing``——它是配对字段，缺了
+    服务端一定按 ``48143 非法请求`` 拒绝，与其带病运行不如早失败。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        raise AntiContentMissing("anti-content 文本为空")
+
+    found: dict[str, str] = {}
+    for name, value in _HEADER_LINE.findall(_CONTINUATION.sub("\n", raw)):
+        found[name.lower()] = value.strip(_TRIM)
+
+    # 只有裸密文（无冒号、单行）时，容忍直接粘贴
+    value = found.get("anti-content") or (raw.strip(_TRIM) if len(raw.splitlines()) == 1 else "")
+    if not value:
+        raise AntiContentMissing("文本里没有 anti-content 字段")
+
+    visit_time = found.get("x-visit-time", "")
+    if not visit_time:
+        raise AntiContentMissing(
+            "缺少 x-visit-time。它与 anti-content 是配对字段，"
+            "请连同该请求头一起复制：-H 'x-visit-time: 1795651079729'"
+        )
+
+    return AntiContent(
+        value=value,
+        visit_time=visit_time,
+        referer=found.get("referer") or DEFAULT_REFERER,
+    )
+
+
+def generate_anti_content(*_args: Any, **_kwargs: Any) -> AntiContent:
+    """TODO(pdd) 本地生成 ``anti-content``。
+
+    规划中的实现路径：抓 ``mms.pinduoduo.com`` 页面引用的反爬 chunk →
+    在 Node 里用 jsdom 起最小 DOM 环境执行 → 导出 ``(ua, cookie, ts) ->
+    cipher``。完成后本函数返回 ``AntiContent(source="generator")``，
+    调用方代码不需要任何改动。
+
+    当前未实现，直接调用会抛 ``NotImplementedError``，避免被误当成可用实现。
+    """
+    raise NotImplementedError(
+        "anti-content 本地生成尚未实现；"
+        "当前请用 pdd.anti_content.capture_via_cdp() 从已登录 Chrome 采集，"
+        "或 parse_devtools() 手工粘贴抓包值"
+    )
+
+
+# ───────────────────────────────────────── 从浏览器「借」现算的 anti-content
+
+
+def resolve_anti_cache_path(path: str | Path | None = None) -> Path:
+    """缓存文件路径：显式参数 → ``PDD_ANTI_FILE`` → ``pdd/.tmp/.anti_content.json``。"""
+    if path is not None:
+        return Path(path)
+    env = (os.getenv("PDD_ANTI_FILE") or "").strip()
+    return Path(env) if env else DEFAULT_ANTI_CACHE_PATH
+
+
+def resolve_cdp_url_for_anti(cdp_url: str | None = None) -> str:
+    """采集用的 CDP 地址：显式参数 → ``PDD_CHROME_CDP`` → ``CHROME_CDP`` → 9222。"""
+    for candidate in (
+        cdp_url,
+        os.getenv("PDD_CHROME_CDP"),
+        os.getenv("CHROME_CDP"),
+    ):
+        text = (candidate or "").strip()
+        if text:
+            if text.isdigit():
+                return f"http://127.0.0.1:{text}"
+            return text
+    return "http://127.0.0.1:9222"
+
+
+def capture_via_cdp(
+    cdp_url: str | None = None,
+    *,
+    page_url: str = CAPTURE_PAGE_URL,
+    wait_ms: int = 9000,
+    headless: bool = True,
+) -> AntiContent:
+    """从已登录 Chrome 的页面请求头里抄一份 ``anti-content``。
+
+    实现要点（为什么这么写）
+    ------------------------
+    - **必须新开 page**：直接接管用户正在看的页面会干扰他操作；
+      新 page 用完即关，``page.close()`` 不会影响原标签。
+    - **监听全部 mms 请求**，不限定某个接口：页面加载时侧边栏/权限/导航
+      会发几十个带 anti-content 的 XHR，随便抓到一个就够用，命中率远高于
+      死等某一个业务接口。
+    - **用 ``page.wait_for_timeout``** 而不是 ``time.sleep``：sync Playwright
+      的事件是在调用 API 时泵出的，纯 sleep 期间回调不会触发。
+    - 拿不到就抛 ``AntiContentMissing``，交给上层决定是降级还是提示用户先开浏览器。
+
+    :param wait_ms: 最多等多久（毫秒）。抓到会提前返回，不用等满。
+    """
+    # 延迟导入：不采集 anti-content 的场景（主上架链路）完全不需要 playwright。
+    try:
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:  # pragma: no cover - 未装依赖时才走
+        raise AntiContentMissing(
+            "需要 playwright 才能从浏览器采集 anti-content：pip install playwright"
+        ) from exc
+
+    cdp = resolve_cdp_url_for_anti(cdp_url)
+    found: dict[str, str] = {}
+
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(cdp)
+            contexts = browser.contexts
+            ctx = contexts[0] if contexts else browser.new_context()
+            page = ctx.new_page()
+
+            def on_request(req: Any) -> None:
+                if found.get("value"):
+                    return
+                if "mms.pinduoduo.com" not in req.url:
+                    return
+                try:
+                    headers = req.all_headers()
+                except BaseException:  # noqa: BLE001 — 页面销毁时读头会抛 CancelledError
+                    # 注意 asyncio.CancelledError 继承 BaseException，只捕 Exception 会漏。
+                    return
+                value = headers.get("anti-content") or ""
+                if not value:
+                    return
+                found["value"] = value
+                found["visit_time"] = headers.get("x-visit-time", "")
+                found["referer"] = headers.get("referer", "") or DEFAULT_REFERER
+                found["ua"] = headers.get("user-agent", "")
+
+            page.on("request", on_request)
+            try:
+                page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+            except PlaywrightError:
+                # 反调试/慢加载都当警告：只要页面后续还发请求就能抓到
+                pass
+
+            deadline_ms = max(1000, int(wait_ms))
+            step = 250
+            waited = 0
+            while waited < deadline_ms and not found.get("value"):
+                page.wait_for_timeout(step)
+                waited += step
+
+            # 先摘监听再关页面：否则关闭瞬间的 in-flight 请求会回调到这里，
+            # req.all_headers() 抛 CancelledError，刷一屏无用的 playwright traceback。
+            try:
+                page.remove_listener("request", on_request)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+    except AntiContentMissing:
+        raise
+    except Exception as exc:  # noqa: BLE001 — CDP 连不上/Chrome 没开
+        raise AntiContentMissing(
+            f"连接 Chrome CDP 失败（{cdp}）：{type(exc).__name__}: {exc}。"
+            f"请确认 Chrome 已带 --remote-debugging-port 启动并登录商家后台"
+        ) from exc
+
+    if not found.get("value"):
+        raise AntiContentMissing(
+            f"在 {cdp} 的页面里等了 {wait_ms} ms 没抓到 anti-content；"
+            "确认该 Chrome 已登录 mms.pinduoduo.com，或换一个已登录的端口"
+        )
+
+    extra: dict[str, str] = {}
+    if found.get("ua"):
+        # 把页面真实 UA 一起带回：UA 与 anti-content 不匹配同样会被判非法。
+        extra["user-agent"] = found["ua"]
+    return AntiContent(
+        value=found["value"],
+        visit_time=found.get("visit_time", ""),
+        referer=found.get("referer", DEFAULT_REFERER),
+        source="cdp",
+        extra_headers=extra,
+    )
+
+
+def save_cached_anti(
+    anti: AntiContent,
+    path: str | Path | None = None,
+) -> Path:
+    """把采集结果写进缓存（含采集时间），返回路径。
+
+    权限上等同于临时凭证，所以默认落在已 gitignore 的 ``pdd/.tmp``，
+    并且只存头值，不存 Cookie。
+    """
+    target = resolve_anti_cache_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "value": anti.value,
+        "visit_time": anti.visit_time,
+        "referer": anti.referer,
+        "source": anti.source,
+        "extra_headers": anti.extra_headers,
+        "captured_at_ms": int(time.time() * 1000),
+    }
+    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return target
+
+
+def load_cached_anti(
+    path: str | Path | None = None,
+    *,
+    ttl_ms: int = DEFAULT_ANTI_TTL_MS,
+    now_ms: int | None = None,
+) -> AntiContent | None:
+    """读缓存；不存在 / 损坏 / 过期都返回 ``None``（不抛异常）。
+
+    返回 ``None`` 的语义是「需要重新采集」，而不是「出错了」。
+    """
+    target = resolve_anti_cache_path(path)
+    if not target.is_file():
+        return None
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    value = str(payload.get("value") or "")
+    if not value:
+        return None
+    captured = int(payload.get("captured_at_ms") or 0)
+    current = int(now_ms if now_ms is not None else time.time() * 1000)
+    if ttl_ms > 0 and captured and current - captured > ttl_ms:
+        return None
+    return AntiContent(
+        value=value,
+        visit_time=str(payload.get("visit_time") or ""),
+        referer=str(payload.get("referer") or DEFAULT_REFERER),
+        source=str(payload.get("source") or "cache"),
+        extra_headers=dict(payload.get("extra_headers") or {}),
+    )
+
+
+def ensure_anti_content(
+    cdp_url: str | None = None,
+    *,
+    path: str | Path | None = None,
+    ttl_ms: int = DEFAULT_ANTI_TTL_MS,
+    force_refresh: bool = False,
+    wait_ms: int = 9000,
+) -> AntiContent:
+    """缓存新鲜就用缓存，否则现采一次并落盘。
+
+    这是业务侧唯一需要的入口：``client.apply_anti_content(ensure_anti_content())``。
+    """
+    if not force_refresh:
+        cached = load_cached_anti(path, ttl_ms=ttl_ms)
+        if cached is not None:
+            return cached
+    anti = capture_via_cdp(cdp_url, wait_ms=wait_ms)
+    save_cached_anti(anti, path)
+    return anti
+

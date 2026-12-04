@@ -1,0 +1,656 @@
+# -*- coding: utf-8 -*-
+"""飞书对接：**直接复用抖店已有的现成实现**，只做「抖店商品结构 → pdd task_params」的映射。
+
+为什么这么写
+------------
+同一家公司、同一张「上架商品表」、同一批素材压缩包——抖店那套取数逻辑
+（`doudian/publish/feishu/`，1821 行）已经把这些坑都趟过了：
+
+| 能力 | 现成实现 | 说明 |
+|------|----------|------|
+| 多维表鉴权 + 读写 | `common.feishu.BitableClient` | 底层 REST，自动拿 tenant token |
+| 读一条商品 + 属性模板 + 规格模板 | `doudian.publish.feishu.load.DoudianFeishuLoader.load_product_for_publish` | 返回「当前商品」dict（含 `上架属性`、`规格模板_list`） |
+| 素材 zip 下载 + 解压 + 首图补齐 | `doudian.publish.feishu.assets.prepare_product_assets` | 落盘后回填 `资料文件夹地址` / `主图首图_电脑_路径` / `详情首图_路径` |
+| 附件下载（需 Bearer） | `common.feishu.FeishuMediaClient` | assets 内部已用 |
+| 回写上架状态 | `DoudianFeishuLoader.update_publish_status` | 写 `上架状态` / `商品ID` / `商品链接` / `上架时间` |
+
+所以 pdd 这边**不再重复实现**取数逻辑，只做两件抖店没有的事：
+
+1. **字段映射**：抖店商品 dict → pdd `task_params`（中文键，见 `pdd/publish/pipeline.py`）；
+2. **价格/库存/重量**：这些在飞书原始 `fields` 里，`DoudianFeishuLoader` 不搬，
+   这里按字段名取出来，并按 pdd 的单位要求换算（分 / 克）。
+
+环境变量
+--------
+优先 pdd 自己的键，缺了自动回落到抖店的（同一张表，通常不用重配）：
+
+```
+PDD_FEISHU_APP_TOKEN   → DOUDIAN_FEISHU_APP_TOKEN
+PDD_FEISHU_PRODUCT_TABLE → DOUDIAN_FEISHU_PRODUCT_TABLE
+PDD_FEISHU_SPEC_TABLE  → DOUDIAN_FEISHU_SPEC_TABLE
+```
+
+标准库 / 第三方依赖
+------------------
+- ``os``：读上面的环境变量。
+- ``time``：回写「上架时间」用毫秒时间戳。
+- ``pathlib``：素材目录。
+- ``typing``：标注。
+- ``common.feishu``：`BitableClient`（底层）、`FeishuApiError`（异常）。
+"""
+
+from __future__ import annotations
+
+# os：读 PDD_FEISHU_* / DOUDIAN_FEISHU_* 环境变量。
+import os
+
+# time：回写日期字段需要毫秒时间戳。
+import time
+
+# Path：素材落盘目录。
+from pathlib import Path
+
+# typing：飞书字段形态灵活，统一 Any。
+from typing import Any, Iterable
+
+# common.runlog.get_logger：步骤日志（与 apps/registry 同一套日志文件）
+from common.runlog import get_logger
+
+from common.feishu import BitableClient, FeishuApiError, FeishuMediaClient
+
+__all__ = [
+    "PddFeishuError",
+    "build_loader",
+    "flatten_field",
+    "flatten_fields",
+    "load_record",
+    "load_task_params",
+    "prepare_images",
+    "to_pdd_task_params",
+    "to_task_params",
+    "write_publish_result",
+]
+
+# 优先 pdd 自己的键，回落抖店（同一张上架商品表）
+_ENV_FALLBACK = {
+    "app_token": ("PDD_FEISHU_APP_TOKEN", "DOUDIAN_FEISHU_APP_TOKEN"),
+    "product_table": ("PDD_FEISHU_PRODUCT_TABLE", "DOUDIAN_FEISHU_TABLE_ID",
+                      "DOUDIAN_FEISHU_PRODUCT_TABLE"),
+    "spec_table": ("PDD_FEISHU_SPEC_TABLE", "DOUDIAN_FEISHU_SPEC_TABLE"),
+}
+
+# 回写字段名（与抖店表一致；字段不存在时只告警，不影响上架结论）
+DEFAULT_RESULT_FIELDS: dict[str, str] = {
+    "goods_id": "商品ID",
+    "status": "上架状态",
+    "result": "备注",
+    "at": "上架时间",
+}
+
+# 价格类字段：带「元」的按元换算，不带单位的按分（与 pipeline 的约定一致）
+_CENT_KEYS = ("售价", "价格", "price", "拼团价", "单买价")
+_YUAN_KEYS = ("售价元", "价格元", "price_yuan")
+
+# 库存 / 重量
+_QTY_KEYS = ("库存", "现货库存", "规格库存", "quantity")
+_WEIGHT_KEYS = ("重量克", "sku_weight_g", "weight_g")
+
+
+class PddFeishuError(Exception):
+    """飞书取数/回写失败（缺配置 / 记录不存在 / 接口报错 / 素材缺失）。"""
+
+
+def _pick_env(names: tuple[str, ...]) -> str:
+    """按顺序取第一个非空环境变量。"""
+    for name in names:
+        value = (os.getenv(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def build_loader(
+    *,
+    app_token: str | None = None,
+    table_id: str | None = None,
+    spec_table: str | None = None,
+    client: BitableClient | None = None,
+):
+    """构造抖店的飞书加载器（pdd 直接复用它的取数能力）。
+
+    配置来源顺序：显式参数 → 环境变量（PDD_FEISHU_* 优先，回落 DOUDIAN_FEISHU_*）
+    → ``doudian/.env``（同一张表，通常不用在 pdd 里重配一遍）。
+    """
+    from doudian.publish.feishu.load import DoudianFeishuLoader, FeishuLoadError
+
+    # 兜底：还没加载 doudian 指纹配置时，把 doudian/.env 读进来（先根后包，不覆盖已有值）
+    if not (app_token or _pick_env(_ENV_FALLBACK["app_token"])):
+        try:
+            from common.envload import load_envs
+
+            load_envs("doudian")
+        except Exception:  # noqa: BLE001 — 读不到就按缺配置处理，不影响其它路径
+            pass
+
+    token = (app_token or _pick_env(_ENV_FALLBACK["app_token"])).strip()
+    table = (table_id or _pick_env(_ENV_FALLBACK["product_table"])).strip()
+    spec = (spec_table or _pick_env(_ENV_FALLBACK["spec_table"])).strip()
+    if not token or not table:
+        raise PddFeishuError(
+            "缺少多维表配置：请设 PDD_FEISHU_APP_TOKEN / PDD_FEISHU_PRODUCT_TABLE"
+            "（或沿用 DOUDIAN_FEISHU_APP_TOKEN / DOUDIAN_FEISHU_TABLE_ID）"
+        )
+    if client is None:
+        # 自建 BitableClient 而不是复用抖店默认（30s）：
+        # 实测这台机器到 open.feishu.cn 偶尔要 30s+，默认超时会把整条队列任务判失败。
+        # 时长可用 PDD_FEISHU_TIMEOUT_SEC 覆盖。
+        aid = (os.getenv("FEISHU_APP_ID") or "").strip()
+        secret = (os.getenv("FEISHU_APP_SECRET") or "").strip()
+        if aid and secret:
+            timeout = float((os.getenv("PDD_FEISHU_TIMEOUT_SEC") or "").strip() or 90)
+            client = BitableClient(app_id=aid, app_secret=secret, timeout=timeout)
+    try:
+        return DoudianFeishuLoader(
+            app_token=token,
+            product_table=table,
+            spec_table=spec or None,
+            client=client,
+        )
+    except FeishuLoadError as exc:  # 缺 app_id/secret 等
+        raise PddFeishuError(str(exc)) from exc
+
+
+# ─────────────────────────────────────────────────── 字段拍平（直读场景用）
+
+
+def flatten_field(value: Any) -> Any:
+    """把飞书单个字段值拍平成 Python 原生值。
+
+    只在**直接用 fields** 时才需要：走 `load_task_params` 的正常路径时，
+    拍平已经由抖店的 loader 完成（`get_text` / `process_products`）。
+
+    规则：文本分段数组 → 拼接；超链接/附件数组 → 取 link/url；标量原样。
+    """
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, list):
+        if not value:
+            return None
+        if all(isinstance(item, str) for item in value):
+            return "".join(value)
+        if all(isinstance(item, dict) for item in value):
+            for key in ("link", "url", "text", "name"):
+                parts = [str(item.get(key)) for item in value if item.get(key)]
+                if parts:
+                    return parts[0] if key != "text" else "".join(parts)
+            return [dict(item) for item in value]
+        return value
+    if isinstance(value, dict):
+        for key in ("text", "link", "url", "value"):
+            if value.get(key) not in (None, ""):
+                return value[key]
+        return value
+    return value
+
+
+def flatten_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    """整条记录拍平，空值丢弃。"""
+    out: dict[str, Any] = {}
+    for key, value in (fields or {}).items():
+        flat = flatten_field(value)
+        if flat not in (None, "", [], {}):
+            out[str(key)] = flat
+    return out
+
+
+# ─────────────────────────────────────────── 抖店商品 → pdd task_params
+
+
+def _first(mapping: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    """取第一个非空值（中文键优先）。"""
+    for key in keys:
+        value = mapping.get(key)
+        if value not in (None, "", [], {}):
+            return value
+    return default
+
+
+def _price_cents(fields: dict[str, Any]) -> int:
+    """价格 → 分。
+
+    约定（与 `pipeline._money` 一致，避免静默错价）：
+    - 带「元」的键（售价元/价格元）按元 ×100；
+    - 裸键（价格/售价/拼团价）按**分**；但值是小数（如 ``29.9``）时按元处理，
+      因为飞书表里人工填的价格几乎都是元，整数分不会带小数点。
+    """
+    for key in _YUAN_KEYS:
+        value = fields.get(key)
+        if value not in (None, ""):
+            try:
+                return int(round(float(flatten_field(value)) * 100))
+            except (TypeError, ValueError):
+                continue
+    for key in _CENT_KEYS:
+        value = flatten_field(fields.get(key))
+        if value in (None, ""):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        # 带小数 → 元；整数 → 分
+        return int(round(number * 100)) if number != int(number) else int(number)
+    return 0
+
+
+def _int_field(fields: dict[str, Any], keys: Iterable[str], default: int = 0) -> int:
+    """按候选键取整数（飞书数字字段可能是 float）。"""
+    for key in keys:
+        value = flatten_field(fields.get(key))
+        if value in (None, ""):
+            continue
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            continue
+    return default
+
+
+def to_pdd_task_params(
+    product: dict[str, Any],
+    *,
+    fields: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """抖店「当前商品」dict（+ 原始 fields）→ pdd `task_params`。
+
+    映射关系（左：pdd pipeline 认的键；右：来源）
+    --------------------------------------------
+    | pdd | 来源 |
+    |-----|------|
+    | 商品标题 | `链接长标题`（没有就用 `产品短标题`）|
+    | 产品短标题 | `产品短标题` |
+    | 完整类目 | `完整类目`（形如 `A>B>C`，pdd 只按 `>` 分级）|
+    | 品牌 | `品牌` |
+    | 主图 / 详情图 | `主图首图_电脑_路径` / `详情首图_路径`（素材解压后的本地文件）|
+    | 图片目录 | `资料文件夹地址`（pipeline 会扫这个目录取全部图）|
+    | 售价 / 市场价 | 飞书原始 `fields`（见 `_price_cents`）|
+    | 库存 / 重量克 | 飞书原始 `fields` |
+    | 记录id | 商品记录 id |
+    """
+    raw = dict(fields or {})
+    title = str(
+        _first(product, "链接长标题", default=None)
+        or _first(raw, "链接长标题", "商品标题", "标题", default="")
+        or ""
+    ).strip()
+    tiny = str(_first(product, "产品短标题", default=None) or _first(raw, "产品短标题", default="") or "").strip()
+
+    task: dict[str, Any] = {
+        "商品标题": title,
+        "产品短标题": tiny,
+        "完整类目": str(_first(product, "完整类目", default=None) or _first(raw, "完整类目", default="") or ""),
+        "品牌": flatten_field(_first(product, "品牌", default=None) or raw.get("品牌")),
+        "售价": _price_cents(raw),
+        "市场价": _market_cents(raw),
+        "库存": _int_field(raw, _QTY_KEYS),
+        "重量克": _int_field(raw, _WEIGHT_KEYS),
+        "记录id": str(product.get("记录id") or raw.get("记录id") or ""),
+    }
+
+    # 素材：解压后的首图路径优先，其次飞书附件 URL（pipeline 会下载）
+    pc_first = str(product.get("主图首图_电脑_路径") or "").strip()
+    detail_first = str(product.get("详情首图_路径") or "").strip()
+    if pc_first:
+        task["主图"] = [pc_first]
+    elif product.get("主图首图-电脑"):
+        task["主图附件"] = product.get("主图首图-电脑")
+    if detail_first and detail_first != pc_first:
+        task["详情图"] = [detail_first]
+
+    asset_root = str(product.get("资料文件夹地址") or "").strip()
+    if asset_root:
+        task["图片目录"] = asset_root
+
+    # 运费模板：pdd 要 cost_template_id；表里可能存了名称或 id
+    cost_id = _int_field(raw, ("cost_template_id", "运费模板id"))
+    if cost_id:
+        task["cost_template_id"] = cost_id
+
+    # 规格：抖店规格模板_list 结构不同，原样带过去供后续转换（当前 pdd 走单 SKU）
+    if isinstance(product.get("规格模板_list"), dict):
+        task["规格模板_list"] = product["规格模板_list"]
+
+    return {k: v for k, v in task.items() if v not in (None, "", [], {})}
+
+
+def _market_cents(fields: dict[str, Any]) -> int:
+    """市场价：优先显式键，没有就留 0（pdd 允许市场价为空）。"""
+    for key in ("市场价元", "市场价", "market_price"):
+        value = flatten_field(fields.get(key))
+        if value in (None, ""):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if key.endswith("元"):
+            return int(round(number * 100))
+        return int(round(number * 100)) if number != int(number) else int(number)
+    return 0
+
+
+# 兼容旧名：早期版本叫 to_task_params，保留别名避免调用方/测试跟着改
+to_task_params = to_pdd_task_params
+
+
+# ─────────────────────────────────────────────────────── 素材（复用抖店）
+
+class _ResumableMedia:
+    """给 ``FeishuMediaClient`` 套一层「Range 断点续传」下载。
+
+    为什么需要
+    ----------
+    飞书附件走网宿 CDN（``open.feishu.cn → w.cdngslb.com``），实测 12MB 素材 zip
+    只有 ~23KB/s，且传到 1.8MB 会被掐断，requests 抛
+    ``ChunkedEncodingError: IncompleteRead(...)``。原实现的两次
+    ``except (Timeout, ConnectionError)`` **接不住** ``ChunkedEncodingError``
+    （它在 requests 里是独立分支），于是「断一次 = 整单失败」，而且重试也是从 0 重下。
+
+    这里只覆盖 ``download_file``：
+    - 已下载 N 字节就带 ``Range: bytes=N-``，服务端回 **206** 时追加写，回 **200** 则从头写；
+    - 断流不丢进度，指数退避后继续续传；
+    - 每 2MB 打一行进度日志（吞吐/剩余），一眼分辨「慢」和「死」；
+    - 总轮数 / 总时长兜底，避免无限挂住。
+
+    其余属性用 ``__getattr__`` 委托给原 client，所以可以直接当 media 传进
+    ``prepare_product_assets(media=...)``。
+    """
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        max_rounds: int = 8,
+        budget_sec: float = 1800.0,
+        log_every_bytes: int = 2 * 1024 * 1024,
+    ) -> None:
+        self.inner = inner
+        self.max_rounds = max(1, int(max_rounds))
+        self.budget_sec = float(budget_sec)
+        self.log_every_bytes = int(log_every_bytes)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def download_file(
+        self,
+        file_token: str,
+        save_path: str | Path,
+        extra_url: str | None = None,
+    ) -> Path:
+        import requests
+
+        from common.feishu import FeishuApiError
+
+        target = Path(save_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        token = (file_token or "").strip()
+        if not token:
+            raise FeishuApiError("file_token 为空")
+
+        base = f"{self.inner.base_url}/open-apis/drive/v1/medias/{token}/download"
+        urls = [base] + ([str(extra_url).strip()] if str(extra_url or "").strip() else [])
+        headers = self.inner._auth_headers()
+        timeout = self.inner.timeout
+
+        started = time.time()
+        last_err: BaseException | None = None
+        next_log = self.log_every_bytes
+
+        for round_no in range(1, self.max_rounds + 1):
+            if time.time() - started > self.budget_sec:
+                break
+            pos = target.stat().st_size if target.is_file() else 0
+            for url in urls:
+                req_headers = dict(headers)
+                if pos:
+                    # 断点续传：只请求剩余字节
+                    req_headers["Range"] = f"bytes={pos}-"
+                try:
+                    resp = self.inner.session.get(
+                        url, headers=req_headers, timeout=timeout, stream=True
+                    )
+                except (requests.Timeout, requests.ConnectionError) as exc:
+                    last_err = exc
+                    continue
+
+                if resp.status_code == 416:
+                    # 已经下完（服务端认为区间越界）
+                    resp.close()
+                    return target
+                if resp.status_code not in (200, 206):
+                    # 不带 extra 的 URL 对某些附件会回 400，必须继续试下一个 URL
+                    # （原实现也是这个策略：FeishuApiError → 换 url）。
+                    detail = ""
+                    try:
+                        detail = resp.text[:200]
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        resp.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    last_err = FeishuApiError(
+                        f"下载失败 HTTP {resp.status_code}: {url}",
+                        body={"status": resp.status_code, "text": detail},
+                    )
+                    continue
+
+                mode = "ab" if (resp.status_code == 206 and pos) else "wb"
+                if mode == "wb":
+                    pos = 0
+                total = 0
+                try:
+                    total = int(resp.headers.get("Content-Length") or 0) + pos
+                except (TypeError, ValueError):
+                    total = 0
+
+                # 写盘阶段：用 broken 标志区分「正常写完」和「中途断流」，
+                # 不用 for/else——它和 with/try 混在一起极易写错（踩过语法错）。
+                broken = False
+                with target.open(mode) as fh:
+                    try:
+                        for chunk in resp.iter_content(chunk_size=256 * 1024):
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            pos += len(chunk)
+                            if pos >= next_log:
+                                speed = pos / max(time.time() - started, 0.001) / 1024
+                                pct = f"{pos / total * 100:.0f}%" if total else "?"
+                                get_logger("pdd.publish.feishu").info(
+                                    "步骤:素材下载中 %s/%s (%s) %.0fKB/s 第%s轮",
+                                    f"{pos / 1048576:.1f}MB",
+                                    f"{total / 1048576:.1f}MB" if total else "?",
+                                    pct,
+                                    speed,
+                                    round_no,
+                                )
+                                next_log = pos + self.log_every_bytes
+                    except Exception as exc:  # 断流最常见：ChunkedEncodingError / ProtocolError
+                        last_err = exc
+                        broken = True
+                        get_logger("pdd.publish.feishu").warning(
+                            "步骤:素材下载断流，%.1fMB 已落盘，准备续传: %s",
+                            pos / 1048576,
+                            type(exc).__name__,
+                        )
+                try:
+                    resp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+                if not broken and (not total or pos >= total):
+                    # 写完整且字节数对上：收工
+                    return target
+                if not broken:
+                    last_err = FeishuApiError(f"下载不完整 {pos}/{total}")
+                break
+
+            if round_no < self.max_rounds:
+                time.sleep(min(2 * round_no, 8))
+
+        raise FeishuApiError(
+            f"下载失败（续传 {self.max_rounds} 轮仍未完成，已落盘 "
+            f"{(target.stat().st_size if target.is_file() else 0) / 1048576:.1f}MB）: {last_err}"
+        )
+
+
+def prepare_images(
+    product: dict[str, Any],
+    *,
+    work_dir: str | Path | None = None,
+    bitable: BitableClient | None = None,
+) -> Path:
+    """下载并解压素材 zip，返回资料根目录（复用抖店 `prepare_product_assets`）。
+
+    抖店实现会顺手回填 `主图首图_电脑_路径` 等键，所以调用后
+    再走 `to_pdd_task_params(product)` 就能拿到本地图片路径。
+
+    这里传入 ``_ResumableMedia``：飞书附件链路慢且会中断流，
+    用断点续传把「一次失败」变成「继续传」。
+    """
+    from doudian.publish.feishu.assets import AssetError, prepare_product_assets
+
+    work = Path(work_dir) if work_dir is not None else Path("pdd/.tmp/assets")
+    media = None
+    aid = (os.getenv("FEISHU_APP_ID") or "").strip()
+    secret = (os.getenv("FEISHU_APP_SECRET") or "").strip()
+    if aid and secret:
+        media = _ResumableMedia(
+            FeishuMediaClient(app_id=aid, app_secret=secret),
+            max_rounds=int((os.getenv("PDD_ASSET_RETRY_ROUNDS") or "").strip() or 8),
+        )
+    try:
+        return prepare_product_assets(
+            product, work_dir=work, bitable=bitable, media=media
+        )
+    except AssetError as exc:
+        raise PddFeishuError(f"素材准备失败: {exc}") from exc
+
+
+# ─────────────────────────────────────────────────────────── 取数入口
+
+
+def load_record(
+    record_id: str,
+    *,
+    app_token: str | None = None,
+    table_id: str | None = None,
+    loader: Any | None = None,
+    retries: int = 2,
+) -> dict[str, Any]:
+    """读一条飞书商品记录（复用抖店 loader 的 `get_product_record`）。
+
+    带重试：到 ``open.feishu.cn`` 的读超时属于网络抖动，不是业务错误，
+    重试一次往往就过；连续失败才抛 ``PddFeishuError``。
+    """
+    loader = loader or build_loader(app_token=app_token, table_id=table_id)
+    last: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            return loader.get_product_record(record_id)
+        except Exception as exc:  # FeishuLoadError / FeishuApiError / 网络超时
+            last = exc
+            if attempt + 1 < max(1, retries):
+                time.sleep(2 * (attempt + 1))
+    raise PddFeishuError(f"读取飞书记录 {record_id} 失败: {last}") from last
+
+
+def load_task_params(
+    record_id: str,
+    *,
+    app_token: str | None = None,
+    table_id: str | None = None,
+    loader: Any | None = None,
+    with_assets: bool = False,
+    asset_dir: str | Path | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """飞书记录 → ``(record_id, pdd task_params)``。
+
+    **不用**抖店的 ``load_product_for_publish``：那一步会强制查「属性模版表」和
+    「规格模版表」，而表里存的模板名是**抖音口径**（如
+    ``会阴冲洗器_抖音_其他孕产用品_2026101901``），拼多多这边用不上，
+    查不到就直接抛 ``找不到属性模版``，把整条链路卡死在取数阶段。
+
+    pdd 的属性走 ``品牌 + 品牌属性pid``（或直接透传 ``goods_properties``），
+    所以这里改用抖店的**纯字段映射** ``shape_task_params_from_record``（不查模板），
+    再把素材交给 ``prepare_product_assets`` 下载解压。
+
+    :param with_assets: True 时顺带下载素材 zip 并解压，把本地图片目录写进
+        ``图片目录``（pipeline 会用它当图源）。
+    """
+    from doudian.publish.feishu.load import shape_task_params_from_record
+
+    loader = loader or build_loader(app_token=app_token, table_id=table_id)
+    record = load_record(record_id, loader=loader)
+    fields = record.get("fields") or {}
+    try:
+        product = shape_task_params_from_record(record)
+    except Exception as exc:  # FeishuLoadError
+        raise PddFeishuError(f"整理飞书字段失败({record_id}): {exc}") from exc
+
+    if with_assets:
+        prepare_images(product, work_dir=asset_dir)
+
+    task = to_pdd_task_params(product, fields=fields)
+    task.setdefault("记录id", str(record.get("id") or record_id))
+    return str(task["记录id"]), task
+
+
+# ─────────────────────────────────────────────────────────── 结果回写
+
+
+def write_publish_result(
+    record_id: str,
+    report: dict[str, Any],
+    *,
+    app_token: str | None = None,
+    table_id: str | None = None,
+    client: BitableClient | None = None,
+    loader: Any | None = None,
+) -> dict[str, Any]:
+    """把上架结果回写飞书（复用抖店 `update_publish_status`）。
+
+    回写是附加动作：失败只返回 warning，不改上架结论。
+    """
+    loader = loader or build_loader(app_token=app_token, table_id=table_id, client=client)
+    goods_id = report.get("goods_id")
+    if report.get("ok") and report.get("submitted"):
+        status = "已上架"
+    elif report.get("ok"):
+        status = "已保存草稿"
+    else:
+        status = "上架失败"
+
+    detail = (
+        f"goods_id={goods_id} "
+        f"submit={'是' if report.get('submitted') else '否'} "
+        f"verify={(report.get('verify') or {}).get('state', '-')}"
+    )
+    if report.get("error"):
+        detail = f"{detail} 错误={report['error']}"
+
+    link = f"https://mobile.yangkeduo.com/goods.html?goods_id={goods_id}" if goods_id else None
+    try:
+        loader.update_publish_status(
+            record_id,
+            status=status,
+            product_id=str(goods_id) if goods_id else None,
+            product_link=link,
+            remark=detail[:190],
+            publish_time_ms=int(time.time() * 1000) if status == "已上架" else None,
+        )
+        return {"ok": True, "status": status, "fields": ["上架状态", "商品ID", "商品链接", "备注"]}
+    except Exception as exc:  # FeishuLoadError / FeishuApiError
+        return {"ok": False, "warning": f"回写失败（不影响上架）: {exc}"}
