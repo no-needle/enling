@@ -49,3 +49,12 @@ taskhub_server/data/*.db
 taskhub_server/data/*.db-*
 web/taskhub-admin/node_modules/
 web/taskhub-admin/dist/
+
+# 拼多多：多账号会话目录（每个 <别名>.json 都是可用凭证）与 anti-content 缓存
+.pdd_sessions/
+/pdd/.pdd_session.json
+*.pdd_sessions/
+.pdd_anti.json
+pdd/.tmp/.anti_content.json
+# 多账号专用 Chrome 用户目录（一个账号一个）
+.chrome_profiles/
