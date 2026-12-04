@@ -13,6 +13,7 @@ import os
 import sqlite3
 
 from . import store
+from .db import FEISHU_PREP_JOB
 
 
 def maybe_seed(conn: sqlite3.Connection) -> None:
@@ -20,6 +21,15 @@ def maybe_seed(conn: sqlite3.Connection) -> None:
 
     # 应用 / 设备 / 店铺目录始终保证示例底数（与是否 seed 任务无关）
     store.ensure_default_apps(conn)
+    # 内置准备任务由网关执行。按应用名补登记，已有部署也能在应用管理中看到。
+    if not store.get_app_by_job(conn, FEISHU_PREP_JOB):
+        store.create_app(
+            conn,
+            job_name=FEISHU_PREP_JOB,
+            display_name="飞书上架数据准备",
+            description="抖店上架的内置上游，由 TaskHub 查询飞书并在数据齐全后创建下游任务。",
+            env_packages=["doudian"],
+        )
     catalog.ensure_default_catalog(conn)
     from .iam import ensure_default_iam
 

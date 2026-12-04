@@ -66,6 +66,12 @@
     >
       <el-table-column type="selection" width="42" />
       <el-table-column prop="task_id" label="task_id" min-width="150" />
+      <el-table-column label="关联任务" min-width="125">
+        <template #default="{ row }">
+          <el-button v-if="row.payload?.upstream_task_id" link type="primary" @click="findRelatedTask(row.payload.upstream_task_id)">查看上游</el-button>
+          <el-button v-if="row.payload?.downstream_task_id" link type="primary" @click="findRelatedTask(row.payload.downstream_task_id)">查看下游</el-button>
+        </template>
+      </el-table-column>
       <el-table-column label="应用" width="140">
         <template #default="{ row }">
           <div>{{ appDisplayName(row.job) }}</div>
@@ -108,7 +114,7 @@
           <el-button
             size="small"
             type="primary"
-            :disabled="row.status === '执行中' || (row.job === 'doudian_prepare_feishu' && row.status === '成功')"
+            :disabled="row.status === '执行中' || (row.status === '成功' && (row.job === 'doudian_prepare_feishu' || row.payload?.downstream_task_id))"
             @click="onRunNow(row)"
           >
             立即执行
@@ -260,9 +266,24 @@
         <el-form-item v-if="form.schedule_type === 'cron'" label="Cron 表达式" required>
           <el-input v-model="form.cron_expr" placeholder="*/5 * * * *" />
         </el-form-item>
-        <el-form-item v-if="form.job === 'doudian_publish' && form.schedule_type !== 'cron'" label="上游任务">
-          <el-checkbox v-model="form.prepare_feishu">先准备飞书参数，成功后生成上架任务</el-checkbox>
+        <el-form-item v-if="form.schedule_type !== 'cron'" label="上游应用">
+          <el-select v-model="form.upstream_job" clearable filterable placeholder="可选，成功后创建当前任务">
+            <el-option v-if="form.job === 'doudian_publish'" label="飞书上架数据准备" value="doudian_prepare_feishu" />
+            <el-option v-for="app in apps.filter((item) => item.job_name !== 'doudian_prepare_feishu')" :key="app.job_name"
+              :label="app.display_name || app.job_name" :value="app.job_name" />
+          </el-select>
         </el-form-item>
+        <template v-if="form.schedule_type !== 'cron' && form.upstream_job && form.upstream_job !== 'doudian_prepare_feishu'">
+          <el-form-item label="上游参数 JSON">
+            <el-input v-model="form.upstream_payload_text" type="textarea" :rows="3" placeholder="留空使用上游应用默认参数" />
+          </el-form-item>
+          <el-form-item label="输出字段">
+            <el-input v-model="form.upstream_result_key" placeholder="留空使用整个上游结果" />
+          </el-form-item>
+          <el-form-item label="写入下游字段">
+            <el-input v-model="form.upstream_target_key" placeholder="task_param" />
+          </el-form-item>
+        </template>
         <el-form-item label="任务参数 JSON" required>
           <el-input v-model="form.payload_text" type="textarea" :rows="10" />
         </el-form-item>
@@ -324,7 +345,10 @@ const form = reactive({
   env_packages_text: '',
   priority: 0,
   assign_device: false,
-  prepare_feishu: false,
+  upstream_job: '',
+  upstream_payload_text: '',
+  upstream_result_key: '',
+  upstream_target_key: 'task_param',
   device_ids: [],
   shop_key: '',
   account_name: '',
@@ -553,6 +577,7 @@ function onSel(rowsSel) {
 }
 
 function onAppChange(jobName) {
+  if (jobName !== 'doudian_publish' && form.upstream_job === 'doudian_prepare_feishu') form.upstream_job = ''
   const a = apps.value.find((x) => x.job_name === jobName)
   if (!a) return
   form.env_packages_text = (a.env_packages || []).join(', ')
@@ -571,7 +596,8 @@ async function openCreate() {
       listShops({ enabled_only: true }),
       listDevices({ enabled_only: true }),
     ])
-    apps.value = appItems
+    // 内置准备应用只在上游选择器出现，不能作为独立的执行应用创建。
+    apps.value = appItems.filter((app) => app.job_name !== 'doudian_prepare_feishu')
     shops.value = shopItems
     devices.value = deviceItems
     if (!apps.value.length) {
@@ -602,6 +628,11 @@ async function load() {
   } finally {
     loading.value = false
   }
+}
+
+function findRelatedTask(taskId) {
+  Object.assign(filter, { q: taskId, job: '', device_id: '', status: '' })
+  void load()
 }
 
 async function onCreate() {
@@ -635,6 +666,22 @@ async function onCreate() {
     }
   }
 
+  const upstreamJob = form.schedule_type === 'cron' ? '' : form.upstream_job
+  let upstream
+  if (upstreamJob && upstreamJob !== 'doudian_prepare_feishu') {
+    try {
+      const raw = form.upstream_payload_text.trim()
+      const payload = raw ? JSON.parse(raw) : null
+      if (raw && (!payload || typeof payload !== 'object' || Array.isArray(payload))) throw new Error()
+      upstream = {
+        job: upstreamJob, payload, result_key: form.upstream_result_key.trim(),
+        target_key: form.upstream_target_key.trim() || 'task_param',
+      }
+    } catch {
+      ElMessage.warning('上游参数必须是 JSON 对象')
+      return
+    }
+  }
   creating.value = true
   try {
     await createDispatch({
@@ -651,7 +698,8 @@ async function onCreate() {
       priority: Number(form.priority) || 0,
       schedule_type: form.schedule_type,
       schedule_expr,
-      prepare_feishu: form.job === 'doudian_publish' && form.schedule_type !== 'cron' && form.prepare_feishu,
+      prepare_feishu: upstreamJob === 'doudian_prepare_feishu',
+      upstream,
     })
     ElMessage.success('已创建')
     showCreate.value = false

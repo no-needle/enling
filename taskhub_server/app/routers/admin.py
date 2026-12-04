@@ -419,8 +419,8 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                     for item in accounts
                 ],
             }
-            create_task = create_feishu_preparation if body.prepare_feishu else store.create_dispatch_task
-            task = create_task(
+            # 现网渠道任务先准备商品资料，成功后再按下方配置创建上架任务。
+            task = create_feishu_preparation(
                 conn,
                 job="doudian_publish",
                 payload={
@@ -572,6 +572,12 @@ def admin_list_dispatch(
 @router.post("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:write"))])
 def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
     db = _db(request)
+    if body.job == FEISHU_PREP_JOB:
+        raise HTTPException(400, "飞书上架数据准备需要配置下游，请在上游应用中选择")
+    if body.upstream and body.prepare_feishu:
+        raise HTTPException(400, "只能选择一个上游任务")
+    if body.upstream and body.schedule_type == "cron":
+        raise HTTPException(400, "上下游任务目前支持立即或定点一次")
     if body.prepare_feishu and (body.job != "doudian_publish" or body.schedule_type == "cron"):
         raise HTTPException(400, "飞书准备仅支持立即或定点执行的抖店上架任务")
     with db.lock, session(db.path) as conn:
@@ -588,10 +594,11 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
         payload = dict(body.payload) if body.payload else dict(
             app.get("default_payload") or {}
         )
+        for key in ("_downstream_config", "downstream_task_id", "upstream_task_id"):
+            payload.pop(key, None)
         try:
             create_task = create_feishu_preparation if body.prepare_feishu else store.create_dispatch_task
-            row = create_task(
-                conn,
+            downstream = dict(
                 job=body.job,
                 payload=payload,
                 env_packages=pkgs,
@@ -604,6 +611,24 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
                 shop_key=body.shop_key,
                 account_name=body.account_name,
             )
+            if body.upstream:
+                upstream = body.upstream
+                upstream_app = store.get_app_by_job(conn, upstream.job.strip())
+                if not upstream_app or not upstream_app.get("enabled") or upstream.job.strip() == FEISHU_PREP_JOB:
+                    raise ValueError("请选择已启用的 Scheduler 上游应用")
+                if upstream.target_key in {"task_id", "upstream_task_id", "downstream_task_id", "run_device_id", "shop", "shop_info", "account_name", "source_task_id", "legacy_source_id", "channel_task", "prepared_upstream_task_id"}:
+                    raise ValueError("输出只能写入业务参数，不能覆盖关联或路由字段")
+                upstream_payload = dict(upstream.payload if upstream.payload is not None else upstream_app.get("default_payload") or {})
+                # 配置由网关持有，Worker 执行时只收到上游自己的业务参数。
+                upstream_payload["_downstream_config"] = {
+                    "task": downstream, "result_key": upstream.result_key.strip(), "target_key": upstream.target_key,
+                }
+                row = store.create_dispatch_task(
+                    conn, job=upstream.job.strip(), payload=upstream_payload,
+                    env_packages=upstream_app.get("env_packages") or [], priority=body.priority,
+                )
+            else:
+                row = create_task(conn, **downstream)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
     publish_task_event(kind="task_updated", task=row)
@@ -675,6 +700,11 @@ def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpd
                 source["link_no"] = current["link_no"] = editable["link_no"]
             current["run_device_id"] = row["device_ids"]
         else:
+            # 普通编辑不允许从 JSON 注入或删除网关维护的关联配置。
+            for key in ("_downstream_config", "downstream_task_id", "upstream_task_id"):
+                editable.pop(key, None)
+                if key in current:
+                    editable[key] = current[key]
             current = editable
             current["run_device_id"] = row["device_ids"]
 

@@ -110,7 +110,16 @@ def process_one_dispatch(
 
     if task_id:
         try:
-            hub.ack_dispatch_task(task_id, ok=ok, error=err if not ok else "")
+            if raw.get("has_downstream"):
+                # 带结果和租约回报，网关在同一事务创建下游并结束上游。
+                ack = hub._call("POST", "/dispatch/ack", body={
+                    "task_id": task_id, "ok": ok, "error": err,
+                    "result": result if ok else None, "leased_until": raw.get("leased_until"),
+                })
+                if ack and ack.get("status") == "失败":
+                    ok, err = False, ack.get("error") or "下游生成失败"
+            else:
+                hub.ack_dispatch_task(task_id, ok=ok, error=err if not ok else "")
         except TaskHubError as ack_exc:
             logger.warning(
                 "步骤:dispatch ack失败 task_id=%s err=%s", task_id, ack_exc

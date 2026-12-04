@@ -51,6 +51,12 @@ def test_legacy_product_list_passes_filters(client: TestClient, monkeypatch: pyt
 
 
 def test_copy_legacy_product_creates_only_selected_local_tasks(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    from taskhub_server.app import feishu_preparation
+
+    monkeypatch.setattr("taskhub_server.app.main.prepare_next", lambda path: None)
+    monkeypatch.setattr(feishu_preparation, "_load_product", lambda source: {
+        "记录id": source["record_id"], "上架属性": {"品牌": "示例"}, "规格模板_list": {"颜色": ["红"]},
+    })
     class ReadOnlyLegacy:
         def list_statuses(self, channel, shop, *, status, limit):
             assert (channel, shop, status, limit) == ("", "店A", None, 200)
@@ -76,6 +82,13 @@ def test_copy_legacy_product_creates_only_selected_local_tasks(client: TestClien
     assert client.post(endpoint, json=body).json() == {"imported": 2, "skipped": 1}
     assert client.post(endpoint, json=body).json() == {"imported": 0, "skipped": 3}
     tasks = client.get("/api/admin/dispatch-tasks").json()["items"]
+    assert len(tasks) == 2
+    upstream_ids = {task["task_id"] for task in tasks}
+    assert all(task["job"] == "doudian_prepare_feishu" for task in tasks)
+    for _ in tasks:
+        feishu_preparation.prepare_next(client.app.state.db.path)
+    tasks = client.get("/api/admin/dispatch-tasks", params={"job": "doudian_publish"}).json()["items"]
+    assert {task["payload"]["upstream_task_id"] for task in tasks} == upstream_ids
     assert {task["payload"]["legacy_source_id"] for task in tasks} == {"old-1", "old-2"}
     for task in tasks:
         assert task["shop_key"] == "copy-shop"
@@ -317,6 +330,33 @@ def test_dispatch_prefers_own_device_and_reports_runtime_device(client: TestClie
     listed = {row["task_id"]: row for row in client.get(endpoint).json()["items"]}
     assert listed[shared["task_id"]]["payload"]["run_device_id"] == ["box-a"]
     assert listed[other["task_id"]]["status"] == "排队中"
+
+
+def test_worker_upstream_creates_one_mapped_downstream(client: TestClient):
+    endpoint = "/api/admin/dispatch-tasks"
+    created = client.post(endpoint, json={
+        "job": "doudian_publish", "payload": {"mode": "once"}, "device_ids": ["target"],
+        "assign_device": True,
+        "upstream": {"job": "doudian_publish", "payload": {"do_submit": False},
+                     "result_key": "data", "target_key": "task_param"},
+    })
+    assert created.status_code == 200
+    upstream = created.json()
+    assert len(client.get(endpoint).json()["items"]) == 1
+    claim = client.get("/dispatch/next", params={"device_id": "worker", "timeout": 0}).json()
+    assert claim["task_id"] == upstream["task_id"]
+    assert claim["has_downstream"] and "_downstream_config" not in claim["payload"]
+    ack = {"task_id": upstream["task_id"], "ok": True, "result": {"data": {"value": 5}}}
+    assert client.post("/dispatch/ack", json=ack).json()["status"] == "执行中"
+    ack["leased_until"] = claim["leased_until"]
+    first = client.post("/dispatch/ack", json=ack).json()
+    repeat = client.post("/dispatch/ack", json=ack).json()
+    assert first["status"] == "成功"
+    assert first["payload"]["downstream_task_id"] == repeat["payload"]["downstream_task_id"]
+    downstream = client.get("/dispatch/next", params={"device_id": "target", "timeout": 0}).json()
+    assert downstream["payload"]["task_param"] == {"value": 5}
+    assert downstream["payload"]["upstream_task_id"] == upstream["task_id"]
+    assert len(client.get(endpoint).json()["items"]) == 2
 
 
 def test_feishu_upstream_retries_and_creates_configured_downstream(client: TestClient, monkeypatch: pytest.MonkeyPatch):

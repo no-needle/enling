@@ -45,6 +45,7 @@ async def dispatch_next(
             # 信封 device_id：指定设备用路由键；任意设备填领取方便于 Worker 侧日志
             route_device = (task.get("device_id") or "").strip()
             payload = dict(task.get("payload") or {})
+            has_downstream = bool(payload.pop("_downstream_config", None))
             if payload.get("prepared_upstream_task_id") and payload.get("task_params"):
                 # 旧 Worker 看到原始渠道引用会重新查飞书。执行信封直接交付已准备参数。
                 payload.pop("channel_task", None)
@@ -58,6 +59,7 @@ async def dispatch_next(
                 "priority": int(task.get("priority") or 0),
                 "consumer": task.get("consumer") or device_id,
                 "leased_until": task.get("leased_until"),
+                "has_downstream": has_downstream,
             }
         if time.monotonic() >= deadline:
             return Response(status_code=204)
@@ -70,8 +72,13 @@ def dispatch_ack(request: Request, body: AckBody):
     db = _db(request)
     with db.lock:
         row = store.ack_dispatch_task(
-            db.conn, body.task_id, ok=body.ok, error=body.error
+            db.conn, body.task_id, ok=body.ok, error=body.error,
+            result=body.result, leased_until=body.leased_until,
         )
+        child_id = (row or {}).get("payload", {}).get("downstream_task_id")
+        child = store.get_dispatch_by_id(db.conn, child_id) if child_id else None
     if row:
         publish_task_event(kind="task_updated", task=row)
+    if child:
+        publish_task_event(kind="task_created", task=child)
     return row or {"task_id": body.task_id, "ok": body.ok}

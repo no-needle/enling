@@ -16,6 +16,8 @@ class AckBody(BaseModel):
     task_id: str
     ok: bool = True
     error: str = ""
+    result: Any = None
+    leased_until: str | None = None
 
 
 class ProductStatusBody(BaseModel):
@@ -47,7 +49,6 @@ class AdminCopyLegacyProduct(BaseModel):
     shop: str = ""
     status: str | None = None
     task_ids: list[str] = Field(min_length=1, max_length=200)
-    prepare_feishu: bool = False
 
 
 class AdminCreateProduct(BaseModel):
@@ -56,6 +57,15 @@ class AdminCreateProduct(BaseModel):
     link_no: str = ""
     record_id: str = ""
     extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class AdminUpstreamConfig(BaseModel):
+    """上游输入与输出映射，目标字段位于下游 payload 顶层。"""
+
+    job: str = Field(min_length=1)
+    payload: dict[str, Any] | None = None
+    result_key: str = ""
+    target_key: str = Field(default="task_param", pattern=r"^[a-zA-Z][a-zA-Z0-9_]*$")
 
 
 class AdminCreateDispatch(BaseModel):
@@ -81,6 +91,7 @@ class AdminCreateDispatch(BaseModel):
     shop_key: str = ""
     account_name: str = ""
     prepare_feishu: bool = False
+    upstream: AdminUpstreamConfig | None = None
 
     @field_validator("job")
     @classmethod

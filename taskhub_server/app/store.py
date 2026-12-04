@@ -610,6 +610,8 @@ def ack_dispatch_task(
     *,
     ok: bool,
     error: str = "",
+    result: Any = None,
+    leased_until: str | None = None,
 ) -> dict[str, Any] | None:
     """确认完成；对终态幂等（重复 ack 不改 cron 下次时间）。
 
@@ -635,6 +637,36 @@ def ack_dispatch_task(
             return out
 
         now = _now()
+        body = json.loads(row["payload_json"] or "{}")
+        config = body.get("_downstream_config") if isinstance(body, dict) else None
+        if config:
+            # 旧租约的晚到回报不能为新一轮执行创建下游。
+            if not leased_until or leased_until != row["leased_until"] or leased_until <= now:
+                conn.commit()
+                return _dispatch_public(_row_to_dict(row))
+            if ok and not body.get("downstream_task_id"):
+                try:
+                    target = dict(config["task"])
+                    app = get_app_by_job(conn, target["job"])
+                    if not app or not app.get("enabled"):
+                        raise ValueError("下游应用已停用")
+                    result_key = config["result_key"]
+                    if result_key and (not isinstance(result, dict) or result_key not in result):
+                        raise ValueError("上游结果缺少配置的字段")
+                    value = result[result_key] if result_key else result
+                    if value is None:
+                        raise ValueError("上游未返回可用结果")
+                    target_payload = dict(target["payload"])
+                    target_payload[config["target_key"]] = value
+                    target_payload["upstream_task_id"] = tid
+                    downstream = create_dispatch_task(conn, **{**target, "payload": target_payload})
+                    body["downstream_task_id"] = downstream["task_id"]
+                    conn.execute(
+                        "UPDATE dispatch_tasks SET payload_json = ? WHERE task_id = ?",
+                        (json.dumps(body, ensure_ascii=False), tid),
+                    )
+                except (ValueError, KeyError, TypeError):
+                    ok, error = False, "下游生成失败，请检查上游输出映射和下游配置"
         # cron：仅从执行中推进一次
         if (row["schedule_type"] or "") == "cron" and (row["schedule_expr"] or "").strip():
             try:
@@ -762,6 +794,7 @@ def run_now_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] |
             consumer = '', leased_until = NULL, updated_at = ?
         WHERE task_id = ? AND status IN (?, ?, ?, ?, ?)
           AND NOT (job = 'doudian_prepare_feishu' AND status = '成功')
+          AND NOT (status = '成功' AND json_extract(payload_json, '$.downstream_task_id') IS NOT NULL)
         """,
         (
             STATUS_QUEUED,
