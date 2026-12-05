@@ -92,7 +92,7 @@ __all__ = [
 
 # 采集 anti-content 时打开的页面：商品列表页请求最密集（一次加载几十个 XHR），
 # 几乎必带 anti-content，成功率最高。
-CAPTURE_PAGE_URL = "https://mms.pinduoduo.com/goods/list"
+CAPTURE_PAGE_URL = "https://mms.pinduoduo.com/goods/goods_list"
 
 # 缓存默认有效期（毫秒）。实测同一份 anti-content 约 10 分钟后开始报 48143，
 # 取 8 分钟留出余量；过期就重新抓（抓一次约 8 秒）。

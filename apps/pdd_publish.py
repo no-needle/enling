@@ -64,8 +64,9 @@ from common.runlog import ensure_run_log, get_logger
 
 from pdd.client import PddClient
 from pdd.login import PddLoginError, ensure_login
-from pdd.publish.feishu import PddFeishuError, load_task_params, write_publish_result
-from pdd.publish.pipeline import PublishError, PublishOptions, publish_from_task_params
+from pdd.publish.auto_run import AutoRunOptions, auto_run
+from pdd.publish.feishu import PddFeishuError, write_publish_result
+from pdd.publish.pipeline import PublishError, publish_from_task_params
 
 from .registry import register
 
@@ -134,7 +135,8 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(task_params, dict) or not task_params:
             raise PublishError("已准备任务缺少可用的 task_param")
     elif queue_reference and ("channel_task" in data or not task_params):
-        # 复用队列任务的取数入口：到这一步才读飞书，顺带把素材 zip 拉下来解压。
+        # 引用型任务：app 层只把 record_id 提出来，取数（含素材下载）下沉到
+        # publish_from_task_params——和抖店一样，apps 层不碰飞书。
         legacy = data.get("channel_task")
         source = dict(legacy) if isinstance(legacy, dict) else {}
         for key in ("record_id", "link_no", "channel", "shop"):
@@ -144,14 +146,10 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         source["task_id"] = (
             data.get("source_task_id") or data.get("legacy_source_id") or source.get("task_id")
         )
-        rid, task_params = load_task_params(
-            str(source.get("record_id") or record_id or "") or None,
-            app_token=app_token,
-            table_id=table_id,
-            # 队列副本没有本地图源，必须现下素材；准备节点走的就是这条。
-            with_assets=True,
-        )
-        record_id = rid
+        record_id = str(source.get("record_id") or record_id or "").strip()
+        # 保持 channel_task 给下游日志/回写用，业务参数交给 pipeline 拉
+        data.setdefault("channel_task", source)
+        task_params = None
     elif not task_params and "task_param" in data:
         if not business and not record_id:
             raise PublishError("task_param 缺少商品参数或飞书 record_id")
@@ -251,23 +249,13 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
             "cdp_url": cdp_url,
         }
 
-    # ① 取数：task_params 优先；否则从飞书按 record_id / filter 取
-    if not isinstance(task_params, dict) or not task_params:
-        if not (record_id or feishu_filter):
-            raise PublishError(
-                "payload 需要 task_params，或 record_id / feishu_filter 之一（从飞书取数）"
-            )
-        rid, task_params = load_task_params(
-            record_id or None,
-            filter=feishu_filter or None,
-            app_token=app_token,
-            table_id=table_id,
+    # ① 记录 id：task_params 里可能带「记录id」（影刀表口径），取出来给回写和日志用。
+    # 真正的飞书取数已经下沉到 publish_from_task_params（对齐抖店 auto 层），
+    # 这里只做字段提取，不再自己调 load_task_params。
+    if isinstance(task_params, dict) and task_params:
+        record_id = record_id or str(
+            task_params.get("记录id") or task_params.get("record_id") or ""
         )
-        record_id = rid
-        log.info("步骤:飞书取数 record_id=%s 字段数=%s", rid, len(task_params))
-    else:
-        # task_params 里也可能带记录 id（影刀表里的「记录id」）
-        record_id = record_id or str(task_params.get("记录id") or task_params.get("record_id") or "")
 
     # 店铺与渠道由任务携带的目录资料决定（同抖店 apps/doudian_publish.py:209-214）。
     # 飞书商品里的店铺字段可能是旧值，不能让它覆盖任务指定的上架目标；
@@ -277,57 +265,61 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     shop_info = shop_info if isinstance(shop_info, dict) else {}
     task_shop = str(shop_info.get("name") or "").strip()
     task_channel = str(shop_info.get("channel") or data.get("channel") or "").strip()
-    if task_shop:
+    if task_shop and isinstance(task_params, dict) and task_params:
         task_params = {**task_params, "shop": task_shop, "销售店铺": task_shop}
         if task_channel:
             task_params["销售渠道"] = task_channel
 
     # force_republish：仅放行「已上架」商品重跑，不改提交开关（do_submit 单独控制）。
-    if force_republish and str(task_params.get("上架状态") or "") == "已上架":
+    if (
+        force_republish
+        and isinstance(task_params, dict)
+        and str(task_params.get("上架状态") or "") == "已上架"
+    ):
         log.info("步骤:重复上架测试，继续执行已上架商品 do_submit=%s", do_submit)
         task_params = {**task_params, "上架状态": "待上架"}
 
-    # ② 登录：有 Session 就复用；失效且允许自动登录时开浏览器
-    login_summary: dict[str, Any] = {"mode": "skipped"}
-    if auto_login:
-        login_summary = ensure_login(
-            session_path=session_path,
-            cdp_url=cdp_url,
-            phone=data.get("phone") or None,
-        )
-        log.info(
-            "步骤:登录 mode=%s session=%s",
-            login_summary.get("mode"),
-            login_summary.get("session"),
-        )
-    else:
-        log.info("步骤:登录 跳过（auto_login=false，直接复用本地 Session）")
-
-    # ③ 上架
+    # ② 上架：**唯一实现是 ``pdd.publish.auto_run.auto_run``**
+    # （2026-12-05 真机跑通后收敛：取数 / 类目四级下钻 / 规格值登记 /
+    #   属性模板 / 运费模板 / 素材分流 / save / submit 全在那一层）。
+    # apps 层只做 payload → AutoRunOptions 的翻译，不再自己拼 PublishOptions、
+    # 也不再自己 load_session——那些准备动作有一堆坑，散在 app 里迟早漏。
     report_path = data.get("report_path") or (
         DEFAULT_REPORT_DIR / f"publish-{time.strftime('%Y%m%d-%H%M%S')}.json"
     )
-    # 关键：把 Session 读进这个 client。
-    # ``publish_from_task_params`` 只在「没传 client」时才自己 load_session，
-    # 传了 client 就完全信任它——这一步漏掉的话，跑批会一路报「会话已过期」。
-    try:
-        pdd_client.load_session()
-    except (OSError, ValueError, FileNotFoundError) as exc:
-        log.warning("步骤:加载 Session 失败（后续请求大概率报会话过期）%s", exc)
-    options = PublishOptions(
-        do_submit=do_submit,
-        verify=do_verify,
-        asset_dir=Path(asset_dir) if asset_dir else None,
-        report_path=Path(report_path),
-        download_headers=data.get("download_headers") or {},
-        # 克隆路径：payload 里给 clone_from 就走「克隆 → 局部更新 → 提交」
-        # （真机已打通，能带上源商品的详情图/素材/短标题）
+    run_opts = AutoRunOptions(
+        # 业务参数：有就用（prepared / 直接给参数），没有就传 None 让它按 record_id 拉飞书
+        task_param=task_params if (isinstance(task_params, dict) and task_params) else None,
+        record_id=record_id or None,
+        # 飞书定位：auto_run 取数时用；给了 task_param 时它们不生效
+        app_token=app_token,
+        table_id=table_id,
+        feishu_filter=feishu_filter or None,
+        # 店铺决定商品归属；账号决定用份 Session（多店同账号时两者不同）
+        shop=task_shop or account or None,
+        account=account,
+        cdp_url=cdp_url,
+        session_path=session_path,
+        # 草稿复用：payload 给了 goods_id + commit_id 就编辑，不新建壳
+        # （新建壳会在后台堆空商品，2026-12-05 连堆了两个）
+        goods_id=int(data.get("goods_id") or 0) or None,
+        goods_commit_id=data.get("goods_commit_id") or None,
+        # 克隆路径：源商品就先把提交单复制过来再局部更新
         clone_from=int(data.get("clone_from") or 0) or None,
         clone_commit_id=data.get("clone_commit_id") or None,
+        asset_dir=asset_dir,
+        catalog=data.get("catalog") or None,
+        do_submit=do_submit,
+        verify=do_verify,
+        dry_run=bool(data.get("dry_run")),
+        report_path=report_path,
+        upload_interval_sec=(
+            float(data.get("upload_interval_min") or 1.5),
+            float(data.get("upload_interval_max") or 3.0),
+        ),
     )
-    report = publish_from_task_params(task_params, options=options, client=pdd_client)
-    # 收尾兜底：把本轮最后一次 Cookie 变化写盘（含防抖窗口内的待写内容）。
-    pdd_client.flush()
+    report = auto_run(run_opts)
+    login_summary = report.get("login") or {"mode": "auto_run"}
     log.info(
         "步骤:上架结束 goods_id=%s submitted=%s verify=%s",
         report.get("goods_id"),
@@ -412,7 +404,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="克隆路径：源商品 goods_commit_id（建议给）")
     p.add_argument("--asset-dir", default=None)
     p.add_argument("--report", default=None, help="报告落盘路径")
-    p.add_argument("--dry-run", action="store_true", help="只保存草稿，不正式提交")
+    # 草稿复用：给这两个就编辑已有草稿，不新建壳（新建会在后台堆空商品）
+    p.add_argument("--goods-id", type=int, default=None, dest="goods_id",
+                   help="编辑已有草稿的 goods_id")
+    p.add_argument("--commit-id", default=None, dest="goods_commit_id",
+                   help="编辑已有草稿的 goods_commit_id")
+    p.add_argument("--catalog", default=None,
+                   help="完整类目 A>B>C（覆盖商品数据里的；类目下钻失败时用它兜底）")
+    p.add_argument("--dry-run", action="store_true",
+                   help="只生成 body 落盘核对，不上传图片、不保存、不提交")
+    p.add_argument("--no-submit", action="store_true",
+                   help="保存草稿但不提交（自动生成的草稿会在后台留着）")
     p.add_argument("--skip-login", action="store_true", help="跳过登录（直接复用本地 Session）")
     p.add_argument("--no-verify", action="store_true", help="不做线上校验")
     p.add_argument("--no-feishu-update", action="store_true", help="不回写飞书")
@@ -435,28 +437,44 @@ def main(argv: list[str] | None = None) -> int:
     ensure_builtin_jobs_loaded()
     args = build_parser().parse_args(argv)
 
+    # --task-params-file 支持两种形态：
+    #   ① 纯 task_param（只有商品字段）→ 当 task_params 用；
+    #   ② 上游准备节点产出的整包（含 task_param / shop_info / record_id）
+    #      → 整包当 payload，否则会丢掉店铺名和记录 id。
     task_params = None
+    payload_file: dict[str, Any] = {}
     if args.task_params_file:
         path = Path(args.task_params_file)
-        task_params = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(task_params, dict):
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
             print("task-params-file 根节点须为对象", file=sys.stderr)
             return 2
+        if any(k in loaded for k in ("task_param", "shop_info", "record_id")):
+            payload_file = loaded
+        else:
+            task_params = loaded
 
     payload: dict[str, Any] = {
         "task_params": task_params,
-        "record_id": args.record_id,
+        "record_id": args.record_id or payload_file.get("record_id"),
         "feishu_filter": args.feishu_filter,
         "app_token": args.app_token,
         "table_id": args.table_id,
         "cdp_url": args.cdp,
         "session_path": args.session,
         "account": args.account,
+        "shop_info": payload_file.get("shop_info"),
+        "task_param": payload_file.get("task_param"),
         "clone_from": args.clone_from,
         "clone_commit_id": args.clone_commit_id,
         "asset_dir": args.asset_dir,
+        "catalog": args.catalog,
+        "goods_id": args.goods_id,
+        "goods_commit_id": args.goods_commit_id,
         "report_path": args.report,
-        "do_submit": not args.dry_run,
+        # --no-submit 只存草稿；--dry-run 连草稿都不存
+        "do_submit": not (args.no_submit or args.dry_run),
+        "dry_run": bool(args.dry_run),
         "verify": not args.no_verify,
         "auto_login": not args.skip_login,
         "channel": args.channel,

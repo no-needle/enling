@@ -98,17 +98,76 @@ def image_size(target: str | Path) -> tuple[int, int]:
     raise DecorationError(f"量不出图片宽高: {path}")
 
 
-def image_floor(url: str, width: int, height: int) -> dict[str, Any]:
-    """一个 ``type=image`` 楼层的结构（前台新建楼层就是这个形状）。"""
+def image_floor(
+    url: str,
+    width: int,
+    height: int,
+    *,
+    floor_id: int = 0,
+    priority: int = 0,
+) -> dict[str, Any]:
+    """一个 ``DecImage`` 楼层，形状**逐字段对齐前端抓包**。
+
+    2026-12-05 从商家后台真实保存请求里抄下来的结构：
+
+    .. code-block:: json
+
+        {"floor_id": 126389804114, "key": "DecImage", "type": "image",
+         "priority": 0,
+         "content_list": [{"img_url": "...", "file_id": null,
+                           "height": 1200, "width": 1200,
+                           "file_status": null, "goods_id": null, ...}],
+         "check_status": null, "check_id": null, "check_name": null,
+         "comment": null, "if_have_template": null, "floor_status": null,
+         "template_id": null, "template_type": null, "template_json": null}
+
+    为什么要把那一堆 null 也带上：这个数组**整体**会写进
+    ``goodsCommit/action/edit`` 的 body（字段名 ``decorationDetail``），
+    服务端按前端结构反序列化；缺键时部分字段会被判成「未知楼层」直接丢弃。
+
+    :param floor_id: 平台给楼层分配的 id。新建商品时前端也是本地递增生成的，
+        不是服务端下发；传 0 时本函数按 ``priority`` 造一个稳定的假 id。
+    :param priority: 楼层顺序，0 开始。
+    """
     if not str(url or "").startswith("http"):
         raise DecorationError(f"楼层图片必须是 http(s) 地址: {url!r}")
     if int(width) <= 0 or int(height) <= 0:
         raise DecorationError(f"楼层图片宽高必须为正: {width}x{height}")
+    # 前端新楼层用「基准 + 序号」造 id，这里保持同样量级，避免服务端判成非法值。
+    fid = int(floor_id) or (126389800000 + int(priority))
     return {
+        "floor_id": fid,
+        "key": "DecImage",
         "type": "image",
+        "priority": int(priority),
         "content_list": [
-            {"img_url": url, "file_id": None, "width": int(width), "height": int(height)}
+            {
+                "img_url": url,
+                "file_id": None,
+                "height": int(height),
+                "width": int(width),
+                "file_status": None,
+                "goods_id": None,
+                "goods_name": None,
+                "show_price": None,
+                "status": None,
+                "min_on_sale_group_price": None,
+                "text": None,
+                "hot_zone_list": None,
+                "text_module_details": None,
+                "activity_sn": None,
+                "combine_buy_element_dtolist": None,
+            }
         ],
+        "check_status": None,
+        "check_id": None,
+        "check_name": None,
+        "comment": None,
+        "if_have_template": None,
+        "floor_status": None,
+        "template_id": None,
+        "template_type": None,
+        "template_json": None,
     }
 
 

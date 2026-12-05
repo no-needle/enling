@@ -167,6 +167,16 @@ tmall/.tmall_session.json              # 天猫 Cookie，gitignore
 - 风控与规避：见 `docs/风控说明.md`；优先 Session 复用、稳定 deviceId、biplugs 默认间隔 1s；`100013`/`9901` 不靠客户端硬刚
 - 词根全量循环 / 写飞书表：未完成前不要在业务里假定已接通
 
+## 拼多多（pdd）
+
+- **动 pdd 之前先读 `pdd/docs/README.md`**（完整接口手册，1184 行：157 字段分组、抓包对照、全链路实测）；赶时间就只看 `pdd/docs/AGENT-INTERFACE.md`（浓缩速查）
+- 错误码权威定义在 `pdd/publish/commit.py` 的 `ERROR_HINTS`（最全）和 `pdd/publish/pipeline.py` 的 `ERROR_HINTS`（编排层用）
+- 详情图**不在** `goodsCommit/action/edit` 的 157 个字段里，必须走 `pdd/decorate.py` 的 `decoration/commit/save` 单独提交
+- **类目和属性已改走线上实时接口**，本地映射表只做兜底，详见 `pdd/docs/CATALOG-ATTR-ONLINE.md`：
+  - 类目名 → `cat_id`：`pdd/category_online.py`（`cat1List` + `categories?parentId=` 逐级下钻）
+  - 属性 → `goods_properties`：`pdd/attr.py`（`draco-ms/mms/template/mall`）
+  - `pdd/data/category_map.json` / `property_map.json` 已降级，不要当主路径
+
 ## 沟通
 
 - 回复用户用简体中文，直接、简洁

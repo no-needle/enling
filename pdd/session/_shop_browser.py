@@ -420,15 +420,29 @@ def _slider_visible(page):
     """页面上是否弹出了「请向右滑块完成拼图」的风控滑块。
 
     2026-12-04 实测：点「获取验证码」次数多之后，拼多多会在发码前弹滑块；
-    此时短信根本没发出去，接码表里永远等不到码。识别出来就别再点按钮，
-    交回操作人拖一下，或等风控冷却。
+    此时短信根本没发出去，接码表里永远等不到码。
     """
-    try:
-        hits = page.get_by_text("请向右滑块完成拼图").count()
-    except BrowserError:
-        return False
-    # 真 Playwright 返回 int；单测里的 Mock 返回 Mock，用类型判断兜住。
-    return isinstance(hits, int) and hits > 0
+    from ._slider import slider_visible
+
+    return slider_visible(page)
+
+
+def _auto_pass_slider(page):
+    """自动过拼多多滑块（``common.captcha`` 单背景图找缺口 + 拟人拖动）。
+
+    放在这里而不是 ``pdd/login.py``：滑块只在「按店铺刷新会话」这条链路上出现，
+    而那条链路的页面操作都在本模块。实现见 ``pdd/session/_slider.py``。
+    """
+    from ._slider import solve_slider
+
+    outcome = solve_slider(page)
+    get_logger("pdd_session_refresh").info(
+        "步骤:自动过滑块 ok=%s dx=%s attempt=%s",
+        outcome.get("ok"),
+        outcome.get("dx"),
+        outcome.get("attempt"),
+    )
+    return outcome
 
 
 def _auto_sms(page, read_sms):
@@ -473,8 +487,15 @@ def _auto_sms(page, read_sms):
     else:
         if _slider_visible(page):
             # 已经弹着滑块：这时点按钮只会被拦，短信根本发不出去。
-            get_logger("pdd_session_refresh").warning("状态:slider_required 需要先拖动滑块")
-            return False
+            # 先尝试自动过（common.captcha 单背景图找缺口 + 拟人拖动），
+            # 过不去才交回操作人——以前这里是直接 return False。
+            outcome = _auto_pass_slider(page)
+            if not outcome.get("ok"):
+                get_logger("pdd_session_refresh").warning(
+                    "状态:slider_required 自动过滑块失败（%s），需要人工拖动",
+                    outcome.get("reason") or "-",
+                )
+                return False
         try:
             page.get_by_text("获取验证码", exact=True).first.click(timeout=5000)
         except BrowserError:
@@ -485,11 +506,19 @@ def _auto_sms(page, read_sms):
         except BrowserError:
             pass
         if _slider_visible(page):
-            # 点完按钮才弹滑块：这次没有发码，等码也白等，直接交回操作人。
-            get_logger("pdd_session_refresh").warning(
-                "状态:slider_required 发码被滑块拦住，请拖动滑块后再试"
-            )
-            return False
+            # 点完按钮才弹滑块：先自动过，过了再补点一次「获取验证码」。
+            outcome = _auto_pass_slider(page)
+            if not outcome.get("ok"):
+                get_logger("pdd_session_refresh").warning(
+                    "状态:slider_required 发码被滑块拦住（自动通过失败：%s）",
+                    outcome.get("reason") or "-",
+                )
+                return False
+            try:
+                page.get_by_text("获取验证码", exact=True).first.click(timeout=5000)
+                page.wait_for_timeout(1500)
+            except BrowserError:
+                return False
         code = read_sms(phone)
     if not code:
         return False

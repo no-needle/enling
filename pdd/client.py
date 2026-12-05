@@ -885,9 +885,15 @@ class PddClient:
         for index, wait_ms in enumerate(waits):
             if wait_ms:
                 time.sleep(wait_ms / 1000)
-            if index > 0 and self._anti_content:
+            if index > 0:
+                # 限流有两种成因：**频率太高**，或**手上这份凭证已过期 / 从未拿到**。
+                # 之前这里写成 `if index > 0 and self._anti_content:`——只在已经挂了
+                # 凭证时才刷新。于是「从来没注入过 anti-content」的调用方（比如上架
+                # 编排里的规格名/属性模板查询）每次都拿着 None 去撞 40002，重试再多次
+                # 也过不去（2026-12-05 真机踩到，白等 135 秒）。
+                # 现在改成：首次重试时无论有没有都采一次（已有时强制刷新）。
                 try:
-                    self.ensure_anti(force=True)
+                    self.ensure_anti(force=bool(self._anti_content))
                 except Exception:  # noqa: BLE001 — 采集失败就用手上这份再试
                     pass
             try:

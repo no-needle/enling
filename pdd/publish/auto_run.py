@@ -1,0 +1,600 @@
+# -*- coding: utf-8 -*-
+"""``pdd_publish`` 的完整自动化入口（auto_run）：一次调用跑完「取数 → 上架」。
+
+为什么不直接调 ``pipeline.publish_from_task_params``
+--------------------------------------------------
+``pipeline`` 只负责「拿到 task_params 之后怎么上架」。而真机跑通一条商品，
+前面还有一整套**准备动作**，每一步都有坑（2026-12-05 全部踩过）：
+
+======================  ====================================================
+准备动作                 踩过的坑 / 结论
+======================  ====================================================
+① 注入 anti-content      风控查询接口（类目下钻 / 规格名 / 规格值 / 属性模板
+                         / 运费模板）**必须**带它。缺了会回 40002/54001，
+                         而且 ``client._with_retry`` 原来只在「已有凭证」时
+                         刷新，导致干等 135 秒也过不去。
+② 类目 cat_ids           必须**四级** ``[catId1, catId2, catId3, 0]``。
+                         本地 ``category_map.json`` 只存末级，直接拿去保存会
+                         被当成类目信息不完整。要在线下钻补全。
+③ 规格值 spec_id         ``spec/by/name`` 的 ``name`` 是**规格值**（"洗护瓶"），
+                         不是规格组名（"款式"）；``result`` 就是 ``spec_id``。
+                         拿不到就用 ``spec_id=0 + is_custom=1``，平台回
+                         ``13000005 规格的规格类型信息不一致``。
+④ 属性模板 propertys_tid 必须真实 ``fetch_template`` 拿到，带 0 去保存必失败。
+⑤ 素材目录分流           按子目录名认：``电脑端主图-其他素材`` / ``详情页切片``
+                         / ``规格图`` / ``白底图``；``手机端主图`` / ``透明图``
+                         拼多多不收。
+⑥ 详情图双写             同一批图既进 ``gallery[].type=2``，又逐层写
+                         ``decorationDetail``（priority 0 起），顺序必须一致。
+======================  ====================================================
+
+本模块把这些步骤**按正确顺序串好**，调用方只需要给「商品数据 + 店铺」，
+换商品 / 换类目 / 换店铺都能直接跑。
+
+用法
+----
+命令行（推荐）::
+
+    python -m pdd.publish.auto_run --json pdd/.tmp/task_yinhui.json
+    python -m pdd.publish.auto_run --json xxx.json --dry-run     # 只生成 body
+    python -m pdd.publish.auto_run --json xxx.json --goods-id 1038547531530 \\
+        --commit-id 207992943358                                  # 编辑已有草稿
+
+代码里::
+
+    from pdd.publish.auto_run import AutoRunOptions, auto_run
+
+    report = auto_run(AutoRunOptions(task_param=payload["task_param"],
+                                     shop="哇爱婴童用品旗舰店"))
+    if not report["ok"]:
+        print(report["block"])
+
+依赖
+----
+- ``pdd.login.ensure_login`` / ``pdd.session.store``：按店铺加载会话。
+- ``pdd.anti_content.ensure_anti_content``：现采 anti-content（走 CDP）。
+- ``pdd.category_online.resolve_online``：类目名 → 四级 cat_ids。
+- ``pdd.publish.images.split_asset_images``：素材目录分流。
+- ``pdd.publish.feishu.prepare_images``：素材 zip 下载解压。
+- ``pdd.publish.pipeline.publish_from_task_params``：上架主体。
+"""
+
+from __future__ import annotations
+
+# dataclass：参数对象（几十个可选开关，用 dict 传容易写错键名）。
+from dataclasses import dataclass, field
+
+# json：报告与 --json 入参。
+import json
+
+# logging：只用于类型标注（实际 logger 走 common.runlog，这样步骤日志会进
+# ``logs/pdd_publish/*.log``，Worker 排障时才看得到）。
+import logging
+
+# os：读 PDD_* 环境变量（CDP 地址、冷却秒数）。
+import os
+
+# pathlib：路径处理。
+from pathlib import Path
+
+# time：报告时间戳与节流。
+import time
+
+# typing：入参类型。
+from typing import Any
+
+from ..anti_content import ensure_anti_content
+from ..category_online import clear_cache as clear_category_cache
+from ..category_online import resolve_online
+from ..client import PddClient
+from .images import AssetImageError, split_asset_images
+from .pipeline import PublishError, PublishOptions, publish_from_task_params
+from .taskparam import normalize_doudian_task
+
+__all__ = ["AutoRunOptions", "auto_run", "main"]
+
+# 用仓库统一的 runlog（common.runlog.get_logger）而不是裸 logging：
+# 裸 logger 不会挂到 ``logs/<job>/*.log`` 的文件 handler 上，
+# 真机排障时 auto_run 的每一步都看不到（2026-12-05 踩过）。
+from common.runlog import get_logger
+
+logger = get_logger("pdd.auto_run")
+
+
+@dataclass
+class AutoRunOptions:
+    """一次 auto_run 的入参。除 ``shop`` 外全部可选。"""
+
+    # ── 商品数据（三选一）────────────────────────────────────────────
+    # 上游准备节点产出的 task_param（抖店格式，含素材附件/规格模板_list/上架属性）
+    task_param: dict[str, Any] | None = None
+    # 只给飞书记录 id 也行：auto_run 会自己走抖店准备流程取数
+    record_id: str | None = None
+    # 给完整 payload（含 shop_info / record_id / task_param）时用这个
+    payload: dict[str, Any] | None = None
+    # 飞书表定位：不给就按 task_param 里的表名/环境变量（PDD_FEISHU_*）推
+    app_token: str | None = None
+    table_id: str | None = None
+    # 飞书筛选公式（``CurrentValue.[上架状态] = "待上架"``），用于「捞一条待上架」
+    feishu_filter: str | None = None
+
+    # ── 店铺与账号 ─────────────────────────────────────────────────
+    # shop：上架目标店铺（决定商品归哪家店）。
+    shop: str | None = None
+    # account：多账号 Session 别名（``pdd/.pdd_sessions/<别名>.json``）。
+    # 拼多多有「店铺名」和「登录账号别名」不是一回事的场景（一个账号管多店），
+    # 所以两者分开；不给 account 就用 shop 当别名去找 Session 文件。
+    account: str | None = None
+    cdp_url: str | None = None
+    session_path: str | Path | None = None
+
+    # ── 草稿复用 ───────────────────────────────────────────────────
+    # 给了 goods_id + commit_id 就编辑已有草稿，不新建壳（避免后台堆空壳）
+    goods_id: int | None = None
+    goods_commit_id: str | None = None
+
+    # ── 克隆路径 ───────────────────────────────────────────────────
+    # 给源商品就先把它的提交单复制过来（规格/属性/详情图/短标题全部继承），
+    # 再局部更新价格库存。某些类目自己造 spec_id 造不出来时这是唯一出路。
+    clone_from: int | None = None
+    clone_commit_id: str | None = None
+
+    # ── 素材 ───────────────────────────────────────────────────────
+    # 已经下载解压好的素材目录；不给就按 task_param 的「素材附件」现下
+    asset_dir: str | Path | None = None
+    # 素材下载后的落盘根目录（None = pdd/.tmp/assets/<record_id>）
+    asset_root: str | Path | None = None
+
+    # ── 类目 ───────────────────────────────────────────────────────
+    # 显式给完整类目（A>B>C）；不给就按 task_param 的「完整类目」在线查
+    catalog: str | None = None
+    # 关掉在线查类目（只信本地映射 / task 里已有的 cat_id）
+    offline_category: bool = False
+
+    # ── 行为 ───────────────────────────────────────────────────────
+    do_submit: bool = True
+    # 线上校验（抓 `mobile.yangkeduo.com` 商品页判断是否在线）。
+    # **默认关**：① 那个页面是前端渲染壳，HTML 里没有商品信息，任何 goods_id
+    # 都长这样，判不出来（state 恒为 unknown）；② 上架流程只该碰商家后台
+    # ``mms.pinduoduo.com``，不必为一次无效校验多开一个买家端页面。
+    verify: bool = False
+    # 只组装 body 落盘、不发 save/submit（用来核对字段）
+    dry_run: bool = False
+    report_path: str | Path | None = None
+    # 图片上传间隔（秒，随机区间）；(0,0) 关掉
+    upload_interval_sec: tuple[float, float] = (1.5, 3.0)
+
+    # 报告里额外塞的东西（飞书回写、上游 task_id 之类）
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+# ─────────────────────────────────────────────────── 准备动作
+
+
+def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
+    """建 client 并加载店铺会话。
+
+    **这里刻意不注入 anti-content。** ``client.apply_anti_content`` 会把
+    ``anti-content`` / ``x-visit-time`` / ``referer`` 一起挂成全局请求头，
+    而那份 referer（``/goods/list``）只对风控查询类接口有效；挂上去之后
+    图片上传（``galerie`` 的签名 / 入口 / 收图三个接口）会被判
+    ``48143 非法请求``（2026-12-05 踩到：dry-run 之外的第一次真跑就挂在这）。
+
+    需要 anti-content 的地方各自负责注入并及时清掉：
+    - :func:`_resolve_category`：在线下钻类目，用完就清；
+    - ``pipeline`` 内部：规格名 / 规格值 / 属性模板 / 运费模板撞频控时，
+      ``_refresh_anti`` 现采一份再重试（那会儿图片已经传完了）。
+    """
+    cli = PddClient(
+        # Session 别名：优先 payload 给的 account，否则用店铺名（多数店铺同名）
+        account=opts.account or shop,
+        auto_persist=False,
+        session_path=opts.session_path,
+    )
+    cli.load_session()
+    cookies = len(list(cli.session.cookies))
+    logger.info("步骤:会话就绪 shop=%s Cookie=%d", shop, cookies)
+    if not cookies:
+        raise PublishError(
+            f"店铺「{shop}」没有可用会话，先执行: python -m pdd session sync-browser --account \"{shop}=9222\""
+        )
+    return cli
+
+
+def _with_anti(cli: PddClient, cdp_url: str | None, fn: Any) -> Any:
+    """临时挂上 anti-content 执行 ``fn``，**无论成败都清掉**。
+
+    ``apply_anti_content(None)`` 会同时清掉 ``x-visit-time`` / ``referer``，
+    不留残余（三者必须成对出现，只清密文同样会 48143）。
+    """
+    injected = False
+    try:
+        anti = ensure_anti_content(cdp_url, force_refresh=True)
+        cli.apply_anti_content(anti)
+        injected = True
+        logger.info("步骤:临时挂上 anti-content 长度=%d", len(anti.value))
+    except Exception as exc:  # noqa: BLE001 — 采不到就让接口自己去撞频控重试
+        logger.warning(
+            "步骤:anti-content 采集失败 %s: %s", type(exc).__name__, exc
+        )
+    try:
+        return fn()
+    finally:
+        if injected:
+            cli.apply_anti_content(None)
+
+
+def _prepare_assets(
+    opts: AutoRunOptions,
+    task: dict[str, Any],
+    *,
+    record_id: str | None,
+) -> None:
+    """把素材准备好，并把四类图位写进 ``task``（值可能是本地路径或 URL）。
+
+    优先级：
+    1. ``opts.asset_dir`` 已给 → 直接分流；
+    2. ``task["图片目录"]`` 已有 → 直接分流；
+    3. 有「素材附件」→ 下载解压再分流；
+    4. 都没有 → 保持原样（可能 task 里已经写好了 URL）。
+    """
+    work: Path | None = None
+    if opts.asset_dir:
+        work = Path(opts.asset_dir)
+    elif str(task.get("图片目录") or "").strip():
+        work = Path(str(task["图片目录"]))
+    elif task.get("素材附件") or task.get("选择素材"):
+        from .feishu import prepare_images
+
+        root = Path(opts.asset_root) if opts.asset_root else None
+        if root is not None and record_id:
+            root = root / record_id
+        work = prepare_images(task, work_dir=root)
+        logger.info("步骤:素材已下载解压 %s", work)
+
+    if work is None or not work.is_dir():
+        logger.info("步骤:没有本地素材目录，沿用 task 里已有的图片字段")
+        return
+
+    # 统一转绝对路径：下面写进 task 的是**完整路径**，而 pipeline 那边会把
+    # 相对路径按 ``asset_dir`` 再拼一次，相对路径会拼成
+    # ``asset/asset/电脑端主图/01.jpg`` 从而报「图片不存在」（2026-12-05 踩到）。
+    work = work.expanduser().resolve()
+
+    try:
+        image_set = split_asset_images(work)
+    except AssetImageError as exc:
+        logger.warning("步骤:素材分流失败，退回全目录扫描 %s", exc)
+        task["图片目录"] = str(work)
+        return
+
+    task["图片目录"] = str(work)
+    task["主图"] = [str(p) for p in image_set.mains]
+    task["详情图"] = [str(p) for p in image_set.details]
+    task["规格图"] = [str(p) for p in image_set.specs]
+    if image_set.white is not None:
+        task["白底图"] = str(image_set.white)
+    # 详情图本地路径留着：写 decorationDetail 楼层要量真实宽高
+    task["_详情图本地"] = [str(p) for p in image_set.details]
+    logger.info("步骤:素材分流 %s", image_set.summary())
+
+
+def _resolve_category(
+    opts: AutoRunOptions,
+    task: dict[str, Any],
+    cli: PddClient,
+) -> None:
+    """补全四级 ``cat_id`` / ``cat_ids`` / ``cats``。
+
+    平台要求 ``cat_ids`` 是 ``[一级, 二级, 三级, 0]``；本地映射表只存末级，
+    直接拿去保存会被判类目信息不完整。所以**优先在线下钻**，失败才退回
+    本地映射（那样至少 cat_id 是对的）。
+    """
+    if task.get("cat_ids") and len(task.get("cat_ids") or []) >= 3 and task.get("cat_id"):
+        logger.info("步骤:类目沿用 task 里已有的 cat_ids=%s", task.get("cat_ids"))
+        return
+
+    text = str(
+        opts.catalog
+        or task.get("完整类目")
+        or task.get("渠道类目")
+        or task.get("渠道类目-可选")
+        or ""
+    ).strip()
+
+    if text and not opts.offline_category:
+        clear_category_cache()
+
+        def _lookup() -> dict[str, Any]:
+            try:
+                return resolve_online(cli, full_path=text) or {}
+            except Exception as exc:  # noqa: BLE001 — 在线失败退本地映射
+                logger.warning(
+                    "步骤:类目在线解析失败（转本地映射）%s: %s", type(exc).__name__, exc
+                )
+                return {}
+
+        # 类目下钻是风控查询，临时挂 anti-content；用完 _with_anti 会清掉，
+        # 避免污染后面的图片上传（48143）。
+        resolved = _with_anti(cli, opts.cdp_url, _lookup)
+        if resolved.get("cat_id"):
+            task["cat_id"] = int(resolved["cat_id"])
+            task["cat_ids"] = list(resolved.get("cat_ids") or [resolved["cat_id"]])
+            if resolved.get("cats"):
+                task["cats"] = list(resolved["cats"])
+            logger.info(
+                "步骤:类目在线解析 %s -> cat_id=%s cat_ids=%s",
+                text,
+                task["cat_id"],
+                task["cat_ids"],
+            )
+            return
+
+    # 本地映射兜底：只有末级 cat_id，cat_ids 也补成 [末级]；保存时平台可能仍
+    # 报类目不完整，所以打警告提示人工补 catalog。
+    if text:
+        from ..category import cat_ids_for
+
+        ids = cat_ids_for(text)
+        if ids:
+            task.setdefault("cat_id", ids[-1])
+            task.setdefault("cat_ids", list(ids))
+            logger.warning(
+                "步骤:类目只有本地映射 cat_id=%s（cat_ids=%s 可能不是四级，"
+                "保存若报类目不完整请显式传 catalog）",
+                task["cat_id"],
+                task["cat_ids"],
+            )
+            return
+
+    logger.warning("步骤:没解析出类目，保存很可能失败（缺 cat_id）")
+
+
+def _dump_body(task: dict[str, Any], cli: PddClient, opts: AutoRunOptions) -> dict[str, Any]:
+    """dry-run：只组装 body 不提交，方便逐字段核对。
+
+    **不上传图片**：本地路径就地替换成占位 URL。dry-run 的目的只是看 body
+    结构（字段数 / skus / gallery / decorationDetail），真上传既慢又占额度。
+    代价是 body 里的图片地址是假的，不能拿去直接保存。
+    """
+    from .commit import build_body
+    from .pipeline import build_draft_from_task_params
+
+    def as_url(value: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        if text.startswith(("http://", "https://")):
+            return text
+        # 本地路径 → 占位 URL（保留文件名，方便在 body 里认出是哪张图）
+        return "https://img.pddpic.com/dry-run/%s" % Path(text).name
+
+    for key in ("主图", "详情图", "规格图"):
+        task[key] = [as_url(u) for u in (task.get(key) or [])]
+    if task.get("白底图"):
+        task["白底图"] = as_url(task["白底图"])
+
+    draft = build_draft_from_task_params(
+        task,
+        goods_id=int(opts.goods_id or 0),
+        goods_commit_id=str(opts.goods_commit_id or ""),
+        client=cli,
+    )
+    return build_body(draft)
+
+
+# ─────────────────────────────────────────────────── 主流程
+
+
+def auto_run(opts: AutoRunOptions) -> dict[str, Any]:
+    """跑完一条商品的上架，返回报告 dict（``ok`` / ``block`` / ``steps``）。
+
+    流程与每步的坑见模块 docstring。失败时报告里一定有 ``block``，
+    可以直接喂给 Worker 上报。
+    """
+    started = time.strftime("%Y-%m-%d %H:%M:%S")
+    report: dict[str, Any] = {
+        "ok": False,
+        "started_at": started,
+        "dry_run": bool(opts.dry_run),
+        "steps": [],
+        "block": [],
+    }
+
+    def step(name: str, **detail: Any) -> None:
+        entry = {"step": name, "at": time.strftime("%Y-%m-%d %H:%M:%S"), **detail}
+        report["steps"].append(entry)
+        logger.info("步骤:%s %s", name, json.dumps(detail, ensure_ascii=False)[:300])
+
+    try:
+        # ── ① 解析入参 ─────────────────────────────────────────────
+        payload = dict(opts.payload or {})
+        task = dict(opts.task_param or payload.get("task_param") or {})
+
+        # 店铺：显式 opst.shop > payload.shop_info.name > payload.shop >
+        # task 里的 shop / 销售店铺（``--task-params-file`` 是纯 task_param
+        # 文件，店铺只在业务字段里，不给这层兜底就取不到）。
+        shop = str(
+            opts.shop
+            or (payload.get("shop_info") or {}).get("name")
+            or payload.get("shop")
+            or task.get("shop")
+            or task.get("销售店铺")
+            or ""
+        ).strip()
+        if not shop:
+            raise PublishError(
+                "必须给店铺名（opts.shop / payload.shop_info.name / task['销售店铺']）"
+            )
+
+        record_id = str(opts.record_id or payload.get("record_id") or task.get("记录id") or "").strip()
+
+        # ── ② 取数（task_param 为空时走抖店准备流程）──────────────────
+        if not task:
+            if not (record_id or opts.feishu_filter):
+                raise PublishError("task_param 与 record_id / feishu_filter 至少给一个")
+            from .feishu import load_task_params
+
+            record_id, task = load_task_params(
+                record_id or None,
+                app_token=opts.app_token,
+                table_id=opts.table_id,
+                filter=opts.feishu_filter,
+                with_assets=False,
+            )
+            step("load_task_params", record_id=record_id, fields=len(task))
+
+        # ── ③ 抖店字段归一化（标题/类目/素材/价格兜底）────────────────
+        task = normalize_doudian_task(task, client=None, with_assets=False)
+        step("normalize", title=str(task.get("商品标题") or "")[:36])
+
+        # ── ④ 建 client + 注入 anti-content ────────────────────────
+        cli = _prepare_client(opts, shop)
+        step("anti_content", ok=True)
+
+        # ── ⑤ 素材：分流（或下载后分流）────────────────────────────
+        _prepare_assets(opts, task, record_id=record_id or None)
+        step(
+            "assets",
+            mains=len(task.get("主图") or []),
+            details=len(task.get("详情图") or []),
+            specs=len(task.get("规格图") or []),
+            white=bool(task.get("白底图")),
+        )
+
+        # ── ⑥ 类目：补四级 cat_ids ─────────────────────────────────
+        _resolve_category(opts, task, cli)
+        step(
+            "category",
+            cat_id=task.get("cat_id"),
+            cat_ids=task.get("cat_ids"),
+        )
+
+        # ── ⑦ 草稿复用 ─────────────────────────────────────────────
+        if opts.goods_id and opts.goods_commit_id:
+            task["goods_id"] = int(opts.goods_id)
+            task["goods_commit_id"] = str(opts.goods_commit_id)
+            step("draft", mode="edit", goods_id=opts.goods_id, commit=opts.goods_commit_id)
+        else:
+            step("draft", mode="create")
+
+        # ── ⑧ dry-run：只出 body ──────────────────────────────────
+        if opts.dry_run:
+            body = _dump_body(task, cli, opts)
+            out = Path(opts.report_path or "pdd/.tmp/dry-run-body.json")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
+            step(
+                "dry_run_body",
+                path=str(out),
+                fields=len(body),
+                skus=len(body.get("skus") or []),
+                gallery=len(body.get("gallery") or []),
+                decoration=len(body.get("decorationDetail") or []),
+            )
+            report["ok"] = True
+            report["body_path"] = str(out)
+            return report
+
+        # ── ⑨ 上架主体（内部处理规格/属性/运费/详情图楼层）────────────
+        popts = PublishOptions(
+            do_submit=opts.do_submit,
+            verify=opts.verify,
+            allow_pending=True,
+            # **不传 asset_dir**：素材已在 _prepare_assets 分流成绝对路径写进
+            # task 的四个图位，pipeline 若再拿 asset_dir 当基准去拼相对路径，
+            # 就会变成 ``asset_dir/asset_dir/...`` 从而报「图片不存在」。
+            asset_dir=None,
+            upload_interval_sec=opts.upload_interval_sec,
+            # 克隆路径：给了源商品就先复制提交单再局部更新
+            clone_from=opts.clone_from,
+            clone_commit_id=opts.clone_commit_id,
+            report_path=Path(opts.report_path or "pdd/.tmp/publish-auto-%s.json"
+                             % time.strftime("%Y%m%d-%H%M%S")),
+        )
+        result = publish_from_task_params(
+            task,
+            options=popts,
+            client=cli,
+            record_id=record_id or None,
+        )
+        report.update({k: v for k, v in result.items() if k != "steps"})
+        report["steps"].extend(result.get("steps") or [])
+        report["ok"] = bool(result.get("ok"))
+        return report
+
+    except Exception as exc:  # noqa: BLE001 — 报告必须带错误返回
+        err = f"{type(exc).__name__}: {exc}"
+        code = getattr(exc, "code", None)
+        report["error"] = err
+        report["error_code"] = code
+        report["block"] = [str(err)]
+        step("error", error=err[:300], code=code)
+        return report
+    finally:
+        report["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ─────────────────────────────────────────────────── CLI
+
+
+def main(argv: list[str] | None = None) -> int:
+    """命令行入口：``python -m pdd.publish.auto_run --json task.json``。"""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(
+        prog="python -m pdd.publish.auto_run",
+        description="拼多多上架一键跑：取数 → 分流 → 类目 → 规格 → 属性 → save → submit",
+    )
+    parser.add_argument("--json", help="上游 payload JSON（含 task_param / record_id / shop_info）")
+    parser.add_argument("--record-id", help="飞书记录 id（--json 没给 task_param 时用）")
+    parser.add_argument("--shop", help="店铺名（默认取 payload.shop_info.name）")
+    parser.add_argument("--goods-id", type=int, help="编辑已有草稿的 goods_id")
+    parser.add_argument("--commit-id", help="编辑已有草稿的 goods_commit_id")
+    parser.add_argument("--asset-dir", help="已解压好的素材目录（跳过下载）")
+    parser.add_argument("--catalog", help="完整类目 A>B>C（覆盖 payload 里的）")
+    parser.add_argument("--cdp-url", help="Chrome 调试地址，默认 127.0.0.1:9222")
+    parser.add_argument("--no-submit", action="store_true", help="只保存草稿，不提交")
+    parser.add_argument("--dry-run", action="store_true", help="只生成 body 落盘，不保存不提交")
+    parser.add_argument("--offline-category", action="store_true", help="不查在线类目，只用本地映射")
+    parser.add_argument("--report", help="报告路径")
+    args = parser.parse_args(argv)
+
+    payload: dict[str, Any] = {}
+    if args.json:
+        payload = json.loads(Path(args.json).read_text(encoding="utf-8"))
+
+    opts = AutoRunOptions(
+        payload=payload or None,
+        record_id=args.record_id,
+        shop=args.shop,
+        goods_id=args.goods_id,
+        goods_commit_id=args.commit_id,
+        asset_dir=args.asset_dir,
+        catalog=args.catalog,
+        cdp_url=args.cdp_url,
+        do_submit=not args.no_submit,
+        dry_run=args.dry_run,
+        offline_category=args.offline_category,
+        report_path=args.report,
+    )
+
+    report = auto_run(opts)
+    print()
+    print("=" * 70)
+    print("ok      :", report.get("ok"))
+    print("goods_id:", report.get("goods_id"))
+    print("commit  :", report.get("goods_commit_id"))
+    print("submitted:", report.get("submitted"))
+    if report.get("block"):
+        print("block   :", report["block"])
+    print("步骤:")
+    for s in report.get("steps") or []:
+        detail = {k: v for k, v in s.items() if k not in ("step", "at")}
+        print("  %-18s %s" % (s["step"], json.dumps(detail, ensure_ascii=False)[:140]))
+    return 0 if report.get("ok") else 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

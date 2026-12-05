@@ -69,8 +69,54 @@ def clear_dir(path: Path) -> None:
             child.unlink(missing_ok=True)
 
 
+def _fix_zip_name(info: zipfile.ZipInfo) -> str:
+    """把 zip 条目名还原成正确的中文。
+
+    为什么需要这一步
+    ----------------
+    zip 格式有两种文件名编码约定：
+
+    1. 通用标志位 bit 11（``0x800``）置位 → 文件名是 **UTF-8**；
+    2. 未置位 → 官方规定是 **CP437**（DOS 时代的 OEM 代码页）。
+
+    而 Windows 上用资源管理器 / WinRAR / 好压打的包，绝大多数**不打 bit 11**，
+    文件名实际写成 **GBK**。Python 的 ``zipfile`` 严格按规范用 CP437 解码，
+    于是「会阴冲洗器」变成 ``╗ß╥⌡│σ╧┤╞≈``（2026-12-05 真机踩到：同一个商品
+    解出两个目录，5 张电脑端主图全落在乱码目录里，上架后轮播图只剩 1 张）。
+
+    所以：没打 UTF-8 标记的条目，先按 CP437 **反向编码**回原始字节，
+    再用 GBK 解码。GBK 解不出来（真正的 CP437 英文名 / 其它编码）就原样返回。
+    """
+    name = info.filename
+    if info.flag_bits & 0x800:
+        return name
+    try:
+        raw = name.encode("cp437")
+    except UnicodeEncodeError:
+        return name
+    for enc in ("gbk", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return name
+
+
+def _safe_target(dest: Path, name: str) -> Path:
+    """拼出解压目标路径，并挡掉 zip slip（``../`` 穿越）。"""
+    target = (dest / name).resolve()
+    root = dest.resolve()
+    if root != target and root not in target.parents:
+        raise AssetError(f"zip 条目越界: {name}")
+    return target
+
+
 def unzip_archive(archive: Path, dest: Path) -> Path:
-    """解压 zip 到 dest；返回解压根（单顶层目录则返回该目录）。"""
+    """解压 zip 到 dest；返回解压根（单顶层目录则返回该目录）。
+
+    **不用 ``zf.extractall``**：它按 CP437 解文件名，Windows 打的包会把中文
+    目录名解成乱码（见 :func:`_fix_zip_name`）。这里逐条解压并修正编码。
+    """
     archive = Path(archive)
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
@@ -84,7 +130,16 @@ def unzip_archive(archive: Path, dest: Path) -> Path:
         if not zipfile.is_zipfile(archive):
             raise AssetError(f"不是 zip 文件: {archive}")
     with zipfile.ZipFile(archive, "r") as zf:
-        zf.extractall(dest)
+        for info in zf.infolist():
+            name = _fix_zip_name(info)
+            # 目录条目：建好就走
+            if name.endswith("/") or name.endswith("\\"):
+                _safe_target(dest, name).mkdir(parents=True, exist_ok=True)
+                continue
+            target = _safe_target(dest, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
     children = [p for p in dest.iterdir() if p.name != archive.name]
     dirs = [p for p in children if p.is_dir()]
     if len(dirs) == 1 and len(children) == 1:

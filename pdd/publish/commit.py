@@ -254,6 +254,19 @@ class GoodsDraft:
     # ── 素材 ─────────────────────────────────────────────────────
     image_url: str = ""
     gallery: list[GalleryImage] = field(default_factory=list)
+    # 详情图楼层（body 字段 ``decorationDetail``）。每项是
+    # ``pdd.decorate.image_floor()`` 的产物，形状逐字段对齐前端抓包。
+    # 抓包实证（2026-12-05）：保存草稿的 ``goodsCommit/action/edit`` body 里
+    # **就带这个数组**，不必再单独调 ``decoration/commit/save``。
+    # 它是动态楼层，所以不在 ``BASE_BODY`` 的 157 个固定字段里。
+    decoration_detail: list[dict[str, Any]] = field(default_factory=list)
+    # 详情页预览链接（``decorationPreview``）：保存后平台回填，新商品传空即可。
+    decoration_preview: str = ""
+    # 白底图（body 字段 ``prefillWhitePic``）。素材包「白底图」目录里那一张，
+    # 上传图床后写这里；平台 ``create_new`` 也会预填一张默认白底图，但用户
+    # 自己传的才是想要的那张。注意它不在 ``BASE_BODY`` 的 157 个固定字段里，
+    # 由 ``build_body`` 直接塞进 overrides（``build_body`` 是 loop 赋值，能加新键）。
+    prefill_white_pic: str = ""
 
     # ── 价格与库存 ───────────────────────────────────────────────
     market_price: int = 0
@@ -440,6 +453,16 @@ def build_body(draft: GoodsDraft) -> dict[str, Any]:
         overrides["goods_properties"] = list(draft.goods_properties)
     if skus is not None:
         overrides["skus"] = skus
+    # 详情图楼层：抓包里 body 直接带 ``decorationDetail``（动态数组，不在
+    # BASE_BODY 的 157 个固定字段里）。有楼层才覆盖；空数组保持模板默认，
+    # 避免把已有商品的详情图整包清掉。
+    if draft.decoration_detail:
+        overrides["decorationDetail"] = [dict(floor) for floor in draft.decoration_detail]
+        overrides["decorationPreview"] = draft.decoration_preview or ""
+    # 白底图不在 BASE_BODY 的 157 个固定字段里，但抓包证明前端会传。
+    # build_body 是 `body[key] = value` 的逐键赋值，能加新键。
+    if draft.prefill_white_pic:
+        overrides["prefillWhitePic"] = draft.prefill_white_pic
     return _build_template_body(overrides)
 
 

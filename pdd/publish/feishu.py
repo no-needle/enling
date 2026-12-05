@@ -47,6 +47,9 @@ from __future__ import annotations
 #   math.isfinite(float("nan")) → False，用来提前挡掉，避免 int(nan) 抛 ValueError。
 import math
 
+# logging：素材下载/字段归一化失败时留痕（pipeline 按「步骤:」前缀过滤日志）。
+import logging
+
 # os：读 PDD_FEISHU_* / DOUDIAN_FEISHU_* 环境变量。
 import os
 
@@ -522,6 +525,23 @@ class _ResumableMedia:
         )
 
 
+def _asset_work_dir(product: dict[str, Any]) -> Path:
+    """素材解压目录：``pdd/.tmp/assets/<record_id>``，按商品隔离。
+
+    为什么不共用一个 ``pdd/.tmp/assets``：抖店的 ``prepare_product_assets`` 一进来
+    就 ``clear_dir(work)``，把目录内容全删掉再解压。多商品顺序跑时，第二条一开始
+    准备就把第一条的图删了——若第一条的上架任务还在排队，轮到它时图已经不在。
+    跨设备部署（准备在 A 机、上架在 B 机）更是直接找不到文件。
+
+    record_id 取不到时退回 ``_unknown``：宁可无名商品堆在一个目录里，
+    也不要退回根目录去清别人的图。
+    """
+    raw = str(product.get("记录id") or product.get("record_id") or "").strip()
+    # 只保留字母数字与 -_，避免记录值里带路径分隔符穿出去。
+    safe = "".join(ch for ch in raw if ch.isalnum() or ch in "-_") or "_unknown"
+    return Path("pdd/.tmp/assets") / safe
+
+
 def prepare_images(
     product: dict[str, Any],
     *,
@@ -538,7 +558,22 @@ def prepare_images(
     """
     from doudian.publish.feishu.assets import AssetError, prepare_product_assets
 
-    work = Path(work_dir) if work_dir is not None else Path("pdd/.tmp/assets")
+    # 素材下载复用抖店的 ``prepare_product_assets``，它解析 zip 附件的优先级是
+    # 「选择素材 → 其他图片 → 素材附件」，而**第一优先**那条要查产品素材表，
+    # 需要 ``DOUDIAN_FEISHU_APP_TOKEN``（多维表 app token）。
+    # pdd 的 .env 里没有这个键（它属于抖店的配置），所以这里补读一次 doudian/.env；
+    # 只在缺失时读，避免覆盖调用方已有设置。
+    if not (os.getenv("DOUDIAN_FEISHU_APP_TOKEN") or "").strip():
+        try:
+            from common.envload import load_envs
+
+            load_envs("doudian")
+        except Exception as exc:  # noqa: BLE001 — 读不到就按缺配置报错，不掩盖
+            get_logger("pdd.publish.feishu").warning(
+                "加载 doudian/.env 失败（素材下载可能缺 app_token）: %s", exc
+            )
+
+    work = Path(work_dir) if work_dir is not None else _asset_work_dir(product)
     media = None
     aid = (os.getenv("FEISHU_APP_ID") or "").strip()
     secret = (os.getenv("FEISHU_APP_SECRET") or "").strip()
@@ -624,48 +659,78 @@ def load_spec_leaf(loader: Any, product: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_task_params(
-    record_id: str,
+    record_id: str | None = None,
     *,
     app_token: str | None = None,
     table_id: str | None = None,
     loader: Any | None = None,
     with_assets: bool = False,
     asset_dir: str | Path | None = None,
+    filter: str | None = None,
+    task: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """飞书记录 → ``(record_id, pdd task_params)``。
 
-    **不用**抖店的 ``load_product_for_publish``：那一步会强制查「属性模版表」和
-    「规格模版表」，而表里存的模板名是**抖音口径**（如
-    ``会阴冲洗器_抖音_其他孕产用品_2026101901``），拼多多这边用不上，
-    查不到就直接抛 ``找不到属性模版``，把整条链路卡死在取数阶段。
+    **走抖店的原流程**（2026-12-05 调整）
+    --------------------------------------
+    抖店的准备节点（``apps/feishu/prepare_product.py`` 的 doudian 分支）已经能产出
+    一份完整的 ``task_param``：素材附件 / 选择素材 / 规格模板_list / 上架属性 /
+    链接长标题 / 完整类目 …。pdd 之前自己另写了一套取数（``shape_task_params_from_record``
+    + ``load_spec_leaf`` + ``to_pdd_task_params``），同一份飞书数据解析两遍、
+    字段口径还不一样。
 
-    pdd 的属性走 ``品牌 + 品牌属性pid``（或直接透传 ``goods_properties``），
-    所以这里改用抖店的**纯字段映射** ``shape_task_params_from_record``（不查模板），
-    再把素材交给 ``prepare_product_assets`` 下载解压。
+    现在直接调抖店的 ``build_task_params_from_queue_task``——它就是准备阶段用的那套，
+    产出和抖店**完全一致**的结构；再用 ``normalize_doudian_task`` 把字段名对齐
+    （链接长标题→商品标题、完整类目→cat_id、素材附件→图片目录）。
 
+    准备阶段因此只需跑一次，抖店和拼多多共用同一份产物。
+
+    :param record_id: 飞书记录 id；也可从 ``task["record_id"]`` 取。
+    :param filter: 飞书筛选公式（兼容旧签名），命中第一条记录。
+    :param task: 队列任务引用（``channel`` / ``shop`` / ``link_no``），透传给抖店入口。
     :param with_assets: True 时顺带下载素材 zip 并解压，把本地图片目录写进
         ``图片目录``（pipeline 会用它当图源）。
     """
-    from doudian.publish.feishu.load import shape_task_params_from_record
+    from doudian.publish.feishu.load import build_task_params_from_queue_task
+
+    from .taskparam import normalize_doudian_task
 
     loader = loader or build_loader(app_token=app_token, table_id=table_id)
-    record = load_record(record_id, loader=loader)
-    fields = record.get("fields") or {}
+
+    # 只给筛选公式时先查到具体记录（兼容旧调用方）。
+    rid = str(record_id or (task or {}).get("record_id") or "").strip()
+    if not rid and filter:
+        hits = loader.client.list_records(
+            loader.app_token, loader.product_table, filter=filter, page_size=1, max_pages=1
+        )
+        first = (hits or [{}])[0] if isinstance(hits, list) else {}
+        rid = str(first.get("record_id") or "").strip()
+        if not rid:
+            raise PddFeishuError(f"飞书筛选未命中记录: {filter}")
+    if not rid:
+        raise PddFeishuError("缺少飞书 record_id")
+
+    # 抖店入口要的是一份「队列任务引用」，把已知字段拼进去。
+    source: dict[str, Any] = dict(task or {})
+    source["record_id"] = rid
     try:
-        product = shape_task_params_from_record(record)
-    except Exception as exc:  # FeishuLoadError
-        raise PddFeishuError(f"整理飞书字段失败({record_id}): {exc}") from exc
+        product = build_task_params_from_queue_task(source, loader=loader)
+    except Exception as exc:  # FeishuLoadError / 模版缺失
+        raise PddFeishuError(f"抖店准备流程取数失败({rid}): {exc}") from exc
 
     if with_assets:
         prepare_images(product, work_dir=asset_dir)
 
-    # 价格/库存的真身在规格模版表：商品表那张 76 字段的表里没有任何价格列，
-    # 直接读商品表 fields 只会拿到 0。这里按「规格模版」关联名去规格表捞一次。
-    spec = load_spec_leaf(loader, product)
-
-    task = to_pdd_task_params(product, fields=fields, spec=spec)
-    task.setdefault("记录id", str(record.get("id") or record_id))
-    return str(task["记录id"]), task
+    # 字段归一化：抖店产物 → pdd 上架字段（标题/类目/素材/价格兜底）。
+    normalized = normalize_doudian_task(
+        product,
+        # 类目在线查需要 client；这里没有就直接用 task_param 里已有的 cat_id
+        client=None,
+        asset_dir=asset_dir,
+        with_assets=False,  # 素材上面已经处理过，避免重复下载
+    )
+    normalized.setdefault("记录id", rid)
+    return str(normalized["记录id"]), normalized
 
 
 # ─────────────────────────────────────────────────────────── 结果回写

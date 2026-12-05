@@ -155,10 +155,28 @@ def register_spec_group(
     parent_id: int,
     name: str,
 ) -> int | None:
-    """向类目登记/确认一个规格组，返回平台给的规格组 id（幂等）。
+    """向类目登记/查询一个**规格值**，返回它的 ``spec_id``。
 
-    这个 id **不用于** ``SpecItem.parent_id``（那个用 ``spec/name/list`` 的 id），
-    只用来确认「该规格名在当前类目下可用」。失败返回 None，不阻断主流程。
+    **参数语义（2026-12-05 用真实抓包核对过，之前这里写反了）**
+
+    - ``parent_id``：规格组 id，来自 ``spec/name/list``（「款式」= 1218）；
+    - ``name``：**规格值**，不是规格组名（「洗护瓶」「双层加厚【30片】100ML」）；
+    - ``cat_id``：商品的三级类目 id。
+
+    返回的 ``result`` 就是 ``skus[].spec[].spec_id`` 该填的值。实测对照：
+
+    .. code-block:: text
+
+        {"parent_id":1218, "name":"双层加厚【30片】100ML+1支记号笔", "cat_id":15381}
+        -> result: 31514941540     与商家后台保存请求里的 spec_id 完全一致
+        {"parent_id":1218, "name":"洗护瓶", "cat_id":15394}
+        -> result: 6104073234      新值第一次调用就会分配 id，且幂等
+
+    这也解释了「13000005 规格的规格类型信息不一致」：之前拿**规格组名**去登记、
+    再拿 ``spec_id=0 + is_custom=1`` 去保存，平台认为这个规格值没登记过。
+    必须先用本函数拿到真实 ``spec_id``（``is_custom=0``）再提交。
+
+    失败返回 None，调用方退回自定义值（``spec_id=0 + is_custom=1``）。
     """
     try:
         data = client.api_post(
@@ -173,25 +191,44 @@ def register_spec_group(
 
 def build_spec_combinations(
     selections: Sequence[tuple[SpecName, Sequence[str]]],
+    *,
+    value_ids: dict[tuple[int, str], int] | None = None,
 ) -> list[list[SpecValue]]:
     """把「规格名 + 候选值」展开成多 SKU 组合（笛卡尔积）。
 
     例：款式=[A,B]、尺寸=[M,L] → 4 个组合，每个组合是一个 ``SpecValue`` 列表，
     正好对应一条 ``skus[]`` 的 ``spec`` 字段。
 
+    :param value_ids: ``{(规格组 parent_id, 规格值名): spec_id}``。
+        **要传**才能生成平台接受的 spec —— ``spec_id=0 + is_custom=1`` 会被
+        平台判成「规格类型信息不一致」（13000005）。用
+        :func:`register_spec_group` 逐个值查回来填这里。
+
     失败情形：任何一个规格没有候选值就抛 ``ValueError``——宁可早报错，
     也不要生成一堆 spec 为空的 SKU（服务端会回 4000000）。
     """
     if not selections:
         raise ValueError("selections 不能为空")
+    ids = value_ids or {}
     pools: list[list[SpecValue]] = []
     for spec_name, values in selections:
         cleaned = [str(v).strip() for v in values if str(v or "").strip()]
         if not cleaned:
             raise ValueError(f"规格「{spec_name.name}」没有候选值")
-        pools.append(
-            [SpecValue(parent_id=spec_name.id, parent_name=spec_name.name, spec_name=v) for v in cleaned]
-        )
+        pool: list[SpecValue] = []
+        for value in cleaned:
+            spec_id = int(ids.get((spec_name.id, value)) or CUSTOM_SPEC_ID)
+            pool.append(
+                SpecValue(
+                    parent_id=spec_name.id,
+                    parent_name=spec_name.name,
+                    spec_name=value,
+                    spec_id=spec_id,
+                    # 查到真实 id 就是平台登记的「标准值」；查不到才退回自定义值。
+                    is_custom=0 if spec_id else IS_CUSTOM,
+                )
+            )
+        pools.append(pool)
     return [list(combo) for combo in product(*pools)]
 
 
