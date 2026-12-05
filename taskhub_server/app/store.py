@@ -460,27 +460,27 @@ def create_feishu_preparation(
     business = payload.get("task_param")
     business = business if isinstance(business, dict) else {}
     for key in ("record_id", "link_no", "channel", "shop"):
-        value = payload.get(key) or business.get(key)
+        value = next(
+            (candidate.strip() for candidate in (payload.get(key), business.get(key), reference.get(key))
+             if isinstance(candidate, str) and candidate.strip()),
+            "",
+        )
         if value:
             reference[key] = value
-    schedule: dict[str, Any] = {}
-    if str(downstream.get("schedule_type") or "").strip().lower() in (
-        "cron",
-        "crontab",
-    ):
-        # 周期配置挂在上游准备任务；每轮成功后立即生成一条下游上架。
-        schedule = {
-            key: downstream[key]
-            for key in (
-                "schedule_type",
-                "schedule_expr",
-                "expires_at",
-                "expire_in_sec",
-                "expire_preset",
-            )
-            if key in downstream
-        }
-        downstream.update(schedule_type="immediate", schedule_expr="")
+    if not isinstance(reference.get("record_id"), str) or not reference["record_id"].strip():
+        raise ValueError("飞书准备需要有效的 record_id")
+
+    # 用户设置的计划从准备节点开始。上架拿到商品数据后立即执行，沿用同一个过期时刻。
+    schedule = {
+        key: downstream.pop(key)
+        for key in ("schedule_type", "schedule_expr", "expires_at", "expire_in_sec", "expire_preset")
+        if key in downstream
+    }
+    routing = {
+        key: downstream[key]
+        for key in ("device_id", "device_ids", "assign_device", "shop_key", "account_name")
+        if key in downstream
+    }
     env_packages = list(downstream.get("env_packages") or [])
     plat = (platform or "doudian").strip() or "doudian"
     if not env_packages:
@@ -494,12 +494,14 @@ def create_feishu_preparation(
         job=PREPARE_PRODUCT_JOB,
         env_packages=list(env_packages),
         **schedule,
+        **routing,
         priority=downstream.get("priority", 0),
         payload={
             "platform": plat,
             "source": reference,
             "_downstream_config": {
                 "task": downstream,
+                "inherit_expires_at": True,
                 "result_key": "task_param",
                 "target_key": "task_param",
             },
@@ -507,11 +509,24 @@ def create_feishu_preparation(
     )
 
 
+# 任务保存调度状态，批次保存实际执行时间。用任务 ID 找最新一次领取，避免把等待时间算进耗时。
+_DISPATCH_WITH_TIMING = """
+    SELECT t.*, run.started_at AS started_at, run.finished_at AS finished_at,
+           MAX(0, run.finished_at - run.started_at) AS duration_sec
+    FROM dispatch_tasks AS t
+    LEFT JOIN dispatch_log_runs AS run ON run.id = (
+        SELECT id FROM dispatch_log_runs
+        WHERE task_id = t.task_id
+        ORDER BY started_at DESC, id DESC LIMIT 1
+    )
+"""
+
+
 def get_dispatch_by_id(
     conn: sqlite3.Connection, task_id: str
 ) -> dict[str, Any] | None:
     row = conn.execute(
-        "SELECT * FROM dispatch_tasks WHERE task_id = ?", (task_id,)
+        f"{_DISPATCH_WITH_TIMING} WHERE t.task_id = ?", (task_id,)
     ).fetchone()
     return _dispatch_public(_row_to_dict(row))
 
@@ -561,6 +576,9 @@ def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
         "schedule_type": d.get("schedule_type") or "immediate",
         "schedule_expr": d.get("schedule_expr") or "",
         "next_run_at": d.get("next_run_at"),
+        "started_at": d.get("started_at"),
+        "finished_at": d.get("finished_at"),
+        "duration_sec": d.get("duration_sec"),
         "expires_at": d.get("expires_at"),
         "consumer": d.get("consumer") or "",
         "leased_until": d.get("leased_until"),
@@ -752,9 +770,9 @@ def take_dispatch_task(
                 ),
             )
             if int(cur.rowcount or 0) == 1:
-                out = get_dispatch_by_id(conn, tid)
                 run_id = uuid.uuid4().hex
                 task_logs.start(conn, tid, run_id, did)
+                out = get_dispatch_by_id(conn, tid)
                 out["run_id"] = run_id
                 conn.commit()
                 return out
@@ -800,6 +818,12 @@ def ack_dispatch_task(
             return out
 
         now = _now()
+        if row["expires_at"] and row["expires_at"] <= now:
+            # 回报可能比定时清理先到。到期后的准备结果不得触发下游或安排重试。
+            expire_due_dispatch(conn)
+            out = get_dispatch_by_id(conn, tid)
+            conn.commit()
+            return out
         latest = conn.execute(
             "SELECT id FROM dispatch_log_runs WHERE task_id=? ORDER BY started_at DESC LIMIT 1", (tid,),
         ).fetchone()
@@ -831,6 +855,7 @@ def ack_dispatch_task(
                     out = get_dispatch_by_id(conn, tid)
                     if latest:
                         task_logs.finish(conn, latest["id"], out, status="等待重试")
+                        out = get_dispatch_by_id(conn, tid)
                     conn.commit()
                     return out
             elif not config:
@@ -840,17 +865,23 @@ def ack_dispatch_task(
         if config:
             # 周期任务可为每轮执行生成一条下游。当前租约校验和写事务保证重复回报不重复创建。
             if ok and not skipped and (recurring or not body.get("downstream_task_id")):
+                mapping_error = "下游配置无效"
                 try:
                     target = dict(config["task"])
+                    if config.get("inherit_expires_at"):
+                        target["expires_at"] = row["expires_at"]
                     app = get_app_by_job(conn, target["job"])
                     if not app or not app.get("enabled"):
-                        raise ValueError("下游应用已停用")
+                        mapping_error = "下游应用未启用或不存在"
+                        raise ValueError(mapping_error)
                     result_key = config["result_key"]
-                    if result_key and (not isinstance(result, dict) or result_key not in result):
-                        raise ValueError("上游结果缺少配置的字段")
-                    value = result[result_key] if result_key else result
+                    mapping_error = "上游结果缺少配置的输出字段" if result_key else "上游未返回可用结果"
+                    value = result.get(result_key) if result_key and isinstance(result, dict) else (
+                        None if result_key else result
+                    )
                     if value is None:
-                        raise ValueError("上游未返回可用结果")
+                        raise ValueError(mapping_error)
+                    mapping_error = "下游参数或设备、店铺、过期配置无效"
                     target_payload = dict(target["payload"])
                     target_payload[config["target_key"]] = value
                     target_payload["upstream_task_id"] = tid
@@ -887,7 +918,7 @@ def ack_dispatch_task(
                         (json.dumps(body, ensure_ascii=False), tid),
                     )
                 except (ValueError, KeyError, TypeError):
-                    ok, error = False, "下游生成失败，请检查上游输出映射和下游配置"
+                    ok, error = False, f"下游生成失败：{mapping_error}"
         # cron：仅从执行中推进一次
         if recurring:
             try:
@@ -916,6 +947,7 @@ def ack_dispatch_task(
                 if latest:
                     message = "网关：本次执行失败，已安排下次运行" if not ok else "网关：本次执行完成，已安排下次运行"
                     task_logs.finish(conn, latest["id"], out, message=message, status="成功" if ok else "失败")
+                    out = get_dispatch_by_id(conn, tid)
                 conn.commit()
                 return out
             except ValueError:
@@ -938,6 +970,7 @@ def ack_dispatch_task(
         out = get_dispatch_by_id(conn, tid)
         if latest:
             task_logs.finish(conn, latest["id"], out)
+            out = get_dispatch_by_id(conn, tid)
         conn.commit()
         return out
     except Exception:
@@ -973,7 +1006,7 @@ def list_dispatch_tasks(
         args.extend([like, like, like, like])
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     rows = conn.execute(
-        f"SELECT * FROM dispatch_tasks{where} ORDER BY id DESC LIMIT ?",
+        f"SELECT * FROM ({_DISPATCH_WITH_TIMING}){where} ORDER BY id DESC LIMIT ?",
         (*args, int(limit)),
     ).fetchall()
     return [x for x in (_dispatch_public(_row_to_dict(r)) for r in rows) if x]

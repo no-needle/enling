@@ -167,23 +167,36 @@ def _wait_for(page: Any, condition: Callable[[Any], bool], deadline: float, mess
 
 
 def _maybe_handle_slider(page: Any, *, stage: str) -> None:
-    """发码 / 登录后短等人机；走天猫本地云码（影刀阿里 20226），不用抖店 human_gate。
+    """发码 / 登录后短等人机；云码优先，失败则防风控阻塞等人（对齐上架侧）。
 
-    失败抛可读 ``BrowserLoginError``，避免接码空转难排查。
+    自动过码失败且控件仍在时：``wait_for_human_slider_unblock``，不立刻抛错狂重试。
     """
     # 延迟导入：避免顶层拉起 opencv/jfbym；单测可 monkeypatch 本函数或模块入口。
-    from .slider_captcha import TmallSliderError, ensure_login_no_captcha
+    from tmall.anti_risk import wait_for_human_slider_unblock
+
+    from .slider_captcha import (
+        TmallSliderError,
+        captcha_actionable,
+        ensure_login_no_captcha,
+    )
 
     try:
         ensure_login_no_captcha(page, stage=stage)
+        return
     except TmallSliderError as exc:
-        raise BrowserLoginError(str(exc) or "千牛登录人机验证自动处理失败") from None
+        reason = str(exc) or "千牛登录人机验证自动处理失败"
     except BrowserLoginError:
         raise
     except Exception as exc:  # noqa: BLE001
+        reason = f"千牛登录人机自动处理异常: {type(exc).__name__}"
+
+    if not captcha_actionable(page):
+        return
+    wait_for_human_slider_unblock(reason=f"{stage}: {reason}", page=page)
+    if captcha_actionable(page):
         raise BrowserLoginError(
-            "千牛登录出现人机验证，自动处理失败，请人工完成后再重试"
-        ) from exc
+            f"{stage}: 滑块仍在，人工处理后请确认验证已通过再重试"
+        )
 
 
 def _mysql_sms_window(sent_at: datetime) -> tuple[datetime, datetime]:

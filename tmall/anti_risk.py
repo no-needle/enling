@@ -1,0 +1,238 @@
+# -*- coding: utf-8 -*-
+"""天猫上架 / 登录防风控：出现滑块或 x5sec 处罚时阻塞，等人处理后再继续。
+
+设计取舍
+--------
+- 对齐抖店 ``wait_for_human_risk_unblock`` / ``wait_for_human_captcha``：
+  **不硬刚**平台人机，命中后阻塞，避免接口狂重试把账号打得更紧。
+- 有 Playwright ``page`` 时：可打开 ``punish_url``，并轮询页面直至滑块消失；
+  同时仍接受控制台口令 ``continue``（无 TTY / 调度器场景）。
+- 纯 Session 上架无浏览器时：只靠口令解阻；解阻后由调用方决定是否重试提交。
+
+相关知识点
+----------
+- 天猫发布接口百侠处罚：``ret`` 含 ``VALIDATE`` / ``SM::``，``error=x5sec_punish``
+- 登录页阿里 ``#nocaptcha`` / 腾讯 iframe；检测复用 ``tmall.browser.slider_captcha``
+- 解阻口令与抖店一致：``continue`` / ``ok`` / ``继续`` 等
+
+标准库
+------
+"""
+
+from __future__ import annotations
+
+# os：TMALL_CAPTCHA_WAIT / 轮询秒数。
+import os
+
+# sys：stderr 提示；stdin 读解阻口令。
+import sys
+
+# time：阻塞轮询。
+import time
+
+# typing：结果字典 / page。
+from typing import Any
+
+from common.runlog import get_logger
+
+__all__ = [
+    "looks_like_slider_challenge",
+    "punish_url_of",
+    "wait_for_human_slider_unblock",
+]
+
+# 控制台解阻口令（小写）
+_UNBLOCK_WORDS = frozenset({"continue", "ok", "go", "继续", "解阻", "c"})
+
+# 接口/文案侧滑块与处罚提示
+_SLIDER_TEXT_HINTS = (
+    "x5sec",
+    "滑块",
+    "拖动",
+    "人机",
+    "验证码",
+    "punish",
+    "baxia",
+    "____json4fe____",
+    "taobao-error",
+    "sm:",
+    "validate",
+    "请完成验证",
+    "异常流量",
+)
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def looks_like_slider_challenge(result: Any) -> bool:
+    """判断上架/预检解析结果或任意 dict/文本是否像滑块 / x5sec 处罚。"""
+    if result is None:
+        return False
+    if isinstance(result, str):
+        low = result.lower()
+        return any(h in low for h in _SLIDER_TEXT_HINTS)
+    if not isinstance(result, dict):
+        return False
+    if result.get("error") == "x5sec_punish":
+        return True
+    if result.get("looks_like_baxia") is True:
+        return True
+    if result.get("punish_url"):
+        return True
+    # 嵌套 submit / preview（publish_formal 汇总）
+    for key in ("submit", "preview", "draft"):
+        nested = result.get(key)
+        if isinstance(nested, dict) and looks_like_slider_challenge(nested):
+            return True
+    chunks: list[str] = []
+    for key in ("error", "error_preview", "preview", "formError", "status"):
+        val = result.get(key)
+        if val is not None:
+            chunks.append(str(val))
+    ret = result.get("ret")
+    if isinstance(ret, list):
+        chunks.extend(str(x) for x in ret)
+    blob = " ".join(chunks).lower()
+    return any(h in blob for h in _SLIDER_TEXT_HINTS)
+
+
+def punish_url_of(result: Any) -> str:
+    """从解析结果或嵌套 submit/preview 取出处罚页 URL。"""
+    if not isinstance(result, dict):
+        return ""
+    url = result.get("punish_url")
+    if url:
+        return str(url).strip()
+    for key in ("submit", "preview", "draft"):
+        nested = result.get(key)
+        if isinstance(nested, dict) and nested.get("punish_url"):
+            return str(nested.get("punish_url") or "").strip()
+    return ""
+
+
+def _notify(reason: str, *, punish_url: str = "") -> None:
+    try:
+        from common.feishu import notify_text
+
+        lines = [
+            "[天猫上架] 出现滑块/人机验证，已阻塞自动流程。",
+            f"原因: {reason}",
+        ]
+        if punish_url:
+            lines.append(f"处罚页: {punish_url}")
+        lines.append("请在浏览器完成验证后，于 Worker 控制台输入 continue。")
+        notify_text("\n".join(lines), channel="alert", strict=False)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _page_still_has_captcha(page: Any) -> bool:
+    """有 page 时查登录/处罚滑块是否仍可见。"""
+    try:
+        from tmall.browser.slider_captcha import captcha_actionable, captcha_hint_visible
+
+        return bool(captcha_actionable(page) or captcha_hint_visible(page))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def wait_for_human_slider_unblock(
+    *,
+    reason: str = "",
+    punish_url: str = "",
+    page: Any = None,
+    poll_s: float | None = None,
+) -> None:
+    """阻塞直到人工完成滑块，或控制台输入解阻口令。
+
+    - ``TMALL_CAPTCHA_WAIT=0``：不阻塞，直接返回（调用方应视为失败）。
+    - 有 ``page`` 且滑块消失 → 解阻。
+    - stdin 读到 ``continue`` 等 → 解阻。
+    """
+    log = get_logger("tmall.anti_risk")
+    why = (reason or "检测到滑块/人机验证").strip()
+    if not _env_bool("TMALL_CAPTCHA_WAIT", True):
+        log.warning("步骤:滑块阻塞已关闭(TMALL_CAPTCHA_WAIT=0) reason=%s", why[:200])
+        return
+
+    poll = (
+        float(poll_s)
+        if poll_s is not None
+        else _env_float("TMALL_CAPTCHA_POLL_SECONDS", 5.0)
+    )
+    poll = max(1.0, poll)
+    url = str(punish_url or "").strip()
+
+    _notify(why, punish_url=url)
+    print(
+        f"\n[天猫防风控] 已阻塞自动上架/登录。\n原因: {why}\n"
+        + (f"处罚页: {url}\n" if url else "")
+        + "请在浏览器完成滑块后，在此控制台输入 continue 并回车。\n",
+        file=sys.stderr,
+        flush=True,
+    )
+    log.warning(
+        "步骤:滑块防风控阻塞 reason=%s punish=%s",
+        why[:200],
+        (url[:80] + "…") if len(url) > 80 else url or "-",
+    )
+
+    if page is not None and url:
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+            log.info("步骤:已打开处罚/验证页")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("步骤:打开处罚页失败 err=%s", type(exc).__name__)
+
+    # 必须先见过滑块再因「消失」解阻，避免处罚页未渲染时误放行。
+    saw_captcha = bool(page is not None and _page_still_has_captcha(page))
+    while True:
+        if page is not None:
+            showing = _page_still_has_captcha(page)
+            if showing:
+                saw_captcha = True
+            elif saw_captcha:
+                log.info("步骤:页面人机已消失，解阻")
+                print(
+                    "[天猫防风控] 页面验证已通过，继续。",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
+        try:
+            line = sys.stdin.readline()
+        except Exception:  # noqa: BLE001
+            line = ""
+        if line:
+            word = line.strip().lower()
+            if word in _UNBLOCK_WORDS:
+                log.info("步骤:滑块防风控已解阻 word=%s", word)
+                print("[天猫防风控] 已解阻，继续。", file=sys.stderr, flush=True)
+                return
+            print(
+                f"[天猫防风控] 未识别「{line.strip()}」，请输入 continue",
+                file=sys.stderr,
+                flush=True,
+            )
+            continue
+        print(
+            "[天猫防风控] 仍在阻塞，完成滑块后输入 continue…",
+            file=sys.stderr,
+            flush=True,
+        )
+        time.sleep(poll)

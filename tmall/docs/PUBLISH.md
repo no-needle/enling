@@ -45,6 +45,7 @@ python -m apps run tmall_publish --payload "{\"record_id\":\"reczz28hfCwYuSDp\",
 | `submit_mode` | `warehouse_draft` \| `formal` |
 | `update_feishu` | 有 record_id 默认 true；回写上架状态/商品ID/链接/备注/时间 |
 | `write_db` | 默认 true；**正式**上架成功后写 MySQL（对齐影刀 process33 / 抖店） |
+| 滑块/x5sec | 提交或登录出现人机时**阻塞**；控制台输入 `continue` 解阻后可重试（`TMALL_CAPTCHA_WAIT`） |
 | `cat_id` / 飞书 `天猫类目ID` 等 | 可选，跳过类目递归（直传叶子）；缺则按「完整类目」路径解析 |
 | `prepared_upstream_task_id` | 上游飞书准备写入；有则强制用 `task_param` |
 | `use_probe_defaults` | 默认 false；仅本色刀纸缺规格时的联调假数据 |

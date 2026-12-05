@@ -24,9 +24,9 @@
       </el-table-column>
       <el-table-column label="最近心跳" min-width="200">
         <template #default="{ row }">
-          <div class="muted">设备: {{ row.device_heartbeat_at || '-' }}</div>
+          <div class="muted">设备: {{ formatDateTime(row.device_heartbeat_at, '-') }}</div>
           <div class="muted">
-            RPA: {{ row.rpa_heartbeat_at || '-' }}
+            RPA: {{ formatDateTime(row.rpa_heartbeat_at, '-') }}
             <span v-if="row.rpa_service">({{ row.rpa_service }})</span>
           </div>
         </template>
@@ -74,6 +74,7 @@
 import { onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { createDevice, deleteDevice, listDevices, updateDevice } from '../api'
+import { formatDateTime } from '../utils/datetime'
 
 const loading = ref(false)
 const saving = ref(false)

@@ -14,6 +14,7 @@
 - ``ensure_login`` / ``export_session``：默认开；浏览器只为拿 Cookie
 - ``cat_id``：可跳过类目递归；也可写在飞书字段 ``天猫类目ID`` 等
 - ``write_db``：正式上架成功后写 MySQL（默认 True；对齐抖店 / 影刀 process33）
+- ``slider_retry``：提交遇滑块/x5sec 阻塞解阻后的重试次数（默认 3）
 - ``use_probe_defaults``：仅本色刀纸联调；生产正式上架勿开
 """
 
@@ -21,6 +22,9 @@ from __future__ import annotations
 
 # json：联调结果落盘 / 读 prepare 缓存。
 import json
+
+# os：读 TMALL_SLIDER_SUBMIT_RETRY 等防风控开关。
+import os
 
 # typing：payload。
 from typing import Any
@@ -476,20 +480,58 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
         schema_for_submit = {
             k: v for k, v in schema.items() if k not in {"window_json"}
         }
-        if is_formal:
-            publish_result = publish_formal(
-                client,
-                schema_for_submit,
-                form_values,
-                do_preview=_flag(payload, "preview_draft", True),
+        # 防风控：提交若命中 x5sec/滑块则阻塞等人，解阻后有限次重试（对齐抖店）。
+        from tmall.anti_risk import (
+            looks_like_slider_challenge,
+            punish_url_of,
+            wait_for_human_slider_unblock,
+        )
+
+        do_preview = _flag(payload, "preview_draft", True)
+        try:
+            max_slider_rounds = int(
+                payload.get("slider_retry")
+                or os.getenv("TMALL_SLIDER_SUBMIT_RETRY", "3")
+                or "3"
             )
-        else:
-            publish_result = publish_to_warehouse_draft(
-                client,
-                schema_for_submit,
-                form_values,
-                do_preview=_flag(payload, "preview_draft", True),
+        except (TypeError, ValueError):
+            max_slider_rounds = 3
+        max_slider_rounds = max(1, min(max_slider_rounds, 8))
+        for slider_round in range(max_slider_rounds):
+            if is_formal:
+                publish_result = publish_formal(
+                    client,
+                    schema_for_submit,
+                    form_values,
+                    do_preview=do_preview,
+                )
+            else:
+                publish_result = publish_to_warehouse_draft(
+                    client,
+                    schema_for_submit,
+                    form_values,
+                    do_preview=do_preview,
+                )
+            if publish_result.get("ok"):
+                break
+            if not looks_like_slider_challenge(publish_result):
+                break
+            reason = (
+                f"上架提交命中滑块/x5sec "
+                f"(round={slider_round + 1}/{max_slider_rounds})"
             )
+            logger.warning("步骤:%s", reason)
+            wait_for_human_slider_unblock(
+                reason=reason,
+                punish_url=punish_url_of(publish_result),
+            )
+            # 人工过码后 Cookie 可能已变：重新 load 本地 Session 再打一次。
+            try:
+                client.load_session()
+            except Exception:  # noqa: BLE001
+                pass
+            # 预检已在首轮打过；重试只打正式/草稿提交，避免重复 preview。
+            do_preview = False
         logger.info(
             "步骤:提交 ok=%s status=%s channel=%s itemId=%s mode=%s",
             publish_result.get("ok"),

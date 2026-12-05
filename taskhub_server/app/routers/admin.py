@@ -356,6 +356,82 @@ PREPARE_FEISHU_JOBS: dict[str, str] = {
 }
 
 
+def _channel_publish_target(channel: str) -> tuple[str, str] | None:
+    """渠道中文名 → (上架 job, prepare platform)；未登记返回 None。"""
+    return LEGACY_CHANNEL_JOBS.get(str(channel or "").strip())
+
+
+def _merge_publish_payload(
+    app: dict,
+    *,
+    shop: str,
+    record_id: str,
+    channel: str,
+    source: dict,
+    shop_info: dict | None = None,
+    account_name: str | None = None,
+    business: dict | None = None,
+    legacy_source_id: str | None = None,
+) -> dict:
+    """下游上架 payload：应用默认参数 + 渠道引用字段（对齐管理端「飞书准备」创建）。
+
+    去掉默认里的空 ``task_params`` 模板，避免盖住准备节点产出的 ``task_param``。
+    """
+    payload = dict(app.get("default_payload") or {})
+    payload.pop("task_params", None)
+    payload.pop("task_param", None)
+    payload.update(
+        {
+            "mode": "once",
+            "shop": shop,
+            "record_id": record_id,
+            "channel_task": source,
+            "shop_info": shop_info or {
+                "name": shop,
+                "channel": channel,
+            },
+            "account_name": account_name or None,
+        }
+    )
+    if legacy_source_id:
+        payload["legacy_source_id"] = legacy_source_id
+        payload["source_task_id"] = legacy_source_id
+    if isinstance(business, dict) and business:
+        # 旧队列偶发自带业务对象；完整参数仍以飞书准备结果为准。
+        payload["task_param"] = business
+    return payload
+
+
+def _create_prepare_then_publish(
+    conn,
+    *,
+    app: dict,
+    platform: str,
+    payload: dict,
+    shop_key: str = "",
+    account_name: str = "",
+    device_id: str = "",
+    device_ids: list | None = None,
+    priority: int = 0,
+):
+    """创建 ``feishu_prepare_product``，并把上架应用挂进 ``_downstream_config``。
+
+    抖音 / 拼多多 / 天猫共用：准备成功后 ack 再建下游上架任务。
+    """
+    return create_feishu_preparation(
+        conn,
+        platform=platform,
+        job=app["job_name"],
+        payload=payload,
+        env_packages=list(app.get("env_packages") or [platform]),
+        shop_key=shop_key or "",
+        account_name=account_name or "",
+        device_id=device_id or "",
+        device_ids=device_ids,
+        priority=priority,
+    )
+
+
 @router.get("/product-tasks", dependencies=[Depends(require_perm("product:read"))])
 def admin_list_product(
     request: Request,
@@ -383,7 +459,7 @@ def admin_list_product(
     dependencies=[Depends(require_perm("product:read")), Depends(require_perm("dispatch:write"))],
 )
 def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
-    """按渠道复制选中的旧任务，保留来源和业务参数。"""
+    """按渠道复制选中的旧任务：抖音 / 拼多多 / 天猫均走「飞书准备 → 下游上架」。"""
     legacy = _legacy_product_client()
     if not legacy:
         raise HTTPException(503, "尚未配置旧队列网关")
@@ -391,6 +467,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
     items = _list_legacy_products(legacy, body.channel, body.shop, body.status, 200)
     db = _db(request)
     copied = []
+    unsupported = 0
     # 同一写事务内查来源并创建副本，防止重试或并发点击重复入队。
     with db.lock, session(db.path) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -401,19 +478,40 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
             if source_id not in task_ids:
                 continue
             channel = str(item.get("channel") or "").strip()
-            target = LEGACY_CHANNEL_JOBS.get(channel)
-            job_name, platform = target or ("", "")
+            target = _channel_publish_target(channel)
             record_id = str(item.get("record_id") or "").strip()
             shop = str(item.get("shop") or "").strip()
             if not source_id or not channel or not shop:
                 continue
-            if job_name and job_name not in app_cache:
+            if not target:
+                unsupported += 1
+                # 仍落一条暂停副本，便于在任务管理里看到「渠道未支持」。
+                paused = store.create_dispatch_task(
+                    conn,
+                    job="legacy_channel_copy",
+                    payload={
+                        "shop": shop,
+                        "record_id": record_id,
+                        "legacy_source_id": source_id,
+                        "channel_task": {
+                            "task_id": source_id,
+                            "record_id": record_id,
+                            "link_no": item.get("link_no") or "",
+                            "channel": channel,
+                            "shop": shop,
+                        },
+                        "copy_note": f"渠道「{channel}」尚未配置上架应用",
+                    },
+                )
+                copied.append(store.pause_dispatch(conn, paused["task_id"]))
+                continue
+            job_name, platform = target
+            if job_name not in app_cache:
                 app_cache[job_name] = store.get_app_by_job(conn, job_name)
             app = app_cache.get(job_name)
             already_copied = conn.execute(
                 # 三个条件分别对应：上游上架任务本身、历史 downstream 配置、
                 # 以及现在的飞书准备任务（legacy_source_id 存在 _downstream_config 里）。
-                # job 必须按各自语义传参，全用上架应用名会让准备任务这条永远命中不了。
                 """SELECT 1 FROM dispatch_tasks
                    WHERE json_extract(payload_json, '$.legacy_source_id') = ?
                       OR (job = ? AND json_extract(payload_json, '$.downstream.payload.legacy_source_id') = ?)
@@ -437,20 +535,30 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
             # 同名同渠道必须唯一，找不到时保留旧任务店名，登录信息标记为未匹配。
             registered = matches[0] if len(matches) == 1 else None
             accounts = registered["accounts"] if registered else []
-            enabled_accounts = [account for account in accounts if account["enabled"]]
+            enabled_accounts = [
+                account for account in accounts if account["enabled"]
+            ]
             # 只有唯一启用账号带有绑定时才自动指定；多个设备由该账号的领取规则筛选。
-            account = enabled_accounts[0] if registered and registered["enabled"] and len(enabled_accounts) == 1 else None
+            account = (
+                enabled_accounts[0]
+                if registered
+                and registered["enabled"]
+                and len(enabled_accounts) == 1
+                else None
+            )
             login_devices = account["login_device_ids"] if account else []
-            account_name = account["account_name"] if account and login_devices else ""
+            account_name = (
+                account["account_name"] if account and login_devices else ""
+            )
             run_device = login_devices[0] if len(login_devices) == 1 else ""
             shop_info = {
                 "shop_key": registered["shop_key"] if registered else None,
                 "name": shop,
                 "channel": channel,
-                "platform": registered["platform"] if registered else None,
+                "platform": registered["platform"] if registered else platform,
                 "accounts": [
                     {
-                        key: item[key]
+                        key: acc[key]
                         for key in (
                             "account_name",
                             "login_id",
@@ -459,50 +567,77 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                             "enabled",
                             "login_device_ids",
                         )
-                        if key in item
+                        if key in acc
                     }
-                    # Worker 领取后才能按实际设备筛选账号，复制时保留店铺的全部候选。
-                    for item in accounts
+                    for acc in accounts
                 ],
             }
-            # 缺少可执行应用或飞书引用时，仍保留任务副本，并在提交事务前暂停。
-            runnable = bool(app and app["enabled"] and record_id)
-            payload = {
-                "mode": "once",
-                "shop": shop,
-                "record_id": record_id,
-                "legacy_source_id": source_id,
-                "channel_task": source,
-                "shop_info": shop_info,
-                "account_name": account_name or None,
-            }
-            # 保留旧网关提供的业务对象。拼多多缺少业务对象时由自身按 record_id 查飞书。
             business = next(
-                (item[key] for key in ("task_param", "task_params", "payload") if isinstance(item.get(key), dict)),
-                {},
+                (
+                    item[key]
+                    for key in ("task_param", "task_params", "payload")
+                    if isinstance(item.get(key), dict)
+                ),
+                None,
             )
-            payload["task_param"] = business
-            if not runnable:
-                payload["copy_note"] = (
-                    "缺少飞书记录 ID" if app and app["enabled"] else "该渠道没有可用的上架应用"
+            # 缺应用 / 未启用 / 无 record_id → 暂停副本；否则飞书准备 + 下游上架。
+            runnable = bool(app and app.get("enabled") and record_id)
+            if runnable:
+                payload = _merge_publish_payload(
+                    app,
+                    shop=shop,
+                    record_id=record_id,
+                    channel=channel,
+                    source=source,
+                    shop_info=shop_info,
+                    account_name=account_name or None,
+                    business=business,
+                    legacy_source_id=source_id,
                 )
-            create_task = create_feishu_preparation if runnable else store.create_dispatch_task
-            task = create_task(
-                conn,
-                job=app["job_name"] if runnable else "legacy_channel_copy",
-                payload=payload,
-                env_packages=(app.get("env_packages") or [platform]) if runnable else [],
-                **({"platform": platform} if runnable else {}),
-                shop_key=registered["shop_key"] if registered and registered["enabled"] else "",
-                account_name=account_name,
-                device_id=run_device,
-            )
-            if not runnable:
+                task = _create_prepare_then_publish(
+                    conn,
+                    app=app,
+                    platform=platform,
+                    payload=payload,
+                    shop_key=(
+                        registered["shop_key"]
+                        if registered and registered["enabled"]
+                        else ""
+                    ),
+                    account_name=account_name,
+                    device_id=run_device,
+                )
+            else:
+                payload = {
+                    "mode": "once",
+                    "shop": shop,
+                    "record_id": record_id,
+                    "legacy_source_id": source_id,
+                    "channel_task": source,
+                    "shop_info": shop_info,
+                    "account_name": account_name or None,
+                    "copy_note": (
+                        "缺少飞书记录 ID"
+                        if app and app.get("enabled")
+                        else f"请先在「应用」中启用 {job_name or channel}"
+                    ),
+                }
+                if isinstance(business, dict) and business:
+                    payload["task_param"] = business
+                task = store.create_dispatch_task(
+                    conn,
+                    job="legacy_channel_copy",
+                    payload=payload,
+                )
                 task = store.pause_dispatch(conn, task["task_id"])
             copied.append(task)
     for task in copied:
         publish_task_event(kind="task_created", task=task)
-    return {"imported": len(copied), "skipped": len(task_ids) - len(copied), "unsupported": 0}
+    return {
+        "imported": len(copied),
+        "skipped": max(0, len(task_ids) - len(copied)),
+        "unsupported": unsupported,
+    }
 
 
 @router.post("/product-tasks", dependencies=[Depends(require_perm("product:write"))])
@@ -525,7 +660,7 @@ def admin_create_product(request: Request, body: AdminCreateProduct):
     dependencies=[Depends(require_perm("product:write")), Depends(require_perm("dispatch:write"))],
 )
 def admin_import_product(request: Request, body: AdminImportProduct):
-    """导入排队商品，或导入用户明确选中的排队、失败商品。"""
+    """导入本地商品队列：按渠道走「飞书准备 → 下游上架」（抖音 / 拼多多 / 天猫）。"""
     channel, shop = body.channel.strip(), body.shop.strip()
     task_ids = list(dict.fromkeys(body.task_ids or []))
     if task_ids and (channel or shop):
@@ -535,12 +670,12 @@ def admin_import_product(request: Request, body: AdminImportProduct):
     db = _db(request)
     imported = []
     skipped = 0
+    unsupported = 0
     # 新连接隔离请求事务；先取得 SQLite 写锁，再读来源，避免重复点击导入同一批。
     with db.lock, session(db.path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        app = store.get_app_by_job(conn, "doudian_publish")
-        if not app or not app.get("enabled"):
-            raise HTTPException(400, "请先在「应用」中添加并启用 doudian_publish")
+        app_cache: dict[str, dict | None] = {}
+        registered_shops = catalog.list_shops(conn, include_account_password=True)
         if task_ids:
             # SQLite 占位符按选择数生成，任务 ID 始终作为绑定参数传入。
             placeholders = ", ".join("?" for _ in task_ids)
@@ -558,16 +693,97 @@ def admin_import_product(request: Request, body: AdminImportProduct):
             ).fetchall()
         for item in items:
             record_id = (item["record_id"] or "").strip()
+            item_channel = str(item["channel"] or "").strip()
+            item_shop = str(item["shop"] or "").strip()
             if not record_id:
                 skipped += 1
                 continue
-            source = dict(item)
-            source["record_id"] = record_id
-            task = store.create_dispatch_task(
+            target = _channel_publish_target(item_channel)
+            if not target:
+                unsupported += 1
+                skipped += 1
+                continue
+            job_name, platform = target
+            if job_name not in app_cache:
+                app_cache[job_name] = store.get_app_by_job(conn, job_name)
+            app = app_cache.get(job_name)
+            if not app or not app.get("enabled"):
+                raise HTTPException(
+                    400,
+                    f"请先在「应用」中添加并启用 {job_name}（渠道：{item_channel}）",
+                )
+            source = {
+                "task_id": item["task_id"],
+                "record_id": record_id,
+                "link_no": item["link_no"] or "",
+                "channel": item_channel,
+                "shop": item_shop,
+            }
+            matches = [
+                entry
+                for entry in registered_shops
+                if entry["name"] == item_shop and entry["channel"] == item_channel
+            ]
+            registered = matches[0] if len(matches) == 1 else None
+            accounts = registered["accounts"] if registered else []
+            enabled_accounts = [
+                account for account in accounts if account["enabled"]
+            ]
+            account = (
+                enabled_accounts[0]
+                if registered
+                and registered["enabled"]
+                and len(enabled_accounts) == 1
+                else None
+            )
+            login_devices = account["login_device_ids"] if account else []
+            account_name = (
+                account["account_name"] if account and login_devices else ""
+            )
+            run_device = login_devices[0] if len(login_devices) == 1 else ""
+            shop_info = {
+                "shop_key": registered["shop_key"] if registered else None,
+                "name": item_shop,
+                "channel": item_channel,
+                "platform": registered["platform"] if registered else platform,
+                "accounts": [
+                    {
+                        key: acc[key]
+                        for key in (
+                            "account_name",
+                            "login_id",
+                            "phone",
+                            "password",
+                            "enabled",
+                            "login_device_ids",
+                        )
+                        if key in acc
+                    }
+                    for acc in accounts
+                ],
+            }
+            payload = _merge_publish_payload(
+                app,
+                shop=item_shop,
+                record_id=record_id,
+                channel=item_channel,
+                source=source,
+                shop_info=shop_info,
+                account_name=account_name or None,
+                legacy_source_id=item["task_id"],
+            )
+            task = _create_prepare_then_publish(
                 conn,
-                job="doudian_publish",
-                payload={"mode": "once", "shop": item["shop"], "channel_task": source},
-                env_packages=app.get("env_packages") or [],
+                app=app,
+                platform=platform,
+                payload=payload,
+                shop_key=(
+                    registered["shop_key"]
+                    if registered and registered["enabled"]
+                    else ""
+                ),
+                account_name=account_name,
+                device_id=run_device,
             )
             # 在同一事务标记来源，创建失败时两边一并回滚。
             conn.execute(
@@ -578,7 +794,11 @@ def admin_import_product(request: Request, body: AdminImportProduct):
             imported.append(task)
     for task in imported:
         publish_task_event(kind="task_created", task=task)
-    return {"imported": len(imported), "skipped": skipped}
+    return {
+        "imported": len(imported),
+        "skipped": skipped,
+        "unsupported": unsupported,
+    }
 
 
 @router.post(

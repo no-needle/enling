@@ -2,7 +2,7 @@
   <div>
     <el-alert
       v-if="legacy"
-      title="支持复制全渠道、全部状态的任务。缺少上架应用或飞书记录 ID 的任务复制后显示为已暂停。"
+      title="抖音 / 拼多多 / 天猫复制后先建「飞书准备」，成功后再自动生成下游上架任务。缺少应用或飞书记录 ID 的任务会暂停。"
       type="info"
       :closable="false"
       class="toolbar"
@@ -124,8 +124,7 @@ const selected = ref([])
 const lastQuery = ref({})
 const filter = reactive({ channel: '', shop: '', status: '' })
 
-// 旧队列里可以复制的渠道。后端 LEGACY_CHANNEL_JOBS 决定真正能落地的应用，
-
+// 旧队列可复制全渠道；后端 LEGACY_CHANNEL_JOBS 决定真正能落地的上架应用。
 const form = reactive({
   channel: '抖音',
   shop: '示例店铺',
@@ -154,6 +153,7 @@ async function load() {
   }
 }
 
+/** 旧队列：有 task_id + 店铺 + 渠道即可复制；新队列：排队中/失败且有 record_id。 */
 function canJoin(row) {
   if (legacy.value) {
     return Boolean(row.task_id && row.shop?.trim() && row.channel?.trim())
@@ -170,10 +170,10 @@ async function joinTasks(tasks) {
     const { imported, skipped, unsupported } = legacy.value
       ? await copyLegacyProductTasks({ ...lastQuery.value, task_ids })
       : await importProductTasks({ task_ids })
-    // unsupported 是该渠道还没配上架应用（快手小店、天猫等），要和「重复/不可用」分开说。
+    // unsupported：渠道不在抖音/拼多多/天猫映射里；skipped：重复或不可用。
     const notes = []
     if (skipped) notes.push(`跳过 ${skipped} 条重复或不可用的任务`)
-    if (unsupported) notes.push(`${unsupported} 条渠道尚无上架应用`)
+    if (unsupported) notes.push(`${unsupported} 条渠道未支持（已暂停）`)
     if (notes.length) {
       ElMessage.warning(`已加入 ${imported} 条，${notes.join('，')}`)
     } else {

@@ -92,10 +92,20 @@
       <el-table-column label="计划" width="150">
         <template #default="{ row }">
           <div>{{ scheduleLabel(row) }}</div>
-          <div v-if="row.next_run_at" class="muted">{{ row.next_run_at }}</div>
+          <div v-if="row.next_run_at" class="muted">{{ formatDateTime(row.next_run_at) }}</div>
         </template>
       </el-table-column>
       <el-table-column prop="status" label="状态" width="90" />
+      <el-table-column label="最近一次执行" min-width="215">
+        <template #default="{ row }">
+          <template v-if="row.started_at != null">
+            <div>开始 {{ formatRunTime(row.started_at) }}</div>
+            <div class="muted">结束 {{ formatRunTime(row.finished_at) }}</div>
+            <div class="muted">耗时 {{ formatRunDuration(row.duration_sec) }}</div>
+          </template>
+          <span v-else>—</span>
+        </template>
+      </el-table-column>
       <el-table-column label="参数" min-width="160">
         <template #default="{ row }">
           <button type="button" class="json-preview" aria-label="查看任务详情" @click.stop="viewPayload(row)">
@@ -176,6 +186,9 @@
         </el-table-column>
         <el-table-column label="结束时间" min-width="155">
           <template #default="{ row }">{{ formatRunTime(row.finished_at) }}</template>
+        </el-table-column>
+        <el-table-column label="耗时" min-width="110">
+          <template #default="{ row }">{{ formatRunDuration(row.duration_sec) }}</template>
         </el-table-column>
         <el-table-column prop="device_id" label="执行设备" min-width="90" />
         <el-table-column prop="status" label="结果" min-width="90" />
@@ -304,7 +317,6 @@
           <el-date-picker
             v-model="form.expires_at"
             type="datetime"
-            value-format="YYYY-MM-DDTHH:mm:ss"
             placeholder="选择过期时间"
             style="width: 100%"
           />
@@ -321,7 +333,6 @@
           <el-date-picker
             v-model="form.once_at"
             type="datetime"
-            value-format="YYYY-MM-DDTHH:mm:ss"
             placeholder="选择时间"
             style="width: 100%"
           />
@@ -429,6 +440,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { hasPerm, isLoggedIn } from '../auth'
 import JsonNode from '../components/JsonNode.vue'
+import { formatDateTime, formatUnixSeconds } from '../utils/datetime'
 import {
   batchDispatch,
   cancelDispatch,
@@ -475,7 +487,18 @@ let taskLogTimer
 const canReadTaskLogs = computed(() => !isLoggedIn() || (hasPerm('dispatch:read') && hasPerm('log:read')))
 
 function formatRunTime(value) {
-  return value == null ? '—' : new Date(value * 1000).toLocaleString()
+  // started_at / finished_at 是 Unix 秒；统一按北京时间展示
+  return formatUnixSeconds(value)
+}
+
+// 接口返回秒。短批次保留小数，较长批次按小时、分钟和秒展示。
+function formatRunDuration(value) {
+  if (value == null) return '—'
+  if (value < 60) return `${value.toFixed(2)} 秒`
+  const seconds = Math.floor(value)
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor(seconds / 60) % 60
+  return `${hours ? `${hours} 小时 ` : ''}${minutes} 分 ${seconds % 60} 秒`
 }
 
 async function openTaskRuns(row) {
@@ -638,14 +661,9 @@ const shopAccounts = computed(() => {
 })
 
 function formatExpires(value) {
+  // expires_at 为 UTC ISO；空表示永不过期
   if (!value) return '永不过期'
-  try {
-    const d = new Date(value)
-    if (Number.isNaN(d.getTime())) return value
-    return d.toLocaleString()
-  } catch {
-    return value
-  }
+  return formatDateTime(value, value)
 }
 
 function buildExpirePayload() {
@@ -663,8 +681,7 @@ function buildExpirePayload() {
     return { expire_in_sec: sec }
   }
   if (!form.expires_at) throw new Error('请选择过期时刻')
-  const iso = form.expires_at.endsWith('Z') ? form.expires_at : `${form.expires_at}Z`
-  return { expires_at: iso }
+  return { expires_at: form.expires_at.toISOString() }
 }
 
 function accountOptionLabel(account) {
@@ -981,7 +998,7 @@ async function onCreate() {
       ElMessage.error('请选择执行时间')
       return
     }
-    schedule_expr = form.once_at.endsWith('Z') ? form.once_at : `${form.once_at}Z`
+    schedule_expr = form.once_at.toISOString()
   } else if (form.schedule_type === 'cron') {
     schedule_expr = cronExpression.value
     if (schedule_expr.split(/\s+/).length !== 5) {
@@ -994,6 +1011,14 @@ async function onCreate() {
 
   const upstreamJob = form.upstream_job
   const downstreamJob = form.downstream_job
+  if (upstreamJob === 'feishu_prepare_product') {
+    // 与网关使用相同的三个来源，允许任务参数中的渠道引用或业务对象提供记录 ID。
+    const recordIds = [payload?.record_id, payload?.task_param?.record_id, payload?.channel_task?.record_id]
+    if (!recordIds.some((id) => typeof id === 'string' && id.trim())) {
+      ElMessage.error('请选择飞书记录：任务参数需要有效的 record_id')
+      return
+    }
+  }
   let downstreamPayload = payload
   let upstream
   if (upstreamJob && upstreamJob !== 'feishu_prepare_product') {
