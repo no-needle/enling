@@ -61,7 +61,7 @@ def test_doudian_new_queue_reference_loads_feishu_before_publish(monkeypatch):
         assert product["销售渠道"] == "抖音"
         assert options["shop"] == "店A"
         assert options["do_submit"] is False
-        assert options["login_phone"] == "13900000002"
+        assert options["login_phone"] == "19100000002"
         return {"block": []}
 
     monkeypatch.setattr(doudian_publish, "load_envs", lambda *args: None)
@@ -72,9 +72,16 @@ def test_doudian_new_queue_reference_loads_feishu_before_publish(monkeypatch):
         "shop": "外层旧店铺", "_worker_device_id": "box-b",
         "shop_info": {"name": "店A", "channel": "抖音", "accounts": [
             {"account_name": "13900000001", "enabled": True, "login_device_ids": ["box-a"]},
-            {"account_name": "13900000002", "login_id": "不同标识", "enabled": True, "login_device_ids": ["box-b"]},
+            {
+                "account_name": "运营B",
+                "phone": "19100000002",
+                "login_id": "19100000002",
+                "enabled": True,
+                "login_device_ids": ["box-b"],
+            },
         ]}, "run_device_id": ["box-a", "box-b"],
         "task_param": {"link_no": "L1"}, "do_submit": False,
+        "account_name": "运营B",
     })
     assert result["ok"]
 

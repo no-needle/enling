@@ -79,6 +79,11 @@
         </template>
       </el-table-column>
       <el-table-column prop="priority" label="优先级" width="70" />
+      <el-table-column label="过期" width="160">
+        <template #default="{ row }">
+          {{ formatExpires(row.expires_at) }}
+        </template>
+      </el-table-column>
       <el-table-column label="设备" width="110">
         <template #default="{ row }">
           {{ (row.device_ids || []).join('、') || row.device_id || '任意' }}
@@ -237,7 +242,7 @@
             />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="form.shop_key" :label="form.downstream_job ? '下游子账号' : '子账号'">
+        <el-form-item v-if="form.shop_key" :label="form.downstream_job ? '下游账号' : '账号'">
           <el-select
             v-model="form.account_name"
             clearable
@@ -248,7 +253,7 @@
             <el-option
               v-for="a in shopAccounts"
               :key="a.account_name"
-              :label="a.account_name"
+              :label="accountOptionLabel(a)"
               :value="a.account_name"
             />
           </el-select>
@@ -279,11 +284,37 @@
             />
           </el-select>
         </el-form-item>
-        <el-form-item :label="form.downstream_job ? '下游定时计划' : '定时计划'" required>
+        <el-form-item label="过期时间">
+          <el-radio-group v-model="form.expire_mode">
+            <el-radio-button value="never">永不过期</el-radio-button>
+            <el-radio-button value="next_midnight">第二天 0 点</el-radio-button>
+            <el-radio-button value="duration">自定义时长</el-radio-button>
+            <el-radio-button value="absolute">指定时刻</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="form.expire_mode === 'duration'" label="时长" required>
+          <el-input-number v-model="form.expire_amount" :min="1" :max="999999" />
+          <el-select v-model="form.expire_unit" style="width: 100px; margin-left: 8px">
+            <el-option label="分钟" value="minute" />
+            <el-option label="小时" value="hour" />
+            <el-option label="天" value="day" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-if="form.expire_mode === 'absolute'" label="到期时刻" required>
+          <el-date-picker
+            v-model="form.expires_at"
+            type="datetime"
+            value-format="YYYY-MM-DDTHH:mm:ss"
+            placeholder="选择过期时间"
+            style="width: 100%"
+          />
+        </el-form-item>
+        <el-form-item :label="form.schedule_type === 'cron' && (form.upstream_job || form.downstream_job)
+          ? '上游定时计划' : form.downstream_job ? '下游定时计划' : '定时计划'" required>
           <el-radio-group v-model="form.schedule_type">
             <el-radio-button value="immediate">立即</el-radio-button>
             <el-radio-button value="once_at">定点一次</el-radio-button>
-            <el-radio-button value="cron" :disabled="Boolean(form.upstream_job || form.downstream_job)">Cron</el-radio-button>
+            <el-radio-button value="cron">Cron</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item v-if="form.schedule_type === 'once_at'" label="执行时间" required>
@@ -295,10 +326,39 @@
             style="width: 100%"
           />
         </el-form-item>
-        <el-form-item v-if="form.schedule_type === 'cron'" label="Cron 表达式" required>
-          <el-input v-model="form.cron_expr" placeholder="*/5 * * * *" />
-        </el-form-item>
-        <el-form-item v-if="form.schedule_type !== 'cron' && !form.downstream_job" label="上游应用">
+        <template v-if="form.schedule_type === 'cron'">
+          <el-form-item label="重复规则" required>
+            <el-select v-model="form.cron_mode">
+              <el-option label="每隔几分钟" value="interval" />
+              <el-option label="每天定时" value="daily" />
+              <el-option label="每周定时" value="weekly" />
+              <el-option label="自定义表达式" value="custom" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="form.cron_mode === 'interval'" label="执行间隔" required>
+            <el-select v-model="form.cron_interval">
+              <el-option v-for="minutes in cronIntervals" :key="minutes"
+                :label="`每 ${minutes} 分钟`" :value="minutes" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="form.cron_mode === 'weekly'" label="执行日期" required>
+            <el-select v-model="form.cron_days" multiple placeholder="选择星期">
+              <el-option v-for="day in cronWeekdays" :key="day.value"
+                :label="day.label" :value="day.value" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="['daily', 'weekly'].includes(form.cron_mode)" label="北京时间" required>
+            <el-time-picker v-model="form.cron_time" format="HH:mm" value-format="HH:mm"
+              placeholder="选择执行时间" />
+          </el-form-item>
+          <el-form-item v-if="form.cron_mode === 'custom'" label="Cron 表达式" required>
+            <el-input v-model="form.cron_expr" placeholder="分 时 日 月 周（UTC）" />
+          </el-form-item>
+          <el-form-item v-else-if="cronExpression" label="Cron（UTC）">
+            <code>{{ cronExpression }}</code>
+          </el-form-item>
+        </template>
+        <el-form-item v-if="!form.downstream_job" label="上游应用">
           <el-select v-model="form.upstream_job" clearable filterable placeholder="可选，成功后创建当前任务"
             @change="form.upstream_result_key = form.upstream_job === 'feishu_prepare_product' ? 'task_param' : ''">
             <el-option v-if="form.job === 'doudian_publish'" label="飞书上架数据准备" value="doudian_prepare_feishu" />
@@ -306,7 +366,7 @@
               :label="app.display_name || app.job_name" :value="app.job_name" />
           </el-select>
         </el-form-item>
-        <template v-if="form.schedule_type !== 'cron' && form.upstream_job && form.upstream_job !== 'doudian_prepare_feishu'">
+        <template v-if="form.upstream_job && form.upstream_job !== 'doudian_prepare_feishu'">
           <el-form-item label="上游运行设备">
             <el-select v-model="form.upstream_device_ids" multiple filterable clearable placeholder="可选，留空由可用 Worker 领取">
               <el-option v-for="device in devices" :key="device.device_id"
@@ -324,12 +384,12 @@
             <div class="mapping-hint">上方填写从上游结果取哪个字段，这里填写写入下游参数 JSON 的键名（默认 task_param）。</div>
           </el-form-item>
         </template>
-        <el-form-item v-if="form.schedule_type !== 'cron' && !form.upstream_job" label="下游应用">
+        <el-form-item v-if="!form.upstream_job" label="下游应用">
           <el-select v-model="form.downstream_job" clearable filterable placeholder="可选，当前任务成功后创建">
             <el-option v-for="app in apps" :key="app.job_name" :label="app.display_name || app.job_name" :value="app.job_name" />
           </el-select>
         </el-form-item>
-        <template v-if="form.schedule_type !== 'cron' && form.downstream_job">
+        <template v-if="form.downstream_job">
           <el-form-item label="下游运行设备">
             <el-select v-model="form.downstream_device_ids" multiple filterable clearable placeholder="留空由可用 Worker 领取">
               <el-option v-for="device in devices" :key="device.device_id"
@@ -531,16 +591,84 @@ const form = reactive({
   device_ids: [],
   shop_key: '',
   account_name: '',
+  expire_mode: 'never',
+  expire_amount: 1,
+  expire_unit: 'hour',
+  expires_at: '',
   schedule_type: 'immediate',
   once_at: '',
+  cron_mode: 'interval',
+  cron_interval: 5,
+  cron_time: '09:00',
+  cron_days: [1],
   cron_expr: '*/5 * * * *',
   payload_text: '{\n  "mode": "once"\n}',
+})
+
+// 只提供能整除一小时的间隔，确保整点前后的实际执行间隔相同。
+const cronIntervals = [1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60]
+const cronWeekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+  .map((label, index) => ({ label, value: (index + 1) % 7 }))
+
+const cronExpression = computed(() => {
+  if (form.cron_mode === 'custom') return form.cron_expr.trim()
+  if (form.cron_mode === 'interval') {
+    const minutes = form.cron_interval
+    return `${minutes === 60 ? '0' : `*/${minutes}`} * * * *`
+  }
+  if (!form.cron_time) return ''
+  const [hour, minute] = form.cron_time.split(':').map(Number)
+  // 调度服务用 UTC 匹配 Cron。北京时间早上八点前还需把每周执行日回拨一天。
+  const utcHour = (hour + 16) % 24
+  if (form.cron_mode === 'daily') return `${minute} ${utcHour} * * *`
+  if (!form.cron_days.length) return ''
+  const utcDays = form.cron_days
+    .map((day) => (day + (hour < 8 ? 6 : 0)) % 7)
+    .sort((a, b) => a - b)
+  return `${minute} ${utcHour} * * ${utcDays.join(',')}`
 })
 
 const shopAccounts = computed(() => {
   const s = shops.value.find((x) => x.shop_key === form.shop_key)
   return (s?.accounts || []).filter((a) => a.enabled)
 })
+
+function formatExpires(value) {
+  if (!value) return '永不过期'
+  try {
+    const d = new Date(value)
+    if (Number.isNaN(d.getTime())) return value
+    return d.toLocaleString()
+  } catch {
+    return value
+  }
+}
+
+function buildExpirePayload() {
+  if (form.expire_mode === 'never') {
+    return { expire_preset: 'never' }
+  }
+  if (form.expire_mode === 'next_midnight') {
+    return { expire_preset: 'next_midnight' }
+  }
+  if (form.expire_mode === 'duration') {
+    const n = Number(form.expire_amount) || 0
+    if (n <= 0) throw new Error('请填写有效时长')
+    const unit = form.expire_unit
+    const sec = unit === 'day' ? n * 86400 : unit === 'hour' ? n * 3600 : n * 60
+    return { expire_in_sec: sec }
+  }
+  if (!form.expires_at) throw new Error('请选择过期时刻')
+  const iso = form.expires_at.endsWith('Z') ? form.expires_at : `${form.expires_at}Z`
+  return { expires_at: iso }
+}
+
+function accountOptionLabel(account) {
+  const phone = account.phone || account.login_id
+  return phone && phone !== account.account_name
+    ? `${account.account_name}（${phone}）`
+    : account.account_name
+}
 
 const detailPayload = computed(() => detailTask.value?.payload ?? {})
 const detailSource = computed(() => detailPayload.value.channel_task ?? {})
@@ -615,8 +743,11 @@ const formattedPayload = computed(() => {
       name: detailShop.value?.name || detailShopName.value || null,
       channel: detailShop.value?.channel || detailChannel.value || null,
       platform: detailShop.value?.platform || null,
-      accounts: detailAccounts.value.map(({ account_name, login_id, enabled }) => ({
-        account_name, login_id, enabled,
+      accounts: detailAccounts.value.map(({ account_name, login_id, phone, enabled }) => ({
+        account_name,
+        login_id,
+        phone: phone || login_id || '',
+        enabled,
       })),
     },
   }), null, 2)
@@ -838,15 +969,17 @@ async function onCreate() {
     }
     schedule_expr = form.once_at.endsWith('Z') ? form.once_at : `${form.once_at}Z`
   } else if (form.schedule_type === 'cron') {
-    schedule_expr = form.cron_expr?.trim() || ''
-    if (!schedule_expr) {
-      ElMessage.error('请填写 Cron')
+    schedule_expr = cronExpression.value
+    if (schedule_expr.split(/\s+/).length !== 5) {
+      ElMessage.error(form.cron_mode === 'custom'
+        ? '请填写五段 Cron 表达式'
+        : '请选择完整的重复执行时间')
       return
     }
   }
 
-  const upstreamJob = form.schedule_type === 'cron' ? '' : form.upstream_job
-  const downstreamJob = form.schedule_type === 'cron' ? '' : form.downstream_job
+  const upstreamJob = form.upstream_job
+  const downstreamJob = form.downstream_job
   let downstreamPayload = payload
   let upstream
   if (upstreamJob && upstreamJob !== 'doudian_prepare_feishu') {
@@ -879,6 +1012,13 @@ async function onCreate() {
       target_key: form.upstream_target_key.trim() || 'task_param',
     }
   }
+  let expireFields
+  try {
+    expireFields = buildExpirePayload()
+  } catch (e) {
+    ElMessage.warning(e.message || '过期时间无效')
+    return
+  }
   creating.value = true
   try {
     await createDispatch({
@@ -895,6 +1035,7 @@ async function onCreate() {
       priority: Number(form.priority) || 0,
       schedule_type: form.schedule_type,
       schedule_expr,
+      ...expireFields,
       prepare_feishu: upstreamJob === 'doudian_prepare_feishu',
       upstream,
     })

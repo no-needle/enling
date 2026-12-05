@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
-"""设备 / 店铺 / 子账号目录（管理端 CRUD）。
+"""设备 / 店铺 / 账号目录（管理端 CRUD）。
 
+账号字段：account_name（登录账号）、password（平台密码）、login_id（手机号，API 亦作 phone）。
 创建调度任务时可引用：选店铺写入 payload 的 shop/销售店铺，选设备做路由。
 """
 
@@ -284,8 +285,41 @@ def _shop_public(row: dict[str, Any], accounts: list[dict[str, Any]] | None = No
     }
 
 
+def _account_public(
+    row: sqlite3.Row | dict[str, Any], *, include_password: bool = False
+) -> dict[str, Any]:
+    """账号对外结构。
+
+    ``login_id`` 列语义为手机号；同时输出 ``phone``。管理端默认不回传明文密码，
+    仅给 ``has_password``；任务注入时可 ``include_password=True``。
+    """
+    r = dict(row)
+    phone = str(r.get("login_id") or "").strip()
+    password = str(r.get("password") or "")
+    out: dict[str, Any] = {
+        "id": r["id"],
+        "shop_id": r["shop_id"],
+        "account_name": r["account_name"],
+        "login_id": phone,
+        "phone": phone,
+        "has_password": bool(password.strip()),
+        "login_device_ids": json.loads(r["login_device_ids_json"]),
+        "note": r.get("note") or "",
+        "enabled": bool(r["enabled"]),
+        "created_at": r["created_at"],
+        "updated_at": r["updated_at"],
+    }
+    if include_password:
+        out["password"] = password
+    return out
+
+
 def list_accounts(
-    conn: sqlite3.Connection, shop_id: int, *, enabled_only: bool = False
+    conn: sqlite3.Connection,
+    shop_id: int,
+    *,
+    enabled_only: bool = False,
+    include_password: bool = False,
 ) -> list[dict[str, Any]]:
     if enabled_only:
         rows = conn.execute(
@@ -306,23 +340,16 @@ def list_accounts(
             (shop_id,),
         ).fetchall()
     return [
-        {
-            "id": r["id"],
-            "shop_id": r["shop_id"],
-            "account_name": r["account_name"],
-            "login_id": r["login_id"] or "",
-            "login_device_ids": json.loads(r["login_device_ids_json"]),
-            "note": r["note"] or "",
-            "enabled": bool(r["enabled"]),
-            "created_at": r["created_at"],
-            "updated_at": r["updated_at"],
-        }
-        for r in rows
+        _account_public(r, include_password=include_password) for r in rows
     ]
 
 
 def get_shop_by_key(
-    conn: sqlite3.Connection, shop_key: str, *, with_accounts: bool = True
+    conn: sqlite3.Connection,
+    shop_key: str,
+    *,
+    with_accounts: bool = True,
+    include_account_password: bool = False,
 ) -> dict[str, Any] | None:
     row = conn.execute(
         "SELECT * FROM shops WHERE shop_key = ?", ((shop_key or "").strip(),)
@@ -330,12 +357,22 @@ def get_shop_by_key(
     if not row:
         return None
     d = dict(row)
-    acc = list_accounts(conn, int(d["id"])) if with_accounts else []
+    acc = (
+        list_accounts(
+            conn, int(d["id"]), include_password=include_account_password
+        )
+        if with_accounts
+        else []
+    )
     return _shop_public(d, acc)
 
 
 def get_shop_by_id(
-    conn: sqlite3.Connection, shop_id: int, *, with_accounts: bool = True
+    conn: sqlite3.Connection,
+    shop_id: int,
+    *,
+    with_accounts: bool = True,
+    include_account_password: bool = False,
 ) -> dict[str, Any] | None:
     row = conn.execute(
         "SELECT * FROM shops WHERE id = ?", (int(shop_id),)
@@ -343,7 +380,13 @@ def get_shop_by_id(
     if not row:
         return None
     d = dict(row)
-    acc = list_accounts(conn, int(d["id"])) if with_accounts else []
+    acc = (
+        list_accounts(
+            conn, int(d["id"]), include_password=include_account_password
+        )
+        if with_accounts
+        else []
+    )
     return _shop_public(d, acc)
 
 
@@ -352,6 +395,7 @@ def list_shops(
     *,
     enabled_only: bool = False,
     with_accounts: bool = True,
+    include_account_password: bool = False,
 ) -> list[dict[str, Any]]:
     if enabled_only:
         rows = conn.execute(
@@ -363,7 +407,12 @@ def list_shops(
     for r in rows:
         d = dict(r)
         acc = (
-            list_accounts(conn, int(d["id"]), enabled_only=enabled_only)
+            list_accounts(
+                conn,
+                int(d["id"]),
+                enabled_only=enabled_only,
+                include_password=include_account_password,
+            )
             if with_accounts
             else []
         )
@@ -463,12 +512,25 @@ def _validate_login_devices(conn: sqlite3.Connection, device_ids: list[str]) -> 
             raise ValueError(f"登录设备不存在或未启用: {device_id}")
 
 
+def _resolve_phone(*, phone: str | None = None, login_id: str | None = None) -> str:
+    """API 可传 phone 或 login_id；phone 优先。"""
+    for raw in (phone, login_id):
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if text:
+            return text
+    return ""
+
+
 def create_account(
     conn: sqlite3.Connection,
     shop_key: str,
     *,
     account_name: str,
     login_id: str = "",
+    phone: str | None = None,
+    password: str = "",
     login_device_ids: list[str] | None = None,
     note: str = "",
     enabled: bool = True,
@@ -478,21 +540,24 @@ def create_account(
         raise ValueError(f"店铺不存在: {shop_key}")
     aname = (account_name or "").strip()
     if not aname:
-        raise ValueError("子账号名不能为空")
+        raise ValueError("账号名不能为空")
     devices = list(dict.fromkeys(value.strip() for value in login_device_ids or [] if value.strip()))
     _validate_login_devices(conn, devices)
+    phone_value = _resolve_phone(phone=phone, login_id=login_id)
     now = _now()
     try:
         conn.execute(
             """
             INSERT INTO shop_accounts(
-                shop_id, account_name, login_id, login_device_ids_json, note, enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                shop_id, account_name, login_id, password,
+                login_device_ids_json, note, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 shop["id"],
                 aname,
-                (login_id or "").strip(),
+                phone_value,
+                password or "",
                 json.dumps(devices),
                 (note or "").strip(),
                 1 if enabled else 0,
@@ -501,7 +566,7 @@ def create_account(
             ),
         )
     except sqlite3.IntegrityError as exc:
-        raise ValueError(f"子账号已存在: {aname}") from exc
+        raise ValueError(f"账号已存在: {aname}") from exc
     accounts = list_accounts(conn, int(shop["id"]))
     for a in accounts:
         if a["account_name"] == aname:
@@ -515,6 +580,8 @@ def update_account(
     *,
     account_name: str | None = None,
     login_id: str | None = None,
+    phone: str | None = None,
+    password: str | None = None,
     login_device_ids: list[str] | None = None,
     note: str | None = None,
     enabled: bool | None = None,
@@ -529,16 +596,28 @@ def update_account(
     if login_device_ids is not None:
         devices = list(dict.fromkeys(value.strip() for value in login_device_ids if value.strip()))
         _validate_login_devices(conn, [device for device in devices if device not in previous_devices])
+    # phone / login_id 任一显式传入则更新手机号；都未传则保留。
+    if phone is not None or login_id is not None:
+        phone_value = _resolve_phone(phone=phone, login_id=login_id)
+    else:
+        phone_value = row["login_id"]
+    # 空字符串表示「不改密码」；非空才覆盖（避免编辑其它字段时误清空）。
+    if password is None or password == "":
+        password_value = row["password"] if "password" in row.keys() else ""
+    else:
+        password_value = password
     now = _now()
     conn.execute(
         """
         UPDATE shop_accounts
-        SET account_name = ?, login_id = ?, login_device_ids_json = ?, note = ?, enabled = ?, updated_at = ?
+        SET account_name = ?, login_id = ?, password = ?,
+            login_device_ids_json = ?, note = ?, enabled = ?, updated_at = ?
         WHERE id = ?
         """,
         (
             account_name if account_name is not None else row["account_name"],
-            login_id if login_id is not None else row["login_id"],
+            phone_value,
+            password_value,
             json.dumps(devices),
             note if note is not None else row["note"],
             (
@@ -553,18 +632,7 @@ def update_account(
     refreshed = conn.execute(
         "SELECT * FROM shop_accounts WHERE id = ?", (int(account_id),)
     ).fetchone()
-    r = dict(refreshed)
-    return {
-        "id": r["id"],
-        "shop_id": r["shop_id"],
-        "account_name": r["account_name"],
-        "login_id": r["login_id"] or "",
-        "login_device_ids": json.loads(r["login_device_ids_json"]),
-        "note": r["note"] or "",
-        "enabled": bool(r["enabled"]),
-        "created_at": r["created_at"],
-        "updated_at": r["updated_at"],
-    }
+    return _account_public(refreshed)
 
 
 def delete_account(conn: sqlite3.Connection, account_id: int) -> bool:
@@ -598,7 +666,7 @@ def ensure_default_catalog(conn: sqlite3.Connection) -> None:
             conn,
             shop["shop_key"],
             account_name="主账号",
-            login_id="",
-            note="默认子账号",
+            phone="",
+            note="默认账号",
             enabled=True,
         )

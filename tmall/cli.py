@@ -147,17 +147,56 @@ def cmd_probe_publish(args: argparse.Namespace, session_file: Path) -> int:
 
 
 def _cmd_login(args, _session_file):
-    """复用浏览器登录入口，本地命令只输出成功或失败。"""
+    """复用浏览器登录入口；步骤日志打 stderr，结束打印成功或失败。"""
+    import logging
+
+    from common.runlog import get_logger
+
     from .browser import BrowserLoginError, ensure_login
     from .browser.runtime import launch_tmall_page
 
+    # 点测：根 logger 打到 stderr，子模块 propagate 即可看到步骤。
+    root = logging.getLogger()
+    if not any(isinstance(h, logging.StreamHandler) for h in root.handlers):
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    get_logger("tmall.cli.login")
+
+    phone = (getattr(args, "phone", None) or "").strip()
+    account = (getattr(args, "account", None) or "").strip()
+    password = getattr(args, "password", None) or ""
+    if not str(password).strip() and not phone:
+        print("请提供 --password（配合 --account）或 --phone", file=sys.stderr)
+        return 1
+    if str(password).strip() and not account:
+        print("密码登录需要 --account", file=sys.stderr)
+        return 1
+
+    keep_open = not bool(getattr(args, "close_tab", False))
     try:
-        with launch_tmall_page(cdp_url=args.cdp) as page:
-            ensure_login(page, phone=args.phone)
+        if str(password).strip():
+            print(f"步骤:开始千牛密码登录 account={account}", file=sys.stderr)
+        else:
+            print(
+                f"步骤:开始千牛短信登录 phone=***{phone[-4:]}",
+                file=sys.stderr,
+            )
+        # 点测默认保留标签，方便确认是否点到登录、是否已进工作台。
+        with launch_tmall_page(cdp_url=args.cdp, keep_open=keep_open) as page:
+            # 点测默认 3 分钟，避免静默空等到 ensure_login 的 600s。
+            ensure_login(
+                page,
+                phone=phone or None,
+                account_name=account or None,
+                password=password or None,
+                timeout_sec=float(args.timeout or 180),
+            )
     except BrowserLoginError as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    print("已进入千牛工作台")
+    print("已进入千牛工作台" + ("（标签已保留）" if keep_open else ""))
     return 0
 
 
@@ -165,9 +204,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tmall", description="天猫/千牛 Session 探活")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    login = sub.add_parser("login", help="短信登录千牛工作台")
-    login.add_argument("--phone", required=True, help="登录手机号")
+    login = sub.add_parser("login", help="密码或短信登录千牛工作台")
+    login.add_argument("--phone", default="", help="短信登录手机号（无密码时必填）")
+    login.add_argument("--account", default="", help="密码登录账号名（account_name）")
+    login.add_argument("--password", default="", help="密码登录密码")
     login.add_argument("--cdp", help="自动化 Chrome CDP URL")
+    login.add_argument(
+        "--timeout",
+        type=float,
+        default=180,
+        help="登录总超时秒数（默认 180）",
+    )
+    login.add_argument(
+        "--close-tab",
+        action="store_true",
+        help="结束后关闭本次打开的标签（默认保留以便核对）",
+    )
     login.set_defaults(func=_cmd_login)
 
     sess = sub.add_parser("session", help="Cookie / CDP Session")

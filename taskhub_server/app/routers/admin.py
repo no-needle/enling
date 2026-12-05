@@ -257,7 +257,9 @@ def admin_create_account(
                 db.conn,
                 shop_key,
                 account_name=body.account_name,
+                phone=body.phone,
                 login_id=body.login_id,
+                password=body.password,
                 login_device_ids=body.login_device_ids,
                 note=body.note,
                 enabled=body.enabled,
@@ -282,7 +284,9 @@ def admin_update_account(
                 db.conn,
                 account_id,
                 account_name=body.account_name,
+                phone=body.phone,
                 login_id=body.login_id,
+                password=body.password,
                 login_device_ids=body.login_device_ids,
                 note=body.note,
                 enabled=body.enabled,
@@ -373,7 +377,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
             channel: store.get_app_by_job(conn, job)
             for channel, job in (("抖音", "doudian_publish"), ("拼多多", "pdd_publish"))
         }
-        registered_shops = catalog.list_shops(conn)
+        registered_shops = catalog.list_shops(conn, include_account_password=True)
         for item in items:
             source_id = item.get("task_id")
             record_id = str(item.get("record_id") or "").strip()
@@ -417,7 +421,18 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 "channel": source["channel"],
                 "platform": registered["platform"] if registered else None,
                 "accounts": [
-                    {key: item[key] for key in ("account_name", "login_id", "enabled", "login_device_ids")}
+                    {
+                        key: item[key]
+                        for key in (
+                            "account_name",
+                            "login_id",
+                            "phone",
+                            "password",
+                            "enabled",
+                            "login_device_ids",
+                        )
+                        if key in item
+                    }
                     # Worker 领取后才能按实际设备筛选账号，复制时保留店铺的全部候选。
                     for item in accounts
                 ],
@@ -591,10 +606,9 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
         raise HTTPException(400, "飞书上架数据准备需要配置下游，请在上游应用中选择")
     if body.upstream and body.prepare_feishu:
         raise HTTPException(400, "只能选择一个上游任务")
-    if body.upstream and body.schedule_type == "cron":
-        raise HTTPException(400, "上下游任务目前支持立即或定点一次")
-    if body.prepare_feishu and (body.job != "doudian_publish" or body.schedule_type == "cron"):
-        raise HTTPException(400, "飞书准备仅支持立即或定点执行的抖店上架任务")
+    if body.prepare_feishu and body.job != "doudian_publish":
+        raise HTTPException(400, "飞书上架数据准备仅支持抖店上架任务")
+    recurring = body.schedule_type.strip().lower() in ("cron", "crontab")
     with db.lock, session(db.path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         app = store.get_app_by_job(conn, body.job)
@@ -625,6 +639,9 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
                 schedule_expr=body.schedule_expr,
                 shop_key=body.shop_key,
                 account_name=body.account_name,
+                expires_at=body.expires_at or None,
+                expire_in_sec=body.expire_in_sec,
+                expire_preset=body.expire_preset or "never",
             )
             if body.upstream:
                 upstream = body.upstream
@@ -638,8 +655,18 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
                 upstream_payload["_downstream_config"] = {
                     "task": downstream, "result_key": upstream.result_key.strip(), "target_key": upstream.target_key,
                 }
+                upstream_schedule = {}
+                if recurring:
+                    # 周期配置属于上游。每次成功都生成一条立即执行的下游任务。
+                    upstream_schedule = {
+                        key: downstream[key] for key in (
+                            "schedule_type", "schedule_expr", "expires_at", "expire_in_sec", "expire_preset",
+                        )
+                    }
+                    downstream.update(schedule_type="immediate", schedule_expr="")
                 row = store.create_dispatch_task(
                     conn, job=upstream.job.strip(), payload=upstream_payload,
+                    **upstream_schedule,
                     device_ids=upstream.device_ids,
                     env_packages=upstream_app.get("env_packages") or [], priority=body.priority,
                 )

@@ -33,8 +33,17 @@ def create_feishu_preparation(conn, **downstream):
         value = payload.get(key) or business.get(key)
         if value:
             reference[key] = value
+    schedule = {}
+    if str(downstream.get("schedule_type") or "").strip().lower() in ("cron", "crontab"):
+        # 飞书上游每轮重新查表，商品准备成功后立即创建该轮上架任务。
+        schedule = {
+            key: downstream[key] for key in (
+                "schedule_type", "schedule_expr", "expires_at", "expire_in_sec", "expire_preset",
+            ) if key in downstream
+        }
+        downstream.update(schedule_type="immediate", schedule_expr="")
     return store.create_dispatch_task(
-        conn, job=PREPARE_PRODUCT_JOB, env_packages=["doudian"],
+        conn, job=PREPARE_PRODUCT_JOB, env_packages=["doudian"], **schedule,
         priority=downstream.get("priority", 0),
         payload={
             "platform": "doudian",

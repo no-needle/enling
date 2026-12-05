@@ -21,21 +21,26 @@ python -m tmall probe publish --url "https://sell.publish.tmall.com/router/async
 | api_base | `https://sell.publish.tmall.com` | `--api-base` / `TMALL_API_BASE` |
 | Session | `tmall/.tmall_session.json` | `TMALL_SESSION_FILE` |
 
-发布页入口示例：`https://sell.publish.tmall.com/tmall/ai/category.htm`
+发布页入口示例：`https://sell.publish.tmall.com/tmall/ai/category.htm`  
+任务编排（登录 + Session + 只开类目页）：见 `PUBLISH.md`。
 
 ## 候选接口
 
 | 步骤（对齐抖店） | Method | URL / path | 鉴权备注 | 状态 |
 |------------------|--------|------------|----------|------|
-| 登录探活 | GET | `/` 或发布页 | Cookie（cookie2 / _tb_token_ / unb） | ⏳ |
+| 登录探活 | GET | `/` 或发布页 | Cookie（cookie2 / _tb_token_ / unb） | ✅ |
 | **类目选择（一级）** | GET | `/router/asyncOpt.htm?optType=categorySelectChildren&fromSmart=true` | Cookie；可选 `globalExtendInfo` | ✅ 已抓 |
 | **类目子级** | GET | 同上 + **`catId=<父类目id>`** | Cookie | ✅ 已抓 |
 | **进入发布表单页** | GET | `/tmall/publish.htm`（HTML 文档导航） | Cookie；`catId` + 预填 `kp` | ✅ 已抓 |
-| 表单 schema / 异步组件 | | 进页后的 `asyncOpt` / XHR（待抓） | | ⏳ |
-| 图片上传 | | | 是否需 `_m_h5_tk` | ⏳ |
-| 运费模板 | | | | ⏳ |
-| 保存草稿 | | | | ⏳ |
-| 正式上架提交 | | | | ⏳ |
+| **表单 schema** | — | 内嵌 `window.Json`（非单独 schema XHR） | Cookie；进页即下发 | ✅ 已抓 |
+| **表单异步组件** | POST | `/tmall/asyncOpt.htm?optType=…`（form） | Cookie；勿与 `/router` 混淆 | ✅ 已抓 |
+| **图片上传（主图直传）** | POST | `/tmall/uploadImage` | Cookie；multipart 字段 **`itemImage`**；可带 `_tb_token_` | ✅ 已抓 |
+| **图片上传（素材流）** | POST | `https://stream-upload.taobao.com/api/upload.api` | Cookie；字段 `file`；禁 1×1 | ✅ 已抓 |
+| **运费模板** | POST | `/tmall/asyncOpt.htm?optType=queryTemplateByIdNew` 等 | Cookie + form | ✅ 已抓 |
+| **草稿列表** | GET | `/sell/draftList.json?catId=…` | Cookie | ✅ 已抓 |
+| **草稿预检** | POST | `/tmall/partEdit/previewDraftSubmit.htm?partEditScene=previewDraft` | Cookie；常带 `bx-v`；form：`catId/global/globalExtendInfo/jsonBody` | ✅ |
+| **保存草稿** | POST | `/tmall/submit.htm?submitType=draft` | Cookie；`jsonBody=formValues`；响应看 `models.*` | ✅ 字段+错误响应 |
+| 正式上架提交 | POST | `/tmall/submit.htm` | Cookie + 百侠；字段见 `window.Json.request.submit` | ⏳ 勿实点；字段已见 |
 
 ## 类目接口（已确认）
 
@@ -99,16 +104,199 @@ GET https://sell.publish.tmall.com/tmall/publish.htm
 - `p-20000`：品牌类（value + text）
 - 其它 `p-*`：普通属性字符串或对象
 
-注意：该请求 **Content-Type 是 HTML**，不是 JSON API；真正的表单字段定义一般在进页后的 XHR 里下发。
+注意：该请求 **Content-Type 是 HTML**，不是 JSON API。叶子类目的**整包表单 schema 已 SSR 进 HTML**（见下节），进页后只会再打少量异步接口（运费模板等）。
 
-### 待你补的下一包
+## 表单 schema（已确认）
 
-停在 `publish.htm` 加载完成后，在 Network 里筛 **XHR/Fetch**（排除 aplus 埋点），把：
+来源：`GET /tmall/publish.htm` → HTML 内 `window.Json`（约数十万字符），**不是**单独的 schema XHR。
 
-1. 下发表单/属性的请求（常见仍是 `/router/asyncOpt.htm`，看 `optType`）
-2. 或 `mtop.` 相关接口  
+| 节点 | 含义 |
+|------|------|
+| `models.__fields__` | 字段名清单（主图/标题/属性/SKU/运费/详情等） |
+| `models.keyProp` / `bindProp` / `itemProp` | 关键属性 / 绑定属性 / 商品属性 `dataSource[]` |
+| `models.formValues` | 当前表单值（草稿/预填） |
+| `components.*.uploadConfig` | 各图位上传配置 |
+| `request.*.action` | 提交/草稿/校验相对路径 |
 
-的 **path + optType/参数名** 发过来（勿贴完整 Cookie）。
+本类目（`catId=121414004`，本色刀纸）抽样：
+
+- `keyProp`：品牌 `p-20000`（combobox，必填；`async.childrenUrl=asyncOpt.htm?optType=keyProp&catId=…`）
+- `bindProp`：约 7 项（表层/规格/护翼/尺码/货号等）
+- `itemProp`：约 32 项（产品类型必填等）
+- 必填图位：`mainImagesGroup.images`（1:1 主图，最多 5）、`guideImageGroup.whiteBgImage`（透明素材图）等
+
+进页后自动 XHR（form POST，**不是** `/router`）：
+
+| Method | Path | optType | 作用 |
+|--------|------|---------|------|
+| POST | `/tmall/asyncOpt.htm` | `queryTemplateByIdNew` | 运费模板详情 |
+| POST | `/tmall/asyncOpt.htm` | `querySFExpressEnable` | 顺丰模板开关 |
+| POST | `/tmall/asyncQuery.htm` | `querySaleLimitTemplate` | 区域限售 |
+| GET | `/sell/draftList.json` | — | 草稿列表 |
+
+异步 body（`application/x-www-form-urlencoded`）：
+
+```text
+catId=<叶子类目>
+itemId=<草稿/占位宝贝 id>
+jsonBody=<业务 JSON，可 '{}' >
+globalExtendInfo={"startTraceId":"…","skuDecoupling":"true","fromAIPublish":"true","id":"<itemId>","noIcmp":"true"}
+```
+
+`optType=keyProp` 同源 POST 成功时，响应常为 **`{icmp, noIcmp}`**（组件局部刷新），不一定带顶层 `success`。
+
+HTML / 组件里出现过的其它 `optType`（按需触发，非进页必打）：`itemProp` / `bindProp` / `selectProp` / `aiPublishImageAsyncOpt` / `yinheWhiteBgImage*` / `refreshDeliveryTemplates` / `skuAiBatchImportAsyncRender` / `CHECK` 等。完整列表见 `logs/tmall_publish_html_schema.json`。
+
+提交相关（相对路径，挂在 `/tmall/` 下，body 尚未实抓）：
+
+| action | 用途 |
+|--------|------|
+| `submit.htm` | 正式提交 |
+| `submit.htm?submitType=draft` | 存草稿 |
+| `draftSubmit.htm` | Excel 草稿 |
+| `asyncOpt.htm?optType=CHECK` | 标题等风控校验 |
+
+## 图片上传（已确认）
+
+### 1) 主图直传 `/tmall/uploadImage`
+
+- **Host**：`sell.publish.tmall.com`
+- **Method / Path**：`POST /tmall/uploadImage`（建议 query 带 `_tb_token_`）
+- **Content-Type**：`multipart/form-data`
+- **文件字段名**：**`itemImage`**（前端 Fusion/本地上传默认 `name:"itemImage"`；用 `file` 会报「上传图片不能为空」）
+- **可选**：form 里再带 `_tb_token_`
+- **成功响应**（探活 200×200 PNG）：
+
+```json
+{
+  "imgURL": "//img.alicdn.com/imgextra/…",
+  "fileName": "probe200.png",
+  "code": "0",
+  "size": 475
+}
+```
+
+`code === "0"` 视为成功；把 `imgURL` 补成 `https:` 即可写入表单图位。
+
+组件配置对齐：`uploadConfig.picUploadApi = "/tmall/uploadImage"`，`mediaLocalUpload: true`，主图 `aspectRatio: "1:1"`，`maxItems: 5`。
+
+### 2) 素材流 `stream-upload.taobao.com`
+
+SKU AI 批量等配置的 `uploadAsync`：
+
+```text
+POST https://stream-upload.taobao.com/api/upload.api
+  ?_input_charset=utf-8&appkey=tu&autoCompress=false&compress=false
+  &folderId=0&picCompress=true&watermark=false
+```
+
+- 文件字段：**`file`**
+- 禁止 1×1（`NOT_ALLOW_UPLOAD_1x1_IMAGE`）
+- 成功时 `success: true`，`object.url` / `object.fileId` / `object.pix`
+
+### 3) 详情描述（xiangqing）
+
+- token：`https://xiangqing.wangpu.taobao.com/GetToken.do`
+- 媒体：`https://sell.xiangqing.taobao.com/img/media_upload.htm`
+- 提交：`https://xiangqing.wangpu.taobao.com/template/ajax/commit_item_description.do`
+
+## 草稿 / 提交（已确认字段与错误响应）
+
+来源：`window.Json.request` + 发布页实点「草稿保存」（CDP 监听）。
+
+### 调用链（点草稿）
+
+```text
+1) POST /tmall/partEdit/previewDraftSubmit.htm?partEditScene=previewDraft
+2) POST /tmall/draftSubmit.htm          （Excel/部分草稿通道，易报参数不能为空）
+3) POST /tmall/submit.htm?submitType=draft   （主草稿通道）
+```
+
+预览接口常先打一枪；正式存草稿以 **`submit.htm?submitType=draft`** 为准。  
+页外裸 `requests` / 无百侠的 `fetch` 易落到 `taobao-error` HTML；**页内点击或同源 XHR** 才能拿到 JSON。
+
+### 草稿预检 `previewDraftSubmit.htm`
+
+| 项 | 值 |
+|----|-----|
+| Method / URL | `POST /tmall/partEdit/previewDraftSubmit.htm?partEditScene=previewDraft` |
+| Content-Type | `application/x-www-form-urlencoded` |
+| 表单字段 | `catId` / `global`（icmp_global JSON）/ `globalExtendInfo` / `jsonBody`（≈ formValues） |
+| Header | 成功链路常见 `bx-v: 2.5.37` |
+| 成功响应 | `{"models":{"globalMessage":{"type":"success","data":{"previewData":"…"}}}}` |
+
+### 主草稿 `submit.htm?submitType=draft`
+
+与 `window.Json.request.draftSubmit` 对齐的字段：
+
+| 字段 | 来源 |
+|------|------|
+| `catId` | `global.catId` |
+| `itemId` | `global.id` |
+| `tmSpuPublishType` | `global.tmSpuPublishType`（可空） |
+| `k` | `global.k` |
+| `submitUrlDataKey` | `global.scUrlDataComp` |
+| `roleType` | `global.roleType` |
+| `globalScmExtendInfo` | `global.scmExtendInfo` |
+| `jsonBody` | **整包 `formValues` JSON** |
+| `dbDraftId` | `global.dbDraftId` |
+
+实抓还见到附加 **`globalExtendInfo`**（与 asyncOpt 同形：`startTraceId` / `skuDecoupling` / `fromAIPublish` / `id` / `noIcmp`）。
+
+**错误响应形态**（校验失败，未落草稿）：
+
+```json
+{
+  "models": {
+    "globalMessage": {"type": "error"},
+    "formError": {
+      "title": {
+        "message": [
+          {"type": "error", "code": "CHK_BASIC_REQUIRED", "msg": "商品标题为必填项，不能为空"}
+        ]
+      }
+    }
+  }
+}
+```
+
+注意：顶层往往 **没有** `success` 字段，看 `models.globalMessage.type` + `models.formError`。
+
+实抓异常：`jsonBody.title` 已是非空字符串时，服务端仍可能回 `CHK_BASIC_REQUIRED`（标题为空）。疑似还依赖服务端草稿态 / 字段包装 / 其它必填未齐时的误报，**成功落草稿响应仍待补**。
+
+前端点草稿前还会写 `formError`（未过客户端校验则可能根本不发 `submit.htm`），本类目见过：
+
+- `mainImagesGroup`：`FE_ERROR_SIMPLY_MATERIAL_IMAGES_GROUP_REQUIRED`（1:1主图）
+- `keyProp.p-20000`：品牌必填
+- `bindProp.p-1951808`：是否有护翼
+- `itemProp.p-576146739` / `p-576148035`：产品类型 / 适用场景
+- 一口价：`一口价必须大于0`
+
+写入运行时请走 `engine.updateModels({formValues})` + 组件 `setProps({value})`（仅改 `window.Json` 不够）。
+
+### 正式提交 `submit.htm`
+
+`window.Json.request.submit.fields`：
+
+```text
+isLightCombine / isSetsCombine / combineToNormal / tmSpuPublishType /
+isUnBondedGift / spu_qf_param / catId / itemId / submitUrlDataKey /
+roleType / globalScmExtendInfo / globalBizExtendInfo / jsonBody(=formValues)
+```
+
+**一期不要实点正式上架**；空包软探会被百侠或校验拦住。成功响应形态待补。
+
+### 旁路
+
+| Path | 说明 |
+|------|------|
+| `POST /tmall/draftSubmit.htm` | Excel 草稿；缺参时 `PUB_REQUEST_PARAM_INVALID` / 「参数不能为空」 |
+| `POST /sell/batch/image/detail` | 主图 URL 批量详情（`urls` + `globalExtendInfo`） |
+
+### 待补下一包
+
+1. 草稿 **成功** 响应（`globalMessage.type=success` 且落库）——需标题等字段形态完全过服务端校验  
+2. 正式 `submit.htm` 成功/失败完整包（勿误上架；建议专用测试店）
 
 ## 抓包记录模板
 

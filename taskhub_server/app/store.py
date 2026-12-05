@@ -39,6 +39,7 @@ from .db import (
 from .schedule_util import (
     format_iso,
     next_cron_after,
+    resolve_expires_at,
     resolve_initial_schedule,
     utc_now,
 )
@@ -317,6 +318,9 @@ def create_dispatch_task(
     schedule_expr: str = "",
     shop_key: str = "",
     account_name: str = "",
+    expires_at: str | None = None,
+    expire_in_sec: int | None = None,
+    expire_preset: str | None = None,
 ) -> dict[str, Any]:
     """创建调度任务。
 
@@ -324,6 +328,7 @@ def create_dispatch_task(
     :param shop_key / account_name: 可选，写入任务并注入 payload 店铺字段。
     :param priority: 越大越先被 take。
     :param schedule_type: immediate | once_at | cron
+    :param expires_at / expire_in_sec / expire_preset: 过期；缺省永不过期。
     """
     from . import catalog
 
@@ -340,11 +345,17 @@ def create_dispatch_task(
     multi_devices = candidates if len(candidates) > 1 else []
     sk = (shop_key or "").strip()
     an = (account_name or "").strip()
+    expire_iso = resolve_expires_at(
+        expires_at=expires_at,
+        expire_in_sec=expire_in_sec,
+        expire_preset=expire_preset,
+    )
     body = dict(payload or {})
     # 未指定时保存空数组，领取后由消费者信息补齐。
     body["run_device_id"] = candidates
     if sk:
-        shop = catalog.get_shop_by_key(conn, sk)
+        # 注入任务时带上平台密码，供 Worker 账号密码登录；管理端列表仍脱敏。
+        shop = catalog.get_shop_by_key(conn, sk, include_account_password=True)
         if not shop or not shop.get("enabled"):
             raise ValueError(f"店铺不存在或未启用: {sk}")
         body.setdefault("shop", shop["name"])
@@ -359,13 +370,13 @@ def create_dispatch_task(
                 if a.get("enabled")
             }
             if an not in names:
-                raise ValueError(f"子账号不属于该店铺: {an}")
+                raise ValueError(f"账号不属于该店铺: {an}")
             if an not in enabled:
-                raise ValueError(f"子账号未启用: {an}")
+                raise ValueError(f"账号未启用: {an}")
             account = next(a for a in shop["accounts"] if a["account_name"] == an)
             allowed_devices = account["login_device_ids"]
             if allowed_devices and any(device not in allowed_devices for device in candidates):
-                raise ValueError("指定设备不在该子账号的登录设备列表中")
+                raise ValueError("指定设备不在该账号的登录设备列表中")
             body.setdefault("子账号", an)
             body.setdefault("account_name", an)
             if "shop_info" not in body:
@@ -376,11 +387,19 @@ def create_dispatch_task(
                     "platform": shop["platform"],
                     "accounts": [{
                         key: account[key]
-                        for key in ("account_name", "login_id", "enabled", "login_device_ids")
+                        for key in (
+                            "account_name",
+                            "login_id",
+                            "phone",
+                            "password",
+                            "enabled",
+                            "login_device_ids",
+                        )
+                        if key in account
                     }],
                 }
     elif an:
-        raise ValueError("指定子账号时必须同时选择店铺")
+        raise ValueError("指定账号时必须同时选择店铺")
 
     status, next_run = resolve_initial_schedule(schedule_type, schedule_expr)
     kind = (schedule_type or "immediate").strip().lower()
@@ -394,10 +413,10 @@ def create_dispatch_task(
         """
         INSERT INTO dispatch_tasks(
             task_id, device_id, device_ids_json, job, payload_json, env_packages_json,
-            priority, schedule_type, schedule_expr, next_run_at,
+            priority, schedule_type, schedule_expr, next_run_at, expires_at,
             shop_key, account_name,
             status, error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)
         """,
         (
             tid,
@@ -410,6 +429,7 @@ def create_dispatch_task(
             kind,
             (schedule_expr or "").strip(),
             next_run,
+            expire_iso,
             sk,
             an,
             status,
@@ -474,6 +494,7 @@ def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
         "schedule_type": d.get("schedule_type") or "immediate",
         "schedule_expr": d.get("schedule_expr") or "",
         "next_run_at": d.get("next_run_at"),
+        "expires_at": d.get("expires_at"),
         "consumer": d.get("consumer") or "",
         "leased_until": d.get("leased_until"),
         "shop_key": d.get("shop_key") or "",
@@ -483,6 +504,55 @@ def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
         "created_at": d.get("created_at"),
         "updated_at": d.get("updated_at"),
     }
+
+
+def expire_due_dispatch(conn: sqlite3.Connection) -> int:
+    """任务 expires_at 到期：标失败 error=expired（含执行中，对齐 cancel）。"""
+    now = _now()
+    rows = conn.execute(
+        """
+        SELECT task_id, status FROM dispatch_tasks
+        WHERE expires_at IS NOT NULL
+          AND expires_at != ''
+          AND expires_at <= ?
+          AND status IN (?, ?, ?, ?)
+        """,
+        (
+            now,
+            STATUS_SCHEDULED,
+            STATUS_QUEUED,
+            STATUS_RUNNING,
+            STATUS_PAUSED,
+        ),
+    ).fetchall()
+    if not rows:
+        return 0
+    running_ids = [
+        str(r["task_id"]) for r in rows if r["status"] == STATUS_RUNNING
+    ]
+    cur = conn.execute(
+        """
+        UPDATE dispatch_tasks
+        SET status = ?, error = 'expired',
+            consumer = '', leased_until = NULL, updated_at = ?
+        WHERE expires_at IS NOT NULL
+          AND expires_at != ''
+          AND expires_at <= ?
+          AND status IN (?, ?, ?, ?)
+        """,
+        (
+            STATUS_FAIL,
+            now,
+            now,
+            STATUS_SCHEDULED,
+            STATUS_QUEUED,
+            STATUS_RUNNING,
+            STATUS_PAUSED,
+        ),
+    )
+    for tid in running_ids:
+        task_logs.finish_interrupted(conn, tid, "已过期")
+    return int(cur.rowcount or 0)
 
 
 def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
@@ -520,13 +590,19 @@ def promote_due_dispatch(conn: sqlite3.Connection) -> int:
 
 
 def maintenance_dispatch(conn: sqlite3.Connection) -> dict[str, int]:
-    """后台维护：回收过期租约 + 晋级到期计划；自行事务。"""
+    """后台维护：任务过期取消 + 回收租约 + 晋级到期计划；自行事务。"""
     conn.execute("BEGIN IMMEDIATE")
     try:
+        # 先过期（含执行中），再租约回收，避免过期执行中被误回收排队。
+        n_expired = expire_due_dispatch(conn)
         n_reclaim = reclaim_expired_leases(conn)
         n_promote = promote_due_dispatch(conn)
         conn.commit()
-        return {"reclaimed": n_reclaim, "promoted": n_promote}
+        return {
+            "expired": n_expired,
+            "reclaimed": n_reclaim,
+            "promoted": n_promote,
+        }
     except Exception:
         conn.rollback()
         raise
@@ -549,6 +625,7 @@ def take_dispatch_task(
     secs = int(lease_sec if lease_sec is not None else lease_seconds())
     conn.execute("BEGIN IMMEDIATE")
     try:
+        expire_due_dispatch(conn)
         reclaim_expired_leases(conn)
         promote_due_dispatch(conn)
         now = _now()
@@ -692,8 +769,10 @@ def ack_dispatch_task(
             elif not config:
                 body["task_param"] = result.get("task_param")
                 conn.execute("UPDATE dispatch_tasks SET payload_json = ? WHERE task_id = ?", (json.dumps(body, ensure_ascii=False), tid))
+        recurring = row["schedule_type"] == "cron" and bool((row["schedule_expr"] or "").strip())
         if config:
-            if ok and not skipped and not body.get("downstream_task_id"):
+            # 周期任务可为每轮执行生成一条下游。当前租约校验和写事务保证重复回报不重复创建。
+            if ok and not skipped and (recurring or not body.get("downstream_task_id")):
                 try:
                     target = dict(config["task"])
                     app = get_app_by_job(conn, target["job"])
@@ -731,7 +810,7 @@ def ack_dispatch_task(
                 except (ValueError, KeyError, TypeError):
                     ok, error = False, "下游生成失败，请检查上游输出映射和下游配置"
         # cron：仅从执行中推进一次
-        if (row["schedule_type"] or "") == "cron" and (row["schedule_expr"] or "").strip():
+        if recurring:
             try:
                 nxt = next_cron_after(row["schedule_expr"], utc_now())
                 cur = conn.execute(

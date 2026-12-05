@@ -9,11 +9,14 @@
 
 from __future__ import annotations
 
-# datetime：下次触发。
+# datetime：下次触发 / 过期时刻。
 from datetime import datetime, timedelta, timezone
 
 # re：拆 cron 字段。
 import re
+
+# 中国无夏令时，用固定 UTC+8 表示「上海」日历日，避免 Windows 缺 tzdata 包。
+_SHANGHAI = timezone(timedelta(hours=8), name="Asia/Shanghai")
 
 
 def utc_now() -> datetime:
@@ -115,4 +118,51 @@ def resolve_initial_schedule(
         return "计划中", format_iso(nxt)
     raise ValueError(
         f"未知 schedule_type={schedule_type!r}；支持 immediate / once_at / cron"
+    )
+
+
+def resolve_expires_at(
+    *,
+    expires_at: str | None = None,
+    expire_in_sec: int | None = None,
+    expire_preset: str | None = None,
+    now: datetime | None = None,
+) -> str | None:
+    """解析任务过期时刻 → UTC ISO 字符串；``None`` 表示永不过期。
+
+    优先级：显式 ``expires_at`` > ``expire_in_sec`` > ``expire_preset``。
+    ``expire_preset``：``never``（默认）| ``next_midnight``（上海次日 00:00）。
+    已过去的绝对时间拒绝创建，避免立刻被扫成 expired 难排查。
+    """
+    anchor = (now or utc_now()).astimezone(timezone.utc)
+    raw_abs = (expires_at or "").strip()
+    if raw_abs:
+        dt = parse_iso(raw_abs)
+        if dt <= anchor:
+            raise ValueError("expires_at 不能早于当前时间")
+        return format_iso(dt)
+    if expire_in_sec is not None:
+        secs = int(expire_in_sec)
+        if secs <= 0:
+            raise ValueError("expire_in_sec 须为正整数秒")
+        return format_iso(anchor + timedelta(seconds=secs))
+    preset = (expire_preset or "never").strip().lower()
+    if preset in ("", "never", "none", "永不过期"):
+        return None
+    if preset in ("next_midnight", "tomorrow", "第二天", "次日零点"):
+        # 上海「今天」日历 +1 天 00:00:00 → UTC 落库。
+        local = anchor.astimezone(_SHANGHAI)
+        next_day = (local + timedelta(days=1)).date()
+        midnight = datetime(
+            next_day.year,
+            next_day.month,
+            next_day.day,
+            0,
+            0,
+            0,
+            tzinfo=_SHANGHAI,
+        )
+        return format_iso(midnight)
+    raise ValueError(
+        f"未知 expire_preset={expire_preset!r}；支持 never / next_midnight"
     )

@@ -14,8 +14,12 @@ from .phone_login import BrowserLoginError
 
 
 @contextmanager
-def launch_tmall_page(*, cdp_url=None):
-    """在现有自动化 Chrome 默认上下文中打开独立标签。"""
+def launch_tmall_page(*, cdp_url=None, keep_open: bool = False):
+    """在现有自动化 Chrome 默认上下文中打开独立标签。
+
+    ``keep_open=True``：点测登录成功后不关标签，避免「还没看见点登录就被关页」。
+    任务调度默认仍关闭本次页签，防止标签堆积。
+    """
     url = resolve_cdp_url(cdp_url)
     try:
         ensure_automation_chrome_cdp(url)
@@ -27,10 +31,16 @@ def launch_tmall_page(*, cdp_url=None):
             if not browser.contexts:
                 raise BrowserLoginError("自动化 Chrome 缺少默认浏览器上下文")
             page = browser.contexts[0].new_page()
+            try:
+                page.bring_to_front()
+            except Error:
+                pass
         except Error:
             raise BrowserLoginError("无法在自动化 Chrome 打开千牛标签") from None
         try:
             yield page
         finally:
+            if keep_open:
+                return
             if not page.is_closed():
                 page.close()

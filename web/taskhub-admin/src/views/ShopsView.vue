@@ -10,19 +10,28 @@
         <template #default="{ row }">
           <div class="accounts">
             <div class="accounts-bar">
-              <strong>子账号</strong>
+              <strong>账号</strong>
               <el-button size="small" type="primary" @click="openCreateAccount(row)">
-                添加子账号
+                添加账号
               </el-button>
             </div>
             <el-table :data="row.accounts || []" border size="small">
-              <el-table-column prop="account_name" label="账号名" />
+              <el-table-column prop="account_name" label="账号" />
+              <el-table-column label="密码" width="90">
+                <template #default="{ row: account }">
+                  {{ account.has_password ? '已设置' : '未设置' }}
+                </template>
+              </el-table-column>
+              <el-table-column label="手机号" min-width="120">
+                <template #default="{ row: account }">
+                  {{ account.phone || account.login_id || '—' }}
+                </template>
+              </el-table-column>
               <el-table-column label="登录设备" min-width="160">
                 <template #default="{ row: account }">
                   {{ (account.login_device_ids || []).map(deviceLabel).join('、') || '未指定' }}
                 </template>
               </el-table-column>
-              <el-table-column prop="login_id" label="登录标识" />
               <el-table-column prop="note" label="备注" />
               <el-table-column label="启用" width="70">
                 <template #default="{ row: a }">
@@ -45,7 +54,7 @@
       <el-table-column prop="name" label="店铺名" min-width="140" />
       <el-table-column prop="channel" label="渠道" width="90" />
       <el-table-column prop="platform" label="平台" width="100" />
-      <el-table-column label="子账号数" width="90">
+      <el-table-column label="账号数" width="90">
         <template #default="{ row }">{{ (row.accounts || []).length }}</template>
       </el-table-column>
       <el-table-column label="启用" width="80">
@@ -94,16 +103,25 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="accShow" :title="accEditing ? '编辑子账号' : '添加子账号'" width="480px">
+    <el-dialog v-model="accShow" :title="accEditing ? '编辑账号' : '添加账号'" width="480px">
       <el-form label-width="100px">
         <el-form-item label="店铺">
           <el-input :model-value="accShopKey" disabled />
         </el-form-item>
-        <el-form-item label="账号名" required>
-          <el-input v-model="accForm.account_name" />
+        <el-form-item label="账号" required>
+          <el-input v-model="accForm.account_name" placeholder="平台登录账号" />
         </el-form-item>
-        <el-form-item label="登录标识">
-          <el-input v-model="accForm.login_id" placeholder="手机号/邮箱等" />
+        <el-form-item label="密码">
+          <el-input
+            v-model="accForm.password"
+            type="password"
+            show-password
+            :placeholder="accEditing ? '留空则不修改' : '平台登录密码'"
+            autocomplete="new-password"
+          />
+        </el-form-item>
+        <el-form-item label="手机号">
+          <el-input v-model="accForm.phone" placeholder="短信登录 / 接码用" />
         </el-form-item>
         <el-form-item label="登录设备">
           <el-select
@@ -176,7 +194,8 @@ const accShopKey = ref('')
 const accId = ref(null)
 const accForm = reactive({
   account_name: '',
-  login_id: '',
+  password: '',
+  phone: '',
   login_device_ids: [],
   note: '',
   enabled: true,
@@ -266,7 +285,7 @@ async function onSaveShop() {
 
 async function onDeleteShop(row) {
   try {
-    await ElMessageBox.confirm(`删除店铺 ${row.name} 及其子账号？`, '确认', {
+    await ElMessageBox.confirm(`删除店铺 ${row.name} 及其账号？`, '确认', {
       type: 'warning',
     })
     await deleteShop(row.shop_key)
@@ -283,7 +302,8 @@ function openCreateAccount(shop) {
   accShopKey.value = shop.shop_key
   accId.value = null
   accForm.account_name = ''
-  accForm.login_id = ''
+  accForm.password = ''
+  accForm.phone = ''
   accForm.login_device_ids = []
   accForm.note = ''
   accForm.enabled = true
@@ -296,7 +316,8 @@ function openEditAccount(shop, acc) {
   accShopKey.value = shop.shop_key
   accId.value = acc.id
   accForm.account_name = acc.account_name
-  accForm.login_id = acc.login_id || ''
+  accForm.password = ''
+  accForm.phone = acc.phone || acc.login_id || ''
   accForm.login_device_ids = [...(acc.login_device_ids || [])]
   accForm.note = acc.note || ''
   accForm.enabled = !!acc.enabled
@@ -306,15 +327,26 @@ function openEditAccount(shop, acc) {
 
 async function onSaveAccount() {
   if (!accForm.account_name.trim()) {
-    ElMessage.error('请填写账号名')
+    ElMessage.error('请填写账号')
     return
   }
   saving.value = true
   try {
+    const body = {
+      account_name: accForm.account_name,
+      phone: accForm.phone,
+      login_device_ids: accForm.login_device_ids,
+      note: accForm.note,
+      enabled: accForm.enabled,
+    }
+    // 编辑时留空不改密码；新建可空密码。
+    if (accForm.password) {
+      body.password = accForm.password
+    }
     if (accEditing.value) {
-      await updateAccount(accId.value, { ...accForm })
+      await updateAccount(accId.value, body)
     } else {
-      await createAccount(accShopKey.value, { ...accForm })
+      await createAccount(accShopKey.value, body)
     }
     ElMessage.success('已保存')
     accShow.value = false
@@ -328,7 +360,7 @@ async function onSaveAccount() {
 
 async function onDeleteAccount(acc) {
   try {
-    await ElMessageBox.confirm(`删除子账号 ${acc.account_name}？`, '确认', {
+    await ElMessageBox.confirm(`删除账号 ${acc.account_name}？`, '确认', {
       type: 'warning',
     })
     await deleteAccount(acc.id)

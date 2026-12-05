@@ -149,6 +149,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             schedule_type TEXT NOT NULL DEFAULT 'immediate',
             schedule_expr TEXT NOT NULL DEFAULT '',
             next_run_at TEXT,
+            expires_at TEXT,
             consumer TEXT NOT NULL DEFAULT '',
             leased_until TEXT,
             status TEXT NOT NULL,
@@ -202,6 +203,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             shop_id INTEGER NOT NULL,
             account_name TEXT NOT NULL,
             login_id TEXT NOT NULL DEFAULT '',
+            password TEXT NOT NULL DEFAULT '',
             login_device_ids_json TEXT NOT NULL DEFAULT '[]',
             note TEXT NOT NULL DEFAULT '',
             enabled INTEGER NOT NULL DEFAULT 1,
@@ -217,10 +219,14 @@ def init_schema(conn: sqlite3.Connection) -> None:
     _migrate_dispatch_columns(conn)
     _migrate_dispatch_log_runs(conn)
     _migrate_device_columns(conn)
-    # CREATE TABLE IF NOT EXISTS 不会给旧库追加字段，已有子账号默认为未绑定。
+    # CREATE TABLE IF NOT EXISTS 不会给旧库追加字段，已有账号默认为未绑定 / 无密码。
     account_columns = {row[1] for row in conn.execute("PRAGMA table_info(shop_accounts)")}
     if "login_device_ids_json" not in account_columns:
         conn.execute("ALTER TABLE shop_accounts ADD COLUMN login_device_ids_json TEXT NOT NULL DEFAULT '[]'")
+    if "password" not in account_columns:
+        conn.execute(
+            "ALTER TABLE shop_accounts ADD COLUMN password TEXT NOT NULL DEFAULT ''"
+        )
     # 用户 / 角色 / 权限（管理端 JWT + RBAC）
     from .iam import ensure_iam_schema
 
@@ -294,10 +300,16 @@ def _migrate_dispatch_columns(conn: sqlite3.Connection) -> None:
         ("shop_key", "TEXT NOT NULL DEFAULT ''"),
         ("account_name", "TEXT NOT NULL DEFAULT ''"),
         ("device_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("expires_at", "TEXT"),
     ]
     for name, decl in alters:
         if name not in cols:
             conn.execute(f"ALTER TABLE dispatch_tasks ADD COLUMN {name} {decl}")
+    # 过期扫描：按 expires_at + status 过滤。
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_dispatch_expires "
+        "ON dispatch_tasks(expires_at, status)"
+    )
 
 
 def _migrate_device_columns(conn: sqlite3.Connection) -> None:

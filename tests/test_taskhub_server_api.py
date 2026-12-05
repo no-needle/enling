@@ -451,6 +451,53 @@ def test_worker_upstream_creates_one_mapped_downstream(client: TestClient):
     assert "downstream_task_id" not in resumed["payload"]
 
 
+@pytest.mark.parametrize("prepare_feishu", [False, True])
+def test_cron_upstream_creates_one_immediate_downstream_per_run(client: TestClient, prepare_feishu: bool):
+    endpoint = "/api/admin/dispatch-tasks"
+    body = {
+        "job": "doudian_publish", "payload": {"record_id": "rec-cron"},
+        "schedule_type": "cron", "schedule_expr": "*/5 * * * *",
+        "assign_device": True, "device_ids": ["target"],
+    }
+    if prepare_feishu:
+        body["prepare_feishu"] = True
+    else:
+        body["upstream"] = {"job": "doudian_publish", "result_key": "task_param"}
+    response = client.post(endpoint, json=body)
+    assert response.status_code == 200
+    parent = response.json()
+    assert parent["status"] == "计划中"
+    assert parent["schedule_type"] == "cron"
+
+    child_ids = set()
+    previous_ack = None
+    # 用立即执行触发两轮，模拟 Cron 到点，同时检查旧租约回报不能生成下游。
+    for number in (1, 2):
+        assert client.post(f"{endpoint}/{parent['task_id']}/run-now").status_code == 200
+        claim = client.get("/dispatch/next", params={"device_id": "worker", "timeout": 0}).json()
+        assert claim["task_id"] == parent["task_id"]
+        if previous_ack:
+            assert client.post("/dispatch/ack", json=previous_ack).json()["status"] == "执行中"
+        ack = {
+            "task_id": parent["task_id"], "leased_until": claim["leased_until"],
+            "ok": True, "result": {"task_param": {"number": number}},
+        }
+        result = client.post("/dispatch/ack", json=ack).json()
+        assert result["status"] == "计划中"
+        child_id = result["payload"]["downstream_task_id"]
+        assert child_id not in child_ids
+        child_ids.add(child_id)
+        assert client.post("/dispatch/ack", json=ack).json()["payload"]["downstream_task_id"] == child_id
+        child = client.get("/dispatch/next", params={"device_id": "target", "timeout": 0}).json()
+        assert child["task_id"] == child_id
+        assert child["payload"]["task_param"] == {"number": number}
+        previous_ack = ack
+
+    children = [task for task in client.get(endpoint).json()["items"] if task["task_id"] in child_ids]
+    assert len(children) == 2
+    assert all(task["schedule_type"] == "immediate" for task in children)
+
+
 def test_feishu_upstream_retries_and_creates_configured_downstream(client: TestClient, monkeypatch: pytest.MonkeyPatch):
     from common.feishu.auth import FeishuApiError
     from taskhub_server.app import feishu_preparation
@@ -849,9 +896,17 @@ def test_devices_shops_accounts_and_dispatch_shop(client: TestClient):
     assert shop.status_code == 200, shop.text
     acc = client.post(
         "/api/admin/shops/shop-a/accounts",
-        json={"account_name": "运营A", "login_id": "13800000000"},
+        json={
+            "account_name": "运营A",
+            "phone": "13800000000",
+            "password": "secret-pass",
+        },
     )
     assert acc.status_code == 200, acc.text
+    assert acc.json()["phone"] == "13800000000"
+    assert acc.json()["login_id"] == "13800000000"
+    assert acc.json()["has_password"] is True
+    assert "password" not in acc.json()
 
     task = client.post(
         "/api/admin/dispatch-tasks",
@@ -871,15 +926,22 @@ def test_devices_shops_accounts_and_dispatch_shop(client: TestClient):
     assert body["payload"]["销售店铺"] == "哇爱旗舰店"
     assert body["payload"]["销售渠道"] == "抖音"
     assert body["payload"]["子账号"] == "运营A"
+    injected = body["payload"]["shop_info"]["accounts"][0]
+    assert injected["phone"] == "13800000000"
+    assert injected["password"] == "secret-pass"
 
     shops = client.get("/api/admin/shops")
     assert any(s["shop_key"] == "shop-a" for s in shops.json()["items"])
-    assert any(
-        a["account_name"] == "运营A"
+    listed_acc = next(
+        a
         for s in shops.json()["items"]
         if s["shop_key"] == "shop-a"
         for a in s["accounts"]
+        if a["account_name"] == "运营A"
     )
+    assert listed_acc["phone"] == "13800000000"
+    assert listed_acc["has_password"] is True
+    assert "password" not in listed_acc
 
 
 def test_apps_crud_and_required_for_dispatch(client: TestClient):

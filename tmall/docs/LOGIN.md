@@ -1,9 +1,23 @@
-# 天猫千牛短信登录
+# 天猫千牛登录（密码 + 短信）
 
-安装仓库依赖后，在根目录 .env 配置 MySQL 接码所需的 MYSQL_* 和可选 SMS_*。按需参考 tmall/.env.example 配置天猫业务参数。运行时附着统一自动化 Chrome 和 CDP。
+安装仓库依赖后，按需配置根 `.env` 的 `MYSQL_*` / `SMS_*`（仅短信回退需要）以及 `JFBYM_TOKEN`（登录滑块）。运行期附着统一自动化 Chrome 与 CDP。
 
-本地登录点测使用 `python -m tmall login --phone <手机号>`。已有千牛工作台会话时直接返回。缺少验证码或页面要求人工验证时，命令会给出错误提示。
+## 两种方式
 
-TaskHub 应用名为 `tmall_publish`。任务从 `shop_info.accounts` 和 `account_name` 选择当前设备可用的手机号。执行结果以进入千牛工作台为准。
+1. **账号密码（上架默认）**：店铺账号填 `account_name` + `password`；密码框账号用 `account_name`。  
+2. **短信**：无密码时回退；接码只查 MySQL（`common.sms.wait_sms_code`），不走蜂鸟。
 
-飞书准备任务使用 `platform=tmall` 或 `platform=天猫`，按 `source.record_id` 读取商品表并返回字段对象。商品表由 `TMALL_FEISHU_APP_TOKEN` 和 `TMALL_FEISHU_PRODUCT_TABLE` 指定。
+本地点测：
+
+```bash
+# 密码
+python -m tmall login --account <账号名> --password <密码>
+# 短信
+python -m tmall login --phone <手机号>
+```
+
+已有千牛工作台会话时直接返回。滑块走天猫云码（阿里 20226）。
+
+TaskHub 应用 `tmall_publish`：从 `shop_info.accounts` 选账号；有 `password` 走密码，否则用 `phone`/`login_id`/`account_name` 做短信。
+
+飞书准备：`platform=tmall` 或 `platform=天猫`；商品表见 `TMALL_FEISHU_*`。

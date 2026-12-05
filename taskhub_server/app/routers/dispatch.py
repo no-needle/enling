@@ -97,13 +97,16 @@ def dispatch_ack(request: Request, body: AckBody):
     """确认完成；终态重复 ack 幂等。"""
     db = _db(request)
     with db.lock:
+        before = store.get_dispatch_by_id(db.conn, body.task_id)
+        previous_child = (before or {}).get("payload", {}).get("downstream_task_id")
         row = store.ack_dispatch_task(
             db.conn, body.task_id, ok=body.ok, error=body.error,
             result=body.result, leased_until=body.leased_until, skipped=body.skipped,
             run_id=body.run_id,
         )
         child_id = (row or {}).get("payload", {}).get("downstream_task_id")
-        child = store.get_dispatch_by_id(db.conn, child_id) if child_id else None
+        # 重复确认或本轮失败时，已有下游仍可查询，但无需再次广播创建事件。
+        child = store.get_dispatch_by_id(db.conn, child_id) if child_id and child_id != previous_child else None
     if row:
         publish_task_event(kind="task_updated", task=row)
     if child:

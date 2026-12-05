@@ -93,6 +93,10 @@ class AdminCreateDispatch(BaseModel):
     schedule_expr: str = ""
     shop_key: str = ""
     account_name: str = ""
+    # 过期：显式时刻 / 相对秒 / 快捷；都空 = 永不过期
+    expires_at: str = ""
+    expire_in_sec: int | None = None
+    expire_preset: str = "never"
     prepare_feishu: bool = False
     upstream: AdminUpstreamConfig | None = None
 
@@ -115,6 +119,8 @@ class AdminCreateDispatch(BaseModel):
             raise ValueError("cron 需要 schedule_expr（如 */5 * * * *）")
         if self.assign_device and not (self.device_id.strip() or any(d.strip() for d in self.device_ids)):
             raise ValueError("请至少指定一台运行设备")
+        if self.expire_in_sec is not None and int(self.expire_in_sec) <= 0:
+            raise ValueError("expire_in_sec 须为正整数秒")
         return self
 
 
@@ -191,7 +197,10 @@ class AdminUpdateShop(BaseModel):
 
 class AdminCreateAccount(BaseModel):
     account_name: str
+    # phone 优先；login_id 兼容旧客户端（同列：手机号）
+    phone: str = ""
     login_id: str = ""
+    password: str = ""
     login_device_ids: list[str] = Field(default_factory=list)
     note: str = ""
     enabled: bool = True
@@ -199,7 +208,10 @@ class AdminCreateAccount(BaseModel):
 
 class AdminUpdateAccount(BaseModel):
     account_name: str | None = None
+    phone: str | None = None
     login_id: str | None = None
+    # None/空 = 不改密码；非空才覆盖
+    password: str | None = None
     login_device_ids: list[str] | None = None
     note: str | None = None
     enabled: bool | None = None

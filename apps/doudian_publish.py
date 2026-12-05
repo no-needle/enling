@@ -57,31 +57,46 @@ from .registry import register
 JOB_NAME = "doudian_publish"
 
 
+def _account_login_phone(account: dict[str, Any]) -> str:
+    """短信登录手机号：phone > login_id > account_name。"""
+    return str(
+        account.get("phone")
+        or account.get("login_id")
+        or account.get("account_name")
+        or ""
+    ).strip()
+
+
 def _task_login_phone(data: dict[str, Any], shop_info: dict[str, Any]) -> str | None:
-    """按任务指定账号或实际 Worker 设备，选出本次短信登录的账号名。"""
+    """按任务指定账号或实际 Worker 设备，选出本次短信登录手机号。"""
     requested = str(data.get("account_name") or data.get("子账号") or "").strip()
-    accounts = shop_info.get("accounts") or []
+    accounts = [
+        a for a in (shop_info.get("accounts") or []) if isinstance(a, dict)
+    ]
     if not accounts:
         return requested or None
 
     device = data.get("_worker_device_id")
-    eligible = {
-        str(account.get("account_name") or "").strip()
+    eligible = [
+        account
         for account in accounts
-        if isinstance(account, dict)
-        and account.get("enabled")
+        if account.get("enabled")
+        and str(account.get("account_name") or "").strip()
         and (
             not account.get("login_device_ids")
             or device in account["login_device_ids"]
         )
-    } - {""}
+    ]
+    by_name = {
+        str(a.get("account_name") or "").strip(): a for a in eligible
+    }
     if requested:
-        if requested not in eligible:
+        if requested not in by_name:
             raise AutoPublishError("任务指定的抖店账号未启用或未绑定本机")
-        return requested
+        return _account_login_phone(by_name[requested]) or requested
     if len(eligible) != 1:
         raise AutoPublishError("无法确定本机可用的唯一抖店账号，请检查登录设备绑定或指定 account_name")
-    return next(iter(eligible))
+    return _account_login_phone(eligible[0])
 
 
 def run(payload: dict[str, Any]) -> dict[str, Any]:
