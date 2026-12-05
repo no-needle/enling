@@ -16,6 +16,12 @@
     # 3) 看本地 Session 摘要（token 已脱敏）
     python -m pdd session show
 
+    # 3.5) 手动刷新登录态：按飞书店铺名探测/恢复，必要时开浏览器人工登录
+    python -m pdd session refresh --list-shops        # 先看能刷哪些店
+    python -m pdd session refresh --shop 哇爱旗舰店    # 刷一个店
+    python -m pdd session refresh --all               # 刷索引里全部已绑定店铺
+    python -m pdd session refresh --shop 哇爱旗舰店 --force   # 本地看着有效也强制重采
+
     # 4) 打任意接口做抓包验证：路径 / 参数照抄 Network 面板
     python -m pdd api get  --path /API_PATH --param page=1 --param size=20
     python -m pdd api post --path /API_PATH --json '{"a":1}' --out pdd/.out/api.json
@@ -402,6 +408,79 @@ def cmd_session_watch(args: argparse.Namespace) -> int:
     watcher.run_forever()
     return 0
 
+
+
+def cmd_session_refresh(args: argparse.Namespace) -> int:
+    """手动刷新登录态：按**飞书店铺名**跑一遍「探测 → 必要时人工登录 → 验真 → 落盘」。
+
+    为什么按店铺名而不是会话别名：账号文件和飞书店铺是两套命名（``哇爱-旗舰店``
+    vs ``哇爱旗舰店``），按店铺名找账号是 ``pdd.session.refresh._binding`` 的职责，
+    人手敲命令时不该去记文件名叫什么。
+
+    三种退出码：0 = 全部成功；1 = 有店铺失败（看 status）；2 = 参数不对。
+    """
+    from .session.refresh import feishu_shops, known_shops, refresh_all, refresh_shop
+    from .session.store import AccountStore
+
+    if getattr(args, "list_shops", False):
+        # 先列飞书里「渠道=拼多多」的店铺名：--shop 要用的是这个名字，
+        # 不是本地会话文件名（哇爱-旗舰店）——两者差一个字就会 shop_not_found。
+        names = feishu_shops()
+        store = AccountStore()
+        accounts = store.list_accounts()
+        bound = {m.shop_name: m for m in accounts if m.shop_name}
+        if names:
+            print("飞书店铺名 → 本地会话")
+            for name in names:
+                meta = bound.get(name)
+                print(f"  {name}  →  {meta.alias if meta else '（未导入）'}")
+            loose = [m for m in accounts if not m.shop_name]
+            if loose:
+                print("\n已导入但没绑定飞书店铺名的会话（导入时没给 --shop）：")
+                for m in loose:
+                    print(f"  {m.alias}  cookies={m.cookie_count}  cdp={m.cdp_url or '-'}")
+                print("  用 --shop 刷一次就会自动绑定上。")
+            return 0
+
+        # 飞书读不到（没配 PDD_SHOP_CONFIG_BASE / 网络不通）：退回本地索引。
+        local = known_shops(store)
+        if local:
+            print("飞书店铺列表读不到，以下是本地已绑定的店铺名：")
+            for name in local:
+                print(f"  {name}")
+            return 0
+        print("飞书店铺列表读不到，本地也没有已绑定的 shop_name。", file=sys.stderr)
+        print("先手动导入一次（带 --shop 才会绑定）：", file=sys.stderr)
+        print("  python -m pdd session import-cookie --account 哇爱-旗舰店 "
+              "--shop 哇爱旗舰店 --cdp http://127.0.0.1:9222 --cookie 'PASS_ID=...'",
+              file=sys.stderr)
+        return 1
+
+    shops = [s.strip() for s in (args.shop or []) if s and s.strip()]
+    # --shop 和 --all 互斥：两个都给会让人不清楚到底刷了哪些店。
+    if bool(shops) == bool(getattr(args, "all_shops", False)):
+        print("两种用法二选一：--shop 店铺名（可重复） 或 --all（--list-shops 看可选值）",
+              file=sys.stderr)
+        return 2
+
+    force = bool(getattr(args, "force", False))
+    results = refresh_all(force=force) if args.all_shops else [
+        refresh_shop(s, force=force) for s in shops
+    ]
+
+    if getattr(args, "json", False):
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        for row in results:
+            print(
+                f"{'OK  ' if row.get('ok') else 'FAIL'} {row.get('shop') or '-':<16} "
+                f"status={row.get('status')}  cookies={row.get('cookie_count', 0)}  "
+                f"checked={row.get('checked_at') or '-'}  "
+                f"refreshed={row.get('refreshed_at') or '-'}"
+            )
+        if not results:
+            print("没有可刷新的店铺：session refresh --list-shops 看当前索引")
+    return 0 if results and all(row.get("ok") for row in results) else 1
 
 
 def _parse_params(pairs: list[str] | None) -> dict[str, str]:
@@ -974,7 +1053,26 @@ def cmd_goods_admin(args: argparse.Namespace, session_file: Path) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result.get("ok") else 1
 
+        if args.goods_command == "latest":
+            rows = ga.latest_goods(
+                client,
+                limit=int(args.limit),
+                include_commits=not getattr(args, "no_commits", False),
+            )
+            if args.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=2))
+            else:
+                if not rows:
+                    print("(空)")
+                for row in rows:
+                    print(
+                        f"{row['goods_id']}  {row['state']:<6} cat={row['cat_id']}  "
+                        f"{row['goods_name'][:28]}"
+                    )
+            return 0
+
         if args.goods_command == "price":
+
             result = ga.update_price(
                 client,
                 args.goods_id,
@@ -1192,6 +1290,27 @@ def build_parser() -> argparse.ArgumentParser:
     watch_p.add_argument("--cdp", default="", help="所有账号共用的 CDP 地址")
     watch_p.add_argument("--interval", type=float, default=None, help="轮询间隔秒（默认 20）")
     watch_p.add_argument("--once", action="store_true", help="只跑一轮就退出")
+
+    refresh_p = session_sub.add_parser(
+        "refresh", help="手动刷新登录态（按飞书店铺名；必要时开浏览器人工登录）"
+    )
+    refresh_p.add_argument(
+        "--shop", action="append", default=[], metavar="NAME",
+        help="飞书「销售店铺」名，可重复：--shop 哇爱旗舰店 --shop 哇爱昶安母婴专卖店",
+    )
+    refresh_p.add_argument(
+        "--all", action="store_true", dest="all_shops",
+        help="刷新索引里所有已绑定 shop_name 的账号",
+    )
+    refresh_p.add_argument(
+        "--force", action="store_true",
+        help="跳过本地探针，强制开浏览器重新采集/登录（本地看着有效但服务端已掉线时用）",
+    )
+    refresh_p.add_argument("--json", action="store_true", help="输出 JSON")
+    refresh_p.add_argument(
+        "--list-shops", action="store_true", dest="list_shops",
+        help="只列出当前可刷新的店铺名（不执行刷新）",
+    )
 
 
     # --- api ---
@@ -1412,6 +1531,7 @@ def build_parser() -> argparse.ArgumentParser:
         "price", help="改价/改库存（走 update_goods_commit_info，局部更新不会冲掉详情图）"
     )
     price_p.add_argument("--goods-id", type=int, required=True)
+
     price_p.add_argument("--commit-id", required=True, help="该商品的 goods_commit_id")
     price_p.add_argument("--cat-id", type=int, required=True, dest="cat_id",
                          help="末级类目 ID（接口必填）")
@@ -1424,6 +1544,16 @@ def build_parser() -> argparse.ArgumentParser:
     price_p.add_argument("--weight-g", type=int, default=None, dest="weight_g",
                          help="SKU 重量（克）")
     _add_account(price_p, long_name="--session-account")
+
+    latest_p = goods_sub.add_parser(
+        "latest", help="按 goods_id 倒序拿最新商品（新建商品取 ID 用）"
+    )
+    latest_p.add_argument("-n", "--limit", type=int, default=10, help="取几条，默认 10")
+    latest_p.add_argument("--no-commits", action="store_true", dest="no_commits",
+                          help="只查在售/下架，不合并草稿与审核中")
+    latest_p.add_argument("--json", action="store_true", help="输出 JSON")
+    _add_account(latest_p, long_name="--session-account")
+
 
 
 
@@ -1466,6 +1596,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_session_sync_browser(args)
         if args.session_command == "watch":
             return cmd_session_watch(args)
+        if args.session_command == "refresh":
+            return cmd_session_refresh(args)
     if args.command == "api":
         return cmd_api(args, session_file)
     if args.command == "gallery":

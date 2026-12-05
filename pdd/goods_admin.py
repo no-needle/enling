@@ -303,6 +303,74 @@ def can_edit(client: PddClient, goods_id: int) -> bool:
     return int(data.get("result") or 0) == 0
 
 
+def latest_goods(
+    client: PddClient,
+    *,
+    limit: int = 10,
+    include_commits: bool = True,
+) -> list[dict[str, Any]]:
+    """按 goods_id 倒序拿「最新的几个商品」，用于取**新建商品的 ID**。
+
+    为什么要合并两个数据源：
+
+    - ``vodka goodsList``：**在售/已下架**的商品（按 id 倒序返回，实测）；
+    - ``glide commitList``：**草稿 / 审核中**的商品 —— 刚建壳或刚提交的商品在这，
+      在售列表里还看不到。
+
+    只查其中一个都会漏：新建壳只在前者里出现，上架后在后者里出现。
+
+    :return: ``[{"goods_id", "goods_commit_id", "goods_name", "cat_id", "state"}]``
+        按 goods_id 倒序，最多 ``limit`` 条。
+    """
+    rows: list[dict[str, Any]] = []
+
+    # ① 在售/下架（需要 anti-content）
+    try:
+        page = list_goods(client, page=1, size=max(limit, 5), is_onsale=None, sold_out=None)
+    except Exception:  # noqa: BLE001 — 没 anti 也要能走草稿通道
+        page = GoodsPage()
+    for item in page.items:
+        rows.append(
+            {
+                "goods_id": item.goods_id,
+                "goods_commit_id": "",
+                "goods_name": item.goods_name,
+                "cat_id": item.cat_id,
+                "state": "在售" if item.is_onsale else "已下架",
+            }
+        )
+
+    # ② 草稿/审核中（不需要 anti-content）
+    if include_commits:
+        try:
+            for commit in list_commits(client, length=max(limit, 5)):
+                rows.append(
+                    {
+                        "goods_id": commit.goods_id,
+                        "goods_commit_id": commit.goods_commit_id,
+                        "goods_name": commit.goods_name,
+                        "cat_id": commit.cat_id,
+                        "state": commit.status_text,
+                    }
+                )
+        except Exception:  # noqa: BLE001 — 通道失败不影响另一条
+            pass
+
+    # 同一个商品可能两边都有（刚上架），按 goods_id 去重，保留先出现的（草稿通道信息更全）
+    seen: set[int] = set()
+    deduped: list[dict[str, Any]] = []
+    for row in rows:
+        gid = int(row.get("goods_id") or 0)
+        if not gid or gid in seen:
+            continue
+        seen.add(gid)
+        deduped.append(row)
+
+    deduped.sort(key=lambda r: r["goods_id"], reverse=True)
+    return deduped[:limit]
+
+
+
 def check_on_sale(client: PddClient, goods_id: int) -> dict[str, Any]:
     """上架前置校验：能不能上、有没有拦截原因。"""
     _require_anti(client)

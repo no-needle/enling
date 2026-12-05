@@ -399,6 +399,9 @@ class PddClient:
                 "value": cookie.value,
                 "domain": cookie.domain or "",
                 "path": cookie.path or "/",
+                # requests 用 None 表示会话 Cookie；保存已有期限供下次加载判断。
+                **({"expires": cookie.expires} if cookie.expires is not None else {}),
+                **({"secure": True} if cookie.secure else {}),
             }
             for cookie in self.session.cookies
         ]
@@ -457,11 +460,15 @@ class PddClient:
 
         self.session.cookies.clear()
         for item in payload.get("cookies") or []:
+            # Chrome 将会话 Cookie 的到期时间记作 -1。传给 CookieJar 时恢复为 None。
+            expiry = item.get("expires")
             self.session.cookies.set(
                 item["name"],
                 item["value"],
-                domain=item.get("domain") or None,
+                domain=item.get("domain") or self.domain,
                 path=item.get("path") or "/",
+                secure=bool(item.get("secure")),
+                expires=int(expiry) if isinstance(expiry, (int, float)) and expiry > 0 else None,
             )
         if not self.session.cookies and not self._token:
             raise ValueError(f"session file has no cookies/token: {target}")

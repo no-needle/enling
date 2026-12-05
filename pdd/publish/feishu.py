@@ -17,8 +17,10 @@
 所以 pdd 这边**不再重复实现**取数逻辑，只做两件抖店没有的事：
 
 1. **字段映射**：抖店商品 dict → pdd `task_params`（中文键，见 `pdd/publish/pipeline.py`）；
-2. **价格/库存/重量**：这些在飞书原始 `fields` 里，`DoudianFeishuLoader` 不搬，
-   这里按字段名取出来，并按 pdd 的单位要求换算（分 / 克）。
+2. **价格/库存/重量**：`DoudianFeishuLoader` 不搬这几项，这里按字段名取出来换算。
+   **价格只认 `售价元`（元，×100 得分）**；商品表里没有价格列，真身在规格模版表的
+   「价格」「现货库存」，由 `load_spec_leaf` 按「规格模版」关联名捞回来灌进去。
+   库存在商品表或规格表的「现货库存」，重量在「重量克」（克）。
 
 环境变量
 --------
@@ -40,6 +42,10 @@ PDD_FEISHU_SPEC_TABLE  → DOUDIAN_FEISHU_SPEC_TABLE
 """
 
 from __future__ import annotations
+
+# math：判断价格是不是有限数。飞书公式列除零会产出 inf/nan，
+#   math.isfinite(float("nan")) → False，用来提前挡掉，避免 int(nan) 抛 ValueError。
+import math
 
 # os：读 PDD_FEISHU_* / DOUDIAN_FEISHU_* 环境变量。
 import os
@@ -64,6 +70,7 @@ __all__ = [
     "flatten_field",
     "flatten_fields",
     "load_record",
+    "load_spec_leaf",
     "load_task_params",
     "prepare_images",
     "to_pdd_task_params",
@@ -87,9 +94,12 @@ DEFAULT_RESULT_FIELDS: dict[str, str] = {
     "at": "上架时间",
 }
 
-# 价格类字段：带「元」的按元换算，不带单位的按分（与 pipeline 的约定一致）
-_CENT_KEYS = ("售价", "价格", "price", "拼团价", "单买价")
-_YUAN_KEYS = ("售价元", "价格元", "price_yuan")
+# 价格字段：只认带「元」的显式键，值一律按元 ×100 换成「分」。
+# 不再按「整数=分 / 小数=元」猜单位——飞书表里人工填的就是元（实测规格表
+# 「价格」= 8.9 / 29.9 / 17.8），把 30 这种整数元当成 30 分就是 100 倍静默错价。
+# 裸键（售价/价格/price）不再参与，避免两套口径互相打架。
+_PRICE_KEY = "售价元"
+_MARKET_KEY = "市场价元"
 
 # 库存 / 重量
 _QTY_KEYS = ("库存", "现货库存", "规格库存", "quantity")
@@ -215,32 +225,37 @@ def _first(mapping: dict[str, Any], *keys: str, default: Any = None) -> Any:
     return default
 
 
-def _price_cents(fields: dict[str, Any]) -> int:
-    """价格 → 分。
+def _yuan_to_cents(value: Any) -> int:
+    """「…元」字段的值 → 分：一律 ×100，只做四舍五入。
 
-    约定（与 `pipeline._money` 一致，避免静默错价）：
-    - 带「元」的键（售价元/价格元）按元 ×100；
-    - 裸键（价格/售价/拼团价）按**分**；但值是小数（如 ``29.9``）时按元处理，
-      因为飞书表里人工填的价格几乎都是元，整数分不会带小数点。
+    为什么不推断单位：飞书表里人工填的价格本来就是元。一旦引入「整数当分」的
+    猜测，``30``（元）会变成 30 分 = 0.3 元，错 100 倍且不报错。这里不做任何推断，
+    单位由键名（``售价元``）承担。
+
+    - ``None`` / ``""`` → 0（调用方据此判断"没填"）
+    - 文本里的千分位逗号先去掉（``"2,990"`` → 2990.0）
+    - ``nan`` / ``inf`` → 0：飞书公式列除零、或人手填了 nan，``int(nan)`` 会抛
+      ``ValueError``、``int(inf)`` 会抛 ``OverflowError``，都在这里挡掉
     """
-    for key in _YUAN_KEYS:
-        value = fields.get(key)
-        if value not in (None, ""):
-            try:
-                return int(round(float(flatten_field(value)) * 100))
-            except (TypeError, ValueError):
-                continue
-    for key in _CENT_KEYS:
-        value = flatten_field(fields.get(key))
-        if value in (None, ""):
-            continue
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            continue
-        # 带小数 → 元；整数 → 分
-        return int(round(number * 100)) if number != int(number) else int(number)
-    return 0
+    flat = flatten_field(value)
+    if flat in (None, ""):
+        return 0
+    try:
+        number = float(str(flat).strip().replace(",", ""))
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(number):  # NaN / +inf / -inf
+        return 0
+    return int(round(number * 100))
+
+
+def _price_cents(fields: dict[str, Any]) -> int:
+    """售价 → 分：**只认「售价元」一个键**，强制 ×100。
+
+    来源可以是商品表那一列，也可以由调用方把规格模版表的「价格」灌进
+    ``售价元`` 再传进来；口径始终只有一个：值是元，×100 得分。
+    """
+    return _yuan_to_cents(fields.get(_PRICE_KEY))
 
 
 def _int_field(fields: dict[str, Any], keys: Iterable[str], default: int = 0) -> int:
@@ -260,6 +275,7 @@ def to_pdd_task_params(
     product: dict[str, Any],
     *,
     fields: dict[str, Any] | None = None,
+    spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """抖店「当前商品」dict（+ 原始 fields）→ pdd `task_params`。
 
@@ -273,11 +289,19 @@ def to_pdd_task_params(
     | 品牌 | `品牌` |
     | 主图 / 详情图 | `主图首图_电脑_路径` / `详情首图_路径`（素材解压后的本地文件）|
     | 图片目录 | `资料文件夹地址`（pipeline 会扫这个目录取全部图）|
-    | 售价 / 市场价 | 飞书原始 `fields`（见 `_price_cents`）|
-    | 库存 / 重量克 | 飞书原始 `fields` |
+    | 售价 / 市场价 | 只认「售价元」/「市场价元」，按元 ×100 换分（`_price_cents`）|
+    | 库存 / 重量克 | 飞书原始 `fields`，规格表叶子的「现货库存」也可顶上 |
     | 记录id | 商品记录 id |
     """
     raw = dict(fields or {})
+
+    # 价格/库存的真身在规格模版表（商品表 76 个字段里没有这两列）。口径不变：
+    # 「售价元」是元就 ×100 变分，「现货库存」是件数原样用；只补来源，不猜单位。
+    spec = spec or {}
+    if raw.get(_PRICE_KEY) in (None, "") and spec.get("价格") not in (None, ""):
+        raw[_PRICE_KEY] = spec["价格"]
+    if raw.get("现货库存") in (None, "") and spec.get("现货库存") not in (None, ""):
+        raw["现货库存"] = spec["现货库存"]
     title = str(
         _first(product, "链接长标题", default=None)
         or _first(raw, "链接长标题", "商品标题", "标题", default="")
@@ -324,19 +348,11 @@ def to_pdd_task_params(
 
 
 def _market_cents(fields: dict[str, Any]) -> int:
-    """市场价：优先显式键，没有就留 0（pdd 允许市场价为空）。"""
-    for key in ("市场价元", "市场价", "market_price"):
-        value = flatten_field(fields.get(key))
-        if value in (None, ""):
-            continue
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            continue
-        if key.endswith("元"):
-            return int(round(number * 100))
-        return int(round(number * 100)) if number != int(number) else int(number)
-    return 0
+    """市场价 → 分：只认「市场价元」，同样强制 ×100；没填给 0（pdd 允许市场价为空）。
+
+    与 ``_price_cents`` 共用 ``_yuan_to_cents``，避免两处各写一套单位判定。
+    """
+    return _yuan_to_cents(fields.get(_MARKET_KEY))
 
 
 # 兼容旧名：早期版本叫 to_task_params，保留别名避免调用方/测试跟着改
@@ -567,6 +583,46 @@ def load_record(
     raise PddFeishuError(f"读取飞书记录 {record_id} 失败: {last}") from last
 
 
+def _first_spec_leaf(node: Any) -> dict[str, Any]:
+    """规格树里找第一个带「价格」的叶子。
+
+    ``load_spec_map_for_template`` 返回的是按规格值嵌套的树：
+    ``{模版名: {"参数名": [...], "【30片】马卡绿": {"价格": 8.9, "现货库存": 1000, ...}}}``。
+    pdd 当前走单 SKU，取首个有价格的叶子即可。
+    """
+    if not isinstance(node, dict):
+        return {}
+    if node.get("价格") not in (None, ""):
+        return {"价格": node.get("价格"), "现货库存": node.get("现货库存")}
+    for value in node.values():
+        hit = _first_spec_leaf(value)
+        if hit:
+            return hit
+    return {}
+
+
+def load_spec_leaf(loader: Any, product: dict[str, Any]) -> dict[str, Any]:
+    """从规格模版表取价格叶子（商品表 76 个字段里没有价格列）。
+
+    查不到就返回 ``{}``，不阻断主链路——价格缺失最终由 ``to_pdd_task_params``
+    的判断暴露，错误信息比这里抛更准。
+    """
+    resolve = getattr(loader, "resolve_spec_template_name", None)
+    load_map = getattr(loader, "load_spec_map_for_template", None)
+    if not callable(resolve) or not callable(load_map):
+        return {}
+    try:
+        name = str(resolve(product) or "").strip()
+        if not name:
+            return {}
+        return _first_spec_leaf(load_map(name))
+    except Exception as exc:  # noqa: BLE001 — 规格表异常交给价格校验去报
+        get_logger("pdd.publish.feishu").warning(
+            "步骤:规格表取价失败 error_type=%s", type(exc).__name__
+        )
+        return {}
+
+
 def load_task_params(
     record_id: str,
     *,
@@ -603,7 +659,11 @@ def load_task_params(
     if with_assets:
         prepare_images(product, work_dir=asset_dir)
 
-    task = to_pdd_task_params(product, fields=fields)
+    # 价格/库存的真身在规格模版表：商品表那张 76 字段的表里没有任何价格列，
+    # 直接读商品表 fields 只会拿到 0。这里按「规格模版」关联名去规格表捞一次。
+    spec = load_spec_leaf(loader, product)
+
+    task = to_pdd_task_params(product, fields=fields, spec=spec)
     task.setdefault("记录id", str(record.get("id") or record_id))
     return str(task["记录id"]), task
 

@@ -358,25 +358,83 @@ def _build_properties(task: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _price_multipliers(task: dict[str, Any]) -> tuple[float, float, float]:
+    """三档价格的倍数：``拼单价 / 单买价 / 参考价`` 相对**原价**的倍率。
+
+    业务口径（2026-12-04 定）：拼单价 = 原价 × 2，单买价 = 原价 × 4，
+    商品参考价 = 原价 × 8。想改口径就传 ``价格倍数``：
+
+    - 列表：``[2, 4, 8]``（依次是 拼单/单买/参考）；
+    - 字典：``{"拼单": 2, "单买": 4, "参考": 8}``；
+    - 单值：``1.5`` 表示三档同倍率（一般不这么用）。
+
+    传 ``价格倍数: [1, 1, 1]`` 就退化成「三档都等于原价」（平台会因
+    「单买价必须 ≥ 拼单价 + 1 元」自动纠偏，见 :func:`_price_tiers`）。
+    """
+    default = (2.0, 4.0, 8.0)
+    raw = task.get("价格倍数")
+    if raw in (None, "", [], {}):
+        raw = task.get("price_multipliers")
+    if raw in (None, "", [], {}):
+        return default
+    try:
+        if isinstance(raw, dict):
+            multi = raw.get("拼单", raw.get("multi", raw.get("multi_price", default[0])))
+            single = raw.get("单买", raw.get("single", raw.get("price", default[1])))
+            market = raw.get("参考", raw.get("market", raw.get("market_price", default[2])))
+            return float(multi), float(single), float(market)
+        if isinstance(raw, (list, tuple)) and len(raw) >= 3:
+            return float(raw[0]), float(raw[1]), float(raw[2])
+        value = float(raw)
+        return value, value, value
+    except (TypeError, ValueError):
+        return default
+
+
+def _price_tiers(
+    base_cents: int,
+    task: dict[str, Any],
+    *,
+    ratio: float = 1.0,
+) -> tuple[int, int, int]:
+    """原价（分）→ ``(拼单价, 单买价, 参考价)``，单位分。
+
+    平台两条硬规则在这里兜住（踩过 ``4000000``）：
+
+    1. 单买价 ≥ 拼单价 + 100 分（1 元）——倍率写得再离谱也不会被拒；
+    2. 参考价 > 单买价——否则 submit 报「规格单买价格必须小于参考价」。
+
+    :param ratio: 规格倍率（如「2 件装」= 2），在乘三档倍率之前先放大原价。
+    """
+    base = max(0, int(base_cents or 0))
+    m_multi, m_single, m_market = _price_multipliers(task)
+    scaled = base * max(0.0, float(ratio))
+    multi = int(round(scaled * m_multi))
+    single = int(round(scaled * m_single))
+    market = int(round(scaled * m_market))
+    if multi > 0:
+        single = max(single, multi + 100)
+        market = max(market, single + 100)
+    return multi, single, market
+
+
 def _build_skus(task: dict[str, Any]) -> list[Sku]:
     """组装 SKU 列表。
 
     - ``skus`` 显式给出时（``[{price, quantity, weight, spec}]``）直接用；
-    - 否则用单 SKU：售价 / 库存 / 重量克。
-    多 SKU 的 ``spec`` 依赖类目规格模板（``parent_id`` / ``spec_id`` 由平台给），
-    没模板数据时保持单 SKU —— 单 SKU 的 ``spec`` 必须是空字符串。
+    - 否则用单 SKU：**原价** = 售价，再按 :func:`_price_tiers` 展开成三档。
 
-    价格两档的语义（2026-12-02 实测，踩过两次才确认）：
+    三档价语义（2026-12-04 定，替代旧的「单买价 = 拼单价 + 1 元」）：
 
     ==============  ==========================  ==================================
-    字段             含义                        平台校验
+    字段             含义                        口径 / 平台校验
     ==============  ==========================  ==================================
-    ``multi_price`` 拼单价（两人团价）         必须 > 0（否则「规格拼单价格需大于0」）
-    ``price``       单买价                     必须 ≥ 拼单价 + 100 分（1 元）
+    ``multi_price`` 拼单价（两人团价）         **原价 × 2**，必须 > 0
+    ``price``       单买价                     **原价 × 4**，必须 ≥ 拼单价 + 100 分
+    ``market_price`` 商品参考价（商品级）      **原价 × 8**，必须 > 单买价
     ==============  ==========================  ==================================
 
-    业务表里的「售价」按拼单价理解（这也是商家后台列表里显示的价格），
-    单买价默认在它基础上 +1 元——这是平台允许的最小差价。
+    倍率可用 ``价格倍数`` 覆盖（见 :func:`_price_multipliers`）；缺省 2/4/8。
     """
     raw_skus = task.get("skus")
     if isinstance(raw_skus, list) and raw_skus:
@@ -394,14 +452,11 @@ def _build_skus(task: dict[str, Any]) -> list[Sku]:
         ]
 
     price = _money(task, cents_keys=("售价", "价格", "price"), yuan_keys=("售价元", "price_yuan"), key="售价")
-    market = _money(task, cents_keys=("市场价", "market_price"), yuan_keys=("市场价元", "market_price_yuan"), key="市场价")
     quantity = _as_int(_first(task, "库存", "现货库存", "quantity"), key="库存")
     weight_g = _as_int(_first(task, "重量克", "sku_weight_g", "weight_g"), key="重量克")
 
-    # 「售价」= 拼单价；单买价 = 拼单价 + max(1 元, 显式给的差价)
-    multi = price
-    extra = _as_int(_first(task, "单买差价分", "single_price_delta", default=0), key="单买差价分", default=0)
-    single = multi + (extra if extra >= 100 else 100) if multi else (market or 0)
+    # 三档价：原价 = 售价；拼单价 = 原价×2、单买价 = 原价×4、参考价 = 原价×8（可配置）。
+    multi, single, _market = _price_tiers(price, task)
     return [
         Sku(
             price=single,
@@ -418,8 +473,7 @@ def _build_multi_skus(
     cli: PddClient,
     cat_id: int,
     *,
-    base_price: int,
-    base_multi_price: int,
+    base_cents: int,
     total_quantity: int,
     weight_g: int,
 ) -> list[Sku]:
@@ -430,6 +484,9 @@ def _build_multi_skus(
     1. ``/glide/v2/mms/query/spec/name/list`` 拉类目可用的规格名（带 id）；
     2. ``parse_spec_selections`` 把「规格参数N-名称/选择」解析成「规格名 → 候选值」；
     3. 笛卡尔积展开成组合，每个组合生成一条 SKU。
+
+    价格：每个组合先按 ``规格倍数`` 放大**原价**，再过 :func:`_price_tiers`
+    展开三档（拼单 = 原价×2 / 单买 = 原价×4 / 参考价 = 原价×8）。
 
     库存按 SKU 数均分（余数给第一条）——业务表通常只给总库存，
     这里不做「猜每个 SKU 各多少」的动作，均分是唯一不臆造的策略。
@@ -458,18 +515,69 @@ def _build_multi_skus(
     count = len(combos)
     each = total_quantity // count if count else 0
     remainder = total_quantity - each * count
+    # 规格阶梯价：业务上常见「1 件按原价，2/4/8 件装成倍加价」。
+    # 字段写法见 _sku_multipliers，未给时全部 1.0（老行为不变）。
+    multipliers = _sku_multipliers(task, selections, count)
+    scale_weight = str(task.get("规格倍数计重量") or "").strip().lower() in {"1", "true", "yes", "on"}
     skus: list[Sku] = []
     for index, combo in enumerate(combos):
+        ratio = multipliers[index] if index < len(multipliers) else 1.0
+        multi, single, _market = _price_tiers(base_cents, task, ratio=ratio)
         skus.append(
             Sku(
-                price=base_price,
-                multi_price=base_multi_price,
+                price=single,
+                multi_price=multi,
                 quantity=each + (remainder if index == 0 else 0),
-                weight=weight_g,
+                weight=int(round(weight_g * ratio)) if scale_weight else weight_g,
                 spec=combo,
             )
         )
     return skus
+
+
+def _sku_multipliers(
+    task: dict[str, Any],
+    selections: Sequence[tuple[Any, Sequence[str]]],
+    count: int,
+) -> list[float]:
+    """解析每个规格组合的价格倍数。
+
+    支持两种写法（键名任选 ``规格倍数`` / ``sku_multipliers``）：
+
+    1. 列表：按**第一组规格的候选值顺序**对齐，如
+       ``"规格倍数": [1, 2, 4, 8]``（对应「1件/2件/4件/8件」）；
+    2. 字典：按规格值文本取，如
+       ``"规格倍数": {"1件": 1, "2件": 2, "4件": 4, "8件": 8}``。
+
+    多组规格（笛卡尔积）时按每个组合的第一组值取倍数；给的数量不够就按 1.0。
+    """
+    raw = task.get("规格倍数")
+    if raw in (None, "", [], {}):
+        raw = task.get("sku_multipliers")
+    if raw in (None, "", [], {}):
+        return [1.0] * count
+
+    first_values: list[str] = []
+    if selections:
+        first_values = [str(v).strip() for v in (selections[0][1] or [])]
+
+    result: list[float] = []
+    if isinstance(raw, dict):
+        for combo_first in first_values or [None]:
+            value = raw.get(str(combo_first)) if combo_first is not None else None
+            result.append(float(value) if value not in (None, "") else 1.0)
+        return result or [1.0] * count
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            try:
+                result.append(float(item))
+            except (TypeError, ValueError):
+                result.append(1.0)
+        return result or [1.0] * count
+    try:
+        return [float(raw)] * count
+    except (TypeError, ValueError):
+        return [1.0] * count
 
 
 def build_draft_from_task_params(
@@ -525,15 +633,20 @@ def build_draft_from_task_params(
     main_image = images[0] if images else ""
     gallery_urls = images[1:]
 
+    # 原价（分）：业务表里的「售价」；三档价都在它基础上乘倍率。
     price = _money(task, cents_keys=("售价", "价格", "price"), yuan_keys=("售价元", "price_yuan"), key="售价")
-    market = _money(task, cents_keys=("市场价", "market_price"), yuan_keys=("市场价元", "market_price_yuan"), key="市场价")
     weight_g = _as_int(_first(task, "重量克", "sku_weight_g", "weight_g"), key="重量克")
 
-    # 先算 SKU：参考价（市场价）必须**高于**单买价，否则 submit 报
-    # 「规格单买价格必须小于参考价」。业务表里的市场价常常写得不全，
-    # 这里做一次兜底（单买价 + 10 元），不去猜业务意图。
+    # 三档价：参考价（商品级）按倍率算（默认 原价×8），
+    # 不再靠「单买价 + 10 元」兜底。业务表若另填了「市场价」且比单买价高，也认它。
     skus = _build_skus(task)
     single_price = max((sku.price for sku in skus), default=0)
+    market = _price_tiers(price, task)[2] if price else 0
+    explicit_market = _money(
+        task, cents_keys=("市场价", "market_price"), yuan_keys=("市场价元", "market_price_yuan"), key="市场价"
+    )
+    if explicit_market > single_price:
+        market = explicit_market
     if single_price and market <= single_price:
         market = single_price + 1000
 
@@ -543,8 +656,7 @@ def build_draft_from_task_params(
             task,
             client,
             cat_id,
-            base_price=skus[0].price if skus else 0,
-            base_multi_price=skus[0].multi_price if skus else 0,
+            base_cents=price,
             total_quantity=sum(s.quantity for s in skus),
             weight_g=weight_g,
         )
