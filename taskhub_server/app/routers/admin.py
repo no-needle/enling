@@ -358,7 +358,7 @@ def admin_list_product(
     dependencies=[Depends(require_perm("product:read")), Depends(require_perm("dispatch:write"))],
 )
 def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
-    """从查询结果复制选中的抖音任务，只写本地调度队列。"""
+    """按渠道复制选中的旧任务，保留来源和业务参数。"""
     legacy = _legacy_product_client()
     if not legacy:
         raise HTTPException(503, "尚未配置旧队列网关")
@@ -369,19 +369,21 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
     # 在同一写事务内检查来源 ID 并创建副本，防止重试或并发点击重复入队。
     with db.lock, session(db.path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        app = store.get_app_by_job(conn, "doudian_publish")
-        if not app or not app.get("enabled"):
-            raise HTTPException(400, "请先在「应用」中添加并启用 doudian_publish")
+        apps = {
+            channel: store.get_app_by_job(conn, job)
+            for channel, job in (("抖音", "doudian_publish"), ("拼多多", "pdd_publish"))
+        }
         registered_shops = catalog.list_shops(conn)
         for item in items:
             source_id = item.get("task_id")
             record_id = str(item.get("record_id") or "").strip()
             shop = str(item.get("shop") or "").strip()
-            if source_id not in task_ids or item.get("channel") != "抖音" or not record_id or not shop:
+            channel = str(item.get("channel") or "").strip()
+            if not source_id or source_id not in task_ids or not channel or not shop:
                 continue
             already_copied = conn.execute(
                 """SELECT 1 FROM dispatch_tasks
-                   WHERE (job = 'doudian_publish' AND json_extract(payload_json, '$.legacy_source_id') = ?)
+                   WHERE json_extract(payload_json, '$.legacy_source_id') = ?
                       OR (job = ? AND json_extract(payload_json, '$.downstream.payload.legacy_source_id') = ?)
                       OR (job = 'feishu_prepare_product' AND json_extract(payload_json, '$._downstream_config.task.payload.legacy_source_id') = ?)
                    LIMIT 1""",
@@ -393,7 +395,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 "task_id": source_id,
                 "record_id": record_id,
                 "link_no": item.get("link_no") or "",
-                "channel": item["channel"],
+                "channel": channel,
                 "shop": shop,
             }
             matches = [
@@ -420,28 +422,40 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                     for item in accounts
                 ],
             }
-            # 现网渠道任务先准备商品资料，成功后再按下方配置创建上架任务。
-            task = create_feishu_preparation(
+            app = apps.get(channel)
+            # 缺少可执行应用或飞书引用时，仍保留任务副本，并在提交事务前暂停。
+            runnable = bool(app and app["enabled"] and record_id)
+            payload = {
+                "mode": "once",
+                "shop": shop,
+                "record_id": record_id,
+                "legacy_source_id": source_id,
+                "channel_task": source,
+                "shop_info": shop_info,
+                "account_name": account_name or None,
+            }
+            # 保留旧网关提供的业务对象。拼多多缺少业务对象时由自身按 record_id 查飞书。
+            business = next(
+                (item[key] for key in ("task_param", "task_params", "payload") if isinstance(item.get(key), dict)),
+                {},
+            )
+            payload["task_param"] = business
+            if not runnable:
+                payload["copy_note"] = (
+                    "缺少飞书记录 ID" if app and app["enabled"] else "该渠道没有可用的上架应用"
+                )
+            create_task = create_feishu_preparation if runnable and channel == "抖音" else store.create_dispatch_task
+            task = create_task(
                 conn,
-                job="doudian_publish",
-                payload={
-                    "mode": "once",
-                    "shop": shop,
-                    "legacy_source_id": source_id,
-                    "channel_task": source,
-                    # 旧网关有独立业务对象时完整保留，缺省使用来源商品信息。
-                    "task_param": next(
-                        (item[key] for key in ("task_param", "task_params", "payload") if isinstance(item.get(key), dict)),
-                        {key: value for key, value in source.items() if key != "task_id"},
-                    ),
-                    "shop_info": shop_info,
-                    "account_name": account_name or None,
-                },
-                env_packages=app.get("env_packages") or [],
+                job=app["job_name"] if runnable else "legacy_channel_copy",
+                payload=payload,
+                env_packages=(app.get("env_packages") or []) if runnable else [],
                 shop_key=registered["shop_key"] if registered and registered["enabled"] else "",
                 account_name=account_name,
                 device_id=run_device,
             )
+            if not runnable:
+                task = store.pause_dispatch(conn, task["task_id"])
             copied.append(task)
     for task in copied:
         publish_task_event(kind="task_created", task=task)
@@ -644,6 +658,11 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
 def admin_batch_dispatch(request: Request, body: AdminBatchDispatch):
     db = _db(request)
     with db.lock:
+        if body.action.strip().lower() == "resume" and any(
+            (store.get_dispatch_by_id(db.conn, task_id) or {}).get("job") == "legacy_channel_copy"
+            for task_id in body.task_ids
+        ):
+            raise HTTPException(409, "选中的任务包含待配置的渠道副本，请查看任务参数中的暂停原因")
         try:
             result = store.batch_dispatch(
                 db.conn, action=body.action, task_ids=body.task_ids
@@ -757,6 +776,9 @@ def admin_pause_dispatch(request: Request, task_id: str):
 def admin_requeue_dispatch(request: Request, task_id: str):
     db = _db(request)
     with db.lock:
+        before = store.get_dispatch_by_id(db.conn, task_id)
+        if before and before["job"] == "legacy_channel_copy":
+            raise HTTPException(409, before["payload"]["copy_note"])
         row = store.requeue_dispatch_by_id(db.conn, task_id)
         downstream_id = (row or {}).get("payload", {}).get("downstream_task_id")
         downstream_exists = downstream_id and store.get_dispatch_by_id(db.conn, downstream_id)
@@ -782,6 +804,8 @@ def admin_run_now_dispatch(request: Request, task_id: str):
         before = store.get_dispatch_by_id(db.conn, task_id)
         if not before:
             raise HTTPException(404, "task not found")
+        if before["job"] == "legacy_channel_copy":
+            raise HTTPException(409, before["payload"]["copy_note"])
         if before.get("status") == "执行中":
             raise HTTPException(400, "任务执行中，请先重启或等待完成")
         row = store.run_now_dispatch(db.conn, task_id)

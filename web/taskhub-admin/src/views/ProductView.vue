@@ -2,7 +2,7 @@
   <div>
     <el-alert
       v-if="legacy"
-      title="可复制有飞书记录 ID 的抖音任务。复制后，旧队列中的任务和状态保持原样。"
+      title="支持复制全渠道、全部状态的任务。缺少上架应用或飞书记录 ID 的任务复制后显示为已暂停。"
       type="info"
       :closable="false"
       class="toolbar"
@@ -153,7 +153,7 @@ async function load() {
 
 function canJoin(row) {
   if (legacy.value) {
-    return Boolean(row.task_id && row.shop?.trim() && row.record_id?.trim() && row.channel === '抖音')
+    return Boolean(row.task_id && row.shop?.trim() && row.channel?.trim())
   }
   return ['排队中', '失败'].includes(row.status) && Boolean(row.record_id?.trim())
 }

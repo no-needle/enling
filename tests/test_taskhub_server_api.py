@@ -63,7 +63,8 @@ def test_copy_legacy_product_creates_only_selected_local_tasks(client: TestClien
             return [
                 {"task_id": "old-1", "channel": "抖音", "shop": "店A", "record_id": "rec1"},
                 {"task_id": "old-2", "channel": "抖音", "shop": "店A", "record_id": "rec2"},
-                {"task_id": "old-3", "channel": "拼多多", "shop": "店A", "record_id": "rec3"},
+                {"task_id": "old-3", "channel": "天猫", "shop": "店A", "status": "处理完成"},
+                {"task_id": "old-5", "channel": "拼多多", "shop": "店A", "record_id": "rec5", "status": "异常"},
                 {"task_id": "old-4", "channel": "抖音", "shop": "店A", "record_id": "rec4"},
             ]
 
@@ -78,13 +79,22 @@ def test_copy_legacy_product_creates_only_selected_local_tasks(client: TestClien
     })
     assert account.status_code == 200
     endpoint = "/api/admin/product-tasks/copy-legacy"
-    body = {"shop": "店A", "task_ids": ["old-1", "old-2", "old-3"]}
-    assert client.post(endpoint, json=body).json() == {"imported": 2, "skipped": 1}
-    assert client.post(endpoint, json=body).json() == {"imported": 0, "skipped": 3}
+    assert client.post("/api/admin/apps", json={"job_name": "pdd_publish"}).status_code == 200
+    body = {"shop": "店A", "task_ids": ["old-1", "old-2", "old-3", "old-5"]}
+    assert client.post(endpoint, json=body).json() == {"imported": 4, "skipped": 0}
+    assert client.post(endpoint, json=body).json() == {"imported": 0, "skipped": 4}
     tasks = client.get("/api/admin/dispatch-tasks").json()["items"]
-    assert len(tasks) == 2
+    assert len(tasks) == 4
+    paused = next(task for task in tasks if task["job"] == "legacy_channel_copy")
+    assert paused["status"] == "已暂停"
+    assert paused["payload"]["channel_task"]["channel"] == "天猫"
+    assert client.post(f'/api/admin/dispatch-tasks/{paused["task_id"]}/run-now').status_code == 409
+    pdd = next(task for task in tasks if task["job"] == "pdd_publish")
+    assert pdd["payload"]["record_id"] == "rec5"
+    assert client.post(f'/api/admin/dispatch-tasks/{pdd["task_id"]}/pause').status_code == 200
+    tasks = [task for task in tasks if task["job"] == "feishu_prepare_product"]
     upstream_ids = {task["task_id"] for task in tasks}
-    assert all(task["job"] == "feishu_prepare_product" for task in tasks)
+    assert len(tasks) == 2
     for _ in tasks:
         claim = client.get("/dispatch/next", params={"device_id": "prep-box", "timeout": 0}).json()
         product = feishu_preparation._load_product(claim["payload"]["source"])
