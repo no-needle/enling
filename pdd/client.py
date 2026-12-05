@@ -49,6 +49,9 @@ import json
 # os：读 ``PDD_*`` 环境变量（Session 路径、域名、节流间隔）。
 import os
 
+# random：请求间隔随机化——固定节奏太像脚本，容易被风控盯上。
+import random
+
 # time：毫秒时间戳（拼多多部分接口要求 ``timestamp`` 参数）+ 请求节流计时。
 import time
 
@@ -97,6 +100,11 @@ SUCCESS_ERROR_CODES = frozenset({0, 1000000})
 # 默认请求最小间隔（毫秒）。见模块 docstring「设计取舍·节流」。
 DEFAULT_MIN_INTERVAL_MS = 300
 
+# 请求间隔的随机区间（毫秒）。固定间隔的节奏太规整，容易被风控判成脚本，
+# 所以默认在 [3000, 5000] 之间每次随机取一个值。
+# 想调整就设 PDD_REQUEST_DELAY_MIN_MS / PDD_REQUEST_DELAY_MAX_MS。
+DEFAULT_REQUEST_DELAY_RANGE_MS = (3000, 5000)
+
 # Cookie 变化后落盘的最小间隔（毫秒）。0 = 每次变化立刻写（默认，最实时）。
 # 高频批量上架时如果磁盘 IO 成为瓶颈，用 ``PDD_COOKIE_PERSIST_MS`` 调到 2000~5000。
 DEFAULT_PERSIST_DEBOUNCE_MS = 0
@@ -122,6 +130,7 @@ __all__ = [
     "DEFAULT_REFERER",
     "SUCCESS_ERROR_CODES",
     "DEFAULT_MIN_INTERVAL_MS",
+    "DEFAULT_REQUEST_DELAY_RANGE_MS",
     "DEFAULT_PERSIST_DEBOUNCE_MS",
     "DEFAULT_CHECKED_REFRESH_MS",
     "PddClient",
@@ -130,6 +139,7 @@ __all__ = [
     "PddSessionExpiredError",
     "RATE_LIMIT_HINTS",
     "resolve_min_interval_ms",
+    "resolve_delay_range_ms",
     "resolve_persist_debounce_ms",
     "now_ms",
 ]
@@ -198,6 +208,36 @@ def _now_iso() -> str:
     from datetime import datetime
 
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def resolve_delay_range_ms(
+    default: tuple[int, int] = DEFAULT_REQUEST_DELAY_RANGE_MS,
+) -> tuple[int, int]:
+    """读请求间隔的随机区间，返回 ``(最小毫秒, 最大毫秒)``。
+
+    环境变量：
+
+    - ``PDD_REQUEST_DELAY_MIN_MS`` / ``PDD_REQUEST_DELAY_MAX_MS``：随机区间
+    - 两个都不设时用默认 ``(3000, 5000)``
+    - 只设一个时，另一个取默认；写了但比另一个大，会自动对调
+
+    注意这里**不读** ``PDD_MIN_REQUEST_INTERVAL_MS``——那个是老的「固定间隔」，
+    留给 :func:`resolve_min_interval_ms` 和显式传参的场景（例如测试传 0 关掉节流）。
+    """
+    lo_raw = (os.getenv("PDD_REQUEST_DELAY_MIN_MS") or "").strip()
+    hi_raw = (os.getenv("PDD_REQUEST_DELAY_MAX_MS") or "").strip()
+    if not lo_raw and not hi_raw:
+        return default
+    try:
+        lo = int(lo_raw) if lo_raw else default[0]
+        hi = int(hi_raw) if hi_raw else default[1]
+    except ValueError:
+        return default
+    lo = max(lo, 0)
+    hi = max(hi, 0)
+    if hi < lo:
+        lo, hi = hi, lo
+    return lo, hi
 
 
 def resolve_min_interval_ms(default: int = DEFAULT_MIN_INTERVAL_MS) -> int:
@@ -282,6 +322,7 @@ class PddClient:
         timeout: float = 30,
         min_interval_ms: int | None = None,
         *,
+        delay_range_ms: tuple[int, int] | None = None,
         account: str | None = None,
         session_path: str | Path | None = None,
         auto_persist: bool = True,
@@ -303,6 +344,16 @@ class PddClient:
         self.min_interval_ms = (
             resolve_min_interval_ms() if min_interval_ms is None else int(min_interval_ms)
         )
+        # 每次请求之间的实际等待时长在 [delay_min_ms, delay_max_ms] 里随机取。
+        # 优先级：显式 delay_range_ms > 显式 min_interval_ms（测试传 0 关节流）
+        #         > 环境变量 > 默认 3000~5000
+        if delay_range_ms is not None:
+            lo, hi = int(delay_range_ms[0]), int(delay_range_ms[1])
+            self.delay_min_ms, self.delay_max_ms = (lo, hi) if lo <= hi else (hi, lo)
+        elif min_interval_ms is not None:
+            self.delay_min_ms = self.delay_max_ms = int(min_interval_ms)
+        else:
+            self.delay_min_ms, self.delay_max_ms = resolve_delay_range_ms()
         self.session = requests.Session()
         # token：备份自 Cookie ``PASS_ID``，用于脱敏打印（日志里不出现完整值）。
         self._token: str | None = None
@@ -399,6 +450,9 @@ class PddClient:
                 "value": cookie.value,
                 "domain": cookie.domain or "",
                 "path": cookie.path or "/",
+                # requests 用 None 表示会话 Cookie；保存已有期限供下次加载判断。
+                **({"expires": cookie.expires} if cookie.expires is not None else {}),
+                **({"secure": True} if cookie.secure else {}),
             }
             for cookie in self.session.cookies
         ]
@@ -457,11 +511,15 @@ class PddClient:
 
         self.session.cookies.clear()
         for item in payload.get("cookies") or []:
+            # Chrome 将会话 Cookie 的到期时间记作 -1。传给 CookieJar 时恢复为 None。
+            expiry = item.get("expires")
             self.session.cookies.set(
                 item["name"],
                 item["value"],
-                domain=item.get("domain") or None,
+                domain=item.get("domain") or self.domain,
                 path=item.get("path") or "/",
+                secure=bool(item.get("secure")),
+                expires=int(expiry) if isinstance(expiry, (int, float)) and expiry > 0 else None,
             )
         if not self.session.cookies and not self._token:
             raise ValueError(f"session file has no cookies/token: {target}")
@@ -680,11 +738,20 @@ class PddClient:
         return anti
 
     def _throttle(self) -> None:
-        """按 ``min_interval_ms`` 在两次请求之间插入等待。"""
-        if self.min_interval_ms <= 0:
+        """在两次请求之间插入**随机**等待。
+
+        固定节奏的请求序列太像脚本，容易被风控盯上。这里每次从
+        ``[delay_min_ms, delay_max_ms]`` 里取一个值（默认 3000~5000ms），
+        再减去距上次请求已经过去的时间——所以只补差额，不会叠加成双倍等待。
+
+        第一次请求 ``_last_request_ms`` 还是 0，``elapsed`` 会是个很大的数，
+        因此不会白等一轮。
+        """
+        if self.delay_max_ms <= 0:
             return
+        target_ms = random.randint(self.delay_min_ms, self.delay_max_ms)
         elapsed_ms = now_ms() - self._last_request_ms
-        wait_ms = self.min_interval_ms - elapsed_ms
+        wait_ms = target_ms - elapsed_ms
         if wait_ms > 0:
             time.sleep(wait_ms / 1000)
 

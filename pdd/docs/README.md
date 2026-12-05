@@ -1,14 +1,119 @@
 # pdd — 拼多多商家后台客户端
 
-面向 `mms.pinduoduo.com`（拼多多商家后台）。**不做账密登录**：浏览器登录后导入 Cookie → Session 落盘，再调业务接口（对齐 `bianjie` / `doudian` / `kwaixiaodian` / `tmall`）。
+本包面向拼多多商家后台。商品发布使用 HTTP 接口；按店铺刷新会话时，必要的登录与二次验证在商家后台官方页面完成。
 
-当前状态：**全闭环接口版已接通**——登录（浏览器登录 + 会话探针）→ 图片直传 → 建壳 → 保存 → 提交 → 线上校验 → 报告/飞书回写，一条命令 `python -m pdd publish run` 跑完。
+新建商品与克隆商品已有真实提交成功记录。历史成功报告缺少最终在线回查，上架验收还需核对同一商品的 `verify.state`。
+
+## 按飞书店铺名称刷新会话
+
+两个入口共用同一段实现（`pdd/session/refresh.py`）：**手动** CLI 立刻刷一次，
+**调度** 任务按飞书店铺队列刷。校验步骤完全一致，不存在「手动刷是好的、队列刷是坏的」。
+
+### 手动刷新（人在电脑前）
+
+```powershell
+# 1) 先看哪些店能刷：左边是飞书「销售店铺」全名，右边是本地会话别名
+python -m pdd session refresh --list-shops
+
+# 2) 刷一个店：本地 Cookie 还有效就只重新采集；掉了会开浏览器登录（必要时等你过验证）
+python -m pdd session refresh --shop 哇爱旗舰店
+
+# 3) 一次刷完索引里所有已绑定店铺
+python -m pdd session refresh --all
+
+# 4) 本地文件看着没过期、但服务端已经掉线：强制走浏览器重新采集/登录
+python -m pdd session refresh --shop 哇爱旗舰店 --force
+```
+
+退出码：`0` = 全部成功；`1` = 有店铺失败（看输出的 `status`）；`2` = 参数互斥
+（`--shop` 与 `--all` 只能给一个）。加 `--json` 输出结构化结果，给脚本解析。
+
+`--shop` 要填**飞书里的店铺全名**（`--list-shops` 列出来的那个），不是会话文件名
+`哇爱-旗舰店`。刷成功一次会把店铺全名回写进账号索引，之后 `session list` 就能看到绑定。
+
+### 调度刷新
+
+在仓库根目录执行：
+
+```powershell
+python -m pip install -r requirements.txt
+python -m apps apps/jobs/pdd_session_refresh.example.json
+```
+
+样例的唯一业务参数是 `payload.shop`，请填写飞书「销售店铺」中的全名。根 `.env` 配置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET`；`pdd/.env` 配置 `PDD_SHOP_CONFIG_BASE`（店铺配置表链接中 `/base/` 后的标识）。飞书应用需要能读取「销售店铺」和「平台账户」及对应字段。只在官方页面需要重新登录时读取匹配账户的账号密码。
+
+本地账号须有已登记的浏览器地址。可用 `python -m pdd session list` 查看绑定、
+`python -m pdd session refresh --list-shops` 对照飞书店铺全名；首次使用按后台身份核对后写入店铺全名。独立刷新和带 `shop` 的上架任务共用同一检查。登录页要求短信或图形验证时，操作人在浏览器完成；超时后保留页面，完成后可重跑同一任务。
+
+账号登录读取飞书「平台账户」的「账号」「密码」。同一账号发起的官方验证页若出现空的「绑定手机号」输入框，任务会从同一条启用记录的「手机号码」预填。已有手填内容会保留；操作人在该页面发送短信并填写验证码。旧验证页缺少本次登录的账号标记时，手机号也由操作人填写。
+
+刷新任务使用标准库 `msvcrt`（Windows）或 `fcntl`（POSIX）互斥访问同一账号。进程退出时操作系统会释放锁。
+
+### 身份判定：`/latitude/queryUserInfo` 已下线（2026-12-04 实测）
+
+旧的 `POST /latitude/queryUserInfo` 现在**无论带不带 Cookie 都回 `40010 未知URL`**。
+它过去同时承担「判断登录态」和「取店铺名」两件事，一断就把整条刷新链路变成
+`probe_unavailable`——永远不重登，`--force` 也救不回来。现在拆成两步：
+
+| 要判断什么 | 用什么 | 判据 |
+|------------|--------|------|
+| 登录态还在不在 | `POST /janus/api/user/queryUserPermissionByUserId`（只读） | `success=true` 且 `errorCode=1000000` 算活；`43001/43002/40001` 或 401 算掉线 |
+| 浏览器里是不是本店 | `localStorage.pddUser` 的 `username` | 以飞书店铺名**开头**即算同一家（实测值是 `哇爱旗舰店 数据板`，带工作台后缀，不能全等） |
+
+`localStorage` 读不到（刚登录 / 清过缓存）时只校验登录态、店名放行：一个 CDP 端口
+只允许绑定一个账号（`_binding` 会拦 `browser_binding_ambiguous`），串店风险已被结构性限制。
+
+### 短信二次验证：先自动补码，拿不到才交回人工
+
+官方登录页提交账号后常弹「绑定手机号 + 短信验证码」。`pdd/session/_shop_browser.py`
+按下面的顺序处理，两条路都要求「服务端确认登录有效 + 浏览器里确实是本店」才落盘：
+
+1. **预填手机号**：从飞书同一条启用「平台账户」记录的「手机号码」填进空的绑定手机号框
+   （表 `平台账户`，按 `店铺` 关联 + `渠道=拼多多` + `账号状态=启用` 定位；
+   2026-12-04 实测 11 个拼多多店铺全部能取到账号/密码/手机号，账密与店铺一一对应）；
+2. **自动补码**：接码源已配置时（根 `.env` 的 `MYSQL_*` 短信表，或只配 `FNYUNHAO_TOKEN`），
+   先查接码表里最近 `PDD_SMS_CODE_TTL_SEC`（默认 540 秒）内是否**已经有码**——
+   有就直接填（省一次发码额度，也兼容「上一轮发过码但等待先超时」）；
+   没有才点「获取验证码」并按 `PDD_SMS_POLL_ATTEMPTS` × `PDD_SMS_POLL_INTERVAL_SEC`
+   （默认 30 × 6 秒）轮询接码表拿 6 位码 → 填码 → 点「确认」；
+   **只认含 `PDD_SMS_KEYWORDS`（默认「拼多多」）的那几条短信** —— 同一个接码号上还会收到
+   抖店/阿里云/三千跨境等验证码，2026-12-04 实测表里最新一条就会是别的平台，抓错码白费一次登录；
+   没配接码源时**连「获取验证码」都不会点**（不给绑定号白发短信）；
+   提交后 30 秒还没跳走视为码错/失效，最多重发 `PDD_SMS_ATTEMPTS`（默认 2）次；
+   页面上的验证码框如果已经有人填了（人工手填/上一轮填入），直接点「确认」，不重发；
+   `PDD_LOGIN_AUTO_SMS=0` 可关掉这一步（按钮与页面完全留给操作人）；
+3. **人工兜底**：接码源没配或取码失败时只打一行 `状态:needs_verification`，
+   操作人在已经打开的官方页面自己发码输码，任务继续等 `PDD_LOGIN_TIMEOUT_SEC` 秒。
+
+自动补码**每轮只尝试一次**：接码源取不到码时不会反复点「获取验证码」，避免给绑定号狂发短信。
+
+| 返回状态 | 含义 |
+| --- | --- |
+| `refreshed` / `relogged` | 已核对后台店铺身份，并以新的 Cookie 通过独立 HTTP 探测后保存。 |
+| `valid_local_only` | 本地会话刚通过验证，浏览器不可用或尚未登录。仅当服务端在探测中换发 Cookie 时才更新本地快照的刷新时间。 |
+| `needs_verification` | 官方登录尚待完成，旧会话保留。 |
+| `slider_required` | 拼多多发码前弹了「请向右滑块完成拼图」。滑块没拖开时短信**根本没发出**，先拖一下滑块（或等风控冷却）再重跑。 |
+
+### 发码前的滑块（2026-12-04 实测）
+
+同一天频繁点「获取验证码」后，拼多多在发码前插入「请向右滑块完成拼图」：
+
+- DOM 特征：`.captcha-wrapper.captcha-wrapper__slider` → `.slide-button`（51×51 手柄）+ `.slide-handlebar`（272×32 轨道）；
+- 背景是 272×130 的拼图：一块灰度拼图块 + 一个缺口，CSS 宽 272、图片宽 320（DPR 1.176），位移 = (缺口 x − 拼图块 x) × 272/320；
+- 页面同时会多出 `msfe-pc-cookie-captcha-token` cookie，可当作「已进入风控态」的信号；
+- 实测后果：滑块不放行时**接码表里永远等不到拼多多的码**（同一时段别的平台短信仍能入库，说明入库链路正常），
+  所以 `slider_required` 必须和「没收到短信」区分开，别误判成接码源坏了。
+| `shop_not_found` / `account_disabled` / `account_ambiguous` | 检查飞书的渠道、店铺关联与启用状态。 |
+| `binding_missing` / `browser_binding_missing` / `shop_mismatch` | 检查本地别名、浏览器端口和商家后台实际店铺。 |
+| `refresh_in_progress` | 该账号正在刷新，结束后可重新检查。 |
+
+Cookie 的 `expires` 表示浏览器记录的期限。持久化时间、最近探测成功时间以及守护器默认的 20 秒同步间隔都不能推算服务端何时让登录失效。以任务返回的 `checked_at` 和 `refreshed_at` 分别查看验证与刷新时间。会话存放在 Git 已忽略的本地账号目录。
 
 **多账号已支持**：一个仓库目录管多个店铺（`pdd/.pdd_sessions/<别名>.json`），
 每个账号的 Cookie 在每次请求后自动比对指纹并**实时落盘**，另有 `session watch`
 守护进程持续从各账号的 Chrome（不同调试端口）把刷新后的 Cookie 同步回来。
 见「多账号：两个店铺同时跑」一节。
-
+ 
 ## 目录结构
 
 ```text
@@ -81,6 +186,155 @@ python -m apps.pdd_publish --record-id recXXXX --table-id tblXXXX --app-token ba
 ```
 取任务(take_task) → record_id → 飞书取数(复用抖店 loader) → 纯接口上架 → 飞书回写 → ack
 ```
+
+单次发布由 `pdd/publish/auto.py` 编排。先校验目标店铺会话，再从队列领取一条记录。飞书素材保存在 `pdd/.tmp/assets`，也可用 `--asset-dir` 指定目录。发布报告记录拼多多返回的图片 URL、商品 ID 和提交结果。队列确认结果在命令输出的 `acknowledged` 字段中。
+
+```powershell
+python -m apps.pdd_publish --once --shop "店铺名称"
+```
+
+调度任务可传 `{"job":"pdd_publish","payload":{"mode":"once","shop":"店铺名称"}}`。上架商品表需提供拼多多类目 ID、运费模板 ID 和商品素材；类目层级可在「类目ID」填写逗号分隔的数字。要仅保存草稿，可配合 `--record-id` 和 `--dry-run` 直接测试指定飞书记录。
+
+### 单次发布（`pdd/publish/auto.py`）到底做了什么
+
+一条 `mode=once` 的 payload 依次走这八步，任何一步失败都带着原因返回并（有任务时）ack 掉：
+
+| 步 | 动作 | 失败时 |
+|----|------|--------|
+| 1 | **判登录态**：`auto_login=true` 时先跑 `pdd_session_refresh`（探针 → 必要时浏览器登录 → 身份复核 → 落盘）；`--skip-login` 时只发只读探针 | `session_expired` / `session_probe_failed`，**不取任务** |
+| 2 | **取任务**：`TaskHubClient.take_task(channel, shop, consumer)`，只拿到 `record_id` | 空队列返回 `count=0`（不是错误） |
+| 3 | **取飞书数据**：`load_record(record_id)`（复用抖店 loader，带重试） | 抛 `PddFeishuError` |
+| 4 | **拼 JSON**：`shape_task_params_from_record` → `to_pdd_task_params` → 补 `cat_ids` / `品牌属性pid` / `商品描述` / `goods_properties` | 缺类目 ID 直接报「飞书商品缺少拼多多类目 ID」 |
+| 5 | **图片落本地**：`prepare_images`（Range 断点续传解压素材 zip），按「电脑端主图-其他素材 / 详情页切片-其他素材」分主图与详情图 | 没有主图时报「素材中没有可上传的主图」 |
+| 6 | **上传拿 URL**：`resolve_image_urls` → galerie 三段式直传（签名 → 入口 → 收图） | 网络类重试 `PublishOptions.retries`（默认 2）次，业务错误直接抛 |
+| 7 | **拼发布报文**：`build_draft_from_task_params` → `build_body`（157 字段；主图 `type=1`、详情图 `type=2`） | — |
+| 8 | **发发布请求**：`create_new` → `save(edit)` → 补素材短标题 → `submit` → 线上校验 → 回写飞书 → ack | `1000132` 短标题不合规会自动补写重试一次 |
+
+飞书「上架商品表」要能跑通拼多多，至少要有这些列（缺一列就卡在对应步骤）：
+
+| 列名 | 用途 | 备注 |
+|------|------|------|
+| `类目ID` | `cat_ids` + `cat_id` | 拼多多四级类目数字，逗号分隔；只给类目名无法换算出 ID |
+| `运费模板id` / `cost_template_id` | `cost_template_id` | 抖音口径的「运费模版」文本换不出这个 ID |
+| `售价元` | `售价`（×100 换成分） | **唯一认的价格键**，强制 ×100；裸键 `售价/价格` 不再参与。表里没有这列时，自动取规格模版表的「价格」（元） |
+| `库存` | SKU 库存 | — |
+| `重量克` | 商品重量（kg）与 SKU 重量（g） | 缺省 0 会被平台判轻 |
+| `链接长标题` / `产品短标题` | 商品标题 / 短标题 | 短标题会按平台规则归一化 |
+| `品牌` | `品牌` / `品牌属性pid` | 品牌属性名要能对上平台品牌库 |
+| `资料文件夹地址` / `素材附件` / `选择素材` | 素材 zip | 解压出主图与详情图两个目录 |
+
+> 2026-12-04 实测：现有共享上架商品表是**抖音口径**（`销售渠道=抖音`，只有「1级/2级/3级类目」「运费模版【小宋】」这类文本），
+> 没有 `类目ID`、`运费模板id`、`售价元`、`库存`、`重量克`。拼多多要跑通，需要运营在表里补齐这几列。
+
+### 保存草稿（`edit`）的实测必填项（2026-12-04 真机）
+
+拿 `pdd/.tmp/probe_save_draft.py` / `probe_save_required.py` 各建壳一次、真机保存，结论：
+
+| 字段 | 保存草稿是否硬必填 | 实测行为 |
+|------|----------------|----------|
+| `cat_id`（末级类目数字 ID） | **是** | 缺了先报「分类不能为空」，我们的编排更早在拼 JSON 时就拦下（「飞书商品缺少拼多多类目 ID」）|
+| `image_url` + `gallery`（至少 1 张 `type=1`） | **是** | 缺图报「商品轮播图数量必须在1-20张之间」|
+| `skus[].price / quantity` | **是** | 价格/库存为 0 会被判无效 |
+| `cost_template_id`（运费模板） | 否 | **故意不给也 `success: true`**；到 `submit` 才要 |
+| `propertys_tid`（属性模板） | 否 | 同上，缺了保存照过 |
+| `goods_properties` | 否 | 走「品牌 + 品牌属性pid」即可，缺了保存照过 |
+
+所以「保存草稿还缺必填项」这个方向可以排除了：**接口侧只硬要 类目ID + 主图 + 价格/库存**，
+而这三样里前两样正是飞书表没给的业务数据。真机上连跑三次（有/无运费模板、有/无属性模板）全部 `{"success": true, "result": true}`。
+
+> 探针会在店里留下测试草稿。删除接口是 `POST /glide/v2/mms/edit/commit/delete`（`{"goods_ids": [...]}`），
+> 但同一账号刚被 `40002 操作太过频繁` 冷却住时要等一阵才能清。
+
+### 商详装修（`decoration/commit/save`）与规格阶梯价
+
+**商详装修**（`pdd/decorate.py`）：详情页图片按楼层写，接口是
+`POST /glide/forward/gorse/mms/goods/decoration/commit/save`：
+
+```json
+{"goods_id": 1038159487501, "goods_commit_id": 207921988723,
+ "decoration_floor_list": [
+   {"type": "image", "content_list": [
+      {"img_url": "https://pfs.pinduoduo.com/...jpeg", "file_id": null,
+       "width": 984, "height": 1500}]}]}
+```
+
+| 要点 | 说明 |
+|------|------|
+| 楼层顺序 | `decoration_floor_list` 是**有序数组**，详情页从上往下按它渲染 |
+| `width`/`height` | 必须是**真实像素**（前台按它算占位高度），写错会变形；`decorate.image_size` 用 Pillow 读文件头 |
+| 图片地址 | 必须是 pdd 图床（`pfs.pinduoduo.com` / `img.pddpic.com`）；本地图先 `PddGalerie.upload_image` |
+| `file_id` | 传 `null`（前台新建楼层就是这个值） |
+| referer | 同源即可；抓包里带 `id=<commit_id>&goods_id=<goods_id>`，非必需 |
+| 与 `gallery type=2` 的区别 | `gallery` 决定 **submit 的「详情图 1~100 张」校验**；商详装修只影响详情页展示，两者互不代偿 |
+
+```python
+from pdd.decorate import save_image_floors, query_decoration, summarize_floors
+save_image_floors(client, goods_id=..., goods_commit_id=...,
+                  images=[{"url": "https://pfs.pinduoduo.com/1.jpeg", "width": 1200, "height": 1500},
+                          "/abs/path/detail2.jpg"])   # 本地图会自动上传 + 量宽高
+summarize_floors(query_decoration(client, goods_id=..., goods_commit_id=...))
+```
+
+实测（2026-12-04）：3 张图 save → `{"success": true, "result": true}`；回读 `floors=3 / image_floors=3`。
+
+**规格阶梯价**（`pipeline._sku_multipliers`）：多 SKU 时按规格值给倍数，
+价格 = 原价 × 倍数（原价指任务里的 `售价`，单位分）：
+
+```python
+task["规格参数1-名称"] = "数量"
+task["规格参数1-选择"] = "1件,2件,4件,8件"
+task["规格倍数"] = [1, 2, 4, 8]     # 或 {"1件":1,"2件":2,"4件":4,"8件":8}
+# 结果：拼单价 990/1980/3960/7920，单买价 = 拼单价+1 元后再乘倍数；
+# 库存按 SKU 数均分（余数给第一条）；重量默认不跟着倍数走，
+# 需要跟着放大就加 "规格倍数计重量": "true"
+```
+
+走这条路径会先拉类目规格名（`spec/list_spec_names`）并把候选值展开成笛卡尔积；
+拉不到规格名/候选值时自动退回单 SKU（不会生成空 `spec` 的 SKU）。
+
+
+
+飞书「渠道类目」表（base `KSnEb…` / 表 `tbl5YuGCyGjrC7DS`）里只有文本
+（`一级类目` / `二级类目` / `三级类目` / `渠道类目` / `渠道类目编号` / `属性模版表`），
+**没有数字 ID**；而发布要的是末级 `cat_id`。所以把映射固化成本地 JSON：
+
+| 文件 | 内容 |
+|------|------|
+| `pdd/data/category_map.json` | 49 条类目：`编号 / record_id / 一级 / 二级 / 三级 / cat_id / cat_ids` |
+| `pdd/data/pdd_cat_name_ids.json` | 反推原料：在售商品列表里的 `cat_name → cat_id` |
+
+`cat_id` 的来源是**本店在售商品列表**（`/vodka/v2/mms/query/display/mall/goodsList` 每条都带
+`cat_id` + `cat_name`）。子账号没有「店铺信息编辑」权限，发布页会 `40010`；类目树接口
+`/vodka/v2/mms/cat1List` 调几次就 `54001`，且二/三级接口未公开（`cat2List` 直接 404），
+所以走商品列表这条路更稳。
+
+解析规则（`pdd.category.resolve`，都用 `normalize` 归一：全角斜杠→半角、去空白、去 `_拼多多`、
+`A>B>C` 取末级）：
+
+1. `三级` / `渠道类目` 精确命中；
+2. `一级` / `二级` **唯一**命中（非唯一就跳过，避免「待产用品」这类二级名把一批商品带到同一条）；
+3. 名称互相包含且唯一（飞书写「奶粉盒」，映射里是「奶粉储存盒/奶粉盒」——实测就是这条兜住的）。
+
+`auto._prepare_record` 的取 ID 顺序：飞书 `cat_ids` / `类目ID` / `cat_id` → 本地映射（按
+`完整类目` → `渠道类目` → `三级类目` 试）。都没配到就报错，并在错误里点明缺的是哪个类目。
+
+```powershell
+# 店里新增类目后刷新（只读，翻商品列表反推，会同时回填 category_map.json）
+python -c "from pdd.category import refresh_name_ids_from_goods as r; print(len(r()))"
+
+# 手工补某条（例：牙胶）
+python -c "from pdd.category import set_cat_id; print(set_cat_id('牙胶', 12345))"
+```
+
+**实测**：`cat_ids` 只给末级一个元素（如 `[14883]`）保存草稿同样 `result: true`
+（goods 1038161928503），所以映射里只存末级 ID 够用，不必凑四级数组。
+>
+> 例外：**价格与库存不用补**。商品表 76 个字段里没有价格列，真身在规格模版表
+> （`tblWv7…`）的「价格」「现货库存」；`load_task_params` 会按商品表「规格模版」
+> 关联名去规格表捞第一条有价的叶子，把「价格」灌进 `售价元`（元 → 分），
+> 「现货库存」灌进 `库存`。实测 `load_task_params("reczz28gZD1CKrx1")` →
+> 售价 = 890 分（8.9 元）、库存 = 1000。
+
 
 ```bash
 # 持续消费（默认）：空队列就继续等，不退出
@@ -226,7 +480,7 @@ ensure_login(account="账号名", password="***", mode="password", code_provider
 | `cat_id` / `cat_ids` | 末级类目 ID / 四级 ID 数组 | ✅ 与上一行二选一 |
 | `主图` / `主图路径` | 图床 URL 或本地路径；多张时第一张作主图 | ✅ |
 | `详情图` / `详情图路径` | 进 `gallery` |  |
-| `售价` / `市场价` | **按分**（`2990` = 29.9 元）；要按元给用 `售价元` | ✅ |
+| `售价` / `市场价` | **按分**（`2990` = 29.9 元）；要按元给用 `售价元` / `市场价元` | ✅ |
 | `库存` / `现货库存` | 库存 | ✅ |
 | `重量克` | SKU 级克数；商品级 kg 由它换算（`500` → `0.5`） | ✅ |
 | `cost_template_id` / `运费模板id` | 运费模板 |  |
@@ -236,6 +490,10 @@ ensure_login(account="账号名", password="***", mode="password", code_provider
 
 金额为什么分两套键：裸键 `售价` 按分，是显式约定（和 `apps/jobs/pdd_publish.example.json` 一致）；
 隐式判断（`>=100` 当分、否则当元）在批量场景会静默错价，所以不猜。
+
+**飞书那条路只有一个键**：`to_pdd_task_params` 写进 task 的 `售价` 已经是「分」的 int
+（由 `售价元` / 规格表「价格」按元 ×100 得来），到 `pipeline._money` 直接按 int 分透传，
+不经过上面那套元/分推断。手写 job json 才需要关心 `售价` 是分、`售价元` 是元。
 
 ### 飞书取数 / 回写（**直接复用抖店的现成实现**，不重复造）
 
@@ -1227,6 +1485,9 @@ data = client.api_post("/API_PATH", json_body={"a": 1})
 | `publish/feishu.py` | 飞书取数 / 回写 / 字段拍平 |
 | `session/import_cookies.py` | Cookie 头 / CDP → Session payload（解析 + 白名单 + `PASS_ID` 强校验） |
 | `session/store.py` | **多账号仓库** `AccountStore`：别名 → 文件、`accounts.json` 索引、原子写、跨进程锁、Cookie 合并 |
+| `session/refresh.py` | **会话刷新器**（手动 CLI 与调度共用）：`refresh_shop` / `refresh_all` / `feishu_shops`；锁 → 探针 → 浏览器采集 → 验真 → 落盘 |
+| `session/_shop_browser.py` | 身份探针与官方登录：登录态判据、店铺名比对、短信/滑块二次验证 |
+| `session/_shop_directory.py` | 飞书「销售店铺 / 平台账户」查表：`resolve` / `credentials` / `list_shop_names` |
 | `session/watcher.py` | **Cookie 守护** `CookieWatcher`：多账号并发从 CDP 同步，指纹不变不写 |
 | `cli.py` | `python -m pdd`（session / api / gallery / material / publish / login / goods） |
 
@@ -1291,6 +1552,16 @@ data = client.api_post("/API_PATH", json_body={"a": 1})
     （client / session_store / goods_admin / material / spec / pipeline / galerie）。
 22. [ ] **价格三档的业务口径**：现在按平台硬规则自动兜底（单买价 = 拼单价 + 1 元、
     参考价 = 单买价 + 10 元）。业务表若给了明确单买价/参考价，应当以表为准。
+23. [x] **单次发布编排 `pdd/publish/auto.py`**（2026-12-04）：判登录态 → 取队列任务 →
+    读飞书记录 → 拼 `task_params` → 素材落本地 → 传图拿 URL → 拼 157 字段 →
+    `save`/`submit` → 回写飞书 → ack；配套 `tests/test_pdd_publish_auto.py` 覆盖
+    「过期不取单」「正常一单的 9 个事件顺序」。
+24. [x] **短信二次验证自动补码**（2026-12-04）：`pdd/session/_shop_browser.py::read_sms_code`
+    +`_auto_sms`，接码源 `common.fnyunhao` / `common.sms`；未配置时连「获取验证码」都不点。
+25. [ ] **接码源配置**：本机根 `.env` 的 `MYSQL_*` 与 `FNYUNHAO_TOKEN` 都还是空值，
+    所以拼多多重登目前只能走到「手机号预填 + 等人工输码」。填上任一个源即可全自动。
+26. [ ] **拼多多专用测试数据**：共享上架商品表是抖音口径（无 `类目ID`/`运费模板id`/
+    `售价元`/`库存`/`重量克`），要跑通端到端发布需运营补齐这几列或单开一张拼多多表。
 
 ## 协作约定
 

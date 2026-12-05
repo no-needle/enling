@@ -321,20 +321,139 @@ def _ensure_short_title(
     return text
 
 
+def _load_property_map() -> dict[str, Any]:
+    """读属性映射表 ``pdd/data/property_map.json``。
+
+    飞书只给「属性名 → 值」，拼多多要 ``pid`` / ``vid``，这张表补中间那层。
+    读不到就当空表，调用方退回品牌兜底，不阻断主链路。
+    """
+    try:
+        path = Path(__file__).resolve().parents[1] / "data" / "property_map.json"
+        if not path.is_file():
+            return {}
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 — 映射表坏了不该让发布挂掉
+        return {}
+
+
+def _attrs_to_properties(
+    attrs: dict[str, Any],
+    property_map: dict[str, Any],
+    cat_id: int,
+) -> list[dict[str, Any]]:
+    """飞书「上架属性」→ ``goods_properties``。
+
+    飞书给的形态（见属性模版表）::
+
+        {"品牌": "哇爱", "材质": "珊瑚绒", "包装": "简装"}
+
+    拼多多要的形态（抓包）::
+
+        [{"template_pid": 342227, "template_module_id": 55533, "ref_pid": 310,
+          "pid": 5, "vid": 14557, "value": "", "value_unit": "", "content": "哇爱"}]
+    """
+    categories = property_map.get("categories") or {}
+    cat = categories.get(str(cat_id)) or {}
+    props = cat.get("props") or {}
+    module_id = cat.get("template_module_id") or 0
+    value_ids = property_map.get("value_ids") or {}
+    if not props:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for name, meta in props.items():
+        if not isinstance(meta, dict):
+            continue
+        raw = attrs.get(name)
+        if raw in (None, "", [], {}):
+            continue
+        # 飞书多选/关联记录都可能给数组，取第一个可读值
+        if isinstance(raw, list):
+            vals = [str(v).strip() for v in raw if str(v or "").strip()]
+        else:
+            vals = [str(raw).strip()]
+        if not vals:
+            continue
+        text = vals[0]
+        pid = int(meta.get("pid") or 0)
+        vid_map = value_ids.get(str(pid)) or {}
+        vid = vid_map.get(text)
+        if vid is None:
+            # 值不在映射表：仍然提交，vid 留 0，后台会要求人工确认
+            vid = 0
+        out.append(
+            {
+                "template_pid": int(meta.get("template_pid") or 0),
+                "template_module_id": int(module_id),
+                "ref_pid": int(meta.get("ref_pid") or 0),
+                "pid": pid,
+                "vid": int(vid),
+                "value": "",
+                "value_unit": "",
+                "content": text,
+            }
+        )
+    return out
+
+
 def _build_properties(task: dict[str, Any]) -> list[dict[str, Any]]:
     """组装类目属性数组 ``goods_properties``。
 
     优先级：
-    1. ``goods_properties``（已抓包拿到完整结构时直接透传，最稳）；
-    2. ``品牌`` + ``品牌属性pid`` → 拼一条品牌属性。
 
-    这样做是因为属性模板随类目变化（``template_pid`` / ``ref_pid`` 不同），
-    没有类目属性接口之前，硬编码的数组一换类目就废。显式透传让正确的那份数据
-    由抓包负责，代码不猜。
+    1. ``goods_properties`` —— 抓包拿到的完整结构，直接透传，最稳；
+    2. ``商品属性模板`` + ``上架属性`` —— 用**接口实时拉的类目模板**做映射（正路）；
+    3. ``上架属性`` + ``property_map.json`` —— 本地映射表离线兜底；
+    4. ``品牌`` + ``品牌属性pid`` —— 只填品牌一条的老兜底。
+
+    第 2 条和第 3 条干的是同一件事，区别只在 ID 从哪来：
+
+    - 第 2 条：``GET /draco-ms/mms/template/mall`` 返回该类目全部属性，
+      含 ``template_pid`` / ``pid`` / ``ref_pid`` 和各属性的 ``vid`` 候选值。
+      **类目一换自动跟着变，不用维护任何表。**
+    - 第 3 条：靠 ``pdd/data/property_map.json`` 手工维护。接口拉不到时兜底。
+
+    ``template_pid`` 一定随类目变化——同一个「品牌」属性，口水巾类目是
+    ``342227``、婴童尿裤类目是 ``121407``。所以第 2 条永远是首选。
     """
     explicit = task.get("goods_properties")
     if isinstance(explicit, list) and explicit:
         return [dict(item) for item in explicit if isinstance(item, dict)]
+
+    attrs = task.get("上架属性") or task.get("attributes")
+
+    # 第 2 条：接口拉来的类目模板（调用方在 _run_once 里塞进 task）
+    template = task.get("商品属性模板")
+    if isinstance(template, dict) and template and isinstance(attrs, dict) and attrs:
+        from ..attr import build_properties
+
+        built = build_properties(template, attrs)
+        if built:
+            return built
+
+    # 第 3 条：本地映射表
+    if isinstance(attrs, dict) and attrs:
+        # cat_id 可能缺失或不是数字（业务表填错），这里不能因此中断发布
+        cat_id = 0
+        try:
+            cat_id = _as_int(_first(task, "cat_id", "类目id", default=0), key="cat_id", default=0)
+        except PublishError:
+            cat_id = 0
+        if not cat_id:
+            cats = task.get("cat_ids") or []
+            if isinstance(cats, list) and cats:
+                # 取最后一个非 0 的，即末级类目
+                for c in reversed(cats):
+                    try:
+                        v = _as_int(c, key="cat_ids", default=0)
+                    except PublishError:
+                        continue
+                    if v:
+                        cat_id = v
+                        break
+        mapped = _attrs_to_properties(attrs, _load_property_map(), cat_id)
+        if mapped:
+            return mapped
 
     brand = _first(task, "品牌", "brand")
     if not brand:
@@ -358,25 +477,83 @@ def _build_properties(task: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _price_multipliers(task: dict[str, Any]) -> tuple[float, float, float]:
+    """三档价格的倍数：``拼单价 / 单买价 / 参考价`` 相对**原价**的倍率。
+
+    业务口径（2026-12-04 定）：拼单价 = 原价 × 2，单买价 = 原价 × 4，
+    商品参考价 = 原价 × 8。想改口径就传 ``价格倍数``：
+
+    - 列表：``[2, 4, 8]``（依次是 拼单/单买/参考）；
+    - 字典：``{"拼单": 2, "单买": 4, "参考": 8}``；
+    - 单值：``1.5`` 表示三档同倍率（一般不这么用）。
+
+    传 ``价格倍数: [1, 1, 1]`` 就退化成「三档都等于原价」（平台会因
+    「单买价必须 ≥ 拼单价 + 1 元」自动纠偏，见 :func:`_price_tiers`）。
+    """
+    default = (2.0, 4.0, 8.0)
+    raw = task.get("价格倍数")
+    if raw in (None, "", [], {}):
+        raw = task.get("price_multipliers")
+    if raw in (None, "", [], {}):
+        return default
+    try:
+        if isinstance(raw, dict):
+            multi = raw.get("拼单", raw.get("multi", raw.get("multi_price", default[0])))
+            single = raw.get("单买", raw.get("single", raw.get("price", default[1])))
+            market = raw.get("参考", raw.get("market", raw.get("market_price", default[2])))
+            return float(multi), float(single), float(market)
+        if isinstance(raw, (list, tuple)) and len(raw) >= 3:
+            return float(raw[0]), float(raw[1]), float(raw[2])
+        value = float(raw)
+        return value, value, value
+    except (TypeError, ValueError):
+        return default
+
+
+def _price_tiers(
+    base_cents: int,
+    task: dict[str, Any],
+    *,
+    ratio: float = 1.0,
+) -> tuple[int, int, int]:
+    """原价（分）→ ``(拼单价, 单买价, 参考价)``，单位分。
+
+    平台两条硬规则在这里兜住（踩过 ``4000000``）：
+
+    1. 单买价 ≥ 拼单价 + 100 分（1 元）——倍率写得再离谱也不会被拒；
+    2. 参考价 > 单买价——否则 submit 报「规格单买价格必须小于参考价」。
+
+    :param ratio: 规格倍率（如「2 件装」= 2），在乘三档倍率之前先放大原价。
+    """
+    base = max(0, int(base_cents or 0))
+    m_multi, m_single, m_market = _price_multipliers(task)
+    scaled = base * max(0.0, float(ratio))
+    multi = int(round(scaled * m_multi))
+    single = int(round(scaled * m_single))
+    market = int(round(scaled * m_market))
+    if multi > 0:
+        single = max(single, multi + 100)
+        market = max(market, single + 100)
+    return multi, single, market
+
+
 def _build_skus(task: dict[str, Any]) -> list[Sku]:
     """组装 SKU 列表。
 
     - ``skus`` 显式给出时（``[{price, quantity, weight, spec}]``）直接用；
-    - 否则用单 SKU：售价 / 库存 / 重量克。
-    多 SKU 的 ``spec`` 依赖类目规格模板（``parent_id`` / ``spec_id`` 由平台给），
-    没模板数据时保持单 SKU —— 单 SKU 的 ``spec`` 必须是空字符串。
+    - 否则用单 SKU：**原价** = 售价，再按 :func:`_price_tiers` 展开成三档。
 
-    价格两档的语义（2026-12-02 实测，踩过两次才确认）：
+    三档价语义（2026-12-04 定，替代旧的「单买价 = 拼单价 + 1 元」）：
 
     ==============  ==========================  ==================================
-    字段             含义                        平台校验
+    字段             含义                        口径 / 平台校验
     ==============  ==========================  ==================================
-    ``multi_price`` 拼单价（两人团价）         必须 > 0（否则「规格拼单价格需大于0」）
-    ``price``       单买价                     必须 ≥ 拼单价 + 100 分（1 元）
+    ``multi_price`` 拼单价（两人团价）         **原价 × 2**，必须 > 0
+    ``price``       单买价                     **原价 × 4**，必须 ≥ 拼单价 + 100 分
+    ``market_price`` 商品参考价（商品级）      **原价 × 8**，必须 > 单买价
     ==============  ==========================  ==================================
 
-    业务表里的「售价」按拼单价理解（这也是商家后台列表里显示的价格），
-    单买价默认在它基础上 +1 元——这是平台允许的最小差价。
+    倍率可用 ``价格倍数`` 覆盖（见 :func:`_price_multipliers`）；缺省 2/4/8。
     """
     raw_skus = task.get("skus")
     if isinstance(raw_skus, list) and raw_skus:
@@ -386,7 +563,7 @@ def _build_skus(task: dict[str, Any]) -> list[Sku]:
                 multi_price=_as_cents(_first(item, "multi_price", "拼团价", "售价"), key="skus.multi_price"),
                 quantity=_as_int(_first(item, "quantity", "库存"), key="skus.quantity"),
                 weight=_as_int(_first(item, "weight", "重量克"), key="skus.weight"),
-                out_sku_sn=str(_first(item, "out_sku_sn", "编码", default="") or ""),
+                out_sku_sn=str(_first(item, "out_sku_sn", "聚水潭_编码", "编码", default="") or ""),
                 thumb_url=str(_first(item, "thumb_url", "规格图", default="") or ""),
             )
             for item in raw_skus
@@ -394,14 +571,11 @@ def _build_skus(task: dict[str, Any]) -> list[Sku]:
         ]
 
     price = _money(task, cents_keys=("售价", "价格", "price"), yuan_keys=("售价元", "price_yuan"), key="售价")
-    market = _money(task, cents_keys=("市场价", "market_price"), yuan_keys=("市场价元", "market_price_yuan"), key="市场价")
     quantity = _as_int(_first(task, "库存", "现货库存", "quantity"), key="库存")
     weight_g = _as_int(_first(task, "重量克", "sku_weight_g", "weight_g"), key="重量克")
 
-    # 「售价」= 拼单价；单买价 = 拼单价 + max(1 元, 显式给的差价)
-    multi = price
-    extra = _as_int(_first(task, "单买差价分", "single_price_delta", default=0), key="单买差价分", default=0)
-    single = multi + (extra if extra >= 100 else 100) if multi else (market or 0)
+    # 三档价：原价 = 售价；拼单价 = 原价×2、单买价 = 原价×4、参考价 = 原价×8（可配置）。
+    multi, single, _market = _price_tiers(price, task)
     return [
         Sku(
             price=single,
@@ -413,13 +587,42 @@ def _build_skus(task: dict[str, Any]) -> list[Sku]:
 
 
 
+def _spec_row_index(task: dict[str, Any], width: int) -> dict[tuple[str, ...], dict[str, Any]]:
+    """把飞书的「规格模板_list」建成「取值元组 → 规格行」索引。
+
+    飞书表里**一行 = 一个规格组合**，每行带自己的 ``聚水潭_编码``、
+    ``现货库存``、``规格图``。这几项都是逐 SKU 独立的：
+
+    - 编码：聚水潭里每个 SKU 一个独立编码，不是主编码加后缀
+    - 库存：每个组合各自的实际库存，不能按总数均分
+    - 规格图：每个组合自己的图
+
+    早期生成多 SKU 时没回查这张表，导致编码全空、库存靠均分、规格图缺失。
+    """
+    specs = task.get("规格模板_list")
+    if not isinstance(specs, dict) or not specs:
+        return {}
+    index: dict[tuple[str, ...], dict[str, Any]] = {}
+    for row in specs.values():
+        if not isinstance(row, dict):
+            continue
+        values: list[str] = []
+        for i in range(1, width + 1):
+            v = row.get(f"规格参数{i}_选择")
+            if v is None:
+                v = row.get(f"规格参数{i}-选择")
+            values.append(str(v or "").strip())
+        if any(values):
+            index[tuple(values)] = row
+    return index
+
+
 def _build_multi_skus(
     task: dict[str, Any],
     cli: PddClient,
     cat_id: int,
     *,
-    base_price: int,
-    base_multi_price: int,
+    base_cents: int,
     total_quantity: int,
     weight_g: int,
 ) -> list[Sku]:
@@ -430,6 +633,9 @@ def _build_multi_skus(
     1. ``/glide/v2/mms/query/spec/name/list`` 拉类目可用的规格名（带 id）；
     2. ``parse_spec_selections`` 把「规格参数N-名称/选择」解析成「规格名 → 候选值」；
     3. 笛卡尔积展开成组合，每个组合生成一条 SKU。
+
+    价格：每个组合先按 ``规格倍数`` 放大**原价**，再过 :func:`_price_tiers`
+    展开三档（拼单 = 原价×2 / 单买 = 原价×4 / 参考价 = 原价×8）。
 
     库存按 SKU 数均分（余数给第一条）——业务表通常只给总库存，
     这里不做「猜每个 SKU 各多少」的动作，均分是唯一不臆造的策略。
@@ -458,18 +664,101 @@ def _build_multi_skus(
     count = len(combos)
     each = total_quantity // count if count else 0
     remainder = total_quantity - each * count
+    # 规格阶梯价：业务上常见「1 件按原价，2/4/8 件装成倍加价」。
+    # 字段写法见 _sku_multipliers，未给时全部 1.0（老行为不变）。
+    multipliers = _sku_multipliers(task, selections, count)
+    scale_weight = str(task.get("规格倍数计重量") or "").strip().lower() in {"1", "true", "yes", "on"}
+    # 飞书规格模板表：一行一个组合，带独立的 聚水潭_编码 / 现货库存 / 规格图
+    row_index = _spec_row_index(task, len(combos[0]))
     skus: list[Sku] = []
     for index, combo in enumerate(combos):
+        ratio = multipliers[index] if index < len(multipliers) else 1.0
+        multi, single, _market = _price_tiers(base_cents, task, ratio=ratio)
+        combo_key = tuple(sv.spec_name for sv in combo)
+        spec_row = row_index.get(combo_key) or {}
+
+        # 库存：飞书该行给了就用真实值，没给才按总数均分兜底
+        row_qty = spec_row.get("现货库存")
+        if row_qty not in (None, ""):
+            quantity = _as_int(row_qty, key=f"规格「{'/'.join(combo_key)}」现货库存")
+        else:
+            quantity = each + (remainder if index == 0 else 0)
+
         skus.append(
             Sku(
-                price=base_price,
-                multi_price=base_multi_price,
-                quantity=each + (remainder if index == 0 else 0),
-                weight=weight_g,
+                price=single,
+                multi_price=multi,
+                quantity=quantity,
+                weight=int(round(weight_g * ratio)) if scale_weight else weight_g,
+                # 聚水潭编码逐 SKU 独立，直接取该规格行的值，不拼后缀
+                out_sku_sn=str(spec_row.get("聚水潭_编码") or "").strip(),
+                thumb_url=str(spec_row.get("规格图") or "").strip(),
                 spec=combo,
             )
         )
     return skus
+
+
+def _sku_multipliers(
+    task: dict[str, Any],
+    selections: Sequence[tuple[Any, Sequence[str]]],
+    count: int,
+) -> list[float]:
+    """解析每个规格组合的价格倍数。
+
+    支持两种写法（键名任选 ``规格倍数`` / ``sku_multipliers``）：
+
+    1. 列表：按**第一组规格的候选值顺序**对齐，如
+       ``"规格倍数": [1, 2, 4, 8]``（对应「1件/2件/4件/8件」）；
+    2. 字典：按规格值文本取，如
+       ``"规格倍数": {"1件": 1, "2件": 2, "4件": 4, "8件": 8}``。
+
+    多组规格（笛卡尔积）时按每个组合的第一组值取倍数；给的数量不够就按 1.0。
+    """
+    raw = task.get("规格倍数")
+    if raw in (None, "", [], {}):
+        raw = task.get("sku_multipliers")
+    if raw in (None, "", [], {}):
+        return [1.0] * count
+
+    first_values: list[str] = []
+    if selections:
+        first_values = [str(v).strip() for v in (selections[0][1] or [])]
+
+    result: list[float] = []
+    if isinstance(raw, dict):
+        for combo_first in first_values or [None]:
+            value = raw.get(str(combo_first)) if combo_first is not None else None
+            result.append(float(value) if value not in (None, "") else 1.0)
+        return result or [1.0] * count
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            try:
+                result.append(float(item))
+            except (TypeError, ValueError):
+                result.append(1.0)
+        return result or [1.0] * count
+    try:
+        return [float(raw)] * count
+    except (TypeError, ValueError):
+        return [1.0] * count
+
+
+def _propertys_tid(task: dict[str, Any]) -> int:
+    """属性模板总 ID（``propertys_tid``）。
+
+    优先用模板接口返回的 ``result.id``——那是拼多多给这个类目的模板编号，
+    新建商品时会变。``task`` 里显式给了才用它（比如手工复现某次抓包）。
+    """
+    explicit = _as_int(_first(task, "propertys_tid", default=0), key="propertys_tid")
+    if explicit:
+        return explicit
+    template = task.get("商品属性模板")
+    if isinstance(template, dict) and template:
+        from ..attr import template_tid
+
+        return template_tid(template)
+    return 0
 
 
 def build_draft_from_task_params(
@@ -496,6 +785,30 @@ def build_draft_from_task_params(
         else _first(task, "goods_commit_id", "commit_id", default=None)
     )
 
+    # 类目：优先显式 ID；没有就按类目文本**线上实时解析**（不再查本地映射表）。
+    # 飞书商品表带「完整类目」= A>B>C，逐级匹配只要 3 次请求；本地表已经废弃，
+    # 因为新增类目永远补不上（实测 927 件里 685 件卡在这）。
+    if client is not None and not _first(task, "cat_id", "类目ID", "cat_id_int", default=0):
+        path_text = _first(
+            task, "完整类目", "类目路径", "cat_path", "full_cat_path", default=""
+        )
+        lv1 = _first(task, "1级类目", "一级类目", "cat1", default="")
+        lv2 = _first(task, "2级类目", "二级类目", "cat2", default="")
+        lv3 = _first(task, "3级类目", "三级类目", "cat3", default="")
+        if path_text or (lv1 and lv2):
+            try:
+                from ..category_online import cat_payload_online
+
+                resolved = cat_payload_online(
+                    client, full_path=path_text, level1=lv1, level2=lv2, level3=lv3
+                )
+                task["cat_id"] = resolved["cat_id"]
+                task["cat_ids"] = resolved["cat_ids"]
+                # cats 是平台展示用的层级名，末位必须 None（与抓包结构一致）
+                task["cats"] = resolved["cats"]
+            except Exception:  # noqa: BLE001 — 解析不了就往下走原有兜底逻辑
+                pass
+
     # 类目：优先显式 ID 数组；只给 cat_id 时构造成四级结构（最后一级补 0）
     cat_ids = [_as_int(v, key="cat_ids") for v in _as_list(_first(task, "cat_ids", default=[]))]
     cat_id = _as_int(_first(task, "cat_id", "类目ID", default=0), key="cat_id")
@@ -503,6 +816,27 @@ def build_draft_from_task_params(
         cat_id = cat_ids[-1] if cat_ids[-1] else (cat_ids[-2] if len(cat_ids) > 1 else 0)
     if not cat_ids and cat_id:
         cat_ids = [cat_id]
+
+    # 属性模板：实时拉类目模板，供 _build_properties 把飞书中文属性名映射成 ID。
+    # 拉不到就什么都不做，_build_properties 会退回本地映射表 / 品牌兜底，不阻断发布。
+    if (
+        client is not None
+        and cat_id
+        and gid
+        and commit_id
+        and not task.get("商品属性模板")
+    ):
+        try:
+            from ..attr import fetch_template
+
+            task["商品属性模板"] = fetch_template(
+                client,
+                cat_id=cat_id,
+                goods_commit_id=commit_id,
+                goods_id=gid,
+            )
+        except Exception:  # noqa: BLE001 — 属性接口挂了不该让整单发不出去
+            task["商品属性模板"] = {}
 
     # 类目名称：``完整类目`` / ``类目`` 用 > 切，与 cat_ids 对齐；缺的补 None
     raw_cats = _first(task, "cats", default=None)
@@ -525,15 +859,20 @@ def build_draft_from_task_params(
     main_image = images[0] if images else ""
     gallery_urls = images[1:]
 
+    # 原价（分）：业务表里的「售价」；三档价都在它基础上乘倍率。
     price = _money(task, cents_keys=("售价", "价格", "price"), yuan_keys=("售价元", "price_yuan"), key="售价")
-    market = _money(task, cents_keys=("市场价", "market_price"), yuan_keys=("市场价元", "market_price_yuan"), key="市场价")
     weight_g = _as_int(_first(task, "重量克", "sku_weight_g", "weight_g"), key="重量克")
 
-    # 先算 SKU：参考价（市场价）必须**高于**单买价，否则 submit 报
-    # 「规格单买价格必须小于参考价」。业务表里的市场价常常写得不全，
-    # 这里做一次兜底（单买价 + 10 元），不去猜业务意图。
+    # 三档价：参考价（商品级）按倍率算（默认 原价×8），
+    # 不再靠「单买价 + 10 元」兜底。业务表若另填了「市场价」且比单买价高，也认它。
     skus = _build_skus(task)
     single_price = max((sku.price for sku in skus), default=0)
+    market = _price_tiers(price, task)[2] if price else 0
+    explicit_market = _money(
+        task, cents_keys=("市场价", "market_price"), yuan_keys=("市场价元", "market_price_yuan"), key="市场价"
+    )
+    if explicit_market > single_price:
+        market = explicit_market
     if single_price and market <= single_price:
         market = single_price + 1000
 
@@ -543,8 +882,7 @@ def build_draft_from_task_params(
             task,
             client,
             cat_id,
-            base_price=skus[0].price if skus else 0,
-            base_multi_price=skus[0].multi_price if skus else 0,
+            base_cents=price,
             total_quantity=sum(s.quantity for s in skus),
             weight_g=weight_g,
         )
@@ -613,7 +951,7 @@ def build_draft_from_task_params(
         is_default_template_id=_as_int(
             _first(task, "is_default_template_id", default=1), key="is_default_template_id", default=1
         ),
-        propertys_tid=_as_int(_first(task, "propertys_tid", default=0), key="propertys_tid"),
+        propertys_tid=_propertys_tid(task),
     )
 
 

@@ -41,6 +41,11 @@ from functools import partial
 # json：打印报告 / 读 task_params 文件。
 import json
 
+# random：提交成功后随机等待一段再回报。回报后 Scheduler 会立刻领下一单，
+# 连着打会触发拼多多频控（54001 操作太过频繁），抖店侧同样的做法见
+# apps/doudian_publish.py 的「等待 N 秒后回报任务完成」。
+import random
+
 # sys：错误输出与退出码。
 import sys
 
@@ -77,8 +82,21 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
 
     data = dict(payload or {})
     # 飞书准备应用统一输出单数 task_param，兼容原有拼多多任务文件。
-    task_params = data.get("task_param") or data.get("task_params")
-    record_id = str(data.get("record_id") or "").strip()
+    business = data.get("task_param")
+    if "task_param" in data and not isinstance(business, dict):
+        raise PublishError("task_param 必须是 JSON 对象")
+    business = dict(business or {})
+    # 运行开关只认 payload 顶层：混进业务对象会一路带到平台表单里。
+    business.pop("do_submit", None)
+    business.pop("force_republish", None)
+    task_params = data.get("task_params")
+    if isinstance(task_params, dict):
+        task_params = dict(task_params)
+        task_params.pop("do_submit", None)
+        task_params.pop("force_republish", None)
+    record_id = str(
+        data.get("record_id") or business.get("record_id") or business.get("记录id") or ""
+    ).strip()
     feishu_filter = str(data.get("feishu_filter") or "").strip()
     do_submit = bool(data.get("do_submit", True))
     do_verify = bool(data.get("verify", True))
@@ -96,6 +114,48 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     app_token = data.get("app_token")
     table_id = data.get("table_id")
     update_feishu = data.get("update_feishu")
+
+    # ── 入参三种形态（对齐抖店 apps/doudian_publish.py:151-190）──
+    # ① prepared：上游 feishu_prepare_product 已经把 task_param 装配好，
+    #    直接拿来上架，执行时不再查飞书（否则会重复下载素材、白等一轮 CDN）。
+    # ② queue_reference：从旧渠道队列复制进来的任务，payload 里只有
+    #    channel_task / source_task_id 这类引用，完整商品要在 Worker 侧现拉。
+    # ③ 直接给参数：手工 / CLI / 测试，立刻上架。
+    reference_keys = {"record_id", "link_no", "channel", "shop", "source_task_id"}
+    queue_reference = (
+        "channel_task" in data
+        or bool(data.get("source_task_id") or data.get("legacy_source_id"))
+        or bool(business and record_id and business.keys() <= reference_keys)
+    )
+    prepared = bool(data.get("prepared_upstream_task_id"))
+    force_republish = data.get("force_republish") is True
+    if prepared:
+        task_params = business or task_params
+        if not isinstance(task_params, dict) or not task_params:
+            raise PublishError("已准备任务缺少可用的 task_param")
+    elif queue_reference and ("channel_task" in data or not task_params):
+        # 复用队列任务的取数入口：到这一步才读飞书，顺带把素材 zip 拉下来解压。
+        legacy = data.get("channel_task")
+        source = dict(legacy) if isinstance(legacy, dict) else {}
+        for key in ("record_id", "link_no", "channel", "shop"):
+            value = data.get(key) or business.get(key)
+            if value:
+                source[key] = value
+        source["task_id"] = (
+            data.get("source_task_id") or data.get("legacy_source_id") or source.get("task_id")
+        )
+        rid, task_params = load_task_params(
+            str(source.get("record_id") or record_id or "") or None,
+            app_token=app_token,
+            table_id=table_id,
+            # 队列副本没有本地图源，必须现下素材；准备节点走的就是这条。
+            with_assets=True,
+        )
+        record_id = rid
+    elif not task_params and "task_param" in data:
+        if not business and not record_id:
+            raise PublishError("task_param 缺少商品参数或飞书 record_id")
+        task_params = business
 
     log.info(
         "步骤:解析入参 do_submit=%s verify=%s record_id=%s has_task_params=%s cdp=%s account=%s",
@@ -209,6 +269,24 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         # task_params 里也可能带记录 id（影刀表里的「记录id」）
         record_id = record_id or str(task_params.get("记录id") or task_params.get("record_id") or "")
 
+    # 店铺与渠道由任务携带的目录资料决定（同抖店 apps/doudian_publish.py:209-214）。
+    # 飞书商品里的店铺字段可能是旧值，不能让它覆盖任务指定的上架目标；
+    # 这个覆盖还决定了下架时用哪个账号的 Session（上一轮「会话文件不存在」就是
+    # shop 写成了别的店铺名导致的）。
+    shop_info = data.get("shop_info")
+    shop_info = shop_info if isinstance(shop_info, dict) else {}
+    task_shop = str(shop_info.get("name") or "").strip()
+    task_channel = str(shop_info.get("channel") or data.get("channel") or "").strip()
+    if task_shop:
+        task_params = {**task_params, "shop": task_shop, "销售店铺": task_shop}
+        if task_channel:
+            task_params["销售渠道"] = task_channel
+
+    # force_republish：仅放行「已上架」商品重跑，不改提交开关（do_submit 单独控制）。
+    if force_republish and str(task_params.get("上架状态") or "") == "已上架":
+        log.info("步骤:重复上架测试，继续执行已上架商品 do_submit=%s", do_submit)
+        task_params = {**task_params, "上架状态": "待上架"}
+
     # ② 登录：有 Session 就复用；失效且允许自动登录时开浏览器
     login_summary: dict[str, Any] = {"mode": "skipped"}
     if auto_login:
@@ -257,6 +335,26 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         (report.get("verify") or {}).get("state", "-"),
     )
 
+    # 失败原因要能被 Worker 上报：scheduler/worker.py 取的是 report["block"]，
+    # 只认这一个字段，缺了就把错误写成 "job ok=false"（上一轮那条
+    # disp-89ca154c217d4a6a 的 last_error 就是这么丢的）。
+    if not report.get("ok") and not report.get("block"):
+        error = report.get("error")
+        if not error:
+            steps = report.get("steps") or []
+            error = next(
+                (s.get("error") for s in reversed(steps) if s.get("error")),
+                "上架流程未通过",
+            )
+        report["block"] = [str(error)]
+
+    # 提交成功后先等一段再回报：ack 之后 Scheduler 立刻领下一单，
+    # 连着打会撞拼多多频控（54001）。抖店侧同样做法，见 doudian_publish.py:251。
+    if report.get("ok") and do_submit and report.get("submitted"):
+        delay = random.uniform(60, 120)
+        log.info("步骤:商品已上架，等待 %.1f 秒后回报任务完成", delay)
+        time.sleep(delay)
+
     # ④ 回写飞书（给了 record_id 且没显式关掉才做）
     feishu_result: dict[str, Any] | None = None
     should_write = update_feishu if update_feishu is not None else bool(record_id)
@@ -276,6 +374,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "job": JOB_NAME,
+        "mode": "once",
         "ok": bool(report.get("ok")),
         "report": report,
         "login": login_summary,

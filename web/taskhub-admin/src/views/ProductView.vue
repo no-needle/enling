@@ -123,6 +123,9 @@ const taskTable = ref(null)
 const selected = ref([])
 const lastQuery = ref({})
 const filter = reactive({ channel: '', shop: '', status: '' })
+
+// 旧队列里可以复制的渠道。后端 LEGACY_CHANNEL_JOBS 决定真正能落地的应用，
+
 const form = reactive({
   channel: '抖音',
   shop: '示例店铺',
@@ -164,11 +167,15 @@ async function joinTasks(tasks) {
   try {
     const task_ids = tasks.map((row) => row.task_id)
     // 使用展示列表时提交的条件，避免把用户尚未查询的新筛选带到复制请求。
-    const { imported, skipped } = legacy.value
+    const { imported, skipped, unsupported } = legacy.value
       ? await copyLegacyProductTasks({ ...lastQuery.value, task_ids })
       : await importProductTasks({ task_ids })
-    if (skipped) {
-      ElMessage.warning(`已加入 ${imported} 条，跳过 ${skipped} 条重复或不可用的任务`)
+    // unsupported 是该渠道还没配上架应用（快手小店、天猫等），要和「重复/不可用」分开说。
+    const notes = []
+    if (skipped) notes.push(`跳过 ${skipped} 条重复或不可用的任务`)
+    if (unsupported) notes.push(`${unsupported} 条渠道尚无上架应用`)
+    if (notes.length) {
+      ElMessage.warning(`已加入 ${imported} 条，${notes.join('，')}`)
     } else {
       ElMessage.success(`已加入任务队列 ${imported} 条`)
     }

@@ -22,8 +22,17 @@ from .events import publish_task_event
 from .schedule_util import format_iso, utc_now
 
 
-def create_feishu_preparation(conn, **downstream):
-    """将下游生成配置存入上游。查到完整商品前不创建下游任务。"""
+def create_feishu_preparation(conn, *, platform: str = "doudian", **downstream):
+    """将下游生成配置存入上游。查到完整商品前不创建下游任务。
+
+    ``platform`` 决定准备任务按哪家平台解析飞书商品——``apps/feishu/prepare_product``
+    里有 ``doudian`` 与 ``pdd`` 两条支路，取错会直接返回「该平台尚未配置飞书商品转换」。
+    默认 ``doudian`` 与历史调用方保持一致。
+
+    ``env_packages`` 让 Worker 侧加载对应业务包的 ``.env``（抖店 ``doudian``、
+    拼多多 ``pdd``）。优先用下游应用配置里声明的包，缺省退回与平台同名，
+    避免把拼多多任务丢给只装了抖店配置的执行机。
+    """
     payload = downstream["payload"]
     previous = payload.get("channel_task")
     reference = dict(previous) if isinstance(previous, dict) else {}
@@ -42,11 +51,12 @@ def create_feishu_preparation(conn, **downstream):
             ) if key in downstream
         }
         downstream.update(schedule_type="immediate", schedule_expr="")
+    env_packages = downstream.get("env_packages") or [platform or "doudian"]
     return store.create_dispatch_task(
-        conn, job=PREPARE_PRODUCT_JOB, env_packages=["doudian"], **schedule,
+        conn, job=PREPARE_PRODUCT_JOB, env_packages=list(env_packages), **schedule,
         priority=downstream.get("priority", 0),
         payload={
-            "platform": "doudian",
+            "platform": platform or "doudian",
             "source": reference,
             "_downstream_config": {"task": downstream, "result_key": "task_param", "target_key": "task_param"},
         },

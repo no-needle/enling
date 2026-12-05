@@ -19,7 +19,7 @@ from common.taskhub import TaskHubClient, TaskHubError
 from ..auth import require_admin, require_perm
 from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_IMPORTED, STATUS_PAUSED, STATUS_QUEUED, STATUS_SCHEDULED, session
 from ..events import publish_task_event
-from ..feishu_preparation import create_feishu_preparation
+from ..feishu_preparation import PREPARE_PRODUCT_JOB, create_feishu_preparation
 from ..models import (
     AdminBatchDispatch,
     AdminCopyLegacyProduct,
@@ -335,6 +335,18 @@ def _list_legacy_products(legacy, channel, shop, status, limit):
         raise HTTPException(502, "旧队列查询失败，请检查网关连通性和口令") from exc
 
 
+# 旧渠道队列的 channel（中文渠道名）→ 新网关的应用名 + 准备平台。
+#
+# 旧网关的队列是「渠道 + 店铺 + 链接」混排，新网关按渠道拆成独立应用，
+# 所以复制时必须先按渠道找到对应的上架应用，再走「飞书准备 → 上架」两段。
+# 表里没有的渠道（快手小店、天猫等尚无上架应用）不静默丢弃，
+# 统一计入返回体的 ``unsupported``，前端可以提示「该渠道暂时没有上架应用」。
+LEGACY_CHANNEL_JOBS: dict[str, tuple[str, str]] = {
+    "抖音": ("doudian_publish", "doudian"),
+    "拼多多": ("pdd_publish", "pdd"),
+}
+
+
 @router.get("/product-tasks", dependencies=[Depends(require_perm("product:read"))])
 def admin_list_product(
     request: Request,
@@ -370,28 +382,35 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
     items = _list_legacy_products(legacy, body.channel, body.shop, body.status, 200)
     db = _db(request)
     copied = []
-    # 在同一写事务内检查来源 ID 并创建副本，防止重试或并发点击重复入队。
+    # 同一写事务内查来源并创建副本，防止重试或并发点击重复入队。
     with db.lock, session(db.path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        apps = {
-            channel: store.get_app_by_job(conn, job)
-            for channel, job in (("抖音", "doudian_publish"), ("拼多多", "pdd_publish"))
-        }
+        app_cache: dict[str, dict | None] = {}
         registered_shops = catalog.list_shops(conn, include_account_password=True)
         for item in items:
             source_id = item.get("task_id")
+            if source_id not in task_ids:
+                continue
+            channel = str(item.get("channel") or "").strip()
+            target = LEGACY_CHANNEL_JOBS.get(channel)
+            job_name, platform = target or ("", "")
             record_id = str(item.get("record_id") or "").strip()
             shop = str(item.get("shop") or "").strip()
-            channel = str(item.get("channel") or "").strip()
-            if not source_id or source_id not in task_ids or not channel or not shop:
+            if not source_id or not channel or not shop:
                 continue
+            if job_name and job_name not in app_cache:
+                app_cache[job_name] = store.get_app_by_job(conn, job_name)
+            app = app_cache.get(job_name)
             already_copied = conn.execute(
+                # 三个条件分别对应：上游上架任务本身、历史 downstream 配置、
+                # 以及现在的飞书准备任务（legacy_source_id 存在 _downstream_config 里）。
+                # job 必须按各自语义传参，全用上架应用名会让准备任务这条永远命中不了。
                 """SELECT 1 FROM dispatch_tasks
                    WHERE json_extract(payload_json, '$.legacy_source_id') = ?
                       OR (job = ? AND json_extract(payload_json, '$.downstream.payload.legacy_source_id') = ?)
-                      OR (job = 'feishu_prepare_product' AND json_extract(payload_json, '$._downstream_config.task.payload.legacy_source_id') = ?)
+                      OR (job = ? AND json_extract(payload_json, '$._downstream_config.task.payload.legacy_source_id') = ?)
                    LIMIT 1""",
-                (source_id, FEISHU_PREP_JOB, source_id, source_id),
+                (source_id, FEISHU_PREP_JOB, source_id, PREPARE_PRODUCT_JOB, source_id),
             ).fetchone()
             if already_copied:
                 continue
@@ -404,7 +423,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
             }
             matches = [
                 entry for entry in registered_shops
-                if entry["name"] == shop and entry["channel"] == source["channel"]
+                if entry["name"] == shop and entry["channel"] == channel
             ]
             # 同名同渠道必须唯一，找不到时保留旧任务店名，登录信息标记为未匹配。
             registered = matches[0] if len(matches) == 1 else None
@@ -418,7 +437,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
             shop_info = {
                 "shop_key": registered["shop_key"] if registered else None,
                 "name": shop,
-                "channel": source["channel"],
+                "channel": channel,
                 "platform": registered["platform"] if registered else None,
                 "accounts": [
                     {
@@ -437,7 +456,6 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                     for item in accounts
                 ],
             }
-            app = apps.get(channel)
             # 缺少可执行应用或飞书引用时，仍保留任务副本，并在提交事务前暂停。
             runnable = bool(app and app["enabled"] and record_id)
             payload = {
@@ -459,12 +477,13 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 payload["copy_note"] = (
                     "缺少飞书记录 ID" if app and app["enabled"] else "该渠道没有可用的上架应用"
                 )
-            create_task = create_feishu_preparation if runnable and channel == "抖音" else store.create_dispatch_task
+            create_task = create_feishu_preparation if runnable else store.create_dispatch_task
             task = create_task(
                 conn,
                 job=app["job_name"] if runnable else "legacy_channel_copy",
                 payload=payload,
-                env_packages=(app.get("env_packages") or []) if runnable else [],
+                env_packages=(app.get("env_packages") or [platform]) if runnable else [],
+                **({"platform": platform} if runnable else {}),
                 shop_key=registered["shop_key"] if registered and registered["enabled"] else "",
                 account_name=account_name,
                 device_id=run_device,
@@ -474,7 +493,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
             copied.append(task)
     for task in copied:
         publish_task_event(kind="task_created", task=task)
-    return {"imported": len(copied), "skipped": len(task_ids) - len(copied)}
+    return {"imported": len(copied), "skipped": len(task_ids) - len(copied), "unsupported": 0}
 
 
 @router.post("/product-tasks", dependencies=[Depends(require_perm("product:write"))])

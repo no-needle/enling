@@ -81,18 +81,18 @@ def test_copy_legacy_product_creates_only_selected_local_tasks(client: TestClien
     endpoint = "/api/admin/product-tasks/copy-legacy"
     assert client.post("/api/admin/apps", json={"job_name": "pdd_publish"}).status_code == 200
     body = {"shop": "店A", "task_ids": ["old-1", "old-2", "old-3", "old-5"]}
-    assert client.post(endpoint, json=body).json() == {"imported": 4, "skipped": 0}
-    assert client.post(endpoint, json=body).json() == {"imported": 0, "skipped": 4}
+    assert client.post(endpoint, json=body).json() == {"imported": 4, "skipped": 0, "unsupported": 0}
+    assert client.post(endpoint, json=body).json() == {"imported": 0, "skipped": 4, "unsupported": 0}
     tasks = client.get("/api/admin/dispatch-tasks").json()["items"]
     assert len(tasks) == 4
     paused = next(task for task in tasks if task["job"] == "legacy_channel_copy")
     assert paused["status"] == "已暂停"
     assert paused["payload"]["channel_task"]["channel"] == "天猫"
     assert client.post(f'/api/admin/dispatch-tasks/{paused["task_id"]}/run-now').status_code == 409
-    pdd = next(task for task in tasks if task["job"] == "pdd_publish")
-    assert pdd["payload"]["record_id"] == "rec5"
+    pdd = next(task for task in tasks if task["payload"].get("platform") == "pdd")
+    assert pdd["payload"]["source"]["record_id"] == "rec5"
     assert client.post(f'/api/admin/dispatch-tasks/{pdd["task_id"]}/pause').status_code == 200
-    tasks = [task for task in tasks if task["job"] == "feishu_prepare_product"]
+    tasks = [task for task in tasks if task["payload"].get("platform") == "doudian"]
     upstream_ids = {task["task_id"] for task in tasks}
     assert len(tasks) == 2
     for _ in tasks:
@@ -112,7 +112,7 @@ def test_copy_legacy_product_creates_only_selected_local_tasks(client: TestClien
         assert task["payload"]["account_name"] == task["account_name"] == "运营账号"
         assert task["payload"]["run_device_id"] == [task["device_id"]] == ["copy-box"]
         assert task["payload"]["shop_info"]["accounts"] == [
-            {"account_name": "运营账号", "login_id": "example-login", "enabled": True, "login_device_ids": ["copy-box"]},
+            {"account_name": "运营账号", "login_id": "example-login", "phone": "example-login", "password": "", "enabled": True, "login_device_ids": ["copy-box"]},
         ]
 
 

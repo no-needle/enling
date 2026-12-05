@@ -83,7 +83,23 @@ def run(payload):
             from pdd.publish.feishu import load_task_params
 
             load_envs("pdd")
-            _, product = load_task_params(source["record_id"], with_assets=False)
+            # with_assets=True：拼多多上架（pdd.publish.pipeline）直接吃「主图 / 详情图 /
+            # 图片目录」这些本地路径，缺图会在下游报「task_params 里没有主图/详情图」。
+            # 所以准备节点就把素材 zip 下载解压好（默认落 pdd/.tmp/assets），
+            # 让下游任务拿到现成图源，而不是在执行机上再补一次取数。
+            _, product = load_task_params(source["record_id"], with_assets=True)
+            # 类目 ID 必须在准备阶段补齐：pdd 保存草稿要 cat_id/cat_ids，
+            # 而飞书「完整类目」只有文本（形如 A>B>C 或 A/B/C）。
+            # pdd.category 的本地映射能把末级类目名换成平台类目 ID；
+            # 不补的话下游会在 save 阶段被平台拒成「分类不能为空」。
+            from pdd.category import cat_ids_for
+
+            for key in ("完整类目", "渠道类目", "三级类目"):
+                ids = cat_ids_for(product.get(key))
+                if ids:
+                    product["cat_id"] = ids[-1]
+                    product["cat_ids"] = ids
+                    break
         elif platform in ("tmall", "天猫"):
             product = _load_tmall_product(source)
         else:
