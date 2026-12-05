@@ -18,6 +18,8 @@ def test_builtin_doudian_publish_registered():
     ensure_builtin_jobs_loaded()
     assert "doudian_publish" in list_jobs()
     assert callable(get_job("doudian_publish"))
+    assert "tmall_publish" in list_jobs()
+    assert callable(get_job("tmall_publish"))
 
 
 def test_unknown_job():

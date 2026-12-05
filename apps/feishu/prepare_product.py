@@ -61,6 +61,11 @@ def describe_prepare_error(error):
             return status == 429 or status >= 500, f"飞书查询失败（HTTP {status}）"
         if isinstance(for_error, (exceptions.ConnectionError, exceptions.Timeout)):
             return True, "飞书连接异常或超时"
+        # 业务侧 ValueError（缺表配置等）保留原文，便于联调，勿压成泛化类名。
+        if isinstance(for_error, ValueError):
+            msg = str(for_error).strip()
+            if msg:
+                return False, msg
         for_error = for_error.__cause__
     return False, f"飞书参数不完整或配置有误（{type(error).__name__}）"
 

@@ -36,7 +36,9 @@ def _task_login_phone(data, shop_info):
 def run(payload):
     """按任务账号登录，返回工作台登录摘要。"""
     load_envs("tmall")
-    shop_info = payload.get("shop_info") or {}
+    # 与抖店一致：坏消息里 shop_info 可能不是对象，不能直接 .get。
+    raw_shop = payload.get("shop_info")
+    shop_info = raw_shop if isinstance(raw_shop, dict) else {}
     shop = shop_info.get("name") or payload.get("shop") or ""
     if payload.get("ensure_login") is False:
         return {"ok": True, "login": {"skipped": True}, "shop": shop}

@@ -27,6 +27,26 @@ def test_unique_device_account_selected(shop):
     assert tmall_publish._task_login_phone({"_worker_device_id": "box-b"}, shop) == "13900000002"
 
 
+def test_ambiguous_accounts_on_shared_device(shop):
+    shop["accounts"][0]["login_device_ids"] = ["box-a", "box-c"]
+    shop["accounts"][1]["login_device_ids"] = ["box-b", "box-c"]
+    with pytest.raises(tmall_publish.AutoPublishError, match="唯一"):
+        tmall_publish._task_login_phone({"_worker_device_id": "box-c"}, shop)
+
+
+def test_skip_login_when_disabled(monkeypatch, shop):
+    monkeypatch.setattr(tmall_publish, "load_envs", lambda name: None)
+    assert tmall_publish.run({"shop_info": shop, "ensure_login": False}) == {
+        "ok": True, "login": {"skipped": True}, "shop": "示例天猫店",
+    }
+
+
+def test_shop_info_non_dict_does_not_crash(monkeypatch):
+    monkeypatch.setattr(tmall_publish, "load_envs", lambda name: None)
+    with pytest.raises(tmall_publish.AutoPublishError, match="缺少登录手机号"):
+        tmall_publish.run({"shop_info": "bad", "ensure_login": True})
+
+
 def test_registered_job_logs_in(monkeypatch, shop):
     page = object()
     monkeypatch.setattr(tmall_publish, "load_envs", lambda name: None)

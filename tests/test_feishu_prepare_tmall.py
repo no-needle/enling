@@ -21,3 +21,12 @@ def test_prepare_tmall(platform, monkeypatch):
     assert prepare_product.run({"platform": platform, "source": {"record_id": "mock-record"}}) == {
         "ok": True, "task_param": fields,
     }
+
+
+def test_prepare_tmall_missing_config_keeps_message(monkeypatch):
+    monkeypatch.setattr(prepare_product, "load_envs", lambda name: None)
+    monkeypatch.delenv("TMALL_FEISHU_APP_TOKEN", raising=False)
+    monkeypatch.delenv("TMALL_FEISHU_PRODUCT_TABLE", raising=False)
+    out = prepare_product.run({"platform": "tmall", "source": {"record_id": "mock-record"}})
+    assert out["ok"] is False
+    assert "缺少天猫飞书商品表配置" in out["error"]
