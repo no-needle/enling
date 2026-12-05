@@ -339,11 +339,18 @@ def _list_legacy_products(legacy, channel, shop, status, limit):
 #
 # 旧网关的队列是「渠道 + 店铺 + 链接」混排，新网关按渠道拆成独立应用，
 # 所以复制时必须先按渠道找到对应的上架应用，再走「飞书准备 → 上架」两段。
-# 表里没有的渠道（快手小店、天猫等尚无上架应用）不静默丢弃，
-# 统一计入返回体的 ``unsupported``，前端可以提示「该渠道暂时没有上架应用」。
+# 表里没有的渠道不静默丢弃，统一计入返回体的 ``unsupported``。
 LEGACY_CHANNEL_JOBS: dict[str, tuple[str, str]] = {
     "抖音": ("doudian_publish", "doudian"),
     "拼多多": ("pdd_publish", "pdd"),
+    "天猫": ("tmall_publish", "tmall"),
+}
+
+# 允许勾选「飞书上架数据准备」的下游上架应用 → prepare platform。
+PREPARE_FEISHU_JOBS: dict[str, str] = {
+    "doudian_publish": "doudian",
+    "pdd_publish": "pdd",
+    "tmall_publish": "tmall",
 }
 
 
@@ -625,8 +632,11 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
         raise HTTPException(400, "飞书上架数据准备需要配置下游，请在上游应用中选择")
     if body.upstream and body.prepare_feishu:
         raise HTTPException(400, "只能选择一个上游任务")
-    if body.prepare_feishu and body.job != "doudian_publish":
-        raise HTTPException(400, "飞书上架数据准备仅支持抖店上架任务")
+    if body.prepare_feishu and body.job not in PREPARE_FEISHU_JOBS:
+        raise HTTPException(
+            400,
+            "飞书上架数据准备仅支持：" + "、".join(sorted(PREPARE_FEISHU_JOBS)),
+        )
     recurring = body.schedule_type.strip().lower() in ("cron", "crontab")
     with db.lock, session(db.path) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -645,7 +655,6 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
         for key in ("_downstream_config", "downstream_task_id", "upstream_task_id"):
             payload.pop(key, None)
         try:
-            create_task = create_feishu_preparation if body.prepare_feishu else store.create_dispatch_task
             downstream = dict(
                 job=body.job,
                 payload=payload,
@@ -689,8 +698,15 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
                     device_ids=upstream.device_ids,
                     env_packages=upstream_app.get("env_packages") or [], priority=body.priority,
                 )
+            elif body.prepare_feishu:
+                # platform 必须与下游上架应用对齐（天猫/拼多多/抖店），勿默认 doudian。
+                row = create_feishu_preparation(
+                    conn,
+                    platform=PREPARE_FEISHU_JOBS[body.job],
+                    **downstream,
+                )
             else:
-                row = create_task(conn, **downstream)
+                row = store.create_dispatch_task(conn, **downstream)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
     publish_task_event(kind="task_updated", task=row)

@@ -11,7 +11,13 @@ from requests import exceptions
 from apps.registry import register
 from common.envload import load_envs
 from common.feishu.auth import FeishuApiError
-from doudian.publish.feishu.load import DoudianFeishuLoader, build_bitable_client, build_task_params_from_queue_task
+from doudian.publish.feishu.load import (
+    DoudianFeishuLoader,
+    FeishuLoadError,
+    build_bitable_client,
+    build_task_params_from_queue_task,
+    shape_task_params_from_record,
+)
 
 JOB_NAME = "feishu_prepare_product"
 
@@ -31,21 +37,74 @@ def load_doudian_product(source):
     return product
 
 
-def _load_tmall_product(source):
-    """按记录 ID 读取天猫商品，只提取飞书字段用于下游任务。"""
+def _tmall_feishu_env():
+    """天猫商品表优先 TMALL_*；规格表可回落抖店同库 ``DOUDIAN_FEISHU_SPEC_TABLE``。"""
+    # 先 tmall 再 doudian：规格表常只配在抖店包，不互相覆盖商品表 token。
     load_envs("tmall")
-    app_token = os.getenv("TMALL_FEISHU_APP_TOKEN")
-    table = os.getenv("TMALL_FEISHU_PRODUCT_TABLE")
-    if not app_token or not table:
+    load_envs("doudian")
+    app_token = (
+        os.getenv("TMALL_FEISHU_APP_TOKEN") or os.getenv("DOUDIAN_FEISHU_APP_TOKEN") or ""
+    ).strip()
+    product_table = (
+        os.getenv("TMALL_FEISHU_PRODUCT_TABLE")
+        or os.getenv("DOUDIAN_FEISHU_PRODUCT_TABLE")
+        or ""
+    ).strip()
+    spec_table = (
+        os.getenv("TMALL_FEISHU_SPEC_TABLE")
+        or os.getenv("DOUDIAN_FEISHU_SPEC_TABLE")
+        or ""
+    ).strip()
+    return app_token, product_table, spec_table
+
+
+def _load_tmall_product(source):
+    """读天猫商品行，并展开关联「属性模版表 / 规格模版」→ 上架属性 + 规格模板_list。
+
+    对齐拼多多：复用 ``DoudianFeishuLoader``，不重写关联表逻辑。
+    属性模版找不到时降级（下游可用探针或缺属性校验）；规格必须展开成功。
+    """
+    app_token, product_table, spec_table = _tmall_feishu_env()
+    if not app_token or not product_table:
         raise ValueError("缺少天猫飞书商品表配置")
-    client = build_bitable_client(
-        app_id=os.getenv("FEISHU_APP_ID"), app_secret=os.getenv("FEISHU_APP_SECRET"),
+    if not spec_table:
+        raise ValueError(
+            "缺少规格表配置（TMALL_FEISHU_SPEC_TABLE 或 DOUDIAN_FEISHU_SPEC_TABLE）"
+        )
+    loader = DoudianFeishuLoader(
+        client=build_bitable_client(
+            app_id=os.getenv("FEISHU_APP_ID"),
+            app_secret=os.getenv("FEISHU_APP_SECRET"),
+        ),
+        app_token=app_token,
+        product_table=product_table,
+        spec_table=spec_table,
     )
-    data = client.get_record(app_token, table, str(source["record_id"]).strip())
-    fields = (data.get("record") or {}).get("fields")
-    if not isinstance(fields, dict):
-        raise ValueError("飞书返回的天猫商品缺少字段对象")
-    return fields
+    record_id = str(source["record_id"]).strip()
+    record = loader.get_product_record(record_id)
+    raw_fields = record.get("fields") if isinstance(record.get("fields"), dict) else {}
+    product = shape_task_params_from_record(record)
+    # shape 未收录的天猫素材列（素材主图/白底图等）原样带上，供 feishu_map 下载。
+    for key in (
+        "素材主图",
+        "产品白底图（参考）",
+        "素材压缩包",
+        "素材",
+        "规格参数模版表",
+    ):
+        if key in raw_fields and key not in product:
+            product[key] = raw_fields[key]
+
+    try:
+        product = loader.ensure_product_attrs(product)
+    except FeishuLoadError as exc:
+        # 天猫属性模版名可能与抖音口径不一致；规格仍可上架，属性交下游处理。
+        product.setdefault("_prepare_warnings", []).append(f"属性展开跳过: {exc}")
+
+    product = loader.ensure_product_specs(product, enable_code=False)
+    if not product.get("规格模板_list"):
+        raise ValueError("商品缺少规格模板_list（关联规格表未展开）")
+    return product
 
 
 def describe_prepare_error(error):
@@ -61,8 +120,8 @@ def describe_prepare_error(error):
             return status == 429 or status >= 500, f"飞书查询失败（HTTP {status}）"
         if isinstance(for_error, (exceptions.ConnectionError, exceptions.Timeout)):
             return True, "飞书连接异常或超时"
-        # 业务侧 ValueError（缺表配置等）保留原文，便于联调，勿压成泛化类名。
-        if isinstance(for_error, ValueError):
+        # 业务侧 ValueError / FeishuLoadError 保留原文，便于联调。
+        if isinstance(for_error, (ValueError, FeishuLoadError)):
             msg = str(for_error).strip()
             if msg:
                 return False, msg

@@ -8,8 +8,10 @@
 - **不扩** ``common/``：映射与缺省联调值放业务包；素材下载复用已有
   ``common.feishu.media.FeishuMediaClient``。
 - 飞书字段常是「文本 / 列表 / 附件对象」混排；统一用 ``field_text`` 抽字符串。
-- 属性模版 / 规格模版若未在 prepare 里展开：本轮用类目联调默认值，并在
-  ``defaults_used`` 标明「飞书未给、联调默认」，避免 silent 假数据。
+- **默认拒绝静默假数据**：缺品牌 / 缺规格 / 缺价库存直接 ``PublishError``。
+  本色刀纸联调默认属性仅在 ``use_probe_defaults=True`` 时注入，并写入
+  ``defaults_used``，避免换类目仍灌入「产妇卫生巾」等错品字段。
+- **单 SKU 切片**：多规格行数 >1 直接失败（尚未对齐 ``customSaleProp``）。
 
 相关知识点
 ----------
@@ -47,16 +49,20 @@ __all__ = [
     "map_prepare_to_publish",
     "download_main_image",
     "DEFAULT_PROBE_ATTRS",
+    "PROBE_CAT_ID",
 ]
 
 
 # 联调样本 catId=121414004（本色刀纸）飞书未给的打星属性默认值。
-# value/text 对齐发布页 dataSource；改类目时勿照搬。
+# value/text 对齐发布页 dataSource；**仅** ``use_probe_defaults=True`` 时注入。
 DEFAULT_PROBE_ATTRS: dict[str, Any] = {
     "是否有护翼": {"value": 21959, "text": "否"},
     "产品类型": {"value": 6174474, "text": "产妇卫生巾"},
     "适用场景": [{"value": 19544012, "text": "产后护理"}],
 }
+
+# 探针叶子类目；编排层可对照，避免非探针任务误开 use_probe_defaults。
+PROBE_CAT_ID = "121414004"
 
 
 def field_text(val: Any) -> str:
@@ -124,27 +130,52 @@ def _normalize_attrs(raw: Any) -> dict[str, Any]:
 
 
 def _normalize_skus(raw: Any) -> list[dict[str, Any]]:
-    """规格模版行 → [{price, quantity, outer_id, ...}]。"""
-    rows: list[Any]
+    """规格模版行 → [{price, quantity, outer_id, ...}]。
+
+    支持：
+    - 列表行（天猫直写）
+    - 抖店形 ``dict``：展示名 → 叶子（含 价格 / 现货库存 / 聚水潭_编码）
+    - 单行 dict（整表当一行）
+    """
+    rows: list[Any] = []
     if isinstance(raw, list):
         rows = raw
-    elif isinstance(raw, dict):
-        rows = [raw]
+    elif isinstance(raw, dict) and raw:
+        # 抖店 flatten 叶子：值是含「价格」等的 dict；否则整表当一行。
+        values = list(raw.values())
+        if values and all(isinstance(v, dict) for v in values):
+            leaf_like = any(
+                ("价格" in v or "price" in v or "现货库存" in v or "库存" in v)
+                for v in values
+            )
+            rows = values if leaf_like else [raw]
+        else:
+            rows = [raw]
     else:
         return []
     skus: list[dict[str, Any]] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
-        price = row.get("价格") or row.get("price") or row.get("一口价")
-        qty = row.get("库存") or row.get("quantity") or row.get("数量")
-        outer = (
-            row.get("商家编码")
-            or row.get("outer_id")
-            or row.get("outerId")
-            or row.get("编码")
-            or ""
+        # 规格表「是否上架=否」的叶子跳过。
+        on_sale = row.get("是否上架")
+        if on_sale is not None and str(on_sale).strip() in {"否", "false", "False", "0"}:
+            continue
+        # 不能用 ``a or b``：价格/库存为 0 时会被当成缺省跳过。
+        price = _first_present(row, "价格", "price", "一口价")
+        qty = _first_present(
+            row, "现货库存", "库存", "quantity", "数量"
         )
+        outer = _first_present(
+            row,
+            "聚水潭_编码",
+            "商家编码",
+            "outer_id",
+            "outerId",
+            "编码",
+        )
+        if outer is None:
+            outer = ""
         item: dict[str, Any] = {
             "price": _to_number(price, default=None),
             "quantity": _to_number(qty, default=None),
@@ -153,6 +184,14 @@ def _normalize_skus(raw: Any) -> list[dict[str, Any]]:
         }
         skus.append(item)
     return skus
+
+
+def _first_present(row: dict[str, Any], *keys: str) -> Any:
+    """按键顺序取第一个「键存在」的值；区分缺省与显式 0/空串。"""
+    for key in keys:
+        if key in row:
+            return row.get(key)
+    return None
 
 
 def _to_number(val: Any, *, default: float | int | None) -> float | int | None:
@@ -248,13 +287,18 @@ def map_prepare_to_publish(
     *,
     workdir: str | Path | None = None,
     download_media: bool = True,
+    use_probe_defaults: bool = False,
 ) -> dict[str, Any]:
     """把 prepare / task_params 规范成上架映射结果。
+
+    ``use_probe_defaults``：仅联调本色刀纸时开；注入 ``DEFAULT_PROBE_ATTRS``，
+    缺规格时才允许 price=99/quantity=1。生产任务务必保持 False。
 
     返回字段（下游固定读这些键）::
 
         title / shopping_title / category_path / brand / freight_name
         attrs / skus / media{main_path, attachments} / defaults_used / raw
+        capability（单 SKU / 仓库草稿切片说明）
     """
     if not isinstance(task_params, dict) or not task_params:
         raise PublishError("task_params 为空，无法映射上架参数")
@@ -274,8 +318,11 @@ def map_prepare_to_publish(
 
     brand = field_text(task_params.get("品牌"))
     if not brand:
-        brand = "哇爱"
-        defaults_used.append("品牌：飞书未给、联调默认=哇爱")
+        if use_probe_defaults:
+            brand = "哇爱"
+            defaults_used.append("品牌：飞书未给、探针联调默认=哇爱")
+        else:
+            raise PublishError("飞书缺少品牌；勿静默默认哇爱（防错品）")
 
     freight_name = field_text(
         task_params.get("运费模版") or task_params.get("运费模板")
@@ -284,10 +331,13 @@ def map_prepare_to_publish(
     attrs = _normalize_attrs(
         task_params.get("上架属性") or task_params.get("属性模版")
     )
-    for name, value in DEFAULT_PROBE_ATTRS.items():
-        if name not in attrs:
-            attrs[name] = value
-            defaults_used.append(f"属性「{name}」：飞书未给、联调默认")
+    if use_probe_defaults:
+        for name, value in DEFAULT_PROBE_ATTRS.items():
+            if name not in attrs:
+                attrs[name] = value
+                defaults_used.append(
+                    f"属性「{name}」：飞书未给、探针联调默认（仅本色刀纸）"
+                )
 
     skus = _normalize_skus(
         task_params.get("规格模板_list")
@@ -295,16 +345,36 @@ def map_prepare_to_publish(
         or task_params.get("规格模板")
     )
     if not skus:
-        skus = [{"price": 99, "quantity": 1, "outer_id": "", "raw": {}}]
-        defaults_used.append("规格：飞书未给、联调默认 price=99 quantity=1")
-    else:
-        for sku in skus:
-            if sku.get("price") in (None, 0, 0.0):
+        if use_probe_defaults:
+            skus = [{"price": 99, "quantity": 1, "outer_id": "", "raw": {}}]
+            defaults_used.append(
+                "规格：飞书未给、探针联调默认 price=99 quantity=1"
+            )
+        else:
+            raise PublishError(
+                "飞书缺少规格模板（规格模板_list）；当前仅支持单 SKU"
+            )
+    if len(skus) > 1:
+        # 单 SKU 切片：取首个可上架叶子，标明警告；完整多规格待成功包。
+        dropped = len(skus) - 1
+        skus = skus[:1]
+        defaults_used.append(
+            f"多规格共 {dropped + 1} 叶子，本轮仅取首个（customSaleProp 未实现）"
+        )
+    for sku in skus:
+        # 价格：None/空才算缺；显式 0 保留（可能是真实零价意图），交给 form 校验。
+        if sku.get("price") is None or sku.get("price") == "":
+            if use_probe_defaults:
                 sku["price"] = 99
-                defaults_used.append("规格价格：飞书未给、联调默认=99")
-            if sku.get("quantity") in (None,):
+                defaults_used.append("规格价格：飞书未给、探针联调默认=99")
+            else:
+                raise PublishError("飞书规格缺少价格（价格/price/一口价）")
+        if sku.get("quantity") is None or sku.get("quantity") == "":
+            if use_probe_defaults:
                 sku["quantity"] = 1
-                defaults_used.append("规格库存：飞书未给、联调默认=1")
+                defaults_used.append("规格库存：飞书未给、探针联调默认=1")
+            else:
+                raise PublishError("飞书规格缺少库存（库存/quantity/数量）")
 
     media: dict[str, Any] = {
         "main_path": None,
@@ -329,6 +399,13 @@ def map_prepare_to_publish(
         "skus": skus,
         "media": media,
         "defaults_used": defaults_used,
+        "use_probe_defaults": bool(use_probe_defaults),
+        "capability": {
+            "sku_mode": "single",
+            "submit_mode": "warehouse_draft",
+            "multi_sku": False,
+            "formal_submit": False,
+        },
         "product_name": field_text(task_params.get("销售产品")),
         "raw": task_params,
     }

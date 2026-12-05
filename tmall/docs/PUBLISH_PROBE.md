@@ -293,10 +293,64 @@ roleType / globalScmExtendInfo / globalBizExtendInfo / jsonBody(=formValues)
 | `POST /tmall/draftSubmit.htm` | Excel 草稿；缺参时 `PUB_REQUEST_PARAM_INVALID` / 「参数不能为空」 |
 | `POST /sell/batch/image/detail` | 主图 URL 批量详情（`urls` + `globalExtendInfo`） |
 
+### 正式提交成功包（已补，2026-12-05）
+
+路径：`POST /tmall/submit.htm`（**无** `submitType=draft`；`shelfTime.type=0` 立即上架）。
+
+成功响应：
+
+```json
+{
+  "models": {
+    "globalMessage": {
+      "type": "success",
+      "successUrl": "success.htm?isSuccess=true&primaryId=1106818912654&isEdit=false&auctionStatus=0&sellerId=1860852603"
+    }
+  }
+}
+```
+
+关键 `jsonBody` 形态（纯接口必须对齐）：
+
+| 字段 | 形态 |
+|------|------|
+| `title` | `{"title":["…"]}`（勿传纯字符串） |
+| `shopping_title` | `{"title":["…"]}`，约 10–15 汉字 |
+| `descRepublicOfSell.descPageCommitParam` | `opt=2` + `detailParam` + `templateContent`（图文模块） |
+| `jsonBody` 整体 | **global ∪ formValues**（含 `icmp_global`） |
+| 表单附加键 | `isLightCombine` 等可为字面 `null`；`catId` / `itemId` / `globalExtendInfo` |
+
+仓库草稿验收改：`submitType=draft` + `shelfTime.type=2`，组包仍用上表形态。
+
+### AI 选类确认（已补）
+
+`POST /tmall/ai/submit.htm`，body：`jsonBody={categorySelect,selectProp}` + `globalExtendInfo`。  
+成功：`{"success":true,"link":"//sell.publish.tmall.com/tmall/publish.htm?...&kp=...&paramCacheId=..."}`。
+
+### 仓库草稿成功包（已补，2026-12-05）
+
+路径：`POST /tmall/submit.htm?submitType=draft`，`shelfTime.type=2`。
+
+成功响应示例：
+
+```json
+{
+  "models": {
+    "globalMessage": {
+      "type": "success",
+      "successUrl": "success.htm?isSuccess=true&primaryId=1103648895600&isEdit=false&auctionStatus=-5&sellerId=1860852603"
+    }
+  }
+}
+```
+
+`auctionStatus=-5` 为仓库/草稿态（对照正式上架成功包常为 `0`）。  
+另需：`guideImageGroup.whiteBgImage` 像素 **800×800**（否则 `CHK_IMAGE_MUST_WIDTH_OR_LEGTH`）。
+
 ### 待补下一包
 
-1. 草稿 **成功** 响应（`globalMessage.type=success` 且落库）——需标题等字段形态完全过服务端校验  
-2. 正式 `submit.htm` 成功/失败完整包（勿误上架；建议专用测试店）
+1. 正式上架与仓库草稿的字段差分清单（SKU / 3:4 图等按类目）  
+2. x5sec 偶发挤爆时的重试 / Cookie 刷新策略
 
 ## 抓包记录模板
 

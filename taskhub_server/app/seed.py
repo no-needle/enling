@@ -32,6 +32,34 @@ def maybe_seed(conn: sqlite3.Connection) -> None:
             description="由 Scheduler 查询飞书并转换商品参数，可单独执行或配置下游。",
             default_payload={"platform": "doudian", "record_id": ""},
         )
+    # 天猫上架：已有部署补登记，与 prepare 一样幂等。
+    if not store.get_app_by_job(conn, "tmall_publish"):
+        store.create_app(
+            conn,
+            job_name="tmall_publish",
+            display_name="天猫上架",
+            description="天猫纯接口上架（apps.tmall_publish；默认正式上架并回写飞书）",
+            env_packages=["tmall"],
+            default_payload={
+                "submit_mode": "formal",
+                "use_probe_defaults": False,
+                "update_feishu": True,
+                "ensure_login": True,
+                "export_session": True,
+                "record_id": "",
+            },
+            enabled=True,
+        )
+    if not store.get_app_by_job(conn, "pdd_publish"):
+        store.create_app(
+            conn,
+            job_name="pdd_publish",
+            display_name="拼多多上架",
+            description="拼多多纯接口上架（apps.pdd_publish）",
+            env_packages=["pdd"],
+            default_payload={"record_id": ""},
+            enabled=True,
+        )
     catalog.ensure_default_catalog(conn)
     from .iam import ensure_default_iam
 

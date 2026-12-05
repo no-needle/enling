@@ -361,8 +361,12 @@
         <el-form-item v-if="!form.downstream_job" label="上游应用">
           <el-select v-model="form.upstream_job" clearable filterable placeholder="可选，成功后创建当前任务"
             @change="form.upstream_result_key = form.upstream_job === 'feishu_prepare_product' ? 'task_param' : ''">
-            <el-option v-if="form.job === 'doudian_publish'" label="飞书上架数据准备" value="doudian_prepare_feishu" />
-            <el-option v-for="app in apps.filter((item) => item.job_name !== 'doudian_prepare_feishu')" :key="app.job_name"
+            <el-option
+              v-if="['doudian_publish', 'pdd_publish', 'tmall_publish'].includes(form.job)"
+              label="飞书上架数据准备"
+              value="doudian_prepare_feishu"
+            />
+            <el-option v-for="app in apps.filter((item) => item.job_name !== 'doudian_prepare_feishu' && item.job_name !== 'feishu_prepare_product')" :key="app.job_name"
               :label="app.display_name || app.job_name" :value="app.job_name" />
           </el-select>
         </el-form-item>
@@ -887,7 +891,10 @@ function onSel(rowsSel) {
 }
 
 function onAppChange(jobName) {
-  if (jobName !== 'doudian_publish' && form.upstream_job === 'doudian_prepare_feishu') form.upstream_job = ''
+  const prepJobs = ['doudian_publish', 'pdd_publish', 'tmall_publish']
+  if (!prepJobs.includes(jobName) && form.upstream_job === 'doudian_prepare_feishu') {
+    form.upstream_job = ''
+  }
   const a = apps.value.find((x) => x.job_name === jobName)
   if (!a) return
   form.env_packages_text = (a.env_packages || []).join(', ')
@@ -907,7 +914,12 @@ async function openCreate() {
       listDevices({ enabled_only: true }),
     ])
     // 内置准备应用只在上游选择器出现，不能作为独立的执行应用创建。
-    apps.value = appItems.filter((app) => app.job_name !== 'doudian_prepare_feishu')
+    // 准备应用只作上游，不作为独立执行应用创建。
+    apps.value = appItems.filter(
+      (app) =>
+        app.job_name !== 'doudian_prepare_feishu'
+        && app.job_name !== 'feishu_prepare_product',
+    )
     shops.value = shopItems
     devices.value = deviceItems
     if (!apps.value.length) {

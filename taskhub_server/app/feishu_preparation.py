@@ -51,14 +51,27 @@ def create_feishu_preparation(conn, *, platform: str = "doudian", **downstream):
             ) if key in downstream
         }
         downstream.update(schedule_type="immediate", schedule_expr="")
-    env_packages = downstream.get("env_packages") or [platform or "doudian"]
+    # 准备任务的 env 跟平台走；下游上架包仍写在 _downstream_config.task 里。
+    env_packages = list(downstream.get("env_packages") or [])
+    plat = (platform or "doudian").strip() or "doudian"
+    if not env_packages:
+        env_packages = [plat]
+    if plat not in env_packages:
+        env_packages = [plat] + env_packages
+    # 天猫规格表常配在 doudian/.env（DOUDIAN_FEISHU_SPEC_TABLE），准备节点一并加载。
+    if plat == "tmall" and "doudian" not in env_packages:
+        env_packages.append("doudian")
     return store.create_dispatch_task(
         conn, job=PREPARE_PRODUCT_JOB, env_packages=list(env_packages), **schedule,
         priority=downstream.get("priority", 0),
         payload={
-            "platform": platform or "doudian",
+            "platform": plat,
             "source": reference,
-            "_downstream_config": {"task": downstream, "result_key": "task_param", "target_key": "task_param"},
+            "_downstream_config": {
+                "task": downstream,
+                "result_key": "task_param",
+                "target_key": "task_param",
+            },
         },
     )
 

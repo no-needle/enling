@@ -3,6 +3,9 @@
   "env_packages": ["tmall"],
   "payload": {
     "record_id": "reczz28hfCwYuSDp",
+    "submit_mode": "warehouse_draft",
+    "use_probe_defaults": false,
+    "update_feishu": true,
     "ensure_login": true,
     "export_session": true,
     "preview_draft": true,

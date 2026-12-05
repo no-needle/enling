@@ -171,24 +171,29 @@ def fetch_publish_schema(
     client: TmallClient,
     cat_id: str,
     *,
+    publish_url: str | None = None,
     extra_query: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """GET publish.htm?catId=… → 解析 schema 摘要。
+    """GET publish.htm → 解析 schema 摘要。
 
-    Query 默认带 AI 入口标记，与探活一致，减少路由分叉。
+    优先用 ``ai/submit.htm`` 返回的绝对 ``publish_url``（含 kp/paramCacheId）；
+    否则自拼 ``catId`` + AI 入口标记。
     """
     cid = str(cat_id or "").strip()
     if not cid:
         raise PublishError("fetch_publish_schema 需要 cat_id")
-    query: dict[str, Any] = {
-        "catId": cid,
-        "fromAICategory": "true",
-        "fromAIPublish": "true",
-        "newRouter": "1",
-    }
-    if extra_query:
-        query.update(extra_query)
-    path = f"{PUBLISH_PATH}?{urlencode(query)}"
+    if publish_url and str(publish_url).strip():
+        path = str(publish_url).strip()
+    else:
+        query: dict[str, Any] = {
+            "catId": cid,
+            "fromAICategory": "true",
+            "fromAIPublish": "true",
+            "newRouter": "1",
+        }
+        if extra_query:
+            query.update(extra_query)
+        path = f"{PUBLISH_PATH}?{urlencode(query)}"
     resp = client.get(
         path,
         headers={

@@ -787,16 +787,28 @@ def ack_dispatch_task(
                     target_payload = dict(target["payload"])
                     target_payload[config["target_key"]] = value
                     target_payload["upstream_task_id"] = tid
-                    if is_preparation and target["job"] == "doudian_publish" and config["target_key"] == "task_param":
+                    # 飞书准备 → 各平台上架：同步 record_id / 链接编号，去掉陈旧 task_params。
+                    _publish_jobs = {
+                        "doudian_publish",
+                        "pdd_publish",
+                        "tmall_publish",
+                    }
+                    if (
+                        is_preparation
+                        and target["job"] in _publish_jobs
+                        and config["target_key"] == "task_param"
+                    ):
                         target_payload["prepared_upstream_task_id"] = tid
                         target_payload.pop("task_params", None)
-                        # 上游可能修正过飞书记录，外层标识和旧渠道引用同步以查询结果为准。
                         for key, field in (("record_id", "记录id"), ("link_no", "链接编号")):
                             if isinstance(value, dict) and value.get(field):
                                 target_payload[key] = value[field]
                                 source = target_payload.get("channel_task")
                                 if isinstance(source, dict):
-                                    target_payload["channel_task"] = {**source, key: value[field]}
+                                    target_payload["channel_task"] = {
+                                        **source,
+                                        key: value[field],
+                                    }
                     # 正式链路不继承试跑/重上架开关；历史模板常误带 do_submit:false。
                     if target.get("job") == "doudian_publish":
                         target_payload.pop("do_submit", None)

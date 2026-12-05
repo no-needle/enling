@@ -550,6 +550,59 @@ def test_feishu_upstream_retries_and_creates_configured_downstream(client: TestC
     assert rows[upstream]["payload"]["downstream_task_id"] == taken["task_id"]
 
 
+def test_tmall_prepare_feishu_creates_tmall_downstream(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    """天猫上架 + 飞书准备：platform=tmall，ack 后生成 tmall_publish。"""
+    monkeypatch.setattr("taskhub_server.app.main.prepare_next", lambda path: None)
+    product = {
+        "记录id": "rec-tmall",
+        "链接编号": "LBLJ-TMALL",
+        "上架属性": {"是否有护翼": "否"},
+        "规格模板_list": {"大卷": {"价格": 19.9, "现货库存": 10}},
+    }
+    created = client.post(
+        "/api/admin/dispatch-tasks",
+        json={
+            "job": "tmall_publish",
+            "prepare_feishu": True,
+            "assign_device": True,
+            "device_ids": ["tmall-worker"],
+            "payload": {
+                "submit_mode": "formal",
+                "record_id": "rec-tmall",
+                "task_param": {"record_id": "rec-tmall"},
+            },
+        },
+    )
+    assert created.status_code == 200, created.text
+    task = created.json()
+    assert task["job"] == "feishu_prepare_product"
+    assert task["payload"]["platform"] == "tmall"
+    assert "tmall" in (task.get("env_packages") or [])
+    assert "doudian" in (task.get("env_packages") or [])
+    assert task["payload"]["_downstream_config"]["task"]["job"] == "tmall_publish"
+
+    params = {"device_id": "tmall-worker", "timeout": 0}
+    claim = client.get("/dispatch/next", params=params).json()
+    assert claim["task_id"] == task["task_id"]
+    ack = client.post(
+        "/dispatch/ack",
+        json={
+            "task_id": task["task_id"],
+            "leased_until": claim["leased_until"],
+            "ok": True,
+            "result": {"ok": True, "task_param": product},
+        },
+    )
+    assert ack.json()["status"] == "成功"
+    taken = client.get("/dispatch/next", params=params).json()
+    assert taken["job"] == "tmall_publish"
+    assert taken["payload"]["task_param"] == product
+    assert taken["payload"]["record_id"] == "rec-tmall"
+    assert taken["payload"]["link_no"] == "LBLJ-TMALL"
+    assert taken["payload"]["submit_mode"] == "formal"
+    assert taken["payload"]["prepared_upstream_task_id"] == task["task_id"]
+
+
 def test_dispatch_once_at_promote(client: TestClient):
     from datetime import datetime, timedelta, timezone
 

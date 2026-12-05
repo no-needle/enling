@@ -187,6 +187,60 @@ def upload_main_image(
             ) from local_err
 
 
+def make_square_image(
+    file_path: str | Path,
+    *,
+    side: int = 800,
+    out_dir: str | Path | None = None,
+) -> Path:
+    """把本地图缩放到 ``side x side``（透明素材图硬性 800*800）。
+
+    用 opencv-headless；居中裁正方形再缩放，避免拉伸变形太狠。
+    """
+    src = Path(file_path)
+    if not src.is_file():
+        raise PublishError(f"本地图不存在：{src}")
+    try:
+        import cv2  # noqa: WPS433
+        import numpy as np  # noqa: WPS433
+    except ImportError as exc:
+        raise PublishError("缺少 opencv/numpy，无法生成 800x800 透明素材图") from exc
+
+    data = np.fromfile(str(src), dtype=np.uint8)
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if img is None:
+        raise PublishError(f"无法解码图片：{src}")
+    h, w = img.shape[:2]
+    side_src = min(h, w)
+    y0 = (h - side_src) // 2
+    x0 = (w - side_src) // 2
+    crop = img[y0 : y0 + side_src, x0 : x0 + side_src]
+    resized = cv2.resize(crop, (side, side), interpolation=cv2.INTER_AREA)
+    dest_dir = Path(out_dir) if out_dir else src.parent
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{src.stem}_{side}x{side}.jpg"
+    ok, buf = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    if not ok:
+        raise PublishError("编码 800x800 JPEG 失败")
+    dest.write_bytes(buf.tobytes())
+    return dest
+
+
+def upload_white_bg_image(
+    client: TmallClient,
+    file_path: str | Path,
+    *,
+    referer: str | None = None,
+    side: int = 800,
+) -> dict[str, Any]:
+    """透明素材图：先做成 side×side 再 stream-upload。"""
+    square = make_square_image(file_path, side=side)
+    got = upload_main_image(client, square, referer=referer)
+    got["pix"] = f"{side}x{side}"
+    got["local_square"] = str(square)
+    return got
+
+
 def _mime_for(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in {".jpg", ".jpeg"}:
