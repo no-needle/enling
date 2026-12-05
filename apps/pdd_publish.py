@@ -34,6 +34,9 @@ from __future__ import annotations
 # argparse：独立 CLI。
 import argparse
 
+# os：读取队列默认店铺，让 CLI 和调度器按同一个名称解析本地会话。
+import os
+
 # functools：把 client 预绑定到 publish_from_task_params，队列循环里每单复用同一个
 # 客户端（同一个 Cookie 罐），这样刷新出来的 Cookie 不会丢、也不会来回重连。
 from functools import partial
@@ -58,11 +61,12 @@ from common.envload import load_envs
 from common.runlog import ensure_run_log, get_logger
 
 from pdd.client import PddClient
-from pdd.login import PddLoginError, ensure_login
-from pdd.publish.feishu import PddFeishuError, load_task_params, write_publish_result
+from pdd.publish.auto import _run_once
+from pdd.publish.feishu import PddFeishuError
 from pdd.publish.pipeline import PublishError, PublishOptions, publish_from_task_params
 
 from .registry import register
+from .pdd_session_refresh import _execute as _refresh_shop
 
 JOB_NAME = "pdd_publish"
 
@@ -70,14 +74,30 @@ JOB_NAME = "pdd_publish"
 DEFAULT_REPORT_DIR = Path("pdd/.tmp")
 
 
+def _publish_queue_item(shop, alias, task, *, options):
+    """队列长轮询可能跨越登录有效期，领取具体商品后再核对并加载该店快照。"""
+    summary, current = _refresh_shop(shop)
+    if not summary["ok"] or current != alias:
+        raise PublishError(f"店铺会话检查失败：{summary['status']}")
+    client = PddClient(account=alias)
+    client.load_session()
+    try:
+        return publish_from_task_params(task, options=options, client=client)
+    finally:
+        client.flush()
+
+
 def run(payload: dict[str, Any]) -> dict[str, Any]:
     """任务入口：一条 payload 发一个商品，返回带报告的结果。"""
     ensure_run_log(JOB_NAME)
+    load_envs("pdd")
     log = get_logger(JOB_NAME)
 
     data = dict(payload or {})
     # 飞书准备应用统一输出单数 task_param，兼容原有拼多多任务文件。
     task_params = data.get("task_param") or data.get("task_params")
+    # 单次上架也从这份副本读 task_params，保证飞书传来的商品一路传到实际发布步骤。
+    data["task_params"] = task_params
     record_id = str(data.get("record_id") or "").strip()
     feishu_filter = str(data.get("feishu_filter") or "").strip()
     do_submit = bool(data.get("do_submit", True))
@@ -93,8 +113,6 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         from pdd.session.store import AccountStore
 
         session_path = str(AccountStore().path_for(account))
-    app_token = data.get("app_token")
-    table_id = data.get("table_id")
     update_feishu = data.get("update_feishu")
 
     log.info(
@@ -109,28 +127,37 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
 
     # 统一的拼多多客户端：整个 payload 内共用一个 Cookie 罐，
     # 任何一次响应里的 Set-Cookie 都会实时落盘到 account 对应的文件。
-    pdd_client = PddClient(account=account, session_path=session_path)
 
     # ⓪ 队列模式：与抖店一致——没给 task_params / record_id 就按 loop 消费任务网关
     mode = str(data.get("mode") or "").strip() or (
-        "once" if (isinstance(task_params, dict) and task_params) or record_id else "loop"
+        "once" if (isinstance(task_params, dict) and task_params) or record_id or feishu_filter else "loop"
     )
 
     # ⓪-多账号：payload.accounts = [{alias, shop, channel, consumer}, ...]
     # 一个进程并发跑两个店铺的队列（队列按 channel+shop 隔离，互不抢单）。
     multi_accounts = data.get("accounts")
+    shop = str(data.get("shop") or os.getenv("PDD_PUBLISH_SHOP") or "").strip()
     if isinstance(multi_accounts, list) and multi_accounts:
         from pdd.queue import run_multi_account_loop
 
+        factory = None
         if auto_login:
-            # 只做本地 Session 检查：并发模式下不在这里开浏览器（会互相抢用户目录）
-            from pdd.session.store import AccountStore
-
-            store = AccountStore()
+            configured = []
             for cfg in multi_accounts:
-                alias = str((cfg or {}).get("alias") or "")
-                if alias and not store.exists(alias):
-                    log.warning("步骤:账号无 Session alias=%s（该线程会失败）", alias)
+                target_shop = str(cfg.get("shop") or shop).strip()
+                summary, bound_alias = _refresh_shop(target_shop)
+                if not summary["ok"]:
+                    return summary
+                if cfg.get("alias") and cfg["alias"] != bound_alias:
+                    raise PublishError("店铺和账号别名绑定不一致")
+                configured.append({**cfg, "alias": bound_alias, "shop": target_shop})
+            multi_accounts = configured
+            shops = {cfg["alias"]: cfg["shop"] for cfg in configured}
+            if len(shops) != len(configured):
+                raise PublishError("并发任务中同一账号只能绑定一个店铺")
+            def factory(alias):
+                return partial(_publish_queue_item, shops[alias], alias)
+
         result = run_multi_account_loop(
             multi_accounts,
             wait_seconds=float(data.get("wait_seconds") or data.get("wait") or 5),
@@ -140,6 +167,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
             do_submit=do_submit,
             update_feishu=True if update_feishu is None else bool(update_feishu),
             asset_dir=asset_dir,
+            publish_fn_factory=factory,
         )
         log.info("步骤:多账号队列结束 ok=%s 账号数=%s", result.get("ok"), len(result.get("accounts") or {}))
         return {
@@ -148,16 +176,38 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
             "ok": bool(result.get("ok")),
             "accounts": result.get("accounts"),
         }
+    login_summary = {"mode": "skipped"}
+    if auto_login:
+        login_summary, bound_alias = _refresh_shop(shop)
+        if not login_summary["ok"]:
+            return login_summary
+        if account and account != bound_alias:
+            raise PublishError("店铺和账号别名绑定不一致")
+        account = bound_alias
+        if session_path:
+            from pdd.session.store import AccountStore
+
+            if Path(session_path).resolve() != AccountStore().path_for(account).resolve():
+                raise PublishError("显式 Session 路径与店铺绑定不一致")
+    if not account and not session_path:
+        # 多账号仓库里有默认账号时优先用它。
+        # 真机踩过：浏览器里刚登录、刚保存的登录态在 pdd/.pdd_sessions/<别名>.json，
+        # 而单账号兼容文件 pdd/.pdd_session.json 还是几天前的旧 Cookie；
+        # 不回落的话任务会拿旧文件去探针 → 报「会话已过期」，看着像「刚保存就过期」。
+        from pdd.session.store import AccountStore
+
+        default_alias = AccountStore().default_alias()
+        if default_alias:
+            account = default_alias
+    pdd_client = PddClient(account=account, session_path=session_path)
     if mode == "loop":
         from pdd.queue import PddQueueError, run_queue_loop
 
         if auto_login:
-            login_summary = ensure_login(
-                session_path=session_path,
-                cdp_url=cdp_url,
-                phone=data.get("phone") or None,
-            )
-            log.info("步骤:队列前登录 mode=%s", login_summary.get("mode"))
+            publish_item = partial(_publish_queue_item, shop, account)
+        else:
+            pdd_client.load_session()
+            publish_item = partial(publish_from_task_params, client=pdd_client)
         try:
             reports = run_queue_loop(
                 channel=data.get("channel"),
@@ -170,14 +220,15 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
                 do_submit=do_submit,
                 update_feishu=True if update_feishu is None else bool(update_feishu),
                 asset_dir=asset_dir,
-                # 把同一份 client 绑进上架函数：整轮跑批共用一个 Cookie 罐。
-                publish_fn=partial(publish_from_task_params, client=pdd_client),
+                # 有店铺绑定的商品在执行前重新取快照，兼容入口仍复用已有客户端。
+                publish_fn=publish_item,
             )
         except PddQueueError as exc:
             raise PublishError(str(exc)) from exc
         finally:
             # 队列模式可能连跑几百单，收尾时兜底落盘一次（防抖窗口内的待写内容）。
-            pdd_client.flush()
+            if not auto_login:
+                pdd_client.flush()
         # 空队列（reports 为空）说明「这一轮没活干」，不是失败；只有真报错才算失败
         ok = all(r.get("ok") for r in reports)
         log.info("步骤:队列结束 count=%s ok=%s", len(reports), ok)
@@ -191,51 +242,10 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
             "cdp_url": cdp_url,
         }
 
-    # ① 取数：task_params 优先；否则从飞书按 record_id / filter 取
-    if not isinstance(task_params, dict) or not task_params:
-        if not (record_id or feishu_filter):
-            raise PublishError(
-                "payload 需要 task_params，或 record_id / feishu_filter 之一（从飞书取数）"
-            )
-        rid, task_params = load_task_params(
-            record_id or None,
-            filter=feishu_filter or None,
-            app_token=app_token,
-            table_id=table_id,
-        )
-        record_id = rid
-        log.info("步骤:飞书取数 record_id=%s 字段数=%s", rid, len(task_params))
-    else:
-        # task_params 里也可能带记录 id（影刀表里的「记录id」）
-        record_id = record_id or str(task_params.get("记录id") or task_params.get("record_id") or "")
-
-    # ② 登录：有 Session 就复用；失效且允许自动登录时开浏览器
-    login_summary: dict[str, Any] = {"mode": "skipped"}
-    if auto_login:
-        login_summary = ensure_login(
-            session_path=session_path,
-            cdp_url=cdp_url,
-            phone=data.get("phone") or None,
-        )
-        log.info(
-            "步骤:登录 mode=%s session=%s",
-            login_summary.get("mode"),
-            login_summary.get("session"),
-        )
-    else:
-        log.info("步骤:登录 跳过（auto_login=false，直接复用本地 Session）")
-
-    # ③ 上架
+    # 单次模式复用发布流水线，报告包含平台返回的图片 URL 和提交步骤。
     report_path = data.get("report_path") or (
         DEFAULT_REPORT_DIR / f"publish-{time.strftime('%Y%m%d-%H%M%S')}.json"
     )
-    # 关键：把 Session 读进这个 client。
-    # ``publish_from_task_params`` 只在「没传 client」时才自己 load_session，
-    # 传了 client 就完全信任它——这一步漏掉的话，跑批会一路报「会话已过期」。
-    try:
-        pdd_client.load_session()
-    except (OSError, ValueError, FileNotFoundError) as exc:
-        log.warning("步骤:加载 Session 失败（后续请求大概率报会话过期）%s", exc)
     options = PublishOptions(
         do_submit=do_submit,
         verify=do_verify,
@@ -247,42 +257,14 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         clone_from=int(data.get("clone_from") or 0) or None,
         clone_commit_id=data.get("clone_commit_id") or None,
     )
-    report = publish_from_task_params(task_params, options=options, client=pdd_client)
-    # 收尾兜底：把本轮最后一次 Cookie 变化写盘（含防抖窗口内的待写内容）。
-    pdd_client.flush()
-    log.info(
-        "步骤:上架结束 goods_id=%s submitted=%s verify=%s",
-        report.get("goods_id"),
-        report.get("submitted"),
-        (report.get("verify") or {}).get("state", "-"),
-    )
-
-    # ④ 回写飞书（给了 record_id 且没显式关掉才做）
-    feishu_result: dict[str, Any] | None = None
-    should_write = update_feishu if update_feishu is not None else bool(record_id)
-    if should_write and record_id:
-        try:
-            feishu_result = write_publish_result(
-                record_id,
-                report,
-                app_token=app_token,
-                table_id=table_id,
-            )
-            log.info("步骤:回写飞书 record_id=%s ok=%s", record_id, feishu_result.get("ok", True))
-        except PddFeishuError as exc:
-            # 回写失败不影响上架结论
-            feishu_result = {"ok": False, "warning": str(exc)}
-            log.warning("步骤:回写飞书失败 %s", exc)
-
-    return {
-        "job": JOB_NAME,
-        "ok": bool(report.get("ok")),
-        "report": report,
-        "login": login_summary,
-        "feishu": feishu_result,
-        "goods_id": report.get("goods_id"),
-        "cdp_url": cdp_url,
-    }
+    try:
+        result = _run_once(
+            data, client=pdd_client, login=login_summary, options=options,
+            publish=publish_from_task_params, log=log,
+        )
+    finally:
+        pdd_client.flush()
+    return {"job": JOB_NAME, "cdp_url": cdp_url, **result}
 
 
 # replace=True：``python -m apps.pdd_publish`` 会把本模块作为 ``__main__`` 再导入一次，
@@ -318,7 +300,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-verify", action="store_true", help="不做线上校验")
     p.add_argument("--no-feishu-update", action="store_true", help="不回写飞书")
     # —— 队列模式（与抖店一致）——
-    p.add_argument("--loop", action="store_true", help="消费任务网关队列（不传 record/task_params 时默认）")
+    mode_group = p.add_mutually_exclusive_group()
+    mode_group.add_argument("--once", action="store_true", help="处理一条商品任务，队列为空时退出")
+    mode_group.add_argument("--loop", action="store_true", help="消费任务网关队列（不传 record/task_params 时默认）")
     p.add_argument("--channel", default=None, help="平台名，默认 PDD_PUBLISH_CHANNEL 或 拼多多")
     p.add_argument("--shop", default=None, help="店铺名，默认 PDD_PUBLISH_SHOP")
     p.add_argument("--consumer", default=None, help="消费者标识，默认 PDD_PUBLISH_CONSUMER 或 pdd-auto")
@@ -367,7 +351,9 @@ def main(argv: list[str] | None = None) -> int:
         "max_tasks": args.max_tasks,
         "exit_when_empty": bool(args.exit_when_empty),
     }
-    if args.loop:
+    if args.once:
+        payload["mode"] = "once"
+    elif args.loop:
         payload["mode"] = "loop"
     if args.no_feishu_update:
         payload["update_feishu"] = False
@@ -376,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         result = run_job(JOB_NAME, payload)
-    except (PublishError, PddLoginError, PddFeishuError) as exc:
+    except (PublishError, PddFeishuError) as exc:
         print(f"{JOB_NAME} failed: {exc}", file=sys.stderr)
         if current_log_path():
             print(f"log_file={current_log_path()}", file=sys.stderr)
@@ -389,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if current_log_path():
         print(f"log_file={current_log_path()}", file=sys.stderr)
-    print(json.dumps(result.get("report") or result, ensure_ascii=False, indent=2))
+    print(json.dumps(result if result.get("mode") == "once" else result.get("report") or result, ensure_ascii=False, indent=2))
     return 0 if result.get("ok") else 2
 
 

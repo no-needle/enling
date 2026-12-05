@@ -54,18 +54,26 @@ def test_normalize_tiny_name_raises_when_too_short():
 # ────────────────────────────────────────────── 价格三档
 
 
-def test_build_skus_single_price_is_group_plus_one_yuan():
-    skus = P._build_skus(TASK)
-    sku = skus[0]
-    assert sku.multi_price == 2990          # 拼单价 = 售价
-    assert sku.price == 3090                # 单买价 = 拼单价 + 1 元
+def test_build_skus_three_tiers_from_original_price():
+    """原价 29.90 元 → 拼单价 ×2、单买价 ×4（参考价 ×8 在 draft 上验证）。"""
+    sku = P._build_skus(TASK)[0]
+    assert sku.multi_price == 5980          # 29.90 × 2
+    assert sku.price == 11960               # 29.90 × 4
     assert sku.price >= sku.multi_price + 100
 
 
-def test_build_skus_respects_explicit_delta():
-    task = dict(TASK, 单买差价分=500)
-    sku = P._build_skus(task)[0]
-    assert sku.price == 2990 + 500
+def test_price_multipliers_can_be_overridden():
+    """``价格倍数`` 可覆盖默认 2/4/8（列表或字典两种写法）。"""
+    sku = P._build_skus(dict(TASK, 价格倍数=[1, 2, 4]))[0]
+    assert (sku.multi_price, sku.price) == (2990, 5980)
+    sku = P._build_skus(dict(TASK, 价格倍数={"拼单": 3, "单买": 5, "参考": 9}))[0]
+    assert (sku.multi_price, sku.price) == (8970, 14950)
+
+
+def test_tiny_price_still_satisfies_platform_rules():
+    """原价很小的时候也要满足「单买 ≥ 拼单 + 1 元」「参考价 > 单买价」。"""
+    multi, single, market = P._price_tiers(30, {})
+    assert (multi, single, market) == (60, 160, 260)
 
 
 def test_build_skus_passthrough_explicit_skus():
@@ -74,16 +82,16 @@ def test_build_skus_passthrough_explicit_skus():
     assert (sku.price, sku.multi_price, sku.quantity, sku.weight) == (3990, 2990, 5, 300)
 
 
-def test_market_price_bumped_above_single_price():
+def test_market_price_is_eight_times_original():
     draft = P.build_draft_from_task_params(TASK, goods_id=1, goods_commit_id="2")
-    single = draft.skus[0].price
-    assert draft.market_price > single       # 参考价必须高于单买价
+    assert draft.market_price == 2990 * 8
+    assert draft.market_price > draft.skus[0].price
 
 
-def test_market_price_kept_when_already_higher():
-    task = dict(TASK, 市场价=9990)
+def test_market_price_explicit_wins_when_higher():
+    task = dict(TASK, 市场价=99999)
     draft = P.build_draft_from_task_params(task, goods_id=1, goods_commit_id="2")
-    assert draft.market_price == 9990
+    assert draft.market_price == 99999
 
 
 # ────────────────────────────────────────────── 详情图
@@ -257,10 +265,11 @@ def test_publish_by_clone_three_steps(monkeypatch: pytest.MonkeyPatch):
     assert name == "submit"
     assert set(body) == {"goods_id", "goods_commit_id"}
 
-    # 部分更新带上价格三档
+    # 部分更新带上价格三档：group_price = 原价×2，单买价在 skus 里（原价×4）
     update = next(c for c in fake.calls if c[0] == "update")[1]
-    assert update["extra"]["market_price"] > 0
-    assert update["extra"]["groups"]["group_price"] == 2990
+    assert update["extra"]["market_price"] == 2990 * 8
+    assert update["extra"]["groups"]["group_price"] == 2990 * 2
+    assert update["extra"]["skus"][0]["price"] == 2990 * 4
     assert update["goods_name"] == TASK["商品标题"]
 
 
