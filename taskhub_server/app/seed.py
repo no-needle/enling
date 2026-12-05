@@ -44,6 +44,7 @@ def maybe_seed(conn: sqlite3.Connection) -> None:
                 "submit_mode": "formal",
                 "use_probe_defaults": False,
                 "update_feishu": True,
+                "write_db": True,
                 "ensure_login": True,
                 "export_session": True,
                 "record_id": "",

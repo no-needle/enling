@@ -24,6 +24,10 @@ from .feishu_map import map_prepare_to_publish
 from .form_build import build_form_values, merge_submit_json_body
 from .schema import fetch_publish_schema
 from .session_sync import export_session_from_page
+from .spec_db import (
+    load_spec_code_map,
+    write_one_published_to_db,
+)
 from .upload import (
     upload_image_local,
     upload_image_stream,
@@ -39,6 +43,7 @@ __all__ = [
     "export_session_from_page",
     "fetch_publish_schema",
     "list_category_children",
+    "load_spec_code_map",
     "map_prepare_to_publish",
     "merge_submit_json_body",
     "open_category_page",
@@ -53,4 +58,5 @@ __all__ = [
     "upload_image_stream",
     "upload_main_image",
     "upload_white_bg_image",
+    "write_one_published_to_db",
 ]

@@ -19,7 +19,9 @@ from common.taskhub import TaskHubClient, TaskHubError
 from ..auth import require_admin, require_perm
 from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_IMPORTED, STATUS_PAUSED, STATUS_QUEUED, STATUS_SCHEDULED, session
 from ..events import publish_task_event
-from ..feishu_preparation import PREPARE_PRODUCT_JOB, create_feishu_preparation
+from apps.feishu.prepare_product import JOB_NAME as PREPARE_PRODUCT_JOB
+
+from ..store import create_feishu_preparation
 from ..models import (
     AdminBatchDispatch,
     AdminCopyLegacyProduct,
@@ -628,7 +630,7 @@ def admin_list_dispatch(
 @router.post("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:write"))])
 def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
     db = _db(request)
-    if body.job == FEISHU_PREP_JOB:
+    if body.job in (FEISHU_PREP_JOB, PREPARE_PRODUCT_JOB):
         raise HTTPException(400, "飞书上架数据准备需要配置下游，请在上游应用中选择")
     if body.upstream and body.prepare_feishu:
         raise HTTPException(400, "只能选择一个上游任务")
@@ -674,7 +676,11 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
             if body.upstream:
                 upstream = body.upstream
                 upstream_app = store.get_app_by_job(conn, upstream.job.strip())
-                if not upstream_app or not upstream_app.get("enabled") or upstream.job.strip() == FEISHU_PREP_JOB:
+                if (
+                    not upstream_app
+                    or not upstream_app.get("enabled")
+                    or upstream.job.strip() in (FEISHU_PREP_JOB, PREPARE_PRODUCT_JOB)
+                ):
                     raise ValueError("请选择已启用的 Scheduler 上游应用")
                 if upstream.target_key in {"task_id", "upstream_task_id", "downstream_task_id", "run_device_id", "shop", "shop_info", "account_name", "source_task_id", "legacy_source_id", "channel_task", "prepared_upstream_task_id"}:
                     raise ValueError("输出只能写入业务参数，不能覆盖关联或路由字段")
@@ -760,8 +766,8 @@ def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpd
         current = row["payload"]
         source = current.get("channel_task")
         editable = dict(body.payload)
-        if row["job"] == FEISHU_PREP_JOB:
-            # 允许修正查询来源，依赖关系和重试计数由网关维护。
+        if row["job"] in (FEISHU_PREP_JOB, PREPARE_PRODUCT_JOB):
+            # 允许修正查询来源；依赖关系与重试由网关 / Worker 维护。
             reference = editable.get("source")
             if not isinstance(reference, dict) or not str(reference.get("record_id") or "").strip():
                 raise HTTPException(400, "飞书准备任务需要有效的 source.record_id")

@@ -122,7 +122,7 @@
               <el-button
                 size="small"
                 type="primary"
-                :disabled="row.status === '执行中' || (row.status === '成功' && (row.job === 'doudian_prepare_feishu' || row.payload?.downstream_task_id))"
+                :disabled="row.status === '执行中' || (row.status === '成功' && (row.job === 'feishu_prepare_product' || row.job === 'doudian_prepare_feishu' || row.payload?.downstream_task_id))"
                 @click.stop="onRunNow(row)"
               >立即执行</el-button>
             </span>
@@ -360,17 +360,17 @@
         </template>
         <el-form-item v-if="!form.downstream_job" label="上游应用">
           <el-select v-model="form.upstream_job" clearable filterable placeholder="可选，成功后创建当前任务"
-            @change="form.upstream_result_key = form.upstream_job === 'feishu_prepare_product' ? 'task_param' : ''">
+            @change="form.upstream_result_key = (form.upstream_job === 'feishu_prepare_product') ? 'task_param' : ''">
             <el-option
               v-if="['doudian_publish', 'pdd_publish', 'tmall_publish'].includes(form.job)"
               label="飞书上架数据准备"
-              value="doudian_prepare_feishu"
+              value="feishu_prepare_product"
             />
             <el-option v-for="app in apps.filter((item) => item.job_name !== 'doudian_prepare_feishu' && item.job_name !== 'feishu_prepare_product')" :key="app.job_name"
               :label="app.display_name || app.job_name" :value="app.job_name" />
           </el-select>
         </el-form-item>
-        <template v-if="form.upstream_job && form.upstream_job !== 'doudian_prepare_feishu'">
+        <template v-if="form.upstream_job && form.upstream_job !== 'feishu_prepare_product'">
           <el-form-item label="上游运行设备">
             <el-select v-model="form.upstream_device_ids" multiple filterable clearable placeholder="可选，留空由可用 Worker 领取">
               <el-option v-for="device in devices" :key="device.device_id"
@@ -880,7 +880,9 @@ function scheduleLabel(row) {
 /** 应用列：优先显示中文名，找不到则回退 job_name */
 function appDisplayName(job) {
   const name = (job || '').trim()
-  if (name === 'doudian_prepare_feishu') return '飞书上架参数准备'
+  if (name === 'feishu_prepare_product' || name === 'doudian_prepare_feishu') {
+    return '飞书上架参数准备'
+  }
   if (!name) return '-'
   const a = allApps.value.find((x) => x.job_name === name)
   return (a && a.display_name) || name
@@ -892,7 +894,7 @@ function onSel(rowsSel) {
 
 function onAppChange(jobName) {
   const prepJobs = ['doudian_publish', 'pdd_publish', 'tmall_publish']
-  if (!prepJobs.includes(jobName) && form.upstream_job === 'doudian_prepare_feishu') {
+  if (!prepJobs.includes(jobName) && form.upstream_job === 'feishu_prepare_product') {
     form.upstream_job = ''
   }
   const a = apps.value.find((x) => x.job_name === jobName)
@@ -994,7 +996,7 @@ async function onCreate() {
   const downstreamJob = form.downstream_job
   let downstreamPayload = payload
   let upstream
-  if (upstreamJob && upstreamJob !== 'doudian_prepare_feishu') {
+  if (upstreamJob && upstreamJob !== 'feishu_prepare_product') {
     try {
       const raw = form.upstream_payload_text.trim()
       const payload = raw ? JSON.parse(raw) : null
@@ -1048,7 +1050,7 @@ async function onCreate() {
       schedule_type: form.schedule_type,
       schedule_expr,
       ...expireFields,
-      prepare_feishu: upstreamJob === 'doudian_prepare_feishu',
+      prepare_feishu: upstreamJob === 'feishu_prepare_product',
       upstream,
     })
     ElMessage.success('已创建')

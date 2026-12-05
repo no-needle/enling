@@ -5,12 +5,15 @@
 
 入参
 ----
-- ``task_params``：飞书 prepare 原样字段（或已映射字典）
-- ``record_id``：缺 task_params 时走 ``feishu_prepare_product`` 拉单
+- ``task_param`` / ``task_params``：飞书 prepare 原样字段（或已映射字典）
+- ``prepared_upstream_task_id``：网关准备下游标记；有则强制吃 ``task_param``
+  （对齐 ``doudian_publish`` / ``pdd_publish``）
+- ``record_id``：缺商品参数时走 ``feishu_prepare_product`` 拉单
 - ``submit_mode``：``warehouse_draft``（默认）| ``formal``（立即上架）
 - ``update_feishu``：有 record_id 时默认回写上架状态/商品ID
 - ``ensure_login`` / ``export_session``：默认开；浏览器只为拿 Cookie
-- ``cat_id``：可跳过类目递归（联调直传叶子）
+- ``cat_id``：可跳过类目递归；也可写在飞书字段 ``天猫类目ID`` 等
+- ``write_db``：正式上架成功后写 MySQL（默认 True；对齐抖店 / 影刀 process33）
 - ``use_probe_defaults``：仅本色刀纸联调；生产正式上架勿开
 """
 
@@ -103,12 +106,39 @@ def _flag(payload, key: str, default: bool = True) -> bool:
 
 
 def _resolve_task_params(payload: dict[str, Any]) -> dict[str, Any]:
-    """task_params > task_param > record_id 拉飞书。"""
-    for key in ("task_params", "task_param"):
-        raw = payload.get(key)
-        if isinstance(raw, dict) and raw:
-            return raw
-    record_id = str(payload.get("record_id") or "").strip()
+    """解析商品参数，对齐抖店 / 拼多多入参契约。
+
+    优先级
+    ------
+    1. ``prepared_upstream_task_id``：上游飞书准备已装配好，**必须**吃
+       ``task_param``（可回退旧键 ``task_params``）；禁止再用陈旧
+       ``task_params`` 盖过上游结果，也不再二次拉飞书。
+    2. 直接给 ``task_params`` / ``task_param``（手工 / CLI）。
+    3. 仅有 ``record_id``：本任务内再跑一次 ``feishu_prepare_product``。
+    """
+    data = payload if isinstance(payload, dict) else {}
+    business = data.get("task_param")
+    if "task_param" in data and not isinstance(business, dict):
+        raise AutoPublishError("task_param 必须是 JSON 对象")
+    business = dict(business or {})
+
+    task_params = data.get("task_params")
+    if isinstance(task_params, dict):
+        task_params = dict(task_params)
+
+    # ① 网关 ack 写入的 prepared 标记：与 doudian_publish / pdd_publish 同契约。
+    if data.get("prepared_upstream_task_id"):
+        resolved = business or task_params
+        if not isinstance(resolved, dict) or not resolved:
+            raise AutoPublishError("已准备任务缺少可用的 task_param")
+        return resolved
+
+    if isinstance(task_params, dict) and task_params:
+        return task_params
+    if business:
+        return business
+
+    record_id = str(data.get("record_id") or "").strip()
     if not record_id:
         return {}
     from apps.feishu.prepare_product import run as prepare_run
@@ -133,11 +163,41 @@ def _resolve_task_params(payload: dict[str, Any]) -> dict[str, Any]:
 def _resolve_record_id(
     payload: dict[str, Any], task_params: dict[str, Any]
 ) -> str:
-    """payload.record_id > task_params.记录id。"""
+    """payload.record_id > task_param.记录id / record_id。"""
     rid = str(payload.get("record_id") or "").strip()
     if rid:
         return rid
-    return str(task_params.get("记录id") or "").strip()
+    return str(
+        task_params.get("记录id") or task_params.get("record_id") or ""
+    ).strip()
+
+
+def _resolve_cat_id(
+    payload: dict[str, Any],
+    task_params: dict[str, Any],
+    mapped: dict[str, Any],
+) -> str:
+    """叶子类目：payload 顶层 > 飞书/映射字段 > 空（再走路径递归）。
+
+    知识点：发布页要的是叶子 ``catId``；飞书常只有「完整类目」中文路径，
+    偶发会带数字 ID（``cat_id`` / ``天猫类目ID`` 等）。优先用显式 ID，
+    减少对手写 payload.cat_id 的依赖。
+    """
+    for source in (payload, mapped, task_params):
+        if not isinstance(source, dict):
+            continue
+        for key in (
+            "cat_id",
+            "catId",
+            "天猫类目ID",
+            "类目ID",
+            "叶子类目ID",
+            "叶子类目id",
+        ):
+            value = str(source.get(key) or "").strip()
+            if value.isdigit():
+                return value
+    return ""
 
 
 def _run_skeleton(payload: dict[str, Any]) -> dict[str, Any]:
@@ -233,7 +293,8 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
         upload_main_image,
         upload_white_bg_image,
     )
-    from tmall.publish.feishu_writeback import write_publish_result
+    from tmall.publish.feishu_writeback import item_detail_url, write_publish_result
+    from tmall.publish.spec_db import DbError, write_one_published_to_db
 
     raw_shop = payload.get("shop_info")
     shop_info = raw_shop if isinstance(raw_shop, dict) else {}
@@ -248,6 +309,8 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
     task_params = _resolve_task_params(payload)
     record_id = _resolve_record_id(payload, task_params)
     do_feishu = _flag(payload, "update_feishu", bool(record_id))
+    # 对齐抖店 write_db：仅正式上架成功后落 MySQL；草稿默认不写。
+    do_write_db = _flag(payload, "write_db", True)
     workdir = Path(payload.get("media_dir") or "logs/tmall_publish_media")
     use_probe_defaults = _flag(payload, "use_probe_defaults", False)
 
@@ -314,20 +377,25 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
         client = TmallClient()
         client.load_session()
 
-        cat_id = str(payload.get("cat_id") or "").strip()
+        cat_id = _resolve_cat_id(payload, task_params, mapped)
         cat_resolved: dict[str, Any]
         if cat_id:
             cat_resolved = {
                 "cat_id": cat_id,
                 "path_names": mapped.get("category_path"),
-                "source": "payload",
+                "source": "explicit",
             }
         else:
             cat_resolved = resolve_leaf_cat_id(
                 client, mapped.get("category_path") or []
             )
             cat_id = cat_resolved["cat_id"]
-        logger.info("步骤:类目 cat_id=%s path=%s", cat_id, cat_resolved.get("path"))
+        logger.info(
+            "步骤:类目 cat_id=%s source=%s path=%s",
+            cat_id,
+            cat_resolved.get("source") or "resolve",
+            cat_resolved.get("path") or cat_resolved.get("path_names"),
+        )
 
         publish_url_hint = None
         if _flag(payload, "ai_category_submit", True):
@@ -489,11 +557,12 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             },
         }
 
+        item_id = str(publish_result.get("itemId") or "").strip() or None
         if do_feishu and record_id:
             feishu_out = write_publish_result(
                 record_id,
                 ok=bool(result["ok"]),
-                item_id=str(publish_result.get("itemId") or "") or None,
+                item_id=item_id,
                 submit_mode=submit_mode,
                 error=None
                 if result["ok"]
@@ -514,6 +583,42 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
                 feishu_out.get("ok"),
                 feishu_out.get("status") or feishu_out.get("warning"),
             )
+
+        # 影刀 process33：正式上架成功后写「抖音上架商品链接表」+「上架规格信息表」。
+        # 复用抖店 spec_db（common.db）；写库失败只记 warn，不改上架结论。
+        if (
+            do_write_db
+            and is_formal
+            and result.get("ok")
+            and item_id
+        ):
+            try:
+                # 店铺字段以任务注入为准，避免飞书旧「销售店铺」盖过本店。
+                db_product = dict(task_params)
+                if shop:
+                    db_product["销售店铺"] = shop
+                    db_product.setdefault("shop", shop)
+                channel = (
+                    shop_info.get("channel")
+                    or payload.get("channel")
+                    or db_product.get("销售渠道")
+                    or "天猫"
+                )
+                db_product["销售渠道"] = channel
+                db_stats = write_one_published_to_db(
+                    db_product,
+                    product_link=item_detail_url(item_id) or "",
+                )
+                result["db"] = db_stats
+                logger.info(
+                    "步骤:本单写库完成 products=%s specs=%s 链接编号=%s",
+                    db_stats.get("products"),
+                    db_stats.get("specs"),
+                    db_product.get("链接编号") or "-",
+                )
+            except DbError as exc:
+                result["db"] = {"ok": False, "warning": str(exc)}
+                logger.warning("步骤:本单写库失败（不阻断）: %s", exc)
 
         out_path = Path(
             payload.get("result_path") or "logs/tmall_publish_result.json"
@@ -560,11 +665,12 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def run(payload):
-    """有 task_params/record_id → 上架主链；否则走一期骨架。"""
+    """有 task_param/task_params/record_id/prepared → 上架主链；否则一期骨架。"""
     load_envs("tmall")
     payload = payload if isinstance(payload, dict) else {}
     has_product = bool(
-        (isinstance(payload.get("task_params"), dict) and payload.get("task_params"))
+        payload.get("prepared_upstream_task_id")
+        or (isinstance(payload.get("task_params"), dict) and payload.get("task_params"))
         or (isinstance(payload.get("task_param"), dict) and payload.get("task_param"))
         or str(payload.get("record_id") or "").strip()
     )

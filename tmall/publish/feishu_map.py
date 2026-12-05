@@ -355,11 +355,11 @@ def map_prepare_to_publish(
                 "飞书缺少规格模板（规格模板_list）；当前仅支持单 SKU"
             )
     if len(skus) > 1:
-        # 单 SKU 切片：取首个可上架叶子，标明警告；完整多规格待成功包。
-        dropped = len(skus) - 1
-        skus = skus[:1]
-        defaults_used.append(
-            f"多规格共 {dropped + 1} 叶子，本轮仅取首个（customSaleProp 未实现）"
+        # 与 form_build / 模块 docstring 一致：多规格尚未对齐 customSaleProp，
+        # 禁止静默只上首叶子（会「调度成功、业务错品」）。
+        raise PublishError(
+            f"飞书规格共 {len(skus)} 个叶子；天猫多规格尚未实现，"
+            "请拆成单规格商品或等待 customSaleProp 支持"
         )
     for sku in skus:
         # 价格：None/空才算缺；显式 0 保留（可能是真实零价意图），交给 form 校验。
@@ -388,11 +388,20 @@ def map_prepare_to_publish(
         media["main_path"] = str(download_main_image(task_params, workdir=root))
         media["workdir"] = str(root)
 
+    # 飞书若直接给了叶子数字 ID，透传给编排层，可跳过中文路径递归。
+    cat_id = ""
+    for key in ("cat_id", "catId", "天猫类目ID", "类目ID", "叶子类目ID", "叶子类目id"):
+        value = field_text(task_params.get(key))
+        if value.isdigit():
+            cat_id = value
+            break
+
     return {
         "title": title,
         "shopping_title": shopping,
         "category_path": category_path,
         "category_path_raw": cat_raw,
+        "cat_id": cat_id or None,
         "brand": brand,
         "freight_name": freight_name,
         "attrs": attrs,
@@ -402,9 +411,7 @@ def map_prepare_to_publish(
         "use_probe_defaults": bool(use_probe_defaults),
         "capability": {
             "sku_mode": "single",
-            "submit_mode": "warehouse_draft",
             "multi_sku": False,
-            "formal_submit": False,
         },
         "product_name": field_text(task_params.get("销售产品")),
         "raw": task_params,

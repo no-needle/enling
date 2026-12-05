@@ -17,11 +17,11 @@
 # 仓库草稿（联调）
 python -m apps apps/jobs/tmall_publish.example.json
 
-# 本地上下游联调：飞书准备 → 正式上架 + 回写
-python apps/jobs/_probe_tmall_prepare_then_publish.py
-
 # 正式上架 + 回写飞书（缺 task_param 时内部仍走 prepare）
 python -m apps run tmall_publish --payload "{\"record_id\":\"reczz28hfCwYuSDp\",\"submit_mode\":\"formal\",\"use_probe_defaults\":false,\"ensure_login\":false,\"cat_id\":\"121414004\"}"
+
+# 飞书准备 → 天猫上架（调度信封示例）
+# apps/jobs/tmall_prepare_then_publish.example.json
 ```
 
 ### 调度上下游（TaskHub）
@@ -44,7 +44,9 @@ python -m apps run tmall_publish --payload "{\"record_id\":\"reczz28hfCwYuSDp\",
 | `record_id` | 缺 task_params 时拉 `feishu_prepare_product`（platform=tmall） |
 | `submit_mode` | `warehouse_draft` \| `formal` |
 | `update_feishu` | 有 record_id 默认 true；回写上架状态/商品ID/链接/备注/时间 |
-| `cat_id` | 可选，跳过类目递归（直传叶子） |
+| `write_db` | 默认 true；**正式**上架成功后写 MySQL（对齐影刀 process33 / 抖店） |
+| `cat_id` / 飞书 `天猫类目ID` 等 | 可选，跳过类目递归（直传叶子）；缺则按「完整类目」路径解析 |
+| `prepared_upstream_task_id` | 上游飞书准备写入；有则强制用 `task_param` |
 | `use_probe_defaults` | 默认 false；仅本色刀纸缺规格时的联调假数据 |
 | `ensure_login` / `export_session` | 默认 true；有 Session 可关 |
 | `preview_draft` | 默认 true，先打 previewDraftSubmit |
@@ -62,15 +64,27 @@ python -m apps run tmall_publish --payload "{\"record_id\":\"reczz28hfCwYuSDp\",
 `上架状态` / `商品ID` / `商品链接`（`https://detail.tmall.com/item.htm?id=…`）/
 `备注` / `上架时间`（正式成功才写时间）。回写失败只 warning，不改上架结论。
 
+### MySQL 写库（影刀 process33）
+
+凭据：根 `.env` 的 `MYSQL_*`（`common.db`）。表与影刀天猫一致：
+
+- `抖音上架商品链接表`（按「链接编号」upsert）
+- `上架规格信息表`（append）
+
+实现复用 `doudian.publish.feishu.spec_db`，入口见 `tmall/publish/spec_db.py`。
+可选覆盖：`TMALL_PRODUCT_LINK_TABLE_NAME` / `TMALL_SPEC_TABLE_NAME`。
+写库失败只 warning，不改上架结论。
+
 ### 能力切片
 
-单 SKU；多规格叶子只取首个并记警告。完整 `customSaleProp` 另开。
+单 SKU；多规格叶子直接失败（尚未实现 `customSaleProp`）。
 
 ## 模块
 
 | 模块 | 职责 |
 |------|------|
 | `tmall/publish/feishu_map.py` | 飞书字段 → 标题/类目/属性/规格/素材（认抖店形规格 dict） |
+| `tmall/publish/spec_db.py` | 正式上架写库（复用 common.db + 抖店 spec_db） |
 | `tmall/publish/category.py` | `categorySelectChildren` 递归叶子 catId |
 | `tmall/publish/ai_submit.py` | `POST /tmall/ai/submit.htm` → publish.htm link |
 | `tmall/publish/schema.py` | `publish.htm` → `window.Json` |

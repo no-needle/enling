@@ -440,6 +440,73 @@ def create_dispatch_task(
     return get_dispatch_by_id(conn, tid) or {"task_id": tid}
 
 
+def create_feishu_preparation(
+    conn: sqlite3.Connection,
+    *,
+    platform: str = "doudian",
+    **downstream: Any,
+) -> dict[str, Any]:
+    """创建 Worker 侧飞书准备任务（``feishu_prepare_product``），并把下游上架配置挂进
+    ``_downstream_config``；真正取数由 ``apps.feishu.prepare_product`` 执行。
+
+    ``platform``：``doudian`` / ``pdd`` / ``tmall``。天猫准备会额外加载 ``doudian``
+    包 env（规格表常落在 ``DOUDIAN_FEISHU_SPEC_TABLE``）。
+    """
+    from apps.feishu.prepare_product import JOB_NAME as PREPARE_PRODUCT_JOB
+
+    payload = downstream["payload"]
+    previous = payload.get("channel_task")
+    reference = dict(previous) if isinstance(previous, dict) else {}
+    business = payload.get("task_param")
+    business = business if isinstance(business, dict) else {}
+    for key in ("record_id", "link_no", "channel", "shop"):
+        value = payload.get(key) or business.get(key)
+        if value:
+            reference[key] = value
+    schedule: dict[str, Any] = {}
+    if str(downstream.get("schedule_type") or "").strip().lower() in (
+        "cron",
+        "crontab",
+    ):
+        # 周期配置挂在上游准备任务；每轮成功后立即生成一条下游上架。
+        schedule = {
+            key: downstream[key]
+            for key in (
+                "schedule_type",
+                "schedule_expr",
+                "expires_at",
+                "expire_in_sec",
+                "expire_preset",
+            )
+            if key in downstream
+        }
+        downstream.update(schedule_type="immediate", schedule_expr="")
+    env_packages = list(downstream.get("env_packages") or [])
+    plat = (platform or "doudian").strip() or "doudian"
+    if not env_packages:
+        env_packages = [plat]
+    if plat not in env_packages:
+        env_packages = [plat] + env_packages
+    if plat == "tmall" and "doudian" not in env_packages:
+        env_packages.append("doudian")
+    return create_dispatch_task(
+        conn,
+        job=PREPARE_PRODUCT_JOB,
+        env_packages=list(env_packages),
+        **schedule,
+        priority=downstream.get("priority", 0),
+        payload={
+            "platform": plat,
+            "source": reference,
+            "_downstream_config": {
+                "task": downstream,
+                "result_key": "task_param",
+                "target_key": "task_param",
+            },
+        },
+    )
+
+
 def get_dispatch_by_id(
     conn: sqlite3.Connection, task_id: str
 ) -> dict[str, Any] | None:

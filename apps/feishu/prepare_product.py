@@ -61,8 +61,9 @@ def _tmall_feishu_env():
 def _load_tmall_product(source):
     """读天猫商品行，并展开关联「属性模版表 / 规格模版」→ 上架属性 + 规格模板_list。
 
-    对齐拼多多：复用 ``DoudianFeishuLoader``，不重写关联表逻辑。
-    属性模版找不到时降级（下游可用探针或缺属性校验）；规格必须展开成功。
+    对齐抖店 / 拼多多：复用 ``DoudianFeishuLoader``，不重写关联表逻辑。
+    属性与规格都必须展开成功——上游软失败只会把残缺参数交给下游，
+    表现为「准备成功、正式提交才爆」，与抖店 prepare 硬校验不一致。
     """
     app_token, product_table, spec_table = _tmall_feishu_env()
     if not app_token or not product_table:
@@ -91,19 +92,21 @@ def _load_tmall_product(source):
         "素材压缩包",
         "素材",
         "规格参数模版表",
+        # 偶发数字叶子类目，供下游跳过中文路径递归。
+        "cat_id",
+        "catId",
+        "天猫类目ID",
+        "类目ID",
+        "叶子类目ID",
     ):
         if key in raw_fields and key not in product:
             product[key] = raw_fields[key]
 
-    try:
-        product = loader.ensure_product_attrs(product)
-    except FeishuLoadError as exc:
-        # 天猫属性模版名可能与抖音口径不一致；规格仍可上架，属性交下游处理。
-        product.setdefault("_prepare_warnings", []).append(f"属性展开跳过: {exc}")
-
+    product = loader.ensure_product_attrs(product)
     product = loader.ensure_product_specs(product, enable_code=False)
-    if not product.get("规格模板_list"):
-        raise ValueError("商品缺少规格模板_list（关联规格表未展开）")
+    # 与 load_doudian_product 同口径：缺一不可，错误留在准备节点。
+    if not product.get("上架属性") or not product.get("规格模板_list"):
+        raise ValueError("商品缺少上架属性或规格")
     return product
 
 

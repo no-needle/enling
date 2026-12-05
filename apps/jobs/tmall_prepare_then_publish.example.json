@@ -18,6 +18,7 @@
           "submit_mode": "formal",
           "use_probe_defaults": false,
           "update_feishu": true,
+          "write_db": true,
           "cat_id": "121414004",
           "ensure_login": false,
           "export_session": false,
