@@ -80,4 +80,6 @@ def ensure_builtin_jobs_loaded() -> None:
     from . import pdd_publish as _pdd_publish  # noqa: F401
     from .feishu import prepare_product as _prepare_product  # noqa: F401
 
+    from . import tmall_publish as _tmall_publish  # noqa: F401
+
     _ = _doudian_publish

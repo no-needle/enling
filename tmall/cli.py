@@ -146,9 +146,29 @@ def cmd_probe_publish(args: argparse.Namespace, session_file: Path) -> int:
     return 0
 
 
+def _cmd_login(args, _session_file):
+    """复用浏览器登录入口，本地命令只输出成功或失败。"""
+    from .browser import BrowserLoginError, ensure_login
+    from .browser.runtime import launch_tmall_page
+
+    try:
+        with launch_tmall_page(cdp_url=args.cdp) as page:
+            ensure_login(page, phone=args.phone)
+    except BrowserLoginError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print("已进入千牛工作台")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tmall", description="天猫/千牛 Session 探活")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    login = sub.add_parser("login", help="短信登录千牛工作台")
+    login.add_argument("--phone", required=True, help="登录手机号")
+    login.add_argument("--cdp", help="自动化 Chrome CDP URL")
+    login.set_defaults(func=_cmd_login)
 
     sess = sub.add_parser("session", help="Cookie / CDP Session")
     sess_sub = sess.add_subparsers(dest="session_command", required=True)

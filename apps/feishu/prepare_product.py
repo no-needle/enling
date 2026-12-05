@@ -31,6 +31,23 @@ def load_doudian_product(source):
     return product
 
 
+def _load_tmall_product(source):
+    """按记录 ID 读取天猫商品，只提取飞书字段用于下游任务。"""
+    load_envs("tmall")
+    app_token = os.getenv("TMALL_FEISHU_APP_TOKEN")
+    table = os.getenv("TMALL_FEISHU_PRODUCT_TABLE")
+    if not app_token or not table:
+        raise ValueError("缺少天猫飞书商品表配置")
+    client = build_bitable_client(
+        app_id=os.getenv("FEISHU_APP_ID"), app_secret=os.getenv("FEISHU_APP_SECRET"),
+    )
+    data = client.get_record(app_token, table, str(source["record_id"]).strip())
+    fields = (data.get("record") or {}).get("fields")
+    if not isinstance(fields, dict):
+        raise ValueError("飞书返回的天猫商品缺少字段对象")
+    return fields
+
+
 def describe_prepare_error(error):
     """检查包装异常的原始业务码，只对临时性错误做退避重试。"""
     for_error = error
@@ -62,6 +79,8 @@ def run(payload):
 
             load_envs("pdd")
             _, product = load_task_params(source["record_id"], with_assets=False)
+        elif platform in ("tmall", "天猫"):
+            product = _load_tmall_product(source)
         else:
             return {"ok": False, "error": "该平台尚未配置飞书商品转换"}
     except Exception as exc:
