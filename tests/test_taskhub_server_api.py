@@ -79,8 +79,8 @@ def test_copy_legacy_product_creates_only_selected_local_tasks(client: TestClien
     assert account.status_code == 200
     endpoint = "/api/admin/product-tasks/copy-legacy"
     body = {"shop": "店A", "task_ids": ["old-1", "old-2", "old-3"]}
-    assert client.post(endpoint, json=body).json() == {"imported": 2, "skipped": 1}
-    assert client.post(endpoint, json=body).json() == {"imported": 0, "skipped": 3}
+    assert client.post(endpoint, json=body).json() == {"imported": 2, "skipped": 1, "unsupported": 0}
+    assert client.post(endpoint, json=body).json() == {"imported": 0, "skipped": 3, "unsupported": 0}
     tasks = client.get("/api/admin/dispatch-tasks").json()["items"]
     assert len(tasks) == 2
     upstream_ids = {task["task_id"] for task in tasks}

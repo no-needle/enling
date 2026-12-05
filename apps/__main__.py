@@ -43,8 +43,6 @@ from .registry import (
 
 _DEFAULT_ENV_PACKAGES: dict[str, tuple[str, ...]] = {
     "doudian_publish": ("doudian",),
-    "pdd_publish": ("pdd",),
-    "pdd_session_refresh": ("pdd",),
 }
 
 

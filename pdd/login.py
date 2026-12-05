@@ -672,11 +672,19 @@ def browser_login(
         timeout_sec = float(raw) if raw else 600.0
 
     try:
+        # 拼多多必须用自己的 profile（.chrome_profiles/<账号>），不能挂日常 User Data：
+        # 新版 Chrome 对默认 User Data 目录**禁用远程调试端口**，拉起后 9222 永远连不上，
+        # 表现就是「45s 内无法访问 CDP」。AGENTS.md 把拼多多多账号 profile 列为
+        # 「暂留例外」——一个账号一套目录，两个店铺不能共用同一份 Cookie。
+        from .session.store import normalize_alias
+
         chrome = ensure_chrome_cdp(
             cdp,
             auto_launch=auto_launch,
-            # 复用日常 Chrome 的用户目录：那里通常已经挂着登录态，成功率最高
-            prefer_default_profile=True,
+            prefer_default_profile=False,
+            user_data_dir=str(
+                Path(".chrome_profiles") / normalize_alias(account or "default")
+            ),
         )
     except ChromeLaunchError as exc:
         raise PddLoginError(str(exc)) from exc

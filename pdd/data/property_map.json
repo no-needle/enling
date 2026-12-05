@@ -1,0 +1,100 @@
+{
+  "_meta": {
+    "purpose": "飞书属性（中文名→值）→ 拼多多 goods_properties（pid/vid）的映射表",
+    "version": 1,
+    "updated_at": "2026-12-05",
+    "how_it_works": "飞书只给『属性名 + 值』，拼多多要 pid + vid。这张表补中间那层。",
+    "structure": {
+      "categories": "按 cat_id 存类目级信息：template_module_id（同类目所有属性共用）、propertys_tid",
+      "categories.*.props": "属性名 → {template_pid, ref_pid, pid}，template_pid 随类目变",
+      "value_ids": "pid → {属性值: vid}，跨类目共用（同一属性值在哪个类目都是同一个 vid）"
+    },
+    "evidence": [
+      "抓包 A（cat_id=19301 婴童尿裤/布尿裤）：template_module_id=27239, propertys_tid=23023, 品牌 pid=5 vid=14557",
+      "你提供的样本（另一类目）：template_module_id=55533, 品牌 pid=5 vid=14557, 材质 pid=7 vid=10366, 包装 pid=147 vid=81282",
+      "结论：pid/vid/ref_pid 全局稳定；template_module_id 与 template_pid 按类目变化"
+    ],
+    "todo": "接拼多多类目属性接口后自动填充，现在先手工维护"
+  },
+
+  "categories": {
+    "19301": {
+      "_cat_path": "婴童尿裤 / 布尿裤-尿垫 / 布尿裤",
+      "template_module_id": 27239,
+      "propertys_tid": 23023,
+      "props": {
+        "品牌": {
+          "template_pid": 121407,
+          "ref_pid": 310,
+          "pid": 5
+        },
+        "材质": {
+          "template_pid": 205135,
+          "ref_pid": 2083,
+          "pid": 16,
+          "note": "抓包里这条 content 是『冰丝(粘胶纤维)』，vid=13489"
+        },
+        "型号": {
+          "template_pid": 121408,
+          "ref_pid": 753,
+          "pid": 55
+        },
+        "适用季节": {
+          "template_pid": 654783,
+          "ref_pid": 1885,
+          "pid": 176
+        },
+        "尺码": {
+          "template_pid": 654789,
+          "ref_pid": 2438,
+          "pid": 40
+        }
+      }
+    },
+
+    "55533": {
+      "_cat_path": "待确认（你给的样本用的这个 template_module_id）",
+      "_note": "杰哥给的载荷属于这个类目，但没说具体是哪个 cat_id。确认后把 key 改成真实 cat_id 并补 propertys_tid。",
+      "_key_is_module_id": true,
+      "template_module_id": 55533,
+      "propertys_tid": 0,
+      "props": {
+        "品牌": {
+          "template_pid": 342227,
+          "ref_pid": 310,
+          "pid": 5
+        },
+        "材质": {
+          "template_pid": 342228,
+          "ref_pid": 349,
+          "pid": 7
+        },
+        "包装": {
+          "template_pid": 654515,
+          "ref_pid": 677,
+          "pid": 147
+        }
+      }
+    }
+  },
+
+  "value_ids": {
+    "_comment": "pid → {属性值: vid}。同一属性值跨类目 vid 不变。",
+    "5": {
+      "_attr": "品牌",
+      "哇爱": 14557
+    },
+    "7": {
+      "_attr": "材质",
+      "珊瑚绒": 10366
+    },
+    "16": {
+      "_attr": "材质(19301)",
+      "冰丝(粘胶纤维)": 13489
+    },
+    "147": {
+      "_attr": "包装",
+      "简装": 81282
+    }
+  }
+}
