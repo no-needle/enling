@@ -184,6 +184,124 @@ class AutoRunOptions:
 # ─────────────────────────────────────────────────── 准备动作
 
 
+def _sync_cookies_to_browser(cli: PddClient, *, cdp_url: str | None = None) -> dict[str, Any]:
+    """把 Session 文件里的 Cookie 灌进已启动的 Chrome，并验证浏览器里确实登录了。
+
+    为什么需要这一步
+    ----------------
+    ``ensure_login`` 的 ``mode=reuse`` 只做**一次 HTTP 探针**（拿磁盘 Cookie 请求
+    一个只读接口），有效就返回，**全程不碰浏览器**。但后续上架链路要的
+    ``anti-content`` 是从**浏览器发出的请求头**里抓的——
+
+    - 浏览器是新拉起的 ``.chrome_automation_profile``：里面一条拼多多 Cookie 都没有，
+      打开就是登录页，抓不到任何 ``mms.pinduoduo.com`` 请求；
+    - 浏览器是旧的但 Cookie 早过期：同样停在登录页。
+
+    两种情况下 ``capture_via_cdp`` 都会超时失败，然后类目/属性一路降级。
+
+    所以这里把磁盘 Cookie 通过 CDP 注入浏览器（等价于人工登录后浏览器里的状态），
+    再打开商家后台确认**没被踢回登录页**。注入是幂等的：重复跑只是覆盖同名 Cookie。
+
+    :return: ``{"ok": bool, "cookie_count": int, "url": str, "reason": str}``
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:  # pragma: no cover
+        return {"ok": False, "cookie_count": 0, "url": "", "reason": "未安装 playwright"}
+
+    from ..anti_content import resolve_cdp_url_for_anti
+
+    cdp = resolve_cdp_url_for_anti(cdp_url)
+
+    # 转成 Playwright ``add_cookies`` 要的形状。
+    # ``expires`` 为 -1（会话 Cookie）时 Playwright 要 None，传 -1 会报参数错误。
+    cookies: list[dict[str, Any]] = []
+    for c in cli.session.cookies:
+        if not c.name:
+            continue
+        expires = c.expires
+        cookies.append(
+            {
+                "name": c.name,
+                "value": c.value or "",
+                "domain": c.domain or ".pinduoduo.com",
+                "path": c.path or "/",
+                "expires": None if expires in (None, -1) else float(expires),
+                "httpOnly": False,
+                "secure": bool(c.secure),
+                "sameSite": "Lax",
+            }
+        )
+    if not cookies:
+        return {"ok": False, "cookie_count": 0, "url": "", "reason": "Session 里没有 Cookie"}
+
+    result: dict[str, Any] = {"ok": False, "cookie_count": len(cookies), "url": "", "reason": ""}
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(cdp)
+            contexts = browser.contexts
+            ctx = contexts[0] if contexts else browser.new_context()
+            ctx.add_cookies(cookies)
+
+            page = ctx.new_page()
+            # 用商品列表页做验证：未登录会被 302 到 /login，已登录会停在 goods 页。
+            page.goto(
+                "https://mms.pinduoduo.com/goods/goods_list",
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            page.wait_for_timeout(1500)
+            url = page.url or ""
+            result["url"] = url
+            # 判定：URL 里带 /login 就是没登录；同时看一眼有没有 PASS_ID
+            has_pass = any(c.get("name") == "PASS_ID" for c in ctx.cookies())
+            logged_in = "/login" not in url.lower() and has_pass
+            result["ok"] = logged_in
+            if not logged_in:
+                result["reason"] = "注入 Cookie 后浏览器仍停在登录页（Cookie 可能已失效）"
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as exc:  # noqa: BLE001 — 注入失败不阻断，交给后续环节报真因
+        result["reason"] = "%s: %s" % (type(exc).__name__, exc)
+    return result
+
+
+def _ensure_browser(opts: AutoRunOptions, *, shop: str) -> dict[str, Any]:
+    """拉起带 CDP 的 Chrome，返回 ``ensure_automation_chrome_cdp`` 的结果。
+
+    为什么在**登录之前**做这一步
+    ---------------------------
+    登录和 anti-content 采集都要往同一个 CDP 端口上附着浏览器。谁先起谁负责，
+    但顺序必须是「浏览器 → 登录 → 采集」：
+
+    - 浏览器没起就调 ``ensure_login``：它能自己起（``auto_launch=True``），
+      但用的是登录模块自己的 profile 逻辑，和后续 anti-content 采集用的可能
+      不是同一个窗口；
+    - 浏览器没起就采 anti-content：直接 ``ECONNREFUSED``，类目/属性全部降级。
+
+    所以统一在这里起，后面两步都复用这个窗口。
+
+    用 ``ensure_automation_chrome_cdp``（不是 ``ensure_chrome_cdp``）的原因：
+    前者固定 ``.chrome_automation_profile`` + ``prefer_default_profile=False``，
+    符合 AGENTS.md「运行期操作窗不得落日常 User Data」的硬性规定。
+    只有一次性 Cookie 同步才允许读日常目录。
+
+    起不来时**不抛**：让调用方继续走，后面的 ``ensure_login`` 会给出
+    「连不上 CDP」这种更具体的错误，比在这里吞掉更有诊断价值。
+    """
+    try:
+        from common.browser.launch import ensure_automation_chrome_cdp
+
+        return ensure_automation_chrome_cdp(opts.cdp_url, auto_launch=True)
+    except Exception as exc:  # noqa: BLE001 — 起不来不阻断，交给登录环节报真因
+        logger.warning(
+            "步骤:拉起浏览器失败 shop=%s %s: %s", shop, type(exc).__name__, exc
+        )
+        return {"launched": False, "cdp_url": opts.cdp_url}
+
+
 def _resolve_account_alias(query: str) -> str:
     """把「店铺名 / 别名 / 显示名」解析成 ``AccountStore`` 认可的那个别名。
 
@@ -294,12 +412,47 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
     cookies = len(list(cli.session.cookies))
     logger.info("步骤:会话就绪 shop=%s alias=%s Cookie=%d", shop, alias, cookies)
 
-    # **会话过期自动刷新**。
-    # ``ensure_login`` 会先发一个只读探针（``/glide/v2/mms/query/...``），
-    # 登录态还在就什么都不做；被判 ``43001 会话已过期`` 才走「开浏览器 / 等登录 /
-    # 读短信验证码」那套流程，登完把新 Cookie 写回同一个 Session 文件。
-    # 不调它的话，Cookie 一旦过期整单直接失败（2026-12-07 真机踩到）。
+    # ── 浏览器与登录态（顺序：先起浏览器 → 再确认登录 → 没登录才登录）────
+    #
+    # **为什么必须先起浏览器**（2026-12-07 杰哥指出顺序反了）
+    # ------------------------------------------------------
+    # 上架链路的「类目在线下钻 / 规格名 / 属性模板 / 运费模板」全都要
+    # ``anti-content``，而 anti-content 只能从**已登录的浏览器**里现采。
+    #
+    # 早先的顺序是「磁盘 Cookie 有效就直接开跑，等真撞了 40002 才临时连 CDP」，
+    # 于是：浏览器没开 → connect ECONNREFUSED 9222 → 采集失败 → 类目退回本地映射
+    # → 属性拿不全 → 后面一路将就。更糟的是浏览器刚拉起来时**还没有登录态**，
+    # 页面停在登录页，抓不到任何 mms.pinduoduo.com 的请求头。
+    #
+    # 现在的顺序：
+    #   ① ``ensure_automation_chrome_cdp``  把带 --remote-debugging-port 的 Chrome 拉起来
+    #   ② ``ensure_login``                  探针查登录态；有效就复用，失效就自动登录
+    #      （它会用同一个 CDP，在已开的窗口里走账密 / 短信验证码流程）
+    #   ③ 两步都过了才返回 client，后续链路才有 anti-content 可用
+    #
+    # 关掉 ``auto_login`` 就整段跳过（离线调试 / 已有外部浏览器时用）。
     if opts.auto_login:
+        launched = _ensure_browser(opts, shop=shop)
+        logger.info(
+            "步骤:浏览器就绪 cdp=%s 本次新起=%s",
+            launched.get("cdp_url") or opts.cdp_url or "(默认)",
+            launched.get("launched"),
+        )
+
+        # 浏览器起好了，但多半还没有登录态（新 profile 是干净的）。
+        # 先把磁盘 Cookie 灌进去，让浏览器和 Session 文件同步。
+        synced = _sync_cookies_to_browser(cli, cdp_url=opts.cdp_url)
+        logger.info(
+            "步骤:浏览器-Cookie 同步 ok=%s 注入=%d url=%s",
+            synced.get("ok"),
+            synced.get("cookie_count", 0),
+            (synced.get("url") or "")[:70],
+        )
+        if not synced.get("ok"):
+            logger.warning(
+                "步骤:浏览器未登录（%s），接下来会走登录流程", synced.get("reason") or "未知原因"
+            )
+
         try:
             from ..login import PddLoginError, ensure_login
 
@@ -313,6 +466,12 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
                 account=opts.login_account,
                 password=opts.login_password,
                 phone=opts.login_phone,
+                # **浏览器没登录就强制登录**，别让 ``mode=reuse`` 短路掉。
+                # ``ensure_login`` 的 reuse 判据是「磁盘 Cookie 的 HTTP 探针有效」，
+                # 而我们要的是「**浏览器里**已登录」（anti-content 从浏览器抓）。
+                # 两者不等价：磁盘 Cookie 可能有效但浏览器 profile 是干净的，
+                # 此时必须真的走一遍登录，否则后面采集必失败。
+                force=not synced.get("ok"),
             )
             # ``ensure_login`` 返回 ``{ok, mode, session, cookie_count, token_present, probe}``：
             #   mode=reuse         —— 探针证明磁盘 Session 还有效，什么都没动

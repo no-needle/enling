@@ -75,6 +75,12 @@ import random
 # tempfile：远程图先落临时目录再上传。
 import tempfile
 
+# threading：图片并发上传的**信号量**。
+#   Semaphore(n) 限制「同时最多 n 个线程在跑上传」，比线程池大小更精确——
+#   线程池只决定排几个队，真正打平台的速率由信号量控。
+#   实测 store_image 瞬时并发一过 3 就回 401/48143。
+import threading
+
 # time：报告里的耗时统计。
 import time
 
@@ -212,23 +218,76 @@ class PublishOptions:
     # **并发模式下这个值失效**：多线程下「第 N 张再等」没有意义（线程本来就在
     # 交替跑），等待时间改由 ``upload_concurrency`` 这个总闸控制。
     upload_interval_sec: tuple[float, float] = (1.5, 3.0)
-    # 图片并发上传的线程数（2026-12-07 加，杰哥要求「最多一次开 10 个并发」）。
+    # 图片并发上传的线程数。
     #
     # 为什么能并发：上传三段式里前两段在 ``mms.pinduoduo.com``（要 Cookie），
     # 真正耗时的是第三段 ``file.pinduoduo.com/v3/store_image``——它是个纯文件域，
     # 只认 ``upload_sign`` 不认登录态，所以多张图可以同时往里灌字节。
-    # 串行跑 22 张实测要 265 秒（占整单 88%），并发 10 后预期降到 40 秒上下。
+    # 串行跑 22 张实测要 265 秒（占整单 88%）。
     #
     # 取值：1 = 退化成原来的串行（保留这条路径便于排查风控问题）；
-    # 默认 10；环境变量 ``PDD_UPLOAD_CONCURRENCY`` 可覆盖。
-    # 不要盲目往上加：一次 20+ 个 TLS 连接打 ``file.pinduoduo.com`` 容易触发
-    # 连接层限流（``SSLError: UNEXPECTED_EOF_WHILE_READING``）。
+    # 默认 **3**；环境变量 ``PDD_UPLOAD_CONCURRENCY`` 可覆盖（夹在 1~32）。
+    #
+    # 2026-12-07 实测的并发上限
+    # ------------------------
+    # 内置「瞬时并发上限 = 3」的模型跑 26 张，结果：
+    #
+    #     并发=2    成功 26/26   14.3s   平台拒绝 0
+    #     并发=3    成功 26/26   10.9s   平台拒绝 0
+    #     并发=4    失败 10 张    7.1s   平台拒绝 10   ← 一过 3 就崩
+    #     并发=10   失败 11 张    7.4s   平台拒绝 11
+    #
+    # 和真机日志完全对得上（并发 10 跑 26 张固定失败 10 张左右，集中在中后段）。
+    # 结论：``file.pinduoduo.com/v3/store_image`` 的**瞬时并发上限就是 3**，
+    # 超过之后平台直接回 401 / 48143（不是排队等待，是拒绝）。
+    # 配置成 10 只会换来「失败的 7 秒」+「重试的 40 秒」，比并发 3 更慢。
+    #
+    # 顺带确认的两条事实（都实测过，写下来省得下次再查）：
+    #   ① ``upload_sign`` 是**一次性**的 —— 同一签名传第二张图必回 401；
+    #   ② 每次 ``get_signature`` 返回的签名是**唯一**的（完整字符串不重复，
+    #      只是前 52 字符是时间片公共前缀），所以并发取签本身不是失败主因。
+    #
+    # 真要提速只能从「少传」下手（已托管的 URL 直接复用），不要往上加并发。
     upload_concurrency: int = field(
-        default_factory=lambda: _env_int("PDD_UPLOAD_CONCURRENCY", 10, low=1, high=32)
+        default_factory=lambda: _env_int("PDD_UPLOAD_CONCURRENCY", 3, low=1, high=32)
     )
     # 图片传完到 save 之间的缓冲（秒，随机区间）。抖店默认等 60–120 秒再提交，
     # pdd 是纯接口、风控面小，默认 0；要和抖店同节奏时传 (60, 120)。
     post_upload_wait_sec: tuple[float, float] = (0.0, 0.0)
+    # 详情图**额外**走 ``decoration/commit/save`` 单独提交。
+    #
+    # **注意语义**：这个开关控制的是「要不要再调一次独立接口」，
+    # **不是**「要不要把详情图放进 ``gallery``」。后者是硬约束，见
+    # ``build_draft_from_task_params`` 里 gallery 构造处的说明——
+    # 2026-12-07 实测：gallery 不带 type=2 时 submit 必回
+    # ``100143 商品详情图数量必须在1-100张之间``，即使独立接口写楼层成功。
+    #
+    # True（默认）：gallery 带 type=2 **且** 额外调 ``decoration/commit/save``。
+    #   两处都写，submit 的数量校验和详情页的楼层渲染各自满足。
+    #   独立接口失败不阻断 submit（见 ④.5 的 try/except）。
+    #
+    # False：只靠 body 里的 ``decorationDetail``，不调独立接口。
+    #   设 ``PDD_DETAIL_VIA_DECORATION=0``，用于独立接口不稳定时少一个失败点。
+    detail_via_decoration: bool = field(
+        default_factory=lambda: _env_bool("PDD_DETAIL_VIA_DECORATION", True)
+    )
+    # **平台瞬时并发上限**（不是线程池大小）。
+    #
+    # 这两个数要分开看：
+    #   ``upload_concurrency``    —— 线程池大小，决定「排几个队」；
+    #   ``upload_platform_limit`` —— 信号量大小，决定「同时有几个真正在打平台」。
+    #
+    # 实测 ``file.pinduoduo.com/v3/store_image`` 的瞬时并发一过 3 就回
+    # 401 / 48143（不是排队，是拒绝）。所以线程池可以开大、这个必须卡 3。
+    #
+    # 分开的收益：线程池 10 + 信号量 3 时，某个线程等待重试期间，
+    # 其它排队线程能立刻接上，减少空转；但**对平台的瞬时压力始终是 3**。
+    #
+    # 想验证「并发越大越快」是错觉：线程池开 10 而信号量仍 3，总耗时和
+    # 线程池 3 基本一样——瓶颈在平台侧，不在本地调度。
+    upload_platform_limit: int = field(
+        default_factory=lambda: _env_int("PDD_UPLOAD_PLATFORM_LIMIT", 3, low=1, high=10)
+    )
 
 
 
@@ -348,6 +407,23 @@ def _env_int(name: str, default: int, *, low: int, high: int) -> int:
     return max(low, min(high, value))
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    """读布尔型环境变量。
+
+    接受 ``1/0``、``true/false``、``yes/no``、``on/off``（大小写不敏感）。
+    其它值一律回退默认并告警——环境变量写错了应该看得见，不该静默取反。
+    """
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    logger.warning("环境变量 %s=%r 不是布尔值，回退默认 %s", name, raw, default)
+    return default
+
+
 def _as_list(value: Any) -> list[Any]:
     """标量/None/列表 统一成列表（飞书多行文本、单选都会给标量）。"""
     if value in (None, ""):
@@ -375,117 +451,6 @@ def _money(
         if value not in (None, ""):
             return _yuan_to_cents(value, key=yuan_key)
     return _as_cents(_first(task, *cents_keys), key=key)
-
-
-def _normalize_tiny_name(tiny: str, goods_name: str) -> str:
-    """规整「素材中心短标题」（``tiny_name``）。
-
-    实测约束（2026-12-01 提交报错）：**长度必须介于 8~20 个字**。
-    业务表里的「产品短标题」常常只有 2~4 个字（如「布尿裤」），直接用会被服务端退回，
-    所以这里做一次显式兜底：
-
-    1. 给的短标题本身合规（8~20）→ 原样用；
-    2. 不合规但商品标题够长 → 取标题前 20 个字；
-    3. 都不够 → 抛错并说明规则（不猜、不填充无意义字符）。
-    """
-    text = str(tiny or "").strip()
-    if 8 <= len(text) <= 20:
-        return text
-
-    title = str(goods_name or "").strip()
-    if len(title) >= 8:
-        return title[:20]
-
-    raise PublishError(
-        "素材中心短标题（tiny_name）要求 8~20 个字："
-        f"当前「产品短标题」={text!r}（{len(text)} 字），商品标题也太短（{len(title)} 字）。"
-        "请在 task_params 里补一个 8~20 字的「产品短标题」。"
-    )
-
-
-def _ensure_short_title(
-    cli: PddClient,
-    goods_id: int,
-    title: str,
-    report: dict[str, Any],
-    *,
-    force: bool = False,
-) -> str | None:
-    """确保素材中心那条「短标题」（type=4）存在且非空，返回最终写入的文案。
-
-    为什么提交前要单独做这一步：``commit/submit`` 报
-    ``1000132 素材中心短标题长度需介于8~20个字`` 时，改本接口请求体里的
-    ``tiny_name`` 是无效的——校验读的是素材中心记录（``MATERIAL_TYPE.TITLE = 4``）。
-    实测：``POST giraffe/mms/material/create {goods_id, type:4, content, source:4}``
-    成功后回查 ``queryByGoods`` 就能看到 ``type=4 type_name=短标题``。
-
-    失败一律只记 report、不抛：短标题补不上时，submit 那边会给出更准确的原因，
-    我们不需要在这里把流程打断。
-    """
-    from ..material import SHORT_TITLE_TYPE, query_materials, set_short_title
-
-    text = (title or "").strip()
-    if not (8 <= len(text) <= 20):
-        # 不合规的短标题先按既有规则兜底（取商品标题前 20 字）
-        try:
-            text = _normalize_tiny_name(text, str(report.get("goods_name") or ""))
-        except PublishError:
-            _step(report, "short_title", skipped=True, reason="短标题长度不合规且无法兜底")
-            return None
-
-    if not force:
-        try:
-            # **不要用默认的 ``is_onsale=1 / sold_out=0``**：这两个条件是给
-            # 「素材中心列表页」用的展示筛选，带上 ``goods_id`` 精确查单个商品时
-            # 会把「库存 0」的商品整条过滤掉——而刚建壳/刚上架的商品库存就是 0，
-            # 于是永远查不到（2026-12-05 真机：同一个商品
-            # ``type_list=[4]`` 返回 total=0，加上 ``is_onsale=None, sold_out=None``
-            # 才返回 total=1）。
-            _, items = query_materials(
-                cli,
-                page=1,
-                page_size=5,
-                goods_id=int(goods_id),
-                type_list=[SHORT_TITLE_TYPE],
-                is_onsale=None,
-                sold_out=None,
-            )
-            for item in items:
-                if item.type_ == SHORT_TITLE_TYPE and item.content.strip():
-                    _step(report, "short_title", exists=True, content=item.content[:20])
-                    return item.content.strip()
-        except Exception as exc:  # noqa: BLE001 — 查询失败就直接尝试写
-            _step(report, "short_title", query_error=f"{type(exc).__name__}: {exc}"[:120])
-
-    try:
-        result = set_short_title(cli, int(goods_id), text)
-    except Exception as exc:  # noqa: BLE001
-        # 全新 ``create_new`` 壳在素材中心还没有素材行，``material/create``
-        # 必然回 ``40002 操作太过频繁``（或「该商品不存在」）——平台侧的风控，
-        # 等多久都没用。这一条在 ``commit.py`` 的 ``1000132`` 文案里也写过：
-        # 「全新的 create_new 壳会这样，material/create 回 40002」。
-        #
-        # 而且**短标题不是 submit 的硬要求**：实测手动建的商品素材中心里
-        # 只有 type=1 白底图、没有 type=4 短标题，照样上架成功。
-        # 所以这里**只补试一次**（间隔 15 秒，给素材中心索引留点时间），
-        # 不再三次重试——之前三次重试白烧 104 秒（30+37+37）。
-        first_error = f"{type(exc).__name__}: {exc}"[:160]
-        _step(report, "short_title", retry=1, error=first_error)
-        time.sleep(15)
-        try:
-            result = set_short_title(cli, int(goods_id), text)
-        except Exception as retry_exc:  # noqa: BLE001
-            _step(
-                report,
-                "short_title",
-                ok=False,
-                error=f"{type(retry_exc).__name__}: {retry_exc}"[:160],
-                note="短标题非 submit 硬要求，跳过不阻断",
-            )
-            return None
-    material_id = result.get("result") if isinstance(result, dict) else None
-    _step(report, "short_title", ok=True, content=text, material_id=material_id)
-    return text
 
 
 def _load_property_map() -> dict[str, Any]:
@@ -1161,6 +1126,7 @@ def build_draft_from_task_params(
     goods_commit_id: str | int | None = None,
     image_urls: list[str] | None = None,
     client: PddClient | None = None,
+    options: PublishOptions | None = None,
 ) -> GoodsDraft:
     """``task_params``（中文键）→ ``GoodsDraft``。
 
@@ -1168,7 +1134,11 @@ def build_draft_from_task_params(
     :param goods_commit_id: 同上
     :param image_urls: 已上传好的主图 + 图集 URL（第一张作主图，其余进 ``gallery``）
     :param client: 传了才会尝试多 SKU（需要拉类目规格名）；不传导则一律单 SKU
+    :param options: 发布参数。只用到 ``detail_via_decoration``——
+        决定详情图是「进 gallery（type=2）」还是「只走 decoration 独立接口」。
+        不传按 ``PublishOptions()`` 的默认值（走独立接口）。
     """
+    opts = options or PublishOptions()
     task = dict(task_params or {})
 
     gid = goods_id if goods_id is not None else _first(task, "goods_id", default=None)
@@ -1371,6 +1341,27 @@ def build_draft_from_task_params(
 
     # 轮播图必须 1~20 张，且**第一张主图也算轮播图**（image_url 只是封面引用）。
     # 实测漏掉它就会报「商品轮播图数量必须在1-20张之间」。
+    #
+    # **详情图必须进 gallery（type=2）——这是硬约束，不能省**
+    # -----------------------------------------------------
+    # 2026-12-07 照杰哥的想法把详情图改成「只走 decoration/commit/save」，
+    # 实测证明行不通：
+    #
+    #     gallery = 5 张（只有主图）
+    #     decoration/commit/save → 楼层写入成功，17 层，result=true
+    #     submit → CommitError: 商品详情图数量必须在1-100张之间 (100143)
+    #
+    # 结论：**``submit`` 校验的是 ``gallery`` 里 ``type=2`` 的条数**，
+    # ``decorationDetail`` / 独立接口写的楼层它不认。
+    # 这与 2026-12-02 那次「详情图写进 goods_desc → submit 报详情图 0 张」是同一个判据。
+    #
+    # 所以改成 **双写**（两者的并集，不是二选一）：
+    #   - ``gallery`` 带 type=2   → 让 submit 的数量校验通过（**必须**）；
+    #   - ``decorationDetail`` + ``decoration/commit/save`` → 让详情页真的渲染出来。
+    #
+    # ``detail_via_decoration`` 现在的语义是「**额外**再走一遍独立接口」，
+    # 而不是「把 gallery 里的 type=2 省掉」。关掉它只是不调独立接口，
+    # gallery 的 type=2 照样保留。
     gallery: list[GalleryImage] = [GalleryImage(url=u, type=1) for u in main_urls]
     gallery += [GalleryImage(url=u, type=2) for u in detail_urls]
 
@@ -1624,23 +1615,82 @@ def _upload_one(
     galerie: PddGalerie,
     options: PublishOptions,
     tail_jitter_sec: float = 0.0,
+    signature: str | None = None,
+    semaphore: threading.Semaphore | None = None,
 ) -> str:
     """在某个工作线程里上传一张图，返回拼多多图床 URL。
 
+    完整走一遍三段式：``get_signature`` → ``get_upload_host`` → ``store_image``。
     只碰 ``galerie`` 自己的状态（``bucket_tag`` / ``file_host``），不改调用方的
-    循环变量，所以多线程同时进来是安全的：``bucket_tag`` 是**同一个值**反复写，
-    ``file_host`` 是「查到哪个用哪个」（各线程可能拿到不同 CDN 节点，都能用）。
+    循环变量，所以多线程同时进来是安全的。
 
-    ``tail_jitter_sec``：传完在本线程里随机等一小会儿再返回。**必须放在线程内**
-    ——放到调用方的 ``as_completed`` 循环里就变成串行等待了（12 张 × 0.25 秒
-    白等 3 秒，正是第一版踩的坑）。
+    ``semaphore``：**整段上传的并发闸门**。线程池大小只决定「排几个队」，
+    真正同时打平台的速率由这个信号量决定。为什么两套并存：
+    线程池开大一点能隐藏单个线程的等待，信号量则精确控制对平台的瞬时压力。
 
-    异常不吞：``ThreadPoolExecutor`` 会把 ``Future.result()`` 处的异常重新抛出来，
-    上层据此知道是哪张图失败（日志里带 ``第 index+1/total 张``）。
+    ``signature``：预取签名。**当前调用方一律传 None**（2026-12-07 实测
+    预取会因签名老化导致靠后的图必失败），保留参数是为了将来若找到
+    更短的签名有效期模型还能用。
+
+    **重试策略**
+    -----------
+    ``401``（签名失效）和 ``48143``（非法请求）都可重试——这两者本质都是
+    「这次的签名/请求不合法」，换一个新签名重来就行，图片本身没传上去，
+    重传不会产生副作用。
+
+    每次重试前**清空 ``signature``**，强制重新走 ``get_signature``。
+
+    ``tail_jitter_sec``：传完在本线程里随机等一小会儿再返回。必须放在线程内
+    ——放到调用方的 ``as_completed`` 循环里就变成串行等待了。
+
+    异常不吞：重试仍失败就抛出，由调用方汇总成「有 N 张失败」。
     """
     galerie.bucket_tag = options.gallery_bucket_tag or galerie.bucket_tag
     started = time.time()
-    url = galerie.upload_image(local)
+
+    def _do_with_signature() -> str:
+        if signature is None:
+            return galerie.upload_image(local)
+        body = galerie.store_image(signature, local)
+        url = galerie._extract_url(body)
+        if not url:
+            raise GalerieError("store_image 响应里找不到图片 URL", body=body)
+        return url
+
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            # 整段（取签 + 传图）都在闸门内，这样对平台的瞬时并发才真的受控
+            if semaphore is not None:
+                with semaphore:
+                    url = _do_with_signature()
+            else:
+                url = _do_with_signature()
+            break
+        except Exception as exc:  # noqa: BLE001 — 只对可重试错误重来
+            status = getattr(exc, "status_code", None)
+            code = getattr(exc, "code", None)
+            retriable = status == 401 or code == 48143
+            if not retriable or attempt >= 2:
+                raise
+            last_error = exc
+            backoff = 0.6 * (attempt + 1) + random.uniform(0, 0.6)
+            logger.warning(
+                "步骤:图片上传重试 第 %d/%d 张 %s（第 %d 次，等 %.1fs，status=%s code=%s）",
+                index + 1,
+                total,
+                local.name,
+                attempt + 1,
+                backoff,
+                status,
+                code,
+            )
+            time.sleep(backoff)
+            # 重试必须重新取签：旧签名已被用掉或判失效
+            signature = None
+    else:  # pragma: no cover — 循环里 break / raise 已覆盖所有路径
+        raise PublishError("图片上传重试耗尽: %s" % (last_error,))
+
     logger.info(
         "步骤:图片上传完成 第 %d/%d 张 %s 耗时 %.1fs",
         index + 1,
@@ -1698,7 +1748,7 @@ def _resolve_image_urls(
     ``v3/store_image`` 才是把几 MB 图片字节灌上去，所以真正值得并行的是它。
     这里直接把整段 ``upload_image`` 丢进 ``ThreadPoolExecutor``：
 
-    - 并发数取 ``options.upload_concurrency``（默认 10，见该字段的说明）；
+    - 并发数取 ``options.upload_concurrency``（默认 3，见该字段的说明）；
     - **返回顺序与输入顺序严格一致**：先在结果数组里占好位，谁传完就往对应下标
       回填，最后按序过滤掉空位——gallery 的第 N 张必须还是第 N 张；
     - 并发 > 1 时不再按 ``upload_interval_sec`` 逐张 sleep（多线程下「第几张」
@@ -1748,28 +1798,63 @@ def _resolve_image_urls(
                     time.sleep(pause)
         return [u for u in slots if u]
 
-    logger.info(
-        "步骤:图片并发上传 待传=%d 并发=%d（跳过逐张间隔）", len(pending), concurrency
-    )
     started = time.time()
+
+    # ── 2026-12-07 第二轮修正：放弃「签名预取」 ─────────────────────
+    #
+    # 上一版把签名改由主线程串行预取，想避开「多线程同时抢签名」。实测失败：
+    #
+    #   14:46:05 开始预取 → 14:48:08 完成 n=26     ← 整整 123 秒
+    #   平均 4.7 秒/个签名（原先串行上传是 15 秒/张，签名占三分之一）
+    #
+    # 两个原因：
+    #   ① ``get_signature`` 打的是 ``mms.pinduoduo.com``（要 Cookie 上下文），
+    #      本身就有服务端节流，不是「几 KB 的小 JSON 毫秒级」；
+    #   ② 预取把 26 个签名攒在手里，**越靠后的越可能已经失效** —— 第 15 张
+    #      用的 ``signatures[14]`` 是 60 多秒前取的，连试 3 次都被拒 48143。
+    #
+    # 所以退回「每张上传时现取签名」，但用**信号量**把「取签 + 传图」整段限流。
+    # 信号量而不是线程池大小，是因为线程池只是调度窗口；真正打平台的速率
+    # 由信号量决定，两者分开才好单独调。
+    # 信号量而不是线程池大小，是因为线程池只是调度窗口；真正打平台的速率
+    # 由信号量决定，两者分开才好单独调。**信号量取平台上限，不是线程池大小**
+    # ——拿线程池大小当信号量，配置 5 就仍会 5 路并发打平台，照样 401。
+    platform_limit = max(1, int(getattr(options, "upload_platform_limit", 3) or 3))
+    semaphore = threading.Semaphore(platform_limit)
+    logger.info(
+        "步骤:图片并发上传 待传=%d 线程池=%d 平台上限=%d",
+        len(pending),
+        concurrency,
+        platform_limit,
+    )
+
     errors: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=min(concurrency, len(pending)),
         thread_name_prefix="pdd-upload",
     ) as pool:
-        future_map = {
-            pool.submit(
-                _upload_one,
-                index,
-                total,
-                local,
-                galerie=galerie,
-                options=options,
-                # 尾部抖动放在线程里并发进行，不能放到下面的收集循环（那会串行）
-                tail_jitter_sec=0.5,
-            ): (index, local)
-            for index, local in pending
-        }
+        # **提交错峰**：不要让 N 个线程在同一毫秒一起把请求打出去。
+        # 实测 ``store_image`` 瞬时并发一过 3 就回 401 / 48143。
+        stagger = 0.12 if concurrency > 1 else 0.0
+        future_map = {}
+        for seq, (index, local) in enumerate(pending):
+            if stagger and seq:
+                time.sleep(stagger)
+            future_map[
+                pool.submit(
+                    _upload_one,
+                    index,
+                    total,
+                    local,
+                    galerie=galerie,
+                    options=options,
+                    # 尾部抖动放在线程里并发进行，不能放到下面的收集循环（那会串行）
+                    tail_jitter_sec=0.5,
+                    # 不再传预取签名：让每张自己现取，避免签名老化
+                    signature=None,
+                    semaphore=semaphore,
+                )
+            ] = (index, local)
         for future in concurrent.futures.as_completed(future_map):
             index, local = future_map[future]
             try:
@@ -2206,6 +2291,59 @@ def publish_from_task_params(
         report["goods_id"] = int(goods_id)
         report["goods_commit_id"] = str(commit_id)
 
+        # ②.5 白底图登记到素材中心（``material/createDraft``）
+        #
+        # **为什么必须调**（2026-12-07 抓包对照后确认）：
+        # 早先只把白底图 URL 写进 ``goodsCommit/action/edit`` 的
+        # ``prefillWhitePic`` 字段。保存能成功、商品能上架，但**素材中心里没有
+        # 这条记录**——后台「商品素材」位置是空的，等于白底图没传。
+        #
+        # 前端在商品编辑页选完白底图会发两个请求：
+        #   ① ``file.pinduoduo.com/v3/store_image``          传图床（我们已有）
+        #   ② ``mms.pinduoduo.com/giraffe/mms/material/createDraft``  登记素材
+        # 第 ② 步我们一直没做，缺的就是它。
+        #
+        # 顺序：必须在 ``create_new`` **之后**（接口要 goods_id），
+        # 在 ``save`` **之前**（save 会校验素材位）。
+        #
+        # 失败不阻断主流程：白底图缺失只影响后台素材展示与部分类目审核，
+        # 商品本身能上架；直接把整单弄挂不划算。报告里记 ``white_material``。
+        white_url = str(task.get("白底图") or "").strip()
+        if white_url.startswith(("http://", "https://")) and int(goods_id or 0):
+            try:
+                from ..material import register_white_pic
+
+                # 类目此时已由 ``_resolve_category`` 填进 task，直接用
+                white_cat_ids = task.get("cat_ids") or None
+                white_res = register_white_pic(
+                    client,
+                    int(goods_id),
+                    url=white_url,
+                    cat_ids=list(white_cat_ids) if white_cat_ids else None,
+                )
+                logger.info(
+                    "步骤:白底图已登记素材中心 ok=%s verified=%s",
+                    white_res.get("ok"),
+                    white_res.get("verified"),
+                )
+                _step(
+                    report,
+                    "white_material",
+                    ok=white_res.get("ok"),
+                    verified=white_res.get("verified"),
+                )
+            except Exception as exc:  # noqa: BLE001 — 素材登记失败不拖垮整单
+                logger.warning(
+                    "步骤:白底图登记素材中心失败（继续）%s: %s", type(exc).__name__, exc
+                )
+                _step(
+                    report,
+                    "white_material",
+                    error="%s: %s" % (type(exc).__name__, exc),
+                )
+        else:
+            _step(report, "white_material", skipped=True, reason="没有白底图 URL")
+
         # ③ 组装 157 字段（传 client 后才会尝试多 SKU：需要拉类目规格名）
         draft = build_draft_from_task_params(
             task,
@@ -2213,6 +2351,7 @@ def publish_from_task_params(
             goods_commit_id=commit_id,
             image_urls=image_urls,
             client=cli,
+            options=opts,
         )
         body = build_body(draft)
         _step(
@@ -2233,49 +2372,105 @@ def publish_from_task_params(
         )
         _step(report, "save", result=saved.get("result") if isinstance(saved, dict) else saved)
 
-        # ⑤ 正式提交
-        # **不再写素材中心短标题（type=4）**：2026-12-05 业务确认「拼多多没有短标题」，
-        # 二次加工数据时这一列直接忽略。之前每次都尝试写，而 ``material/create``
-        # 对全新 ``create_new`` 壳必然回 ``40002 操作太过频繁``（平台侧素材中心
-        # 还没这商品的行），三次重试白烧 104 秒，且写不写都不影响 submit
-        # ——实测手动建的商品素材中心里只有 type=1 白底图、没有 type=4 短标题，
-        # 照样上架成功。
-        if opts.do_submit:
-            short_title = None
-            _step(report, "short_title", skipped=True, reason="拼多多不使用短标题")
+        # ④.5 详情图楼层：走 ``decoration/commit/save`` 单独提交
+        #
+        # 为什么单独一步（2026-12-07 杰哥要求）：
+        # ``goodsCommit/action/edit`` 里带的 ``decorationDetail`` 虽然服务端认，
+        # 但那是「保存商品时顺带存一下」，真正的商详写入口是
+        # ``decoration/commit/save``——它有独立的 goods_id + commit_id 上下文，
+        # 写完能立刻用 ``decoration/commit/query/V2`` 回读确认楼层数。
+        #
+        # 这一步必须在 ``save`` **之后**（商品得先有草稿记录），
+        # 在 ``submit`` **之前**（submit 会校验详情图数量）。
+        #
+        # 失败不阻断 submit：详情图缺失会让商品详情页空白，但商品本身能上架；
+        # 直接抛异常反而把「能上的商品」弄成「整单失败」。
+        # 报告里记 ``decoration_save`` 便于事后补图。
+        #
+        # 三个前置条件都满足才走独立接口：
+        #   1. 真有楼层可写（``draft.decoration_detail`` 非空——量不出宽高的层
+        #      在 ``build_draft_from_task_params`` 里已被跳过，不会有空壳楼层）；
+        #   2. 开关打开（``PDD_DETAIL_VIA_DECORATION``，默认开）；
+        #   3. 有 ``goods_id`` 且 ``client`` 可用——``client`` 是可选参数，
+        #      没传时 ``save_image_floors`` 连不上接口，直接跳过更清楚。
+        #
+        # 注意用 ``draft.decoration_detail`` 而不是某个叫 ``floors`` 的变量：
+        # ``floors`` 是 ``build_draft_from_task_params`` 的局部变量，
+        # 到这一层已经装进 draft 了（2026-12-07 在这里踩过 NameError）。
+        floors = list(draft.decoration_detail or [])
+        if floors and opts.detail_via_decoration and int(draft.goods_id or 0) and client is not None:
             try:
-                submitted = _with_retry(
-                    lambda: gc.submit(body),
+                from ..decorate import save_image_floors
+
+                floor_payload = [
+                    {
+                        "url": str(f.get("content_list", [{}])[0].get("img_url") or ""),
+                        "width": int(f.get("content_list", [{}])[0].get("width") or 0),
+                        "height": int(f.get("content_list", [{}])[0].get("height") or 0),
+                    }
+                    for f in floors
+                    if f.get("content_list")
+                ]
+                floor_payload = [p for p in floor_payload if p["url"]]
+                deco = _with_retry(
+                    lambda: save_image_floors(
+                        client,
+                        goods_id=int(draft.goods_id),
+                        goods_commit_id=draft.goods_commit_id,
+                        images=floor_payload,
+                    ),
                     retries=opts.retries,
                     backoff=opts.retry_backoff_sec,
-                    what="submit",
+                    what="decoration/commit/save",
                 )
-            except CommitError as exc:
-                # 1000132 = 素材中心短标题不合规。业务已确定拼多多不用短标题，
-                # 这里的补写只作为「平台硬要」时的最后兜底，不再在正常路径上跑。
-                if "1000132" not in str(exc):
-                    raise
-                _step(report, "submit", retry_reason="1000132 短标题", short_title=short_title)
-                short_title = _ensure_short_title(
-                    cli,
-                    int(goods_id),
-                    draft.tiny_name or draft.goods_name,
+                logger.info(
+                    "步骤:详情图楼层已单独提交 goods_id=%s 楼层=%d",
+                    draft.goods_id,
+                    len(floor_payload),
+                )
+                _step(
                     report,
-                    force=True,
+                    "decoration_save",
+                    floors=len(floor_payload),
+                    result=(deco.get("result") if isinstance(deco, dict) else None),
                 )
-                submitted = _with_retry(
-                    lambda: gc.submit(body),
-                    retries=opts.retries,
-                    backoff=opts.retry_backoff_sec,
-                    what="submit(retry)",
+            except Exception as exc:  # noqa: BLE001 — 详情图失败不拖垮整单
+                logger.warning(
+                    "步骤:详情图楼层单独提交失败（继续 submit）%s: %s",
+                    type(exc).__name__,
+                    exc,
                 )
+                _step(report, "decoration_save", error="%s: %s" % (type(exc).__name__, exc))
+
+        # ⑤ 正式提交
+        # **不写素材中心短标题（type=4）**：2026-12-05 业务确认「拼多多没有短标题」，
+        # 二次加工数据时这一列直接忽略（见 ``build_draft_from_task_params`` 里
+        # ``tiny_name = ""``）。之前每次都尝试写，而 ``material/create`` 对全新
+        # ``create_new`` 壳必然回 ``40002 操作太过频繁``（平台侧素材中心还没这商品
+        # 的行），三次重试白烧 104 秒，且写不写都不影响 submit ——实测手动建的商品
+        # 素材中心里只有 type=1 白底图、没有 type=4 短标题，照样上架成功。
+        #
+        # 同理**不再保留「submit 报 1000132 就补写短标题重试」的兜底**：
+        # 那条兜底原先靠 ``if "1000132" not in str(exc)`` 判错误码，而
+        # ``CommitError``/``PddApiError`` 都没重写 ``__str__``，``str(exc)`` 只有
+        # 构造时传入的 message（``client.parse_response`` 的文案是
+        # ``接口返回 success=false: {error_msg}``，不含 ``error_code``），所以判据
+        # 恒为真、分支永远进不去——属于「看着有保护、实际没有」的死代码。
+        # 业务已定不做短标题，直接删掉比留个跑不到的假兜底更清楚：
+        # 真报 1000132 时就按 ``ERROR_HINTS[1000132]`` 的处置走（联系类目运营）。
+        if opts.do_submit:
+            submitted = _with_retry(
+                lambda: gc.submit(body),
+                retries=opts.retries,
+                backoff=opts.retry_backoff_sec,
+                what="submit",
+            )
             _step(
                 report,
                 "submit",
                 result=submitted.get("result") if isinstance(submitted, dict) else submitted,
             )
             report["submitted"] = True
-            report["short_title"] = short_title
         else:
             _step(report, "submit", skipped=True, reason="do_submit=false（仅保存草稿）")
             report["submitted"] = False

@@ -87,11 +87,11 @@ ERROR_HINTS: dict[Any, str] = {
             "提交一次解除驳回，或换一个正常状态的在售/草稿商品；接口层面改不了这个状态",
     610003: "submit 要求先成功 save 一次草稿。若 save 本身报 600114/4000000，"
             "先解决 save 的错误再提交",
-    1000132: "素材中心短标题校验：读的是素材中心那条 type=4(TITLE) 记录，不是本接口的 tiny_name。"
-             "pipeline 会在 submit 前自动写（POST giraffe/mms/material/create "
-             "{goods_id,type:4,content,source:4}）。若仍报：说明该商品在素材中心还没有素材行"
-             "（全新的 create_new 壳会这样，material/create 回 40002），改用 copyGoodsCommit "
-             "从同店在售商品克隆，或在后台「商品素材」页补一次短标题再重试",
+    1000132: "素材中心短标题校验（读的是素材中心那条 type=4(TITLE) 记录，不是本接口的 tiny_name）。"
+             "**平台侧类目要求，客户端不自动补写**：业务已确认拼多多不上短标题，pipeline 不再"
+             "写 type=4，也不再有「报 1000132 就补写重试」的兜底。遇到就联系类目运营确认该"
+             "类目是否强制短标题，确认要的话走人工（后台「商品素材」页补一次，或用 copyGoodsCommit "
+             "从**同店已带短标题**的在售商品克隆）",
     40002: "material 相关接口的操作频控；放慢调用（≥2s）再试，别连续重试",
     600101: "copyGoodsCommit 的源提交单已过期（goods_commit_id 失效），换一个在售商品做源",
     43001: "登录态失效，重新导入 Cookie",
