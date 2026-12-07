@@ -76,6 +76,13 @@ from pathlib import Path
 # typing：类型标注。
 from typing import Any
 
+# logger 走 common.runlog（``app.*`` 那棵树的 handler + INFO 级别）。
+# 直接 ``logging.getLogger(__name__)`` 会拿到 ``pdd.anti_content``，
+# 不在这棵树下、没人设级别，``logger.info`` 全被丢掉（pipeline.py 踩过同一个坑）。
+from common.runlog import get_logger
+
+logger = get_logger("pdd.anti_content")
+
 __all__ = [
     "AntiContent",
     "AntiContentMissing",
@@ -275,6 +282,29 @@ def capture_via_cdp(
 
     cdp = resolve_cdp_url_for_anti(cdp_url)
     found: dict[str, str] = {}
+
+    # **先确保 Chrome 在跑，再连**（2026-12-07 加）。
+    #
+    # 早先这里直接 ``connect_over_cdp``：只要浏览器没开，就抛
+    #   连接 Chrome CDP 失败（http://127.0.0.1:9222）：ECONNREFUSED
+    # 然后把整个上架流程卡死在「刷新 anti-content」这一步。
+    #
+    # 现在先走 ``ensure_automation_chrome_cdp``：CDP 已在就直接返回（不重复启动），
+    # 不在就按项目约定用**自动化专用 profile**（``.chrome_automation_profile``）
+    # 后台拉起一个带 ``--remote-debugging-port`` 的 Chrome，最多等 45 秒。
+    # 为什么用这个函数而不是日常 User Data：AGENTS.md 明确「运行期操作窗不得落
+    # 日常目录」，只有一次性的 Cookie 同步才允许读日常 User Data。
+    #
+    # 拉不起来（比如本机没装 Chrome）时只打日志不抛：下面 connect 会给出
+    # 真正可读的失败原因，比在这里吞掉更有诊断价值。
+    try:
+        from common.browser.launch import ensure_automation_chrome_cdp
+
+        launched = ensure_automation_chrome_cdp(cdp, auto_launch=True)
+        if launched.get("launched"):
+            logger.info("步骤:已自动拉起 Chrome CDP=%s", cdp)
+    except Exception as exc:  # noqa: BLE001 — 起不来就往下走，让 connect 报真因
+        logger.warning("步骤:自动拉起 Chrome 失败 %s: %s", type(exc).__name__, exc)
 
     try:
         with sync_playwright() as pw:

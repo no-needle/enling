@@ -122,7 +122,9 @@ def normalize_doudian_task(
             out["商品标题"] = title
             logger.info("步骤:字段归一 链接长标题→商品标题 %s", title[:24])
 
-    # ② 短标题：两边同名，但抖店可能给了空串，pdd 侧 `_normalize_tiny_name` 会兜底。
+    # ② 短标题：**拼多多不使用短标题**（2026-12-05 业务确认），抖店给的「产品短标题」
+    #    这里不搬运、不归一化——body 的 ``tiny_name`` 固定空串，素材中心 type=4
+    #    也不写（原先的 ``_normalize_tiny_name`` / ``_ensure_short_title`` 已随之删除）。
 
     # ③ 类目：没有 cat_id 就按「完整类目」在线查。
     #    pdd 的类目接口是逐级下钻（cat1List → categories?parentId=），

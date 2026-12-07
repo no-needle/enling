@@ -109,7 +109,7 @@ python -m apps apps/jobs/pdd_session_refresh.example.json
 
 Cookie 的 `expires` 表示浏览器记录的期限。持久化时间、最近探测成功时间以及守护器默认的 20 秒同步间隔都不能推算服务端何时让登录失效。以任务返回的 `checked_at` 和 `refreshed_at` 分别查看验证与刷新时间。会话存放在 Git 已忽略的本地账号目录。
 
-**多账号已支持**：一个仓库目录管多个店铺（`pdd/.pdd_sessions/<别名>.json`），
+**多账号已支持**：一个仓库目录管多个店铺（`pdd/.pdd_sessions/<渠道>_<店铺名>.json`），
 每个账号的 Cookie 在每次请求后自动比对指纹并**实时落盘**，另有 `session watch`
 守护进程持续从各账号的 Chrome（不同调试端口）把刷新后的 Cookie 同步回来。
 见「多账号：两个店铺同时跑」一节。
@@ -187,7 +187,7 @@ python -m apps.pdd_publish --record-id recXXXX --table-id tblXXXX --app-token ba
 取任务(take_task) → record_id → 飞书取数(复用抖店 loader) → 纯接口上架 → 飞书回写 → ack
 ```
 
-单次发布由 `pdd/publish/auto.py` 编排。先校验目标店铺会话，再从队列领取一条记录。飞书素材保存在 `pdd/.tmp/assets`，也可用 `--asset-dir` 指定目录。发布报告记录拼多多返回的图片 URL、商品 ID 和提交结果。队列确认结果在命令输出的 `acknowledged` 字段中。
+单次发布由 `pdd/publish/auto_run.py` 编排（旧模块 `pdd/publish/auto.py` 已于 2026-12-07 删除，不再保留平行实现）。先校验目标店铺会话，再按 `task_params` / `record_id` 取数。飞书素材保存在 `pdd/.tmp/assets`，也可用 `--asset-dir` 指定目录。发布报告记录拼多多返回的图片 URL、商品 ID 和提交结果。队列确认结果在命令输出的 `acknowledged` 字段中。
 
 ```powershell
 python -m apps.pdd_publish --once --shop "店铺名称"
@@ -195,7 +195,11 @@ python -m apps.pdd_publish --once --shop "店铺名称"
 
 调度任务可传 `{"job":"pdd_publish","payload":{"mode":"once","shop":"店铺名称"}}`。上架商品表需提供拼多多类目 ID、运费模板 ID 和商品素材；类目层级可在「类目ID」填写逗号分隔的数字。要仅保存草稿，可配合 `--record-id` 和 `--dry-run` 直接测试指定飞书记录。
 
-### 单次发布（`pdd/publish/auto.py`）到底做了什么
+### 单次发布（`pdd/publish/auto_run.py`）到底做了什么
+
+> 下表是 2026-12-04 记录的**原 `auto.py` 八步链路**（该模块已于 2026-12-07 删除）。
+> 现行入口 `auto_run.py` 在此基础上多了 anti-content 临时注入、类目四级在线下钻、
+> 规格值登记、素材按目录四类分流，实际步骤以 `auto_run.py` 的模块 docstring 为准。
 
 一条 `mode=once` 的 payload 依次走这八步，任何一步失败都带着原因返回并（有任务时）ack 掉：
 
@@ -208,7 +212,7 @@ python -m apps.pdd_publish --once --shop "店铺名称"
 | 5 | **图片落本地**：`prepare_images`（Range 断点续传解压素材 zip），按「电脑端主图-其他素材 / 详情页切片-其他素材」分主图与详情图 | 没有主图时报「素材中没有可上传的主图」 |
 | 6 | **上传拿 URL**：`resolve_image_urls` → galerie 三段式直传（签名 → 入口 → 收图） | 网络类重试 `PublishOptions.retries`（默认 2）次，业务错误直接抛 |
 | 7 | **拼发布报文**：`build_draft_from_task_params` → `build_body`（157 字段；主图 `type=1`、详情图 `type=2`） | — |
-| 8 | **发发布请求**：`create_new` → `save(edit)` → 补素材短标题 → `submit` → 线上校验 → 回写飞书 → ack | `1000132` 短标题不合规会自动补写重试一次 |
+| 8 | **发发布请求**：`create_new` → `save(edit)` → `submit` → 线上校验 → 回写飞书 → ack | `1000132` 直接抛错（拼多多不用短标题，见下文「1000132 的真相」） |
 
 飞书「上架商品表」要能跑通拼多多，至少要有这些列（缺一列就卡在对应步骤）：
 
@@ -219,7 +223,7 @@ python -m apps.pdd_publish --once --shop "店铺名称"
 | `售价元` | `售价`（×100 换成分） | **唯一认的价格键**，强制 ×100；裸键 `售价/价格` 不再参与。表里没有这列时，自动取规格模版表的「价格」（元） |
 | `库存` | SKU 库存 | — |
 | `重量克` | 商品重量（kg）与 SKU 重量（g） | 缺省 0 会被平台判轻 |
-| `链接长标题` / `产品短标题` | 商品标题 / 短标题 | 短标题会按平台规则归一化 |
+| `链接长标题` / `产品短标题` | 商品标题 / 短标题 | 短标题列**忽略**（拼多多不用短标题） |
 | `品牌` | `品牌` / `品牌属性pid` | 品牌属性名要能对上平台品牌库 |
 | `资料文件夹地址` / `素材附件` / `选择素材` | 素材 zip | 解压出主图与详情图两个目录 |
 
@@ -277,8 +281,8 @@ summarize_floors(query_decoration(client, goods_id=..., goods_commit_id=...))
 
 实测（2026-12-04）：3 张图 save → `{"success": true, "result": true}`；回读 `floors=3 / image_floors=3`。
 
-**规格阶梯价**（`pipeline._sku_multipliers`）：多 SKU 时按规格值给倍数，
-价格 = 原价 × 倍数（原价指任务里的 `售价`，单位分）：
+**规格阶梯价**（`pipeline._sku_multiplier_map`）：多 SKU 时按规格值给倍数，
+价格 = 原价 × 倍数（原价优先取**该规格行**的 `价格`，整列没填才用任务里的 `售价`，单位分）：
 
 ```python
 task["规格参数1-名称"] = "数量"
@@ -315,8 +319,9 @@ task["规格倍数"] = [1, 2, 4, 8]     # 或 {"1件":1,"2件":2,"4件":4,"8件"
 2. `一级` / `二级` **唯一**命中（非唯一就跳过，避免「待产用品」这类二级名把一批商品带到同一条）；
 3. 名称互相包含且唯一（飞书写「奶粉盒」，映射里是「奶粉储存盒/奶粉盒」——实测就是这条兜住的）。
 
-`auto._prepare_record` 的取 ID 顺序：飞书 `cat_ids` / `类目ID` / `cat_id` → 本地映射（按
-`完整类目` → `渠道类目` → `三级类目` 试）。都没配到就报错，并在错误里点明缺的是哪个类目。
+`auto_run._resolve_category` 的取 ID 顺序：task 里已有 `cat_ids`（≥3 项）+ `cat_id` →
+在线四级下钻（`category_online.resolve_online`）→ 本地映射兜底（按
+`完整类目` → `渠道类目` → `渠道类目-可选` 试）。都没配到就打告警；缺 `cat_id` 时保存会失败。
 
 ```powershell
 # 店里新增类目后刷新（只读，翻商品列表反推，会同时回填 category_map.json）
@@ -627,7 +632,7 @@ python -m pdd session watch --once
 | 项 | 说明 |
 |----|------|
 | 默认路径（单账号） | `pdd/.pdd_session.json`（已 gitignore） |
-| 多账号路径 | `pdd/.pdd_sessions/<别名>.json` |
+| 多账号路径 | `pdd/.pdd_sessions/<渠道>_<店铺名>.json` |
 | 结构 | `domain` / `api_base` / `token` / `cookies[]`，多账号版额外有 `shop_name` / `status` / `revision` / `updated_at` |
 | token | 取自 Cookie `PASS_ID`；索引里只存脱敏值（前后 4 位） |
 | 强校验 | `PASS_ID`（缺失直接报错，不写半残 Session） |
@@ -898,12 +903,20 @@ python -m pdd -A 哇爱-旗舰店 material short-title --goods-id 1037161564602 
 
 所以「短标题」不是图片位（`type=7` 是**透明图**，用文本写会报「图片格式不符」）。
 
-pipeline 现在会**自动处理**：`submit` 前查 `type=4`，没有就写；提交若仍报 1000132，
-补写一次再重试提交。步骤细节记在报告的 `steps[].step == "short_title"` 里。
+**当前处置（2026-12-07 起）**：业务已确认**拼多多不上短标题**，所以 pipeline
+**不写** `type=4`，也**不再**保留「报 1000132 就自动补写重试」的兜底（那条兜底过去
+用 `if "1000132" not in str(exc)` 判错误码，而 `CommitError` / `PddApiError` 都没重写
+`__str__`，`str(exc)` 只有 `接口返回 success=false: {error_msg}`，判据恒真 → 分支永远
+进不去，属于死代码，已删）。真报 1000132 时按 `ERROR_HINTS[1000132]`：**联系类目运营**
+确认该类目是否强制短标题；确认要，就走人工——后台「商品素材」页补一次短标题，或用
+`copyGoodsCommit` 从**同店已带短标题**的在售商品克隆。
+
+`material` 子命令（`python -m pdd material short-title --goods-id … --title …`）仍然可用，
+是给人工排查/验证用的，不在上架主链路上。
 
 > 注意时序：**新建壳商品**刚 `save` 完时，素材中心那条记录可能还没生成，
-> `material/create` 会回 `40002 操作太过频繁` / 「商品不存在」。pipeline 会隔 15 秒重试两次；
-> 仍失败就说明平台还在异步建行——过一两分钟用同一 `goods_id/commit_id` 重跑即可（幂等）。
+> `material/create` 会回 `40002 操作太过频繁` / 「商品不存在」——这也是不做自动补写的
+> 原因之一：平台异步建行，客户端补不出来，白等。
 
 ## 多 SKU 规格：类目规格名 + 自定义规格值
 
@@ -1581,14 +1594,16 @@ data = client.api_post("/API_PATH", json_body={"a": 1})
 14. [x] **anti-content 采集**：`anti_content.capture_via_cdp`（借浏览器现算值 + 8 分钟缓存），
     商品列表/上下架/素材中心补上纯 HTTP 能力。
 15. [x] **商品管理**：`pdd/goods_admin.py`（列表 / 草稿单 / can_edit / 上下架 / 批量 / 改价）。
-16. [x] **短标题（1000132）**：定位到 `material/create {type:4, source:4}` 是正确写法，
-    pipeline 自动补写 + 失败重试。
+16. [x] **短标题（1000132）**：定位到 `material/create {type:4, source:4}` 是正确写法。
+    **2026-12-07 收口**：业务确认拼多多不上短标题，pipeline 不写 `type=4`、也不再有
+    自动补写兜底（原来那条判据是 `"1000132" in str(exc)`，恒真 → 死代码，已删）；
+    真报 1000132 走人工 + 联系类目运营。
 17. [x] **submit 的「详情图」校验** —— 彻底解决：详情图是 `gallery` 里 `type=2` 的元素
     （主图 `type=1`，且第一张主图也要在 gallery 里）。建壳路径真机发布成功
     （goods=1037188596330）；克隆路径同样可用（goods=1037177572723）。
     另外 `cost_template_id` 必填、`goods_properties` 要给完整六件套。
 18. [x] **图片空间登记**（`mall_file_id`）—— 不再需要：素材中心短标题写入失败
-    （40002）不阻断发布，`tiny_name` 合规即可（真机验证 submit 依然 success）。
+    （40002）不阻断发布，`tiny_name` 留空即可（真机验证 submit 依然 success）。
     要单独补白底图时再调 `batchCreateMaterial`。
 19. [x] **多 SKU 规格**：`pdd/spec.py`——规格名列表（34 个/类目）、`spec/by/name` 幂等登记、
     自定义规格值、笛卡尔积组合；pipeline 传 `client` 时自动启用。
@@ -1610,10 +1625,12 @@ data = client.api_post("/API_PATH", json_body={"a": 1})
     （client / session_store / goods_admin / material / spec / pipeline / galerie）。
 22. [ ] **价格三档的业务口径**：现在按平台硬规则自动兜底（单买价 = 拼单价 + 1 元、
     参考价 = 单买价 + 10 元）。业务表若给了明确单买价/参考价，应当以表为准。
-23. [x] **单次发布编排 `pdd/publish/auto.py`**（2026-12-04）：判登录态 → 取队列任务 →
+23. [x] **单次发布编排 `pdd/publish/auto.py`（已于 2026-12-07 删除，由 `auto_run.py` 取代）**（2026-12-04）：判登录态 → 取队列任务 →
     读飞书记录 → 拼 `task_params` → 素材落本地 → 传图拿 URL → 拼 157 字段 →
     `save`/`submit` → 回写飞书 → ack；配套 `tests/test_pdd_publish_auto.py` 覆盖
     「过期不取单」「正常一单的 9 个事件顺序」。
+    > 现状更正（2026-12-07）：`pdd/publish/auto.py` 与配套测试均已删除，入口统一为
+    > `pdd/publish/auto_run.py`；本条保留为历史记录。
 24. [x] **短信二次验证自动补码**（2026-12-04）：`pdd/session/_shop_browser.py::read_sms_code`
     +`_auto_sms`，接码源 `common.fnyunhao` / `common.sms`；未配置时连「获取验证码」都不点。
 25. [ ] **接码源配置**：本机根 `.env` 的 `MYSQL_*` 与 `FNYUNHAO_TOKEN` 都还是空值，

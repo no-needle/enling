@@ -87,11 +87,11 @@ ERROR_HINTS: dict[Any, str] = {
             "提交一次解除驳回，或换一个正常状态的在售/草稿商品；接口层面改不了这个状态",
     610003: "submit 要求先成功 save 一次草稿。若 save 本身报 600114/4000000，"
             "先解决 save 的错误再提交",
-    1000132: "素材中心短标题校验：读的是素材中心那条 type=4(TITLE) 记录，不是本接口的 tiny_name。"
-             "pipeline 会在 submit 前自动写（POST giraffe/mms/material/create "
-             "{goods_id,type:4,content,source:4}）。若仍报：说明该商品在素材中心还没有素材行"
-             "（全新的 create_new 壳会这样，material/create 回 40002），改用 copyGoodsCommit "
-             "从同店在售商品克隆，或在后台「商品素材」页补一次短标题再重试",
+    1000132: "素材中心短标题校验（读的是素材中心那条 type=4(TITLE) 记录，不是本接口的 tiny_name）。"
+             "**平台侧类目要求，客户端不自动补写**：业务已确认拼多多不上短标题，pipeline 不再"
+             "写 type=4，也不再有「报 1000132 就补写重试」的兜底。遇到就联系类目运营确认该"
+             "类目是否强制短标题，确认要的话走人工（后台「商品素材」页补一次，或用 copyGoodsCommit "
+             "从**同店已带短标题**的在售商品克隆）",
     40002: "material 相关接口的操作频控；放慢调用（≥2s）再试，别连续重试",
     600101: "copyGoodsCommit 的源提交单已过期（goods_commit_id 失效），换一个在售商品做源",
     43001: "登录态失效，重新导入 Cookie",
@@ -266,7 +266,26 @@ class GoodsDraft:
     # 上传图床后写这里；平台 ``create_new`` 也会预填一张默认白底图，但用户
     # 自己传的才是想要的那张。注意它不在 ``BASE_BODY`` 的 157 个固定字段里，
     # 由 ``build_body`` 直接塞进 overrides（``build_body`` 是 loop 赋值，能加新键）。
+    #
+    # **这张图就是影刀流程里的「辅助图」**：影刀 `process52` 最后一步
+    # 「上传文件[基本信息-辅助图-本地上传 | 辅助图路径]」传的就是白底图，
+    # 纯接口侧的对应字段是 `prefillWhitePic`，不是另外再传一张。
     prefill_white_pic: str = ""
+
+    # ── 服务承诺 ─────────────────────────────────────────────────
+    # 商品发布页上「正品发票 / 每申请单必开 / 7 天无理由」这三项是**本地状态**：
+    # 点勾选框不发任何请求，攒到下一次 `goodsCommit/action/edit` 才整包回传。
+    # 所以纯接口侧必须在 body 里显式带上，否则平台按自己的默认值处理。
+    #
+    # 默认值取自影刀真实报文（goods_id=1037208854639），三项都是「开」：
+    #   invoice_status = 1   正品发票
+    #   invoice_mode   = 2   每申请单必开
+    #   is_refundable  = 1   7 天无理由
+    #
+    # 需要单独关某项时传这个 dict 覆盖，例如某些类目不允许开票：
+    #   GoodsDraft(..., service_promise={"invoice_status": 0})
+    # 键不存在时回落到上面三个默认值。
+    service_promise: dict[str, Any] = field(default_factory=dict)
 
     # ── 价格与库存 ───────────────────────────────────────────────
     market_price: int = 0
@@ -418,6 +437,18 @@ def update_commit_info(
     return data if isinstance(data, dict) else {"result": data}
 
 
+def _service_promise(draft: GoodsDraft) -> dict[str, Any]:
+    """取服务承诺的实际取值：``draft.service_promise`` 覆盖默认的「三项全开」。
+
+    单独抽成函数是为了让 ``build_body`` 里那三行赋值保持一行一个字段的可读性，
+    同时把「默认值写在哪、怎么覆盖」的语义收在一个地方。
+
+    默认值来自影刀真实报文（``goods_id=1037208854639`` 的
+    ``goodsCommit/action/edit``）：三项在报文里都是「开」。
+    """
+    return dict(getattr(draft, "service_promise", None) or {})
+
+
 def build_body(draft: GoodsDraft) -> dict[str, Any]:
     """把 ``GoodsDraft`` 组装成完整的 157 字段请求体。
 
@@ -448,9 +479,31 @@ def build_body(draft: GoodsDraft) -> dict[str, Any]:
         "shipment_limit_second": int(draft.shipment_limit_second),
         "shipment_limit_second_origin_value": int(draft.shipment_limit_second),
         "is_default_template_id": int(draft.is_default_template_id),
+        # ── 服务承诺（2026-12-07 按杰哥要求写死）──────────────────────
+        # 这三个字段在商品发布页是对勾选框 / 单选框，**点了不发请求**，
+        # 状态攒着等下一次 `goodsCommit/action/edit` 整包回传——所以只能在这一层写。
+        #
+        # 取值来源：影刀跑出来的真实报文（goods_id=1037208854639）
+        #   "invoice_status": 1   正品发票 勾选 = 1
+        #   "invoice_mode":   2   每申请单必开 = 2
+        #   "is_refundable":  1   7 天无理由 开启 = 1
+        #
+        # 不写会怎样：走平台默认值。那份报文里三个都是「开」的，而我们先前一个
+        # 都没传，上架出来的商品与影刀跑的**不是同一个东西**（少「正品发票」标识、
+        # 少 7 天无理由承诺），详情页展示和售后口径都会变。
+        #
+        # 要临时关掉某一项（比如某些类目不允许开发票），在 payload 里给
+        # ``service_promise={"invoice_status": 0, ...}`` 覆盖即可。
+        "invoice_status": int(_service_promise(draft).get("invoice_status", 1)),
+        "invoice_mode": int(_service_promise(draft).get("invoice_mode", 2)),
+        "is_refundable": int(_service_promise(draft).get("is_refundable", 1)),
     }
-    if draft.goods_properties:
-        overrides["goods_properties"] = list(draft.goods_properties)
+    # 属性数组**无条件覆盖**（2026-12-07 修）：BASE_BODY 里原带的 5 条
+    # ``goods_properties`` 是抓包样品（品牌「哇爱」、材质「冰丝(粘胶纤维)」，
+    # template_pid 属于婴童尿裤类目）。原来只在非空时才覆盖，于是「该类目确实
+    # 没有属性」或「属性映射没命中」的商品会把样品属性原样发出去 —— 错品牌 +
+    # 别的类目的 template_pid。空列表就写空列表。
+    overrides["goods_properties"] = [dict(item) for item in draft.goods_properties]
     if skus is not None:
         overrides["skus"] = skus
     # 详情图楼层：抓包里 body 直接带 ``decorationDetail``（动态数组，不在

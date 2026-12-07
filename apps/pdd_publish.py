@@ -105,13 +105,27 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     cdp_url = resolve_cdp_url(data.get("cdp_url") or data.get("cdp"))
     asset_dir = data.get("asset_dir")
     session_path = data.get("session_path")
-    # 多账号：payload 里给 account 就走 pdd/.pdd_sessions/<别名>.json，
-    # 并且本次运行里刷新的 Cookie 会实时回写该文件（PddClient 的内置能力）。
-    account = str(data.get("account") or data.get("session_account") or "").strip() or None
+    # 多账号：payload 里给账号别名就走 ``pdd/.pdd_sessions/pdd_<店铺名>.json``，
+    # 本次运行刷新的 Cookie 会实时回写该文件（``PddClient`` 的内置能力）。
+    #
+    # **字段名有三种**，必须都认（2026-12-07 踩到：后台派发的字段是
+    # ``account_name``，这里只读 ``account``，于是 account 恒为空，
+    # session_path 也没算出来，最后拿店铺名去拼出 ``哇爱旗舰店.json`` 报文件不存在）：
+    #   ``account``         —— CLI ``-A/--account`` 传的
+    #   ``account_name``    —— TaskHub 后台「派发任务」表单传的
+    #   ``session_account`` —— 早期兼容字段
+    account = str(
+        data.get("account")
+        or data.get("account_name")
+        or data.get("session_account")
+        or ""
+    ).strip() or None
     if account and not session_path:
         from pdd.session.store import AccountStore
 
+        # ``path_for`` 内部会做「去装饰符 + 补 pdd_ 前缀」，并兼容旧文件名
         session_path = str(AccountStore().path_for(account))
+        log.info("步骤:账号别名 account=%s -> session=%s", account, session_path)
     app_token = data.get("app_token")
     table_id = data.get("table_id")
     update_feishu = data.get("update_feishu")
@@ -312,6 +326,14 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         do_submit=do_submit,
         verify=do_verify,
         dry_run=bool(data.get("dry_run")),
+        # 会话掉线自动刷新：默认开。关掉它就变成「读文件即用」，
+        # Cookie 一过期整单报「会话已过期」（2026-12-07）。
+        auto_login=auto_login,
+        # 登录凭据：login_account 是拼多多登录账号名（手机号/账号），
+        # **不是** session 别名。留空则从 .env 的 PDD_LOGIN_ACCOUNT 取。
+        login_account=data.get("login_account") or None,
+        login_password=data.get("login_password") or None,
+        login_phone=data.get("phone") or None,
         report_path=report_path,
         upload_interval_sec=(
             float(data.get("upload_interval_min") or 1.5),

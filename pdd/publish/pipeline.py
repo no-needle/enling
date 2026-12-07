@@ -43,10 +43,26 @@ from __future__ import annotations
 # dataclass：参数对象，避免十几个关键字的函数签名。
 from dataclasses import dataclass, field
 
+# decimal：金额换算。分↔元必须用 Decimal，float 会把 19.9 变成 19.899999…，
+# 再 ×100 取整就可能差 1 分。ROUND_HALF_UP 与业务口径（四舍五入到分）一致。
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
+# concurrent.futures：图片并发上传。
+#   ThreadPoolExecutor(max_workers=N)  → N 个线程同时跑上传任务
+#   as_completed(futures)              → 谁先传完先收谁（不阻塞在慢的那张上）
+#   Future.result()                    → 取结果，内部异常会在这里重新抛出
+# 为什么用线程而不是 asyncio：整条链路（requests / CookieJar / galerie）都是同步阻塞风格，
+# 改成 async 要重写 client 层；上传是 IO 密集型，线程池足够，GIL 在等网络时不占 CPU。
+import concurrent.futures
+
 # json：报告落盘。
 import json
 
-# logging：与 common.runlog 一致的 logger。
+# logging：标准库日志。这里只用来兜底，**真正输出走 common.runlog**。
+# 原因见下面 logger 的赋值——`logging.getLogger(__name__)` 会得到一个
+# `pdd.publish.pipeline` 的独立 logger，而 runlog 只配置 `app.*` 这一棵树，
+# 独立 logger 没人设级别，effective level 落到 root 的 WARNING，
+# 于是全链路 22 个 `logger.info("步骤:…")` 一条都打不出来。
 import logging
 
 # os：读 PDD_RATE_COOLDOWN_SEC（频控长冷却秒数）。
@@ -59,6 +75,12 @@ import random
 # tempfile：远程图先落临时目录再上传。
 import tempfile
 
+# threading：图片并发上传的**信号量**。
+#   Semaphore(n) 限制「同时最多 n 个线程在跑上传」，比线程池大小更精确——
+#   线程池只决定排几个队，真正打平台的速率由信号量控。
+#   实测 store_image 瞬时并发一过 3 就回 401/48143。
+import threading
+
 # time：报告里的耗时统计。
 import time
 
@@ -66,7 +88,7 @@ import time
 from pathlib import Path
 
 # typing：标注。
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 # urllib.parse：解析图片 URL 的 host。
 from urllib.parse import urlparse
@@ -98,7 +120,19 @@ from .images import AssetImageError, split_asset_images
 # 运费模板名 → cost_template_id（先按店铺写死，渠道模板接口出来再换在线查）。
 from .freight import resolve_cost_template_id
 
-logger = logging.getLogger(__name__)
+# logger 必须走 common.runlog，不能直接 ``logging.getLogger(__name__)``。
+#
+# ``common.runlog.get_logger("pdd.publish.pipeline")`` 返回的是
+# ``logging.getLogger("app.pdd.publish.pipeline")``——runlog 只在 ``app``
+# 这一棵树下挂了 FileHandler/StreamHandler 并把级别设成 INFO。
+# 早先这里写的是 ``logging.getLogger(__name__)``（即 ``pdd.publish.pipeline``），
+# 那个 logger 不在 ``app`` 树下、没人给它设级别，effective level 就落回 root 的
+# WARNING，于是 ``logger.info("步骤:…")`` 全被丢弃：报告里 11 个步骤都有记录，
+# 日志里却只剩 ``draft`` 之后 368 秒的空白（2026-12-07 排查「耗时到底花在哪」
+# 时才发现）。改完之后每个步骤的耗时都能在 logs/pdd_publish/*.log 里按时间差读出来。
+from common.runlog import get_logger
+
+logger = get_logger("pdd.publish.pipeline")
 
 # 已经托管在拼多多图床的地址不需要再上传一次（省一次配额，也避免重复转码）。
 PDD_IMAGE_HOSTS = ("pfs.pinduoduo.com", "img.pddpic.com", "promo.pddpic.com")
@@ -180,10 +214,47 @@ class PublishOptions:
     # 逐张上传之间的等待（秒，随机区间）。一次性把几十张图打上去会回
     # 54001「操作太过频繁」；拼多多接口比抖店轻，1.5–3 秒足以把突发打散。
     # 设成 (0, 0) 关掉（批量测试用）。
+    #
+    # **并发模式下这个值失效**：多线程下「第 N 张再等」没有意义（线程本来就在
+    # 交替跑），等待时间改由 ``upload_concurrency`` 这个总闸控制。
     upload_interval_sec: tuple[float, float] = (1.5, 3.0)
     # 图片传完到 save 之间的缓冲（秒，随机区间）。抖店默认等 40–60 秒再提交，
     # pdd 是纯接口、风控面小，默认 0；要和抖店同节奏时传 (60, 120)。
     post_upload_wait_sec: tuple[float, float] = (0.0, 0.0)
+    # 详情图**额外**走 ``decoration/commit/save`` 单独提交。
+    #
+    # **注意语义**：这个开关控制的是「要不要再调一次独立接口」，
+    # **不是**「要不要把详情图放进 ``gallery``」。后者是硬约束，见
+    # ``build_draft_from_task_params`` 里 gallery 构造处的说明——
+    # 2026-12-07 实测：gallery 不带 type=2 时 submit 必回
+    # ``100143 商品详情图数量必须在1-100张之间``，即使独立接口写楼层成功。
+    #
+    # True（默认）：gallery 带 type=2 **且** 额外调 ``decoration/commit/save``。
+    #   两处都写，submit 的数量校验和详情页的楼层渲染各自满足。
+    #   独立接口失败不阻断 submit（见 ④.5 的 try/except）。
+    #
+    # False：只靠 body 里的 ``decorationDetail``，不调独立接口。
+    #   设 ``PDD_DETAIL_VIA_DECORATION=0``，用于独立接口不稳定时少一个失败点。
+    detail_via_decoration: bool = field(
+        default_factory=lambda: _env_bool("PDD_DETAIL_VIA_DECORATION", True)
+    )
+    # **平台瞬时并发上限**（不是线程池大小）。
+    #
+    # 这两个数要分开看：
+    #   ``upload_concurrency``    —— 线程池大小，决定「排几个队」；
+    #   ``upload_platform_limit`` —— 信号量大小，决定「同时有几个真正在打平台」。
+    #
+    # 实测 ``file.pinduoduo.com/v3/store_image`` 的瞬时并发一过 3 就回
+    # 401 / 48143（不是排队，是拒绝）。所以线程池可以开大、这个必须卡 3。
+    #
+    # 分开的收益：线程池 10 + 信号量 3 时，某个线程等待重试期间，
+    # 其它排队线程能立刻接上，减少空转；但**对平台的瞬时压力始终是 3**。
+    #
+    # 想验证「并发越大越快」是错觉：线程池开 10 而信号量仍 3，总耗时和
+    # 线程池 3 基本一样——瓶颈在平台侧，不在本地调度。
+    upload_platform_limit: int = field(
+        default_factory=lambda: _env_int("PDD_UPLOAD_PLATFORM_LIMIT", 3, low=1, high=10)
+    )
 
 
 
@@ -193,10 +264,29 @@ def _now() -> str:
 
 
 def _step(report: dict[str, Any], name: str, **detail: Any) -> None:
-    """往报告里追加一条步骤记录：批量排查时按 ``steps`` 顺序读即可。"""
+    """往报告里追加一条步骤记录：批量排查时按 ``steps`` 顺序读即可。
+
+    **耗时是自动补的**：每次调用记下当时的 ``time.monotonic()``，把「上一条步骤
+    到这一条」的间隔写进**上一条**的 ``elapsed_sec``。这样调用方不用在每个
+    ``_step`` 前后手工掐表（一条链路二十几个步骤，漏一个统计就废了），而报告里
+    拿到的又是真正「这一步干了多久」。
+
+    为什么用 ``monotonic`` 而不是 ``time.time()``：系统对时（NTP 校时）会让
+    ``time.time()`` 跳变，可能出现负数耗时；``monotonic`` 保证只增不减。
+
+    ``at`` 仍保留人类可读的墙钟时间，方便和平台侧日志对齐。
+    """
+    now_mono = time.monotonic()
+    previous = report.get("_last_step_mono")
+    steps = report.setdefault("steps", [])
+    if previous is not None and steps:
+        # 区间耗时记到上一条上：上一条是「开始」，这一条是「结束」
+        steps[-1]["elapsed_sec"] = round(now_mono - float(previous), 3)
+    report["_last_step_mono"] = now_mono
+
     entry = {"step": name, "at": _now()}
     entry.update(detail)
-    report.setdefault("steps", []).append(entry)
+    steps.append(entry)
     logger.info("步骤:%s %s", name, json.dumps(detail, ensure_ascii=False)[:400])
 
 
@@ -214,22 +304,47 @@ def _first(task: dict[str, Any], *keys: str, default: Any = None) -> Any:
 
 
 def _as_cents(value: Any, *, key: str) -> int:
-    """金额 → 分。
+    """金额 → 分，**只接受整分**（2026-12-07 收紧）。
 
-    约定（写死并在文档里说明，避免"看着像 29.9 就自动乘 100"的隐式推断）：
-    ``售价`` / ``价格`` / ``price`` 这类**裸键按分**处理（与 ``apps/jobs/pdd_publish.example.json``
-    一致）；要按元给，就用带单位的键 ``售价元`` / ``price_yuan``。
+    约定：``售价`` / ``价格`` / ``price`` / ``skus[].price`` 这类裸键**一律按分**，
+    与 ``apps/jobs/pdd_publish.example.json`` 一致；要按元给，用带单位的键
+    ``售价元`` / ``price_yuan``（走 :func:`_yuan_to_cents`）。
+
+    为什么要收紧：以前字符串分支会 ×100 当元解析，于是同一个值
+    ``售价=1990``（分）与 ``售价="1990"``（被当成 1990 元 → 199000 分）差 100 倍，
+    仅因为上游 JSON 类型变化就静默错价。现在两种写法都必须满足「整分」，
+    带小数（``"19.9"``）直接报错并提示改用 ``售价元``。
+
+    - 空值 → 0
+    - 整数 / 整值 float / 整数字符串（含千分位）→ 该整数分
+    - 带小数、非数字 → ``PublishError``
     """
     if value in (None, ""):
         return 0
-    if isinstance(value, (int,)) or (isinstance(value, float) and float(value).is_integer()):
-        return int(value)
     text = str(value).strip().replace(",", "")
     try:
-        # 带单位的键允许小数元
-        return int(round(float(text) * 100))
-    except ValueError as exc:
-        raise PublishError(f"{key} 不是合法金额: {value!r}") from exc
+        amount = Decimal(text)
+    except (InvalidOperation, ValueError) as exc:
+        raise PublishError(f"{key} 不是合法金额（分）: {value!r}") from exc
+    if not amount.is_finite():
+        raise PublishError(f"{key} 不是合法金额（分）: {value!r}")
+    if amount != amount.to_integral_value():
+        raise PublishError(
+            f"{key} 按「分」计价，必须是整数分（收到 {value!r}）；"
+            f"要按元给请改成 {key}元（如 19.9）"
+        )
+    return int(amount)
+
+
+def _yuan_to_cents(value: Any, *, key: str) -> int:
+    """元 → 分（四舍五入到分）。只给 ``售价元`` / ``市场价元`` 这类带单位的键用。"""
+    text = str(value).strip().replace(",", "")
+    try:
+        return int(
+            (Decimal(text) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
+    except (InvalidOperation, ValueError) as exc:
+        raise PublishError(f"{key} 不是合法金额（元）: {value!r}") from exc
 
 
 def _as_int(value: Any, *, key: str, default: int = 0) -> int:
@@ -239,6 +354,41 @@ def _as_int(value: Any, *, key: str, default: int = 0) -> int:
         return int(float(str(value).strip()))
     except (TypeError, ValueError) as exc:
         raise PublishError(f"{key} 不是整数: {value!r}") from exc
+
+
+def _env_int(name: str, default: int, *, low: int, high: int) -> int:
+    """读整数型环境变量并夹到 ``[low, high]``；读不懂就用默认值。
+
+    为什么不用 ``int(os.getenv(...))``：环境变量是人工填的，写错（空串、
+    ``10个``、``1O``）不该让整单上架崩在 dataclass 默认值求值这一步——
+    默认值是在**导入模块时**求值的，那里抛异常会连 ``import`` 都过不去。
+    """
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        logger.warning("环境变量 %s=%r 不是整数，回退默认值 %d", name, raw, default)
+        return default
+    return max(low, min(high, value))
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """读布尔型环境变量。
+
+    接受 ``1/0``、``true/false``、``yes/no``、``on/off``（大小写不敏感）。
+    其它值一律回退默认并告警——环境变量写错了应该看得见，不该静默取反。
+    """
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    logger.warning("环境变量 %s=%r 不是布尔值，回退默认 %s", name, raw, default)
+    return default
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -266,122 +416,8 @@ def _money(
     for yuan_key in yuan_keys:
         value = task.get(yuan_key)
         if value not in (None, ""):
-            try:
-                return int(round(float(str(value).strip().replace(",", "")) * 100))
-            except ValueError as exc:
-                raise PublishError(f"{yuan_key} 不是合法金额: {value!r}") from exc
+            return _yuan_to_cents(value, key=yuan_key)
     return _as_cents(_first(task, *cents_keys), key=key)
-
-
-def _normalize_tiny_name(tiny: str, goods_name: str) -> str:
-    """规整「素材中心短标题」（``tiny_name``）。
-
-    实测约束（2026-12-01 提交报错）：**长度必须介于 8~20 个字**。
-    业务表里的「产品短标题」常常只有 2~4 个字（如「布尿裤」），直接用会被服务端退回，
-    所以这里做一次显式兜底：
-
-    1. 给的短标题本身合规（8~20）→ 原样用；
-    2. 不合规但商品标题够长 → 取标题前 20 个字；
-    3. 都不够 → 抛错并说明规则（不猜、不填充无意义字符）。
-    """
-    text = str(tiny or "").strip()
-    if 8 <= len(text) <= 20:
-        return text
-
-    title = str(goods_name or "").strip()
-    if len(title) >= 8:
-        return title[:20]
-
-    raise PublishError(
-        "素材中心短标题（tiny_name）要求 8~20 个字："
-        f"当前「产品短标题」={text!r}（{len(text)} 字），商品标题也太短（{len(title)} 字）。"
-        "请在 task_params 里补一个 8~20 字的「产品短标题」。"
-    )
-
-
-def _ensure_short_title(
-    cli: PddClient,
-    goods_id: int,
-    title: str,
-    report: dict[str, Any],
-    *,
-    force: bool = False,
-) -> str | None:
-    """确保素材中心那条「短标题」（type=4）存在且非空，返回最终写入的文案。
-
-    为什么提交前要单独做这一步：``commit/submit`` 报
-    ``1000132 素材中心短标题长度需介于8~20个字`` 时，改本接口请求体里的
-    ``tiny_name`` 是无效的——校验读的是素材中心记录（``MATERIAL_TYPE.TITLE = 4``）。
-    实测：``POST giraffe/mms/material/create {goods_id, type:4, content, source:4}``
-    成功后回查 ``queryByGoods`` 就能看到 ``type=4 type_name=短标题``。
-
-    失败一律只记 report、不抛：短标题补不上时，submit 那边会给出更准确的原因，
-    我们不需要在这里把流程打断。
-    """
-    from ..material import SHORT_TITLE_TYPE, query_materials, set_short_title
-
-    text = (title or "").strip()
-    if not (8 <= len(text) <= 20):
-        # 不合规的短标题先按既有规则兜底（取商品标题前 20 字）
-        try:
-            text = _normalize_tiny_name(text, str(report.get("goods_name") or ""))
-        except PublishError:
-            _step(report, "short_title", skipped=True, reason="短标题长度不合规且无法兜底")
-            return None
-
-    if not force:
-        try:
-            # **不要用默认的 ``is_onsale=1 / sold_out=0``**：这两个条件是给
-            # 「素材中心列表页」用的展示筛选，带上 ``goods_id`` 精确查单个商品时
-            # 会把「库存 0」的商品整条过滤掉——而刚建壳/刚上架的商品库存就是 0，
-            # 于是永远查不到（2026-12-05 真机：同一个商品
-            # ``type_list=[4]`` 返回 total=0，加上 ``is_onsale=None, sold_out=None``
-            # 才返回 total=1）。
-            _, items = query_materials(
-                cli,
-                page=1,
-                page_size=5,
-                goods_id=int(goods_id),
-                type_list=[SHORT_TITLE_TYPE],
-                is_onsale=None,
-                sold_out=None,
-            )
-            for item in items:
-                if item.type_ == SHORT_TITLE_TYPE and item.content.strip():
-                    _step(report, "short_title", exists=True, content=item.content[:20])
-                    return item.content.strip()
-        except Exception as exc:  # noqa: BLE001 — 查询失败就直接尝试写
-            _step(report, "short_title", query_error=f"{type(exc).__name__}: {exc}"[:120])
-
-    try:
-        result = set_short_title(cli, int(goods_id), text)
-    except Exception as exc:  # noqa: BLE001
-        # 全新 ``create_new`` 壳在素材中心还没有素材行，``material/create``
-        # 必然回 ``40002 操作太过频繁``（或「该商品不存在」）——平台侧的风控，
-        # 等多久都没用。这一条在 ``commit.py`` 的 ``1000132`` 文案里也写过：
-        # 「全新的 create_new 壳会这样，material/create 回 40002」。
-        #
-        # 而且**短标题不是 submit 的硬要求**：实测手动建的商品素材中心里
-        # 只有 type=1 白底图、没有 type=4 短标题，照样上架成功。
-        # 所以这里**只补试一次**（间隔 15 秒，给素材中心索引留点时间），
-        # 不再三次重试——之前三次重试白烧 104 秒（30+37+37）。
-        first_error = f"{type(exc).__name__}: {exc}"[:160]
-        _step(report, "short_title", retry=1, error=first_error)
-        time.sleep(15)
-        try:
-            result = set_short_title(cli, int(goods_id), text)
-        except Exception as retry_exc:  # noqa: BLE001
-            _step(
-                report,
-                "short_title",
-                ok=False,
-                error=f"{type(retry_exc).__name__}: {retry_exc}"[:160],
-                note="短标题非 submit 硬要求，跳过不阻断",
-            )
-            return None
-    material_id = result.get("result") if isinstance(result, dict) else None
-    _step(report, "short_title", ok=True, content=text, material_id=material_id)
-    return text
 
 
 def _load_property_map() -> dict[str, Any]:
@@ -488,9 +524,14 @@ def _build_properties(task: dict[str, Any]) -> list[dict[str, Any]]:
     # 第 2 条：接口拉来的类目模板（调用方在 _run_once 里塞进 task）
     template = task.get("商品属性模板")
     if isinstance(template, dict) and template and isinstance(attrs, dict) and attrs:
-        from ..attr import build_properties
+        from ..attr import AttrError, build_properties
 
-        built = build_properties(template, attrs)
+        try:
+            built = build_properties(template, attrs)
+        except AttrError as exc:
+            # 多选属性 / 形态不支持：attr 层抛 ValueError 子类，这里翻成编排层错误，
+            # 让它带着可读原因中止，而不是被后面的兜底路径吞成「空属性」。
+            raise PublishError(str(exc)) from exc
         if built:
             return built
 
@@ -702,6 +743,109 @@ def _spec_row_index(task: dict[str, Any], width: int) -> dict[tuple[str, ...], d
     return index
 
 
+def _row_price_cents(row: dict[str, Any], combo_key: Sequence[str]) -> int:
+    """规格行自带的「价格」（**元**）→ 分；没填返回 0，填错直接抛。
+
+    为什么单独抽出来：飞书规格模板表「一行一个规格组合」，价格是逐行填的
+    （「洗护瓶 19.9」这种）。多 SKU 若只拿商品级 ``售价``（= 第一行价）当基准
+    再乘倍数，所有 SKU 会被拉成同一个价 —— 1 件 10 元 / 2 件 20 元的商品
+    会变成两条 10 元（2026-12-07 修）。
+
+    返回 0 表示「这一行没填价格」，由调用方决定是退回商品级基准还是报错；
+    填了但不是数字（``"10元"``/``"￥10"``）一律抛，避免静默按 0 或按错值发出。
+    """
+    raw = row.get("价格")
+    if raw in (None, ""):
+        return 0
+    try:
+        return int(round(float(str(raw).strip().replace(",", "")) * 100))
+    except (TypeError, ValueError) as exc:
+        raise PublishError(
+            "规格「%s」的「价格」不是合法金额: %r（该列按**元**填，如 19.9）"
+            % ("/".join(combo_key), raw)
+        ) from exc
+
+
+def _fmt_combo_keys(keys: Sequence[tuple[str, ...]]) -> str:
+    """把组合键列表拼成人能读的一句话（报错和日志共用）。"""
+    return "、".join("/".join(k) for k in keys) or "(空)"
+
+
+def _to_float(value: Any, default: float) -> float:
+    """宽松转 float；空值/脏值都给 ``default``（价格倍数来自业务表，不能因为
+    一格写错就整单崩）。"""
+    if value in (None, ""):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _limit_combos_to_rows(
+    combos: list[list[Any]],
+    row_index: dict[tuple[str, ...], dict[str, Any]],
+    task: dict[str, Any],
+) -> tuple[list[list[Any]], list[tuple[str, ...]]]:
+    """用「规格模板_list」的实际行限定 SKU 组合，返回 ``(保留的组合, 被丢弃的键)``。
+
+    为什么必须裁
+    ------------
+    ``build_spec_combinations`` 是**笛卡尔积**：款式[A,B] × 尺寸[M,L] 必得 4 个
+    组合。但飞书规格模板表是「一行一个真实在售组合」，源表只填 A/M、B/L 时，
+    A/L、B/M 是我们自己编出来的 —— 它们没有聚水潭编码、没有价格，库存只能吃
+    默认 2000。上线后店铺里就凭空多出两个本不存在的可售规格（2026-12-07 修）。
+
+    判定规则
+    --------
+    - 没有明细表（``row_index`` 为空）→ 原样返回，保持笛卡尔积老行为；
+    - 一条组合都匹配不上 → 抛错。这说明顶层「规格参数N-选择」和明细行的
+      「规格参数N-选择」不是同一套写法，继续跑就是**全部虚构 SKU**；
+    - 部分缺失 → 默认跳过并 warning；``规格组合严格``（或 ``spec_strict_combos``）
+      为真时抛错，让运营把缺的组合补进表里。
+    """
+    if not row_index:
+        return list(combos), []
+
+    combo_keys = [tuple(sv.spec_name for sv in combo) for combo in combos]
+    kept = [combo for combo, key in zip(combos, combo_keys) if key in row_index]
+    dropped = [key for key in combo_keys if key not in row_index]
+
+    if not kept:
+        raise PublishError(
+            "规格明细行与规格组合完全对不上：明细表里有 %s，按规格参数展开得到的是 %s。"
+            "请核对表里「规格参数N-选择」与顶层「规格参数N-选择」是不是同一套写法。"
+            % (_fmt_combo_keys(list(row_index)[:3]), _fmt_combo_keys(combo_keys[:3]))
+        )
+    # 明细表有、组合里没有：说明顶层「规格参数N-选择」没把这些值列全（少卖 SKU），
+    # 与「多造 SKU」是两个方向的问题，单独提一句方便运营核对。
+    combo_key_set = set(combo_keys)
+    orphan = [key for key in row_index if key not in combo_key_set]
+    if orphan:
+        logger.warning(
+            "步骤:规格明细表有 %d 行没进入组合（顶层「规格参数N-选择」可能没列全）：%s",
+            len(orphan),
+            _fmt_combo_keys(orphan[:8]),
+        )
+    if dropped:
+        detail = "规格组合在明细表里没有对应行，已跳过：%s（共 %d 个）" % (
+            _fmt_combo_keys(dropped[:8]),
+            len(dropped),
+        )
+        if str(task.get("规格组合严格") or task.get("spec_strict_combos") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            raise PublishError(
+                detail + "。当前开着「规格组合严格」，请把这些组合补进「规格模板_list」，"
+                "或关掉该开关接受跳过。"
+            )
+        logger.warning("步骤:%s", detail)
+    return kept, dropped
+
+
 def _build_multi_skus(
     task: dict[str, Any],
     cli: PddClient,
@@ -717,13 +861,21 @@ def _build_multi_skus(
 
     1. ``/glide/v2/mms/query/spec/name/list`` 拉类目可用的规格名（带 id）；
     2. ``parse_spec_selections`` 把「规格参数N-名称/选择」解析成「规格名 → 候选值」；
-    3. 笛卡尔积展开成组合，每个组合生成一条 SKU。
+    3. 笛卡尔积展开成组合，每个组合生成一条 SKU —— **但会被规格明细行裁剪**：
+       有 ``规格模板_list`` 时只保留表里真实存在的组合（见
+       :func:`_limit_combos_to_rows`）。否则源表只填 A/M、B/L 时，笛卡尔积会
+       凭空造出 A/L、B/M 两个没有编码、没有价格、库存吃默认值的可售规格。
 
-    价格：每个组合先按 ``规格倍数`` 放大**原价**，再过 :func:`_price_tiers`
-    展开三档（拼单 = 原价×2 / 单买 = 原价×4 / 参考价 = 原价×8）。
+    价格（**逐行取**，2026-12-07 修）：飞书规格模板表是「一行一个组合」，
+    ``价格`` 列是按行填的（1 件 10 元 / 2 件 20 元 很常见）。所以每个组合先取
+    该行自己的 ``价格``（元→分）当原价；只有整列都没填时才退回商品级
+    ``base_cents``。行价彼此不同说明运营已按行定价，此时不再乘 ``规格倍数``
+    （否则二次放大）；行价全部相同则保持老口径「行价 × 规格倍数」。
+    最后都过 :func:`_price_tiers` 展开三档（拼单 = 原价×2 / 单买 = 原价×4 /
+    参考价 = 原价×8）。
 
-    库存按 SKU 数均分（余数给第一条）——业务表通常只给总库存，
-    这里不做「猜每个 SKU 各多少」的动作，均分是唯一不臆造的策略。
+    库存：**不按 SKU 均分**（2026-12-05 业务决定所有 SKU 统一 2000，见
+    :func:`_default_stock`）。``total_quantity`` 只为兼容旧调用方保留，不参与计算。
     解析不到规格时返回空列表，调用方据此退回单 SKU。
     """
     from ..spec import build_spec_combinations, list_spec_names, parse_spec_selections
@@ -795,21 +947,59 @@ def _build_multi_skus(
     if not combos:
         return []
 
-    count = len(combos)
-    each = total_quantity // count if count else 0
-    remainder = total_quantity - each * count
-    # 规格阶梯价：业务上常见「1 件按原价，2/4/8 件装成倍加价」。
-    # 字段写法见 _sku_multipliers，未给时全部 1.0（老行为不变）。
-    multipliers = _sku_multipliers(task, selections, count)
-    scale_weight = str(task.get("规格倍数计重量") or "").strip().lower() in {"1", "true", "yes", "on"}
-    # 飞书规格模板表：一行一个组合，带独立的 聚水潭_编码 / 现货库存 / 规格图
+    # 飞书规格模板表：一行一个**真实**组合，带独立的 聚水潭_编码 / 现货库存 /
+    # 规格图 / 价格。笛卡尔积会造出源表没有的组合，所以先按明细行裁一次。
     row_index = _spec_row_index(task, len(combos[0]))
+    combos, _dropped = _limit_combos_to_rows(combos, row_index, task)
+    count = len(combos)
+    if not count:
+        return []
+
+    # 规格阶梯价：业务上常见「1 件按原价，2/4/8 件装成倍加价」。
+    # 字段写法见 _sku_multiplier_map，未给时全部 1.0（老行为不变）。
+    multiplier_map = _sku_multiplier_map(task, selections)
+    scale_weight = str(task.get("规格倍数计重量") or "").strip().lower() in {"1", "true", "yes", "on"}
+    # 逐行价格（元 → 分）：业务表按**规格行**填价，必须逐行取；统一用商品级
+    # ``售价``（那只等于第一行的价）会让 1 件/2 件 的 SKU 变成同一个价。
+    row_prices: dict[tuple[str, ...], int] = {}
+    for key, row in row_index.items():
+        cents = _row_price_cents(row, key)
+        if cents > 0:
+            row_prices[key] = cents
+    used_keys = {tuple(sv.spec_name for sv in combo) for combo in combos}
+    missing_price = [key for key in row_index if key in used_keys and key not in row_prices]
+    if row_prices and missing_price:
+        # 一半有价一半空 = 数据没填全。继续跑会让同一商品的两条 SKU 用两种口径
+        # 定价（一条行价、一条商品级基准），错价且事后查不出来，所以在保存前终止。
+        raise PublishError(
+            "规格价格没有填全：%s 缺「价格」（其它规格行已填）。"
+            "请把规格模板表每行的「价格」补齐，或整列都不填（走商品级售价）。"
+            % "、".join("/".join(k) for k in missing_price[:5])
+        )
+    # 行价彼此不同 = 运营已按行定价 → 再乘「规格倍数」会二次放大
+    priced_by_row = len(set(row_prices.values())) > 1
+
     skus: list[Sku] = []
-    for index, combo in enumerate(combos):
-        ratio = multipliers[index] if index < len(multipliers) else 1.0
-        multi, single, _market = _price_tiers(base_cents, task, ratio=ratio)
+    for combo in combos:
+        # 倍数有两处用途：价格档位、重量缩放。行价优先时只关掉价格那一路，
+        # 重量仍按业务配置的倍数走（两者语义独立）。
+        # 按「组合的第一组规格值」查表，不能按组合下标取 —— 两维规格时列表长度
+        # 等于第一组候选值数、组合数是乘积，下标必然错位（2026-12-07 修）。
+        weight_ratio = multiplier_map.get(combo[0].spec_name, 1.0)
         combo_key = tuple(sv.spec_name for sv in combo)
         spec_row = row_index.get(combo_key) or {}
+        price_ratio = weight_ratio
+        row_base = row_prices.get(combo_key)
+        if row_base:
+            if priced_by_row and price_ratio != 1.0:
+                logger.warning(
+                    "步骤:规格「%s」按行定价 %d 分，忽略规格倍数 %s（避免二次放大）",
+                    "/".join(combo_key), row_base, price_ratio,
+                )
+                price_ratio = 1.0
+            multi, single, _market = _price_tiers(row_base, task, ratio=price_ratio)
+        else:
+            multi, single, _market = _price_tiers(base_cents, task, ratio=price_ratio)
 
         # 库存：**统一 2000**（2026-12-05 业务决定）。
         # 为什么不取飞书「现货库存」：那个值对不上平台真实库存——
@@ -829,7 +1019,7 @@ def _build_multi_skus(
                 price=single,
                 multi_price=multi,
                 quantity=quantity,
-                weight=int(round(weight_g * ratio)) if scale_weight else weight_g,
+                weight=int(round(weight_g * weight_ratio)) if scale_weight else weight_g,
                 # 聚水潭编码逐 SKU 独立，直接取该规格行的值，不拼后缀
                 out_sku_sn=str(spec_row.get("聚水潭_编码") or "").strip(),
                 thumb_url=str(spec_row.get("规格图") or "").strip(),
@@ -839,12 +1029,11 @@ def _build_multi_skus(
     return skus
 
 
-def _sku_multipliers(
+def _sku_multiplier_map(
     task: dict[str, Any],
     selections: Sequence[tuple[Any, Sequence[str]]],
-    count: int,
-) -> list[float]:
-    """解析每个规格组合的价格倍数。
+) -> dict[str, float]:
+    """解析价格倍数，返回「第一组规格值 → 倍数」。
 
     支持两种写法（键名任选 ``规格倍数`` / ``sku_multipliers``）：
 
@@ -853,35 +1042,31 @@ def _sku_multipliers(
     2. 字典：按规格值文本取，如
        ``"规格倍数": {"1件": 1, "2件": 2, "4件": 4, "8件": 8}``。
 
-    多组规格（笛卡尔积）时按每个组合的第一组值取倍数；给的数量不够就按 1.0。
+    为什么返回 dict 而不是 list：原来返回 list，调用方按**笛卡尔积的全局下标**
+    取值。两维规格（款式[1盒,2盒] × 颜色[红,蓝]）时列表长度只有 2、组合数却有 4，
+    下标立刻错位 —— 「1盒/蓝」会拿到「2盒」的倍数。改成按组合的第一组值查表后，
+    与 docstring 描述的语义一致（2026-12-07 修）。
     """
     raw = task.get("规格倍数")
     if raw in (None, "", [], {}):
         raw = task.get("sku_multipliers")
+
+    first_values = [
+        str(v).strip() for v in ((selections[0][1] if selections else []) or [])
+    ]
+    if not first_values:
+        return {}
     if raw in (None, "", [], {}):
-        return [1.0] * count
-
-    first_values: list[str] = []
-    if selections:
-        first_values = [str(v).strip() for v in (selections[0][1] or [])]
-
-    result: list[float] = []
+        return {value: 1.0 for value in first_values}
     if isinstance(raw, dict):
-        for combo_first in first_values or [None]:
-            value = raw.get(str(combo_first)) if combo_first is not None else None
-            result.append(float(value) if value not in (None, "") else 1.0)
-        return result or [1.0] * count
+        return {value: _to_float(raw.get(value), 1.0) for value in first_values}
     if isinstance(raw, (list, tuple)):
-        for item in raw:
-            try:
-                result.append(float(item))
-            except (TypeError, ValueError):
-                result.append(1.0)
-        return result or [1.0] * count
-    try:
-        return [float(raw)] * count
-    except (TypeError, ValueError):
-        return [1.0] * count
+        return {
+            value: (_to_float(raw[index], 1.0) if index < len(raw) else 1.0)
+            for index, value in enumerate(first_values)
+        }
+    single = _to_float(raw, 1.0)
+    return {value: single for value in first_values}
 
 
 def _propertys_tid(task: dict[str, Any]) -> int:
@@ -908,6 +1093,7 @@ def build_draft_from_task_params(
     goods_commit_id: str | int | None = None,
     image_urls: list[str] | None = None,
     client: PddClient | None = None,
+    options: PublishOptions | None = None,
 ) -> GoodsDraft:
     """``task_params``（中文键）→ ``GoodsDraft``。
 
@@ -915,7 +1101,11 @@ def build_draft_from_task_params(
     :param goods_commit_id: 同上
     :param image_urls: 已上传好的主图 + 图集 URL（第一张作主图，其余进 ``gallery``）
     :param client: 传了才会尝试多 SKU（需要拉类目规格名）；不传导则一律单 SKU
+    :param options: 发布参数。只用到 ``detail_via_decoration``——
+        决定详情图是「进 gallery（type=2）」还是「只走 decoration 独立接口」。
+        不传按 ``PublishOptions()`` 的默认值（走独立接口）。
     """
+    opts = options or PublishOptions()
     task = dict(task_params or {})
 
     gid = goods_id if goods_id is not None else _first(task, "goods_id", default=None)
@@ -1027,15 +1217,6 @@ def build_draft_from_task_params(
     # 三档价：参考价（商品级）按倍率算（默认 原价×8），
     # 不再靠「单买价 + 10 元」兜底。业务表若另填了「市场价」且比单买价高，也认它。
     skus = _build_skus(task)
-    single_price = max((sku.price for sku in skus), default=0)
-    market = _price_tiers(price, task)[2] if price else 0
-    explicit_market = _money(
-        task, cents_keys=("市场价", "market_price"), yuan_keys=("市场价元", "market_price_yuan"), key="市场价"
-    )
-    if explicit_market > single_price:
-        market = explicit_market
-    if single_price and market <= single_price:
-        market = single_price + 1000
 
     # 多 SKU：只有显式给了 client（能拉类目规格名）才启用。
     #
@@ -1065,6 +1246,29 @@ def build_draft_from_task_params(
                 "「规格类型信息不一致」（13000005），所以这里直接中止。"
                 "常见原因是类目规格名接口撞频控（40002/54001），冷却后重跑即可。"
             )
+
+    # 参考价必须在**最终 SKU 列表**定下来之后再算（2026-12-07 修）。
+    # 之前 market 在 ``multi`` 替换 ``skus`` 之前就按「首行原价 × 8」算完了，
+    # 于是行价 90 元那条 SKU 的单买价是 360 元、market 却还停在 80 元，
+    # 违反平台「参考价必须高于单买价」的硬规则（submit 直接拒）。
+    single_price = max((sku.price for sku in skus), default=0)
+    market = _price_tiers(price, task)[2] if price else 0
+    explicit_market = _money(
+        task,
+        cents_keys=("市场价", "market_price"),
+        yuan_keys=("市场价元", "market_price_yuan"),
+        key="市场价",
+    )
+    if explicit_market > single_price:
+        market = explicit_market
+    if single_price and market <= single_price:
+        # 兜底：高行价 SKU 会把上限顶上去，补到「最高单买价 + 10 元」
+        market = single_price + 1000
+    if single_price and market <= single_price:  # 防御性断言：兜底失效就是 bug
+        raise PublishError(
+            "商品参考价必须高于最高单买价：market_price=%d 分，最高单买价=%d 分"
+            % (market, single_price)
+        )
 
     from .commit import GalleryImage  # 局部导入：避免循环 import 时的读序问题
 
@@ -1104,6 +1308,27 @@ def build_draft_from_task_params(
 
     # 轮播图必须 1~20 张，且**第一张主图也算轮播图**（image_url 只是封面引用）。
     # 实测漏掉它就会报「商品轮播图数量必须在1-20张之间」。
+    #
+    # **详情图必须进 gallery（type=2）——这是硬约束，不能省**
+    # -----------------------------------------------------
+    # 2026-12-07 照杰哥的想法把详情图改成「只走 decoration/commit/save」，
+    # 实测证明行不通：
+    #
+    #     gallery = 5 张（只有主图）
+    #     decoration/commit/save → 楼层写入成功，17 层，result=true
+    #     submit → CommitError: 商品详情图数量必须在1-100张之间 (100143)
+    #
+    # 结论：**``submit`` 校验的是 ``gallery`` 里 ``type=2`` 的条数**，
+    # ``decorationDetail`` / 独立接口写的楼层它不认。
+    # 这与 2026-12-02 那次「详情图写进 goods_desc → submit 报详情图 0 张」是同一个判据。
+    #
+    # 所以改成 **双写**（两者的并集，不是二选一）：
+    #   - ``gallery`` 带 type=2   → 让 submit 的数量校验通过（**必须**）；
+    #   - ``decorationDetail`` + ``decoration/commit/save`` → 让详情页真的渲染出来。
+    #
+    # ``detail_via_decoration`` 现在的语义是「**额外**再走一遍独立接口」，
+    # 而不是「把 gallery 里的 type=2 省掉」。关掉它只是不调独立接口，
+    # gallery 的 type=2 照样保留。
     gallery: list[GalleryImage] = [GalleryImage(url=u, type=1) for u in main_urls]
     gallery += [GalleryImage(url=u, type=2) for u in detail_urls]
 
@@ -1145,6 +1370,10 @@ def build_draft_from_task_params(
     # ``goods_desc`` 是**纯文本**商品描述（在售商品的真实形态就是这样），不是详情图容器
     goods_desc = str(_first(task, "商品描述", "详情描述", "goods_desc", default="") or "")
 
+    # 属性先组出来，品牌资质要拿它和模板比对（校验不过就直接抛，别等平台 400）
+    _properties = _build_properties(task)
+    _assert_brand_qualified(task, _properties)
+
     return GoodsDraft(
         goods_id=int(gid or 0),
         goods_commit_id=str(commit_id or ""),
@@ -1165,7 +1394,7 @@ def build_draft_from_task_params(
         weight=round(weight_g / 1000.0, 3) if weight_g else 0.0,
         out_goods_sn=str(_first(task, "out_goods_sn", "聚水潭_编码", default="") or ""),
         skus=skus,
-        goods_properties=_build_properties(task),
+        goods_properties=_properties,
         cost_template_id=_resolve_cost_template_id(task, client=client),
         shipment_limit_second=_as_int(
             _first(task, "发货时效秒", "shipment_limit_second", default=172800),
@@ -1177,6 +1406,88 @@ def build_draft_from_task_params(
         ),
         propertys_tid=_propertys_tid(task),
     )
+
+
+def _assert_brand_qualified(task: dict[str, Any], props: list[dict[str, Any]]) -> None:
+    """品牌资质前置校验：类目要求品牌、但店铺没有可用品牌时**直接报错**。
+
+    为什么要在这里拦
+    ----------------
+    影刀流程（`process52`）在选完类目后会读一次「品牌」元素，并且有一条
+    ``IF 没有当前类目的品牌资质`` 的分支。纯接口侧如果照旧把 ``品牌`` 硬塞进
+    ``goods_properties``，结果是：
+
+    - 类目模板里**有**品牌属性、``values.content`` 是**空数组** → 说明这个店铺
+      在该类目下没提交过品牌资质，平台不给任何候选值；
+    - 我们仍塞 ``content: "哇爱"`` 且 ``vid: 0`` → 属性校验过不去，
+      报出来的是一句含糊的「属性校验失败」，看不出根因是资质问题。
+
+    所以这里提前判一次，把「当前类目无品牌资质」这句话直接抛给调用方。
+
+    判定规则（三条，任一命中即报错）
+    --------------------------------
+    1. 模板里有品牌属性（``pid == BRAND_PROPERTY_PID``）、且 ``required`` 为真、
+       但候选值数组为空 → 无资质；
+    2. 模板里有品牌属性，我们给的品牌文本匹配不到任何候选值（``vid`` 落成 0）
+       → 品牌不在该店铺的可选范围内；
+    3. 模板里**没有**品牌属性、但我们强行塞了一条 → 类目不接受品牌，
+       传了会被当成脏字段。
+
+    没给 ``商品属性模板`` 时整体跳过——离线兜底路径本来就没有权威候选值，
+    不该在这里拦住用户。
+    """
+    template = task.get("商品属性模板")
+    if not isinstance(template, dict) or not template:
+        return  # 离线兜底路径，无权威模板可比对
+
+    from ..attr import iter_properties, value_options
+
+    brand_prop: dict[str, Any] | None = None
+    for _module_id, prop in iter_properties(template):
+        # 注意比的是 **``pid``**，不是 ``id``：
+        #   ``id``       → ``goods_properties[].template_pid``，随类目变化
+        #                  （口水巾 342227 / 婴童尿裤 121407）
+        #   ``pid``      → ``goods_properties[].pid``，全平台固定
+        # 品牌固定是 ``pid=5``，用 ``id`` 比会永远找不到（2026-12-07 踩到）。
+        if int(prop.get("pid") or 0) == BRAND_PROPERTY_PID:
+            brand_prop = prop
+            break
+
+    brand_filled = next(
+        (p for p in props if int(p.get("pid") or 0) == BRAND_PROPERTY_PID), None
+    )
+
+    # ① 模板要求品牌，但候选值为空 —— 店铺在这个类目下没有品牌资质
+    if brand_prop is not None and bool(brand_prop.get("required")):
+        options = value_options(brand_prop)
+        if not options:
+            cat_id = _first(task, "cat_id", "类目id", default=0)
+            raise PublishError(
+                "当前类目无品牌资质：类目 cat_id=%s 必填「品牌」，但该店铺在此类目下"
+                "没有任何可选品牌（模板 values 为空）。请先在拼多多后台为该类目提交"
+                "品牌资质，或换一个不需要品牌资质的类目。" % cat_id
+            )
+
+    # ② 塞了品牌，但匹配不到候选值（vid=0 表示自由文本，平台不认）
+    if brand_prop is not None and brand_filled is not None:
+        options = value_options(brand_prop)
+        vid = int(brand_filled.get("vid") or 0)
+        content = str(brand_filled.get("content") or "")
+        if options and not vid:
+            names = [str(o.get("v_value") or o.get("value") or "") for o in options[:8]]
+            raise PublishError(
+                "品牌不在可选范围内：填写的是 %r，但该类目可选的品牌只有 %s。"
+                "请核对飞书「品牌」列，或先在后台提交该品牌的资质。" % (content, names)
+            )
+
+    # ③ 模板不要品牌，我们却塞进去了
+    if brand_prop is None and brand_filled is not None:
+        cat_id = _first(task, "cat_id", "类目id", default=0)
+        raise PublishError(
+            "当前类目不接受品牌属性：cat_id=%s 的属性模板里没有「品牌」这一项，"
+            "但任务数据里填了品牌 %r。请把飞书「品牌」列清空，或换类目。"
+            % (cat_id, brand_filled.get("content"))
+        )
 
 
 def _resolve_cost_template_id(task: dict[str, Any], *, client: Any | None = None) -> int:
@@ -1231,6 +1542,134 @@ def _download(url: str, target: Path, *, headers: dict[str, str], timeout: float
     return target
 
 
+def _prepare_upload_item(
+    index: int,
+    text: str,
+    *,
+    options: PublishOptions,
+    tmp_dir: Path,
+) -> Path | None:
+    """把一条待上传输入落成本地文件路径；已托管的 URL 返回 ``None``（无需上传）。
+
+    单独抽出来是为了让「准备本地文件」和「上传」两段可以在并发版里拆开跑：
+    下载远程图也是 IO，没必要卡在串行队列里。
+
+    ``tmp_dir`` 由 :func:`resolve_image_urls` 用 ``TemporaryDirectory`` 建好并负责
+    清理——本函数只往里写文件，不做删除（2026-12-07 修：原来是 ``mkdtemp``
+    懒建、从不清理，残片会在系统 temp 里越积越多）。
+    """
+    if text.startswith(("http://", "https://")):
+        if _is_pdd_hosted(text):
+            return None
+        suffix = Path(urlparse(text).path).suffix or ".jpg"
+        local = tmp_dir / f"img-{index}{suffix}"
+        _download(text, local, headers=options.download_headers)
+        return local
+
+    candidate = Path(text)
+    if options.asset_dir is not None and not candidate.is_absolute():
+        candidate = Path(options.asset_dir) / candidate
+    if not candidate.is_file():
+        raise PublishError(f"图片不存在: {text}")
+    return candidate
+
+
+def _upload_one(
+    index: int,
+    total: int,
+    local: Path,
+    *,
+    galerie: PddGalerie,
+    options: PublishOptions,
+    tail_jitter_sec: float = 0.0,
+    signature: str | None = None,
+    semaphore: threading.Semaphore | None = None,
+) -> str:
+    """在某个工作线程里上传一张图，返回拼多多图床 URL。
+
+    完整走一遍三段式：``get_signature`` → ``get_upload_host`` → ``store_image``。
+    只碰 ``galerie`` 自己的状态（``bucket_tag`` / ``file_host``），不改调用方的
+    循环变量，所以多线程同时进来是安全的。
+
+    ``semaphore``：**整段上传的并发闸门**。线程池大小只决定「排几个队」，
+    真正同时打平台的速率由这个信号量决定。为什么两套并存：
+    线程池开大一点能隐藏单个线程的等待，信号量则精确控制对平台的瞬时压力。
+
+    ``signature``：预取签名。**当前调用方一律传 None**（2026-12-07 实测
+    预取会因签名老化导致靠后的图必失败），保留参数是为了将来若找到
+    更短的签名有效期模型还能用。
+
+    **重试策略**
+    -----------
+    ``401``（签名失效）和 ``48143``（非法请求）都可重试——这两者本质都是
+    「这次的签名/请求不合法」，换一个新签名重来就行，图片本身没传上去，
+    重传不会产生副作用。
+
+    每次重试前**清空 ``signature``**，强制重新走 ``get_signature``。
+
+    ``tail_jitter_sec``：传完在本线程里随机等一小会儿再返回。必须放在线程内
+    ——放到调用方的 ``as_completed`` 循环里就变成串行等待了。
+
+    异常不吞：重试仍失败就抛出，由调用方汇总成「有 N 张失败」。
+    """
+    galerie.bucket_tag = options.gallery_bucket_tag or galerie.bucket_tag
+    started = time.time()
+
+    def _do_with_signature() -> str:
+        if signature is None:
+            return galerie.upload_image(local)
+        body = galerie.store_image(signature, local)
+        url = galerie._extract_url(body)
+        if not url:
+            raise GalerieError("store_image 响应里找不到图片 URL", body=body)
+        return url
+
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            # 整段（取签 + 传图）都在闸门内，这样对平台的瞬时并发才真的受控
+            if semaphore is not None:
+                with semaphore:
+                    url = _do_with_signature()
+            else:
+                url = _do_with_signature()
+            break
+        except Exception as exc:  # noqa: BLE001 — 只对可重试错误重来
+            status = getattr(exc, "status_code", None)
+            code = getattr(exc, "code", None)
+            retriable = status == 401 or code == 48143
+            if not retriable or attempt >= 2:
+                raise
+            last_error = exc
+            backoff = 0.6 * (attempt + 1) + random.uniform(0, 0.6)
+            logger.warning(
+                "步骤:图片上传重试 第 %d/%d 张 %s（第 %d 次，等 %.1fs，status=%s code=%s）",
+                index + 1,
+                total,
+                local.name,
+                attempt + 1,
+                backoff,
+                status,
+                code,
+            )
+            time.sleep(backoff)
+            # 重试必须重新取签：旧签名已被用掉或判失效
+            signature = None
+    else:  # pragma: no cover — 循环里 break / raise 已覆盖所有路径
+        raise PublishError("图片上传重试耗尽: %s" % (last_error,))
+
+    logger.info(
+        "步骤:图片上传完成 第 %d/%d 张 %s 耗时 %.1fs",
+        index + 1,
+        total,
+        local.name,
+        time.time() - started,
+    )
+    if tail_jitter_sec > 0:
+        time.sleep(random.uniform(0, tail_jitter_sec))
+    return url
+
+
 def resolve_image_urls(
     images: list[str],
     *,
@@ -1242,47 +1681,167 @@ def resolve_image_urls(
 
     - 已经是 ``pfs.pinduoduo.com`` / ``img.pddpic.com`` 的地址直接复用；
     - 本地文件直接走三段式上传；
-    - 远程地址先下载到 ``asset_dir``，再上传（素材域名不同但接口一样）。
+    - 远程地址先下载到**临时目录**，再上传（素材域名不同但接口一样）。
 
-    每传完一张按 ``options.upload_interval_sec`` 随机歇一下：一口气连传几十张
-    会回 54001（操作太过频繁），而这步失败会拖垮整条上架。最后一张不等。
+    **临时目录的生命周期就是这一次调用**（2026-12-07 修）：远程图落在
+    ``TemporaryDirectory`` 里，上传完（或下载/上传任一步失败）都会连同残片一起删掉。
+    之前用 ``mkdtemp`` 建了就不清理，常驻 worker 只要持续处理外链图就会把系统
+    temp 撑满。
     """
-    out: list[str] = []
-    tmp_dir = None
+    with tempfile.TemporaryDirectory(prefix="pdd-img-") as tmp:
+        return _resolve_image_urls(
+            images,
+            galerie=galerie,
+            options=options,
+            client=client,
+            tmp_dir=Path(tmp),
+        )
+
+
+def _resolve_image_urls(
+    images: list[str],
+    *,
+    galerie: PddGalerie,
+    options: PublishOptions,
+    client: PddClient | None = None,
+    tmp_dir: Path,
+) -> list[str]:
+    """``resolve_image_urls`` 的实现体；``tmp_dir`` 由外壳创建并负责清理。
+
+    **并发上传（2026-12-07 加）**
+    ----------------------------
+    串行跑 22 张实测 265 秒，占了整单 88%——瓶颈全在这一步。三段式里前两段
+    （``get_signature`` / ``get_endpoint``）是毫秒级的小 JSON，第三段
+    ``v3/store_image`` 才是把几 MB 图片字节灌上去，所以真正值得并行的是它。
+    这里直接把整段 ``upload_image`` 丢进 ``ThreadPoolExecutor``：
+
+    - 并发数取 ``options.upload_concurrency``（默认 3，见该字段的说明）；
+    - **返回顺序与输入顺序严格一致**：先在结果数组里占好位，谁传完就往对应下标
+      回填，最后按序过滤掉空位——gallery 的第 N 张必须还是第 N 张；
+    - 并发 > 1 时不再按 ``upload_interval_sec`` 逐张 sleep（多线程下「第几张」
+      这个概念已经乱了），改为在**每张传完**后抖一下 0–0.5 秒，把尾部请求打散；
+    - 并发 = 1 时行为与改动前完全一致，方便排查风控。
+
+    哪一张失败整步就失败（上架少一张主图比整单失败更糟），错误信息里带上
+    第几张和第几张的文件名。
+    """
+    concurrency = max(1, int(getattr(options, "upload_concurrency", 1) or 1))
     low, high = (options.upload_interval_sec or (0.0, 0.0))[:2]
     low, high = max(0.0, float(low)), max(0.0, float(high))
+    total = len(images)
+
+    # slots 用「下标 → URL」占位，保证输出顺序 = 输入顺序（并发完成顺序是乱的）
+    slots: list[str | None] = [None] * total
+    # 待上传项：(原下标, 本地文件路径)
+    pending: list[tuple[int, Path]] = []
+
+    # ── 第一段：分类 + 下载远程图（顺序做，模板目录只建一次）──────────
     for index, item in enumerate(images):
         text = str(item or "").strip()
         if not text:
             continue
-
-        if text.startswith(("http://", "https://")) and _is_pdd_hosted(text):
-            out.append(text)
-            continue
-
-        local: Path | None = None
-        if text.startswith(("http://", "https://")):
-            if tmp_dir is None:
-                tmp_dir = Path(tempfile.mkdtemp(prefix="pdd-img-"))
-            suffix = Path(urlparse(text).path).suffix or ".jpg"
-            local = tmp_dir / f"img-{index}{suffix}"
-            _download(text, local, headers=options.download_headers)
+        local = _prepare_upload_item(
+            index, text, options=options, tmp_dir=tmp_dir
+        )
+        if local is None:
+            slots[index] = text  # 已托管，直接复用
         else:
-            candidate = Path(text)
-            if options.asset_dir is not None and not candidate.is_absolute():
-                candidate = Path(options.asset_dir) / candidate
-            if not candidate.is_file():
-                raise PublishError(f"图片不存在: {text}")
-            local = candidate
+            pending.append((index, local))
 
-        galerie.bucket_tag = options.gallery_bucket_tag or galerie.bucket_tag
-        out.append(galerie.upload_image(local))
-        if high > 0 and index + 1 < len(images):
-            pause = random.uniform(low, max(low, high))
-            if pause > 0:
-                logger.info("步骤:上传间隔 %.1fs（第 %d/%d 张）", pause, index + 1, len(images))
-                time.sleep(pause)
-    return out
+    if not pending:
+        return [u for u in slots if u]
+
+    # ── 第二段：并发上传 ────────────────────────────────────────────
+    if concurrency <= 1 or len(pending) <= 1:
+        # 串行：保留原行为（含逐张 sleep），排查风控时按这个跑
+        for done, (index, local) in enumerate(pending, start=1):
+            slots[index] = _upload_one(
+                index, total, local, galerie=galerie, options=options
+            )
+            if high > 0 and done < len(pending):
+                pause = random.uniform(low, max(low, high))
+                if pause > 0:
+                    logger.info("步骤:上传间隔 %.1fs（%d/%d）", pause, done, len(pending))
+                    time.sleep(pause)
+        return [u for u in slots if u]
+
+    started = time.time()
+
+    # ── 2026-12-07 第二轮修正：放弃「签名预取」 ─────────────────────
+    #
+    # 上一版把签名改由主线程串行预取，想避开「多线程同时抢签名」。实测失败：
+    #
+    #   14:46:05 开始预取 → 14:48:08 完成 n=26     ← 整整 123 秒
+    #   平均 4.7 秒/个签名（原先串行上传是 15 秒/张，签名占三分之一）
+    #
+    # 两个原因：
+    #   ① ``get_signature`` 打的是 ``mms.pinduoduo.com``（要 Cookie 上下文），
+    #      本身就有服务端节流，不是「几 KB 的小 JSON 毫秒级」；
+    #   ② 预取把 26 个签名攒在手里，**越靠后的越可能已经失效** —— 第 15 张
+    #      用的 ``signatures[14]`` 是 60 多秒前取的，连试 3 次都被拒 48143。
+    #
+    # 所以退回「每张上传时现取签名」，但用**信号量**把「取签 + 传图」整段限流。
+    # 信号量而不是线程池大小，是因为线程池只是调度窗口；真正打平台的速率
+    # 由信号量决定，两者分开才好单独调。
+    # 信号量而不是线程池大小，是因为线程池只是调度窗口；真正打平台的速率
+    # 由信号量决定，两者分开才好单独调。**信号量取平台上限，不是线程池大小**
+    # ——拿线程池大小当信号量，配置 5 就仍会 5 路并发打平台，照样 401。
+    platform_limit = max(1, int(getattr(options, "upload_platform_limit", 3) or 3))
+    semaphore = threading.Semaphore(platform_limit)
+    logger.info(
+        "步骤:图片并发上传 待传=%d 线程池=%d 平台上限=%d",
+        len(pending),
+        concurrency,
+        platform_limit,
+    )
+
+    errors: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(concurrency, len(pending)),
+        thread_name_prefix="pdd-upload",
+    ) as pool:
+        # **提交错峰**：不要让 N 个线程在同一毫秒一起把请求打出去。
+        # 实测 ``store_image`` 瞬时并发一过 3 就回 401 / 48143。
+        stagger = 0.12 if concurrency > 1 else 0.0
+        future_map = {}
+        for seq, (index, local) in enumerate(pending):
+            if stagger and seq:
+                time.sleep(stagger)
+            future_map[
+                pool.submit(
+                    _upload_one,
+                    index,
+                    total,
+                    local,
+                    galerie=galerie,
+                    options=options,
+                    # 尾部抖动放在线程里并发进行，不能放到下面的收集循环（那会串行）
+                    tail_jitter_sec=0.5,
+                    # 不再传预取签名：让每张自己现取，避免签名老化
+                    signature=None,
+                    semaphore=semaphore,
+                )
+            ] = (index, local)
+        for future in concurrent.futures.as_completed(future_map):
+            index, local = future_map[future]
+            try:
+                slots[index] = future.result()
+            except Exception as exc:  # noqa: BLE001 — 收集后统一报，同时保留其他张的结果
+                errors.append("第 %d 张 %s: %s: %s" % (index + 1, local.name, type(exc).__name__, exc))
+                logger.error("步骤:图片上传失败 第 %d/%d 张 %s %s", index + 1, total, local.name, exc)
+    elapsed = time.time() - started
+    logger.info(
+        "步骤:图片并发上传结束 成功=%d 失败=%d 耗时=%.1fs",
+        len(pending) - len(errors),
+        len(errors),
+        elapsed,
+    )
+    if errors:
+        raise PublishError(
+            "图片上传有 %d 张失败（并发=%d）：\n  %s"
+            % (len(errors), concurrency, "\n  ".join(errors[:10]))
+        )
+    return [u for u in slots if u]
 
 
 # ─────────────────────────────────────────────────────── 主流程
@@ -1699,6 +2258,59 @@ def publish_from_task_params(
         report["goods_id"] = int(goods_id)
         report["goods_commit_id"] = str(commit_id)
 
+        # ②.5 白底图登记到素材中心（``material/createDraft``）
+        #
+        # **为什么必须调**（2026-12-07 抓包对照后确认）：
+        # 早先只把白底图 URL 写进 ``goodsCommit/action/edit`` 的
+        # ``prefillWhitePic`` 字段。保存能成功、商品能上架，但**素材中心里没有
+        # 这条记录**——后台「商品素材」位置是空的，等于白底图没传。
+        #
+        # 前端在商品编辑页选完白底图会发两个请求：
+        #   ① ``file.pinduoduo.com/v3/store_image``          传图床（我们已有）
+        #   ② ``mms.pinduoduo.com/giraffe/mms/material/createDraft``  登记素材
+        # 第 ② 步我们一直没做，缺的就是它。
+        #
+        # 顺序：必须在 ``create_new`` **之后**（接口要 goods_id），
+        # 在 ``save`` **之前**（save 会校验素材位）。
+        #
+        # 失败不阻断主流程：白底图缺失只影响后台素材展示与部分类目审核，
+        # 商品本身能上架；直接把整单弄挂不划算。报告里记 ``white_material``。
+        white_url = str(task.get("白底图") or "").strip()
+        if white_url.startswith(("http://", "https://")) and int(goods_id or 0):
+            try:
+                from ..material import register_white_pic
+
+                # 类目此时已由 ``_resolve_category`` 填进 task，直接用
+                white_cat_ids = task.get("cat_ids") or None
+                white_res = register_white_pic(
+                    client,
+                    int(goods_id),
+                    url=white_url,
+                    cat_ids=list(white_cat_ids) if white_cat_ids else None,
+                )
+                logger.info(
+                    "步骤:白底图已登记素材中心 ok=%s verified=%s",
+                    white_res.get("ok"),
+                    white_res.get("verified"),
+                )
+                _step(
+                    report,
+                    "white_material",
+                    ok=white_res.get("ok"),
+                    verified=white_res.get("verified"),
+                )
+            except Exception as exc:  # noqa: BLE001 — 素材登记失败不拖垮整单
+                logger.warning(
+                    "步骤:白底图登记素材中心失败（继续）%s: %s", type(exc).__name__, exc
+                )
+                _step(
+                    report,
+                    "white_material",
+                    error="%s: %s" % (type(exc).__name__, exc),
+                )
+        else:
+            _step(report, "white_material", skipped=True, reason="没有白底图 URL")
+
         # ③ 组装 157 字段（传 client 后才会尝试多 SKU：需要拉类目规格名）
         draft = build_draft_from_task_params(
             task,
@@ -1706,6 +2318,7 @@ def publish_from_task_params(
             goods_commit_id=commit_id,
             image_urls=image_urls,
             client=cli,
+            options=opts,
         )
         body = build_body(draft)
         _step(
@@ -1726,49 +2339,105 @@ def publish_from_task_params(
         )
         _step(report, "save", result=saved.get("result") if isinstance(saved, dict) else saved)
 
-        # ⑤ 正式提交
-        # **不再写素材中心短标题（type=4）**：2026-12-05 业务确认「拼多多没有短标题」，
-        # 二次加工数据时这一列直接忽略。之前每次都尝试写，而 ``material/create``
-        # 对全新 ``create_new`` 壳必然回 ``40002 操作太过频繁``（平台侧素材中心
-        # 还没这商品的行），三次重试白烧 104 秒，且写不写都不影响 submit
-        # ——实测手动建的商品素材中心里只有 type=1 白底图、没有 type=4 短标题，
-        # 照样上架成功。
-        if opts.do_submit:
-            short_title = None
-            _step(report, "short_title", skipped=True, reason="拼多多不使用短标题")
+        # ④.5 详情图楼层：走 ``decoration/commit/save`` 单独提交
+        #
+        # 为什么单独一步（2026-12-07 杰哥要求）：
+        # ``goodsCommit/action/edit`` 里带的 ``decorationDetail`` 虽然服务端认，
+        # 但那是「保存商品时顺带存一下」，真正的商详写入口是
+        # ``decoration/commit/save``——它有独立的 goods_id + commit_id 上下文，
+        # 写完能立刻用 ``decoration/commit/query/V2`` 回读确认楼层数。
+        #
+        # 这一步必须在 ``save`` **之后**（商品得先有草稿记录），
+        # 在 ``submit`` **之前**（submit 会校验详情图数量）。
+        #
+        # 失败不阻断 submit：详情图缺失会让商品详情页空白，但商品本身能上架；
+        # 直接抛异常反而把「能上的商品」弄成「整单失败」。
+        # 报告里记 ``decoration_save`` 便于事后补图。
+        #
+        # 三个前置条件都满足才走独立接口：
+        #   1. 真有楼层可写（``draft.decoration_detail`` 非空——量不出宽高的层
+        #      在 ``build_draft_from_task_params`` 里已被跳过，不会有空壳楼层）；
+        #   2. 开关打开（``PDD_DETAIL_VIA_DECORATION``，默认开）；
+        #   3. 有 ``goods_id`` 且 ``client`` 可用——``client`` 是可选参数，
+        #      没传时 ``save_image_floors`` 连不上接口，直接跳过更清楚。
+        #
+        # 注意用 ``draft.decoration_detail`` 而不是某个叫 ``floors`` 的变量：
+        # ``floors`` 是 ``build_draft_from_task_params`` 的局部变量，
+        # 到这一层已经装进 draft 了（2026-12-07 在这里踩过 NameError）。
+        floors = list(draft.decoration_detail or [])
+        if floors and opts.detail_via_decoration and int(draft.goods_id or 0) and client is not None:
             try:
-                submitted = _with_retry(
-                    lambda: gc.submit(body),
+                from ..decorate import save_image_floors
+
+                floor_payload = [
+                    {
+                        "url": str(f.get("content_list", [{}])[0].get("img_url") or ""),
+                        "width": int(f.get("content_list", [{}])[0].get("width") or 0),
+                        "height": int(f.get("content_list", [{}])[0].get("height") or 0),
+                    }
+                    for f in floors
+                    if f.get("content_list")
+                ]
+                floor_payload = [p for p in floor_payload if p["url"]]
+                deco = _with_retry(
+                    lambda: save_image_floors(
+                        client,
+                        goods_id=int(draft.goods_id),
+                        goods_commit_id=draft.goods_commit_id,
+                        images=floor_payload,
+                    ),
                     retries=opts.retries,
                     backoff=opts.retry_backoff_sec,
-                    what="submit",
+                    what="decoration/commit/save",
                 )
-            except CommitError as exc:
-                # 1000132 = 素材中心短标题不合规。业务已确定拼多多不用短标题，
-                # 这里的补写只作为「平台硬要」时的最后兜底，不再在正常路径上跑。
-                if "1000132" not in str(exc):
-                    raise
-                _step(report, "submit", retry_reason="1000132 短标题", short_title=short_title)
-                short_title = _ensure_short_title(
-                    cli,
-                    int(goods_id),
-                    draft.tiny_name or draft.goods_name,
+                logger.info(
+                    "步骤:详情图楼层已单独提交 goods_id=%s 楼层=%d",
+                    draft.goods_id,
+                    len(floor_payload),
+                )
+                _step(
                     report,
-                    force=True,
+                    "decoration_save",
+                    floors=len(floor_payload),
+                    result=(deco.get("result") if isinstance(deco, dict) else None),
                 )
-                submitted = _with_retry(
-                    lambda: gc.submit(body),
-                    retries=opts.retries,
-                    backoff=opts.retry_backoff_sec,
-                    what="submit(retry)",
+            except Exception as exc:  # noqa: BLE001 — 详情图失败不拖垮整单
+                logger.warning(
+                    "步骤:详情图楼层单独提交失败（继续 submit）%s: %s",
+                    type(exc).__name__,
+                    exc,
                 )
+                _step(report, "decoration_save", error="%s: %s" % (type(exc).__name__, exc))
+
+        # ⑤ 正式提交
+        # **不写素材中心短标题（type=4）**：2026-12-05 业务确认「拼多多没有短标题」，
+        # 二次加工数据时这一列直接忽略（见 ``build_draft_from_task_params`` 里
+        # ``tiny_name = ""``）。之前每次都尝试写，而 ``material/create`` 对全新
+        # ``create_new`` 壳必然回 ``40002 操作太过频繁``（平台侧素材中心还没这商品
+        # 的行），三次重试白烧 104 秒，且写不写都不影响 submit ——实测手动建的商品
+        # 素材中心里只有 type=1 白底图、没有 type=4 短标题，照样上架成功。
+        #
+        # 同理**不再保留「submit 报 1000132 就补写短标题重试」的兜底**：
+        # 那条兜底原先靠 ``if "1000132" not in str(exc)`` 判错误码，而
+        # ``CommitError``/``PddApiError`` 都没重写 ``__str__``，``str(exc)`` 只有
+        # 构造时传入的 message（``client.parse_response`` 的文案是
+        # ``接口返回 success=false: {error_msg}``，不含 ``error_code``），所以判据
+        # 恒为真、分支永远进不去——属于「看着有保护、实际没有」的死代码。
+        # 业务已定不做短标题，直接删掉比留个跑不到的假兜底更清楚：
+        # 真报 1000132 时就按 ``ERROR_HINTS[1000132]`` 的处置走（联系类目运营）。
+        if opts.do_submit:
+            submitted = _with_retry(
+                lambda: gc.submit(body),
+                retries=opts.retries,
+                backoff=opts.retry_backoff_sec,
+                what="submit",
+            )
             _step(
                 report,
                 "submit",
                 result=submitted.get("result") if isinstance(submitted, dict) else submitted,
             )
             report["submitted"] = True
-            report["short_title"] = short_title
         else:
             _step(report, "submit", skipped=True, reason="do_submit=false（仅保存草稿）")
             report["submitted"] = False
@@ -1808,8 +2477,42 @@ def publish_from_task_params(
 
 
 def dump_report(report: dict[str, Any], path: str | Path) -> Path:
-    """把报告写成 JSON（父目录自动建）。"""
+    """把报告写成 JSON（父目录自动建）。
+
+    落盘前做两件收尾：
+
+    1. 把最后一条步骤的耗时补上（否则最后一步永远停在 0，因为要等「下一条」
+       才能算出区间）；
+    2. 删掉 ``_last_step_mono`` 这类以下划线开头的内部记账字段——它们是
+       ``time.monotonic()`` 的瞬时值，对读报告的人没有意义，留着只会让人以为
+       那是业务字段。
+    """
+    report.pop("_last_step_mono", None)
+    steps = report.get("steps") or []
+    if steps and "elapsed_sec" not in steps[-1]:
+        # 最后一步没有「下一条」来收尾，用 started_at→finished_at 兜个底
+        try:
+            started = _parse_at(report.get("started_at"))
+            finished = _parse_at(report.get("finished_at"))
+            if started and finished and finished >= started:
+                steps[-1]["elapsed_sec"] = round((finished - started).total_seconds(), 3)
+        except Exception:  # noqa: BLE001 — 兜底失败就留空，不影响主报告
+            pass
+
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return target
+
+
+def _parse_at(value: Any) -> Any:
+    """把 ``_now()`` 产出的 ISO 字符串解析回 ``datetime``；解析不了返回 ``None``。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None

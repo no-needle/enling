@@ -369,3 +369,127 @@ def set_short_title(
         )
     return upload_material(client, goods_id, type_=type_, content=text)
 
+
+# ──────────────────────────────────────────────────────────────
+# 商品编辑页的素材登记（createDraft）
+#
+# 为什么需要另一条路径
+# --------------------
+# ``upload_material`` 走的是 ``/material/create`` + ``source=4``，
+# 那是**商品素材页人工上传**的形态。而上架流程走的是**商品编辑页**，
+# 前端调的是另一个接口（2026-12-07 抓包确认）：
+#
+#     POST /giraffe/mms/material/createDraft
+#     {
+#       "content":  "https://pfs.pinduoduo.com/L90k...jpeg",  # 图床 URL
+#       "type":     1,            # 1 = 白底图
+#       "source":   2,            # 2 = 直接给图床 URL（非本地上传）
+#       "cat_id_1": 14740,        # 四级类目逐级给
+#       "cat_id_2": 14754,
+#       "cat_id_3": 23205,
+#       "cat_id_4": null,         # 三级体系下恒 null，传 0 会被判类目不完整
+#       "goods_id": 1039355475550
+#     }
+#
+# **不登记会怎样**：白底图只写进 ``goodsCommit/action/edit`` 的
+# ``prefillWhitePic`` 字段，保存能成功、商品能上架，但素材中心里没有这条记录
+# —— 后台「商品素材」位置是空的，等于没传（2026-12-07 实测确认）。
+# ──────────────────────────────────────────────────────────────
+
+# 商品编辑页的素材登记（写）。
+MATERIAL_CREATE_DRAFT_PATH = "/giraffe/mms/material/createDraft"
+
+# ``source``：编辑页上传拿的是图床 URL，固定 2。
+# 注意与 ``upload_material`` 的默认值 4（素材页人工上传）不同，别混用。
+EDIT_PAGE_SOURCE = 2
+
+
+def _edit_page_cat_ids(cat_ids: list[int] | tuple[int, ...] | None) -> dict[str, Any]:
+    """把 4 段 ``cat_ids`` 摊成素材接口要的 ``cat_id_1..4``。
+
+    两种表示别混用：
+    - ``goodsCommit/action/edit`` 要 ``[一级, 二级, 三级, 0]``（第 4 位是数字 0）；
+    - 素材接口要**四个独立键**，且第 4 个是 ``null``——传 0 会被判类目不完整。
+
+    抓包里 ``cat_id_4`` 就是 ``null``，这里照抄。
+    """
+    seq: list[Any] = list(cat_ids or [])
+    while len(seq) < 4:
+        seq.append(None)
+    return {
+        "cat_id_1": seq[0],
+        "cat_id_2": seq[1],
+        "cat_id_3": seq[2],
+        "cat_id_4": None,
+    }
+
+
+def create_draft_material(
+    client: PddClient,
+    goods_id: int,
+    *,
+    content: str,
+    type_: int = DEFAULT_MATERIAL_TYPE,
+    cat_ids: list[int] | tuple[int, ...] | None = None,
+) -> dict[str, Any]:
+    """商品编辑页登记一条素材（``material/createDraft``）。
+
+    :param goods_id: 商品 id，必须先 ``create_new`` 拿到
+    :param content: 图床 URL（``galerie.store_image`` 的产物）
+    :param type_: 素材类型，默认 1（白底图）
+    :param cat_ids: 四级类目；不给就只传 ``goods_id``
+    """
+    text = str(content or "").strip()
+    if not text.startswith(("http://", "https://")):
+        raise MaterialError(
+            "createDraft 的 content 必须是图床 URL，收到: %r" % (content,), body={}
+        )
+    body: dict[str, Any] = {
+        "content": text,
+        "type": int(type_),
+        "source": EDIT_PAGE_SOURCE,
+        "goods_id": int(goods_id),
+    }
+    body.update(_edit_page_cat_ids(cat_ids))
+    return client.api_post(MATERIAL_CREATE_DRAFT_PATH, json_body=body)
+
+
+def register_white_pic(
+    client: PddClient,
+    goods_id: int,
+    *,
+    url: str,
+    cat_ids: list[int] | tuple[int, ...] | None = None,
+    verify: bool = True,
+) -> dict[str, Any]:
+    """白底图登记一步到位：``createDraft`` →（可选）``goodsMaterialInfo`` 回读。
+
+    :param verify: 登记完立刻回读确认。回读失败不算登记失败（素材中心有缓存
+        延迟），只在结果里标 ``verified=False``。
+
+    :return: ``{"ok": bool, "created": ..., "verify": ..., "verified": bool}``
+    """
+    result: dict[str, Any] = {
+        "ok": False,
+        "created": None,
+        "verify": None,
+        "verified": False,
+    }
+    result["created"] = create_draft_material(
+        client, goods_id, content=url, cat_ids=cat_ids
+    )
+    result["ok"] = True
+    if not verify:
+        return result
+
+    try:
+        info = get_goods_material(client, goods_id, type_=DEFAULT_MATERIAL_TYPE)
+        result["verify"] = info
+        # 判定宽松：回读里能看到这张图的文件名片段就算登记成功。
+        # 不猜具体字段名——不同类目返回结构不一样，硬判会误报。
+        tail = url.rsplit("/", 1)[-1][:24]
+        result["verified"] = tail in str(info.get("result") or "")
+    except Exception as exc:  # noqa: BLE001 — 回读失败只记录，不影响登记结论
+        result["verify"] = {"error": "%s: %s" % (type(exc).__name__, exc)}
+    return result
+

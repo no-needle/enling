@@ -123,10 +123,23 @@ class AutoRunOptions:
     shop: str | None = None
     # account：多账号 Session 别名（``pdd/.pdd_sessions/<别名>.json``）。
     # 拼多多有「店铺名」和「登录账号别名」不是一回事的场景（一个账号管多店），
-    # 所以两者分开；不给 account 就用 shop 当别名去找 Session 文件。
+    # 所以两者分开；不给 account 就用 shop 去反查别名。
     account: str | None = None
     cdp_url: str | None = None
     session_path: str | Path | None = None
+    # auto_login：会话掉线时**自动刷新**。
+    # ``ensure_login`` 的策略是「先探针、必要才登录」——已登录时只多一次只读请求，
+    # 掉线了才开浏览器/走登录流程。关掉它就退化成「读文件即用」，
+    # Cookie 一过期整单直接报「会话已过期」（2026-12-07 踩到）。
+    auto_login: bool = True
+    # 登录凭据（走账密登录时用）。
+    # **注意：``login_account`` 是拼多多登录账号名（手机号/账号），
+    # 不是 session 别名 ``pdd_哇爱旗舰店``**——两者完全不同，别混用。
+    # 都不给就从环境变量 ``PDD_LOGIN_ACCOUNT`` / ``PDD_LOGIN_PASSWORD`` 取。
+    login_account: str | None = None
+    login_password: str | None = None
+    # 登录用的手机号（走短信验证码时用），不给则取 PDD_LOGIN_PHONE。
+    login_phone: str | None = None
 
     # ── 草稿复用 ───────────────────────────────────────────────────
     # 给了 goods_id + commit_id 就编辑已有草稿，不新建壳（避免后台堆空壳）
@@ -171,6 +184,178 @@ class AutoRunOptions:
 # ─────────────────────────────────────────────────── 准备动作
 
 
+def _sync_cookies_to_browser(cli: PddClient, *, cdp_url: str | None = None) -> dict[str, Any]:
+    """把 Session 文件里的 Cookie 灌进已启动的 Chrome，并验证浏览器里确实登录了。
+
+    为什么需要这一步
+    ----------------
+    ``ensure_login`` 的 ``mode=reuse`` 只做**一次 HTTP 探针**（拿磁盘 Cookie 请求
+    一个只读接口），有效就返回，**全程不碰浏览器**。但后续上架链路要的
+    ``anti-content`` 是从**浏览器发出的请求头**里抓的——
+
+    - 浏览器是新拉起的 ``.chrome_automation_profile``：里面一条拼多多 Cookie 都没有，
+      打开就是登录页，抓不到任何 ``mms.pinduoduo.com`` 请求；
+    - 浏览器是旧的但 Cookie 早过期：同样停在登录页。
+
+    两种情况下 ``capture_via_cdp`` 都会超时失败，然后类目/属性一路降级。
+
+    所以这里把磁盘 Cookie 通过 CDP 注入浏览器（等价于人工登录后浏览器里的状态），
+    再打开商家后台确认**没被踢回登录页**。注入是幂等的：重复跑只是覆盖同名 Cookie。
+
+    :return: ``{"ok": bool, "cookie_count": int, "url": str, "reason": str}``
+    """
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:  # pragma: no cover
+        return {"ok": False, "cookie_count": 0, "url": "", "reason": "未安装 playwright"}
+
+    from ..anti_content import resolve_cdp_url_for_anti
+
+    cdp = resolve_cdp_url_for_anti(cdp_url)
+
+    # 转成 Playwright ``add_cookies`` 要的形状。
+    # ``expires`` 为 -1（会话 Cookie）时 Playwright 要 None，传 -1 会报参数错误。
+    cookies: list[dict[str, Any]] = []
+    for c in cli.session.cookies:
+        if not c.name:
+            continue
+        expires = c.expires
+        cookies.append(
+            {
+                "name": c.name,
+                "value": c.value or "",
+                "domain": c.domain or ".pinduoduo.com",
+                "path": c.path or "/",
+                "expires": None if expires in (None, -1) else float(expires),
+                "httpOnly": False,
+                "secure": bool(c.secure),
+                "sameSite": "Lax",
+            }
+        )
+    if not cookies:
+        return {"ok": False, "cookie_count": 0, "url": "", "reason": "Session 里没有 Cookie"}
+
+    result: dict[str, Any] = {"ok": False, "cookie_count": len(cookies), "url": "", "reason": ""}
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(cdp)
+            contexts = browser.contexts
+            ctx = contexts[0] if contexts else browser.new_context()
+            ctx.add_cookies(cookies)
+
+            page = ctx.new_page()
+            # 用商品列表页做验证：未登录会被 302 到 /login，已登录会停在 goods 页。
+            page.goto(
+                "https://mms.pinduoduo.com/goods/goods_list",
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            page.wait_for_timeout(1500)
+            url = page.url or ""
+            result["url"] = url
+            # 判定：URL 里带 /login 就是没登录；同时看一眼有没有 PASS_ID
+            has_pass = any(c.get("name") == "PASS_ID" for c in ctx.cookies())
+            logged_in = "/login" not in url.lower() and has_pass
+            result["ok"] = logged_in
+            if not logged_in:
+                result["reason"] = "注入 Cookie 后浏览器仍停在登录页（Cookie 可能已失效）"
+            try:
+                page.close()
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as exc:  # noqa: BLE001 — 注入失败不阻断，交给后续环节报真因
+        result["reason"] = "%s: %s" % (type(exc).__name__, exc)
+    return result
+
+
+def _ensure_browser(opts: AutoRunOptions, *, shop: str) -> dict[str, Any]:
+    """拉起带 CDP 的 Chrome，返回 ``ensure_automation_chrome_cdp`` 的结果。
+
+    为什么在**登录之前**做这一步
+    ---------------------------
+    登录和 anti-content 采集都要往同一个 CDP 端口上附着浏览器。谁先起谁负责，
+    但顺序必须是「浏览器 → 登录 → 采集」：
+
+    - 浏览器没起就调 ``ensure_login``：它能自己起（``auto_launch=True``），
+      但用的是登录模块自己的 profile 逻辑，和后续 anti-content 采集用的可能
+      不是同一个窗口；
+    - 浏览器没起就采 anti-content：直接 ``ECONNREFUSED``，类目/属性全部降级。
+
+    所以统一在这里起，后面两步都复用这个窗口。
+
+    用 ``ensure_automation_chrome_cdp``（不是 ``ensure_chrome_cdp``）的原因：
+    前者固定 ``.chrome_automation_profile`` + ``prefer_default_profile=False``，
+    符合 AGENTS.md「运行期操作窗不得落日常 User Data」的硬性规定。
+    只有一次性 Cookie 同步才允许读日常目录。
+
+    起不来时**不抛**：让调用方继续走，后面的 ``ensure_login`` 会给出
+    「连不上 CDP」这种更具体的错误，比在这里吞掉更有诊断价值。
+    """
+    try:
+        from common.browser.launch import ensure_automation_chrome_cdp
+
+        return ensure_automation_chrome_cdp(opts.cdp_url, auto_launch=True)
+    except Exception as exc:  # noqa: BLE001 — 起不来不阻断，交给登录环节报真因
+        logger.warning(
+            "步骤:拉起浏览器失败 shop=%s %s: %s", shop, type(exc).__name__, exc
+        )
+        return {"launched": False, "cdp_url": opts.cdp_url}
+
+
+def _resolve_account_alias(query: str) -> str:
+    """把「店铺名 / 别名 / 显示名」解析成 ``AccountStore`` 认可的那个别名。
+
+    为什么需要这一步
+    ----------------
+    ``pdd/.pdd_sessions/accounts.json`` 里，账号是有三套名字的：
+
+    .. code-block:: json
+
+        "哇爱-旗舰店": {
+          "alias": "哇爱-旗舰店",          ← 决定 session 文件名
+          "display_alias": "哇爱-旗舰店",
+          "shop_name": "哇爱旗舰店"        ← 拼多多后台显示的店铺名
+        }
+
+    而 ``PddClient(account=...)`` 只认 ``alias`` 去拼 ``<alias>.json``。
+    业务数据里给的是**店铺名**（``哇爱旗舰店``，没有横杠），直接传下去就会
+    找 ``哇爱旗舰店.json`` —— 而真实文件叫 ``哇爱-旗舰店.json``，于是报
+    ``session file not found``（2026-12-07 踩到）。
+
+    解析顺序：**别名精确命中 → shop_name 命中 → display_alias 命中 → 原样返回**。
+    原样返回是为了不改变「用户明确给了一个没登记过的别名」时的旧行为，
+    让上层报出原本的错误信息。
+    """
+    text = str(query or "").strip()
+    if not text:
+        return text
+    try:
+        from ..session.store import AccountStore, normalize_alias
+
+        store = AccountStore()
+        # ① 别名精确命中：直接用（返回**归一化后**的写法，保证日志里看到的是
+        #    磁盘上真名，而不是用户随手写的简写）
+        if store.exists(text):
+            return normalize_alias(text)
+        # ② 按店铺名 / 显示名反查别名（大小写与空格差异也容忍）。
+        #    注意 ``shop_name`` 存的是后台店铺名（``哇爱旗舰店``，没有横杠），
+        #    和别名（``pdd_哇爱-旗舰店``）本来就不是一个东西，所以必须反查。
+        target = text.replace(" ", "").lower()
+        for meta in store.list_accounts():
+            for candidate in (meta.alias, meta.display_alias, meta.shop_name):
+                if candidate and candidate.replace(" ", "").lower() == target:
+                    logger.info(
+                        "步骤:账号解析 %r -> 别名 %r（按 %r 命中）",
+                        text,
+                        meta.alias,
+                        candidate,
+                    )
+                    return meta.alias
+    except Exception as exc:  # noqa: BLE001 — 解析失败就退回原值，让上层报原始错误
+        logger.warning("步骤:账号解析失败（沿用原值 %r）%s: %s", text, type(exc).__name__, exc)
+    return text
+
+
 def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
     """建 client 并加载店铺会话。
 
@@ -185,20 +370,148 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
     - ``pipeline`` 内部：规格名 / 规格值 / 属性模板 / 运费模板撞频控时，
       ``_refresh_anti`` 现采一份再重试（那会儿图片已经传完了）。
     """
+    # Session 别名：payload 显式给的 account 优先；否则拿店铺名去反查别名
+    # （店铺名和别名经常不同名，见 :func:`_resolve_account_alias` 的说明）。
+    alias = _resolve_account_alias(opts.account or shop)
     cli = PddClient(
-        # Session 别名：优先 payload 给的 account，否则用店铺名（多数店铺同名）
-        account=opts.account or shop,
+        account=alias,
         auto_persist=False,
         session_path=opts.session_path,
     )
-    cli.load_session()
+    try:
+        cli.load_session()
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        # 把「文件不存在」翻译成「该用哪个别名」——原始报错只给路径，
+        # 用户看不出「店铺名 ≠ 账号别名」这层（2026-12-07 就是这样卡住的）。
+        available: list[str] = []
+        try:
+            from ..session.store import AccountStore
+
+            for meta in AccountStore().list_accounts():
+                label = meta.alias
+                if meta.shop_name and meta.shop_name != meta.alias:
+                    label += "（店铺名 %s）" % meta.shop_name
+                available.append(label)
+        except Exception:  # noqa: BLE001 — 列不出来就只报路径
+            pass
+        hint = "；已登记的账号：" + "、".join(available) if available else ""
+        raise PublishError(
+            "店铺「%s」解析出的账号别名是 %r，但读不到它的 Session 文件（%s）。%s\n"
+            "修法二选一：\n"
+            "  ① 同步浏览器 Cookie：python -m pdd session sync-browser --account \"%s=9222\"\n"
+            "  ② 直接用已登记的别名：--account %s"
+            % (
+                shop,
+                alias,
+                exc,
+                hint,
+                shop,
+                available[0].split("（")[0] if available else alias,
+            )
+        ) from exc
     cookies = len(list(cli.session.cookies))
-    logger.info("步骤:会话就绪 shop=%s Cookie=%d", shop, cookies)
+    logger.info("步骤:会话就绪 shop=%s alias=%s Cookie=%d", shop, alias, cookies)
+
+    # ── 浏览器与登录态（顺序：先起浏览器 → 再确认登录 → 没登录才登录）────
+    #
+    # **为什么必须先起浏览器**（2026-12-07 杰哥指出顺序反了）
+    # ------------------------------------------------------
+    # 上架链路的「类目在线下钻 / 规格名 / 属性模板 / 运费模板」全都要
+    # ``anti-content``，而 anti-content 只能从**已登录的浏览器**里现采。
+    #
+    # 早先的顺序是「磁盘 Cookie 有效就直接开跑，等真撞了 40002 才临时连 CDP」，
+    # 于是：浏览器没开 → connect ECONNREFUSED 9222 → 采集失败 → 类目退回本地映射
+    # → 属性拿不全 → 后面一路将就。更糟的是浏览器刚拉起来时**还没有登录态**，
+    # 页面停在登录页，抓不到任何 mms.pinduoduo.com 的请求头。
+    #
+    # 现在的顺序：
+    #   ① ``ensure_automation_chrome_cdp``  把带 --remote-debugging-port 的 Chrome 拉起来
+    #   ② ``ensure_login``                  探针查登录态；有效就复用，失效就自动登录
+    #      （它会用同一个 CDP，在已开的窗口里走账密 / 短信验证码流程）
+    #   ③ 两步都过了才返回 client，后续链路才有 anti-content 可用
+    #
+    # 关掉 ``auto_login`` 就整段跳过（离线调试 / 已有外部浏览器时用）。
+    if opts.auto_login:
+        launched = _ensure_browser(opts, shop=shop)
+        logger.info(
+            "步骤:浏览器就绪 cdp=%s 本次新起=%s",
+            launched.get("cdp_url") or opts.cdp_url or "(默认)",
+            launched.get("launched"),
+        )
+
+        # 浏览器起好了，但多半还没有登录态（新 profile 是干净的）。
+        # 先把磁盘 Cookie 灌进去，让浏览器和 Session 文件同步。
+        synced = _sync_cookies_to_browser(cli, cdp_url=opts.cdp_url)
+        logger.info(
+            "步骤:浏览器-Cookie 同步 ok=%s 注入=%d url=%s",
+            synced.get("ok"),
+            synced.get("cookie_count", 0),
+            (synced.get("url") or "")[:70],
+        )
+        if not synced.get("ok"):
+            logger.warning(
+                "步骤:浏览器未登录（%s），接下来会走登录流程", synced.get("reason") or "未知原因"
+            )
+
+        try:
+            from ..login import PddLoginError, ensure_login
+
+            summary = ensure_login(
+                session_path=cli.session_path,
+                cdp_url=opts.cdp_url,
+                # **不要传 account=alias**：那个参数是「拼多多登录账号名」
+                # （手机号 / 登录 ID），不是 session 别名。传错会拿
+                # ``pdd_哇爱旗舰店`` 去当账号填进登录表单（2026-12-07 修正）。
+                # 不传时 ensure_login 自己读 PDD_LOGIN_ACCOUNT。
+                account=opts.login_account,
+                password=opts.login_password,
+                phone=opts.login_phone,
+                # **浏览器没登录就强制登录**，别让 ``mode=reuse`` 短路掉。
+                # ``ensure_login`` 的 reuse 判据是「磁盘 Cookie 的 HTTP 探针有效」，
+                # 而我们要的是「**浏览器里**已登录」（anti-content 从浏览器抓）。
+                # 两者不等价：磁盘 Cookie 可能有效但浏览器 profile 是干净的，
+                # 此时必须真的走一遍登录，否则后面采集必失败。
+                force=not synced.get("ok"),
+            )
+            # ``ensure_login`` 返回 ``{ok, mode, session, cookie_count, token_present, probe}``：
+            #   mode=reuse         —— 探针证明磁盘 Session 还有效，什么都没动
+            #   mode=browser-login —— 开了浏览器重新登录，**会话文件已被重写**
+            mode = str(summary.get("mode") or "")
+            fresh = int(summary.get("cookie_count") or 0)
+            logger.info(
+                "步骤:登录探针 mode=%s ok=%s Cookie=%d->%d",
+                mode,
+                summary.get("ok", True),
+                cookies,
+                fresh or cookies,
+            )
+            # 浏览器登录过 → **无条件重读**（2026-12-07 修）。
+            # 之前只比 Cookie **条数**：而浏览器重登最常见的结果就是「同名 Cookie
+            # 换值、条数不变」，于是被判成"没变"，发布继续拿旧票据（43001）。
+            # ``ensure_login`` 用的是它自己的 PddClient，新票据只在磁盘上，
+            # 不重读这里就永远是旧会话。
+            if mode.startswith("browser") or (fresh and fresh != cookies):
+                cli.load_session()
+                cookies = len(list(cli.session.cookies))
+            elif summary.get("probe") is False:
+                logger.warning("步骤:登录探针未通过但也未刷新成功，继续尝试")
+        except PddLoginError as exc:
+            raise PublishError(
+                "店铺「%s」的登录态已失效，自动刷新也失败了：%s\n"
+                "手工兜底：python -m pdd session sync-browser --account \"%s=9222\""
+                % (shop, exc, shop)
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 — 探针本身出错不该阻断上架
+            logger.warning("步骤:登录探针异常（继续用现有 Cookie）%s: %s", type(exc).__name__, exc)
+
     if not cookies:
         raise PublishError(
-            f"店铺「{shop}」没有可用会话，先执行: python -m pdd session sync-browser --account \"{shop}=9222\""
+            "店铺「%s」的 Session 文件在，但里面没有 Cookie（alias=%r）。"
+            "重新同步一次：python -m pdd session sync-browser --account \"%s=9222\""
+            % (shop, alias, shop)
         )
     return cli
+
 
 
 def _with_anti(cli: PddClient, cdp_url: str | None, fn: Any) -> Any:
