@@ -223,7 +223,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
             if force_republish and task_params.get("上架状态") == "已上架":
                 # 仅调整本次运行传给上架入口的副本，飞书原始状态由现有提交回写流程维护。
                 log.info("步骤:重复上架测试，继续执行已上架商品 do_submit=%s", do_submit)
-                task_params = {**task_params, "上架状态": "待上架"}
+                task_params = {**task_params, "上架状态": "待上架", "_force_republish": True}
             if task_shop:
                 # 店铺与渠道由任务携带的目录资料决定，同步给后续上架和回写步骤。
                 # 飞书商品中的店铺字段可能是旧值，不能覆盖任务指定的上架目标。

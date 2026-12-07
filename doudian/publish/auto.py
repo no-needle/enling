@@ -186,9 +186,12 @@ def _writeback_feishu(
     update_feishu: bool,
     log: Any,
 ) -> dict[str, Any]:
-    """本单飞书回写（成功→已上架；block→数据异常）。"""
+    """本单飞书回写（成功→已上架；其余→数据异常）。"""
     if not update_feishu or not record_id:
         return report
+    from common.taskhub.lease import ensure_lease
+
+    ensure_lease()
     try:
         feishu = loader or DoudianFeishuLoader()
     except FeishuLoadError as exc:
@@ -292,7 +295,7 @@ def publish_from_task_params(
     )
 
     status = str(product.get("上架状态") or "")
-    if status == "已上架":
+    if status == "已上架" and not product.get("_force_republish"):
         log.info("步骤:跳过 已上架")
         return {
             "ok": ["已上架，跳过"],
@@ -302,6 +305,28 @@ def publish_from_task_params(
             "记录id": record_id,
             "published_specs": [],
         }
+    existing_id = str(product.get("商品ID") or "").strip()
+    if existing_id.isdigit() and int(existing_id) > 0 and not product.get("_force_republish"):
+        # 平台上可能已经有这件商品。没有在售查询接口时也不再 addWithSchema。
+        log.info("步骤:已有商品ID=%s，未重新提交", existing_id)
+        report = {
+            "ok": [],
+            "warn": [],
+            "block": ["已有商品ID但未确认在售，未重新提交"],
+            "skipped": True,
+            "reconciled": True,
+            "商品ID": existing_id,
+            "记录id": record_id,
+            "published_specs": [],
+        }
+        return _writeback_feishu(
+            report,
+            loader=loader,
+            record_id=record_id,
+            do_submit=False,
+            update_feishu=update_feishu,
+            log=log,
+        )
 
     cdp = resolve_cdp_url(cdp_url, _env("DOUDIAN_CHROME_CDP"))
     _ = cdp  # 兼容旧入参；主路径已改走日常 Chrome profile

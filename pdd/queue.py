@@ -212,6 +212,8 @@ def run_queue_loop(
                 logger.info("步骤:队列空，继续轮询 n=%s wait=%ss", n, wait_seconds)
                 continue
 
+            # 每次领取都占用本轮额度，坏任务不能绕过上限。
+            n += 1
             record_id = str(task.get("record_id") or task.get("记录id") or "").strip()
             if not record_id:
                 # 脏任务也要 ack，否则永远卡在「执行中」
@@ -223,7 +225,6 @@ def run_queue_loop(
                 reports.append({"ok": False, "error": "缺少 record_id", "task_id": task.get("task_id")})
                 continue
 
-            n += 1
             logger.info(
                 "步骤:取到任务 n=%s task_id=%s link_no=%s record_id=%s",
                 n,
@@ -235,26 +236,62 @@ def run_queue_loop(
             def _renew_product(
                 task_id: str = str(task.get("task_id") or ""),
                 token: str = str(task.get("run_id") or ""),
-            ) -> None:
+            ) -> dict | None:
                 if not task_id or not token:
-                    return
+                    return None
                 try:
-                    hub.renew_product_lease(task_id, token)
+                    return hub.renew_product_lease(task_id, token)
                 except TaskHubError as renew_exc:
                     logger.warning("步骤:商品续租失败 %s", renew_exc)
+                    return {"_error": renew_exc}
 
-            with LeaseKeeper(_renew_product, interval_sec=renew_interval_seconds()):
+            from .publish._lease import _guard_lease
+            from common.taskhub.lease import decide_renew
+
+            held_until = {"value": task.get("leased_until")}
+
+            def check_lease():
+                response = _renew_product()
+                error = response.get("_error") if isinstance(response, dict) else None
+                clean = None if error else response
+                if isinstance(clean, dict) and clean.get("leased_until"):
+                    held_until["value"] = clean["leased_until"]
+                decision = decide_renew(clean, error, until=held_until["value"])
+                if decision == "extend":
+                    return
+                if decision == "keep":
+                    logger.warning("步骤:商品续租网络失败，租约未到期，继续核验")
+                    return
+                raise PddQueueError("商品任务已失去执行权，停止写入")
+
+            with LeaseKeeper(_renew_product, interval_sec=renew_interval_seconds()), _guard_lease(check_lease):
                 rid, task_params = load_task_params(
                     record_id, loader=loader, with_assets=True, asset_dir=asset_dir
                 )
                 logger.info("步骤:飞书取数完成 record_id=%s 字段=%s", rid, len(task_params))
-                if str(task_params.get("上架状态") or "") == "已上架":
+                state = str(task_params.get("上架状态") or "").strip()
+                goods_text = str(task_params.get("商品ID") or "").strip()
+                has_goods = goods_text.isdigit() and int(goods_text) > 0
+                hold_status = state in {"待核验", "审核中", "已下架"}
+                if state == "已上架":
                     report = {
                         "ok": True,
                         "skipped": True,
                         "block": [],
                         "task_id": task.get("task_id"),
                         "record_id": rid,
+                        "skip_reason": "商品已上架，本次跳过提交",
+                    }
+                elif hold_status and not has_goods:
+                    report = {
+                        "ok": False,
+                        "skipped": True,
+                        "reconciled": True,
+                        "block": [f"飞书状态为{state}，没有商品ID，未重新提交"],
+                        "task_id": task.get("task_id"),
+                        "record_id": rid,
+                        "error": f"飞书状态为{state}，没有商品ID，未重新提交",
+                        "skip_reason": f"飞书状态为{state}，没有商品ID，未重新提交",
                     }
                 else:
                     report = publish(
@@ -268,14 +305,25 @@ def run_queue_loop(
                     report["record_id"] = rid
                     if not report.get("ok") and not report.get("block"):
                         report["block"] = [str(report.get("error") or "上架流程未通过")]
-                    if update_feishu:
-                        result = write_publish_result(rid, report, loader=loader)
-                        report["feishu"] = result
+                if update_feishu and (not report.get("skipped") or report.get("reconciled")):
+                    result = write_publish_result(rid, report, loader=loader)
+                    report["feishu"] = result
+                    if result.get("ok") is False and (
+                        report.get("submitted") or report.get("goods_id") or report.get("reconciled")
+                    ):
+                        report["ok"] = False
+                        report.setdefault("block", []).append(
+                            result.get("warning") or "飞书回写失败，请补写，勿直接重发"
+                        )
                 reports.append(report)
                 hub.ack_task(
                     task,
                     ok=bool(report.get("ok")),
-                    error="" if report.get("ok") else str(report.get("error") or report.get("block") or "")[:200],
+                    error=(
+                        str(report.get("skip_reason") or "")
+                        if report.get("skipped") and report.get("ok")
+                        else ("" if report.get("ok") else str(report.get("error") or report.get("block") or "")[:200])
+                    ),
                 )
             logger.info(
                 "步骤:任务完成 n=%s goods_id=%s ok=%s",
@@ -367,15 +415,29 @@ def run_multi_account_loop(
                 results[alias] = {"ok": False, "reports": [], "error": errors[alias]}
             logger.exception("步骤:账号队列失败 alias=%s: %s", alias, exc)
 
+    # 启动任何线程之前先核验全量配置，避免后一个账号报错时前一个已经领单。
     threads: list[threading.Thread] = []
-    for cfg in accounts:
+    aliases = set()
+    for index, cfg in enumerate(accounts, start=1):
+        if not isinstance(cfg, dict):
+            raise PddQueueError(f"第 {index} 项账号配置必须为对象")
         alias = str(cfg.get("alias") or "").strip()
-        if not alias:
-            raise PddQueueError(f"账号配置缺少 alias: {cfg!r}")
-        thread = threading.Thread(target=_worker, args=(cfg,), name=f"pdd-queue-{alias}", daemon=True)
-        threads.append(thread)
-        thread.start()
+        if not alias or alias in aliases:
+            raise PddQueueError(f"第 {index} 项账号 alias 缺失或重复")
+        resolve_shop(cfg.get("shop"))
+        aliases.add(alias)
+        threads.append(threading.Thread(target=_worker, args=(cfg,), name=f"pdd-queue-{alias}", daemon=True))
+    if publish_fn_factory is None:
+        # Session 也要在起线程前看完。第二项读不到文件时，第一项还不能领单。
+        from .session.store import AccountStore
 
+        store = AccountStore()
+        for index, cfg in enumerate(accounts, start=1):
+            alias = str(cfg.get("alias") or "").strip()
+            if not store.exists(alias):
+                raise PddQueueError(f"第 {index} 项账号 {alias} 没有 Session，未启动队列")
+    for thread in threads:
+        thread.start()
     for thread in threads:
         thread.join()
 

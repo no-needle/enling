@@ -90,25 +90,27 @@ def write_publish_result(
 ) -> dict[str, Any]:
     """把上架结果回写飞书。
 
-    - formal 成功 → ``已上架``
-    - warehouse_draft 成功 → ``已保存草稿``
-    - 失败 → ``数据异常``（与抖店飞书回写口径一致）
+    上架状态只有「已上架」和「数据异常」。正式提交成功且有商品 ID 才写已上架。
+    仓库草稿成功也写数据异常，备注里说明已保存草稿、未正式上架。
     """
+    from common.taskhub.lease import ensure_lease
+
+    ensure_lease()
     rid = str(record_id or "").strip()
     if not rid:
         return {"ok": False, "warning": "无 record_id，跳过回写"}
 
-    if ok and submit_mode == "formal":
+    if ok and submit_mode == "formal" and str(item_id or "").strip():
         status = "已上架"
-    elif ok:
-        status = "已保存草稿"
     else:
-        status = "上架失败"
+        status = "数据异常"
 
     parts = [
         f"mode={submit_mode}",
         f"itemId={item_id or '-'}",
     ]
+    if ok and submit_mode != "formal":
+        parts.append("已保存草稿，未正式上架")
     if remark_extra:
         parts.append(str(remark_extra)[:120])
     if error:

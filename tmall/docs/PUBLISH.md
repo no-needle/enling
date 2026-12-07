@@ -115,7 +115,7 @@ python -m apps run tmall_publish --payload "{\"record_id\":\"reczz28hfCwYuSDp\",
 - 电脑主图按文件名排序取前五张，上传前校验 1:1。手机主图校验 3:4；写入字段从发布 schema **自动探测**：扫 `formValues` ∪ `__fields__` ∪ `components`（常见如 `threeToFourImages`；该类目字段常只在字段清单里、初值 `formValues` 无键）。写入支持顶层 list 或含 `images` 的对象；也可显式 `mobile_image_field`。无手机图位时默认跳过；`require_mobile_images: true` 可在缺图时拦截。
 - 非默认品牌可显式提供平台确认的数字 `brand_id` 用于 AI 选类。提交预检会列出发布 schema 明确标为必填且未填的属性。
 
-仓库草稿和正式上架均会比对当前会话返回的 `shopName` 与任务中的 `shop_info.name`（或 `shop`）。发布表单未返回店名时，使用同一自动化浏览器上下文中千牛工作台返回的店名。若使用仅加载 Session 文件的模式，或工作台也无法提供店名，可在天猫环境变量中设置已确认的 `TMALL_SHOP_INFO_PATH` 发布站相对路径，使用同一 Session 查询。正式提交返回成功但缺少商品 ID 时，飞书会尝试写入「已提交待核验」。若状态列无法写入，任务会尝试记录到备注，请先核对商品再决定是否重跑。
+仓库草稿和正式上架均会比对当前会话返回的 `shopName` 与任务中的 `shop_info.name`（或 `shop`）。发布表单未返回店名时，使用同一自动化浏览器上下文中千牛工作台返回的店名。若使用仅加载 Session 文件的模式，或工作台也无法提供店名，可在天猫环境变量中设置已确认的 `TMALL_SHOP_INFO_PATH` 发布站相对路径，使用同一 Session 查询。正式提交返回 success 但解析不到商品 ID 时按失败处理：飞书写「数据异常」，备注带上 `successUrl` 等响应摘要，任务 `ok=false`。
 
 单层自定义 SKU 支持规格图。素材 ZIP 内的 `规格图` 按文件名（去掉扩展名）匹配规格名称，也可设置 `sku_image_paths`（规格名到本地图片路径的映射）或在飞书规格行传一张图片附件。图片须为 1:1。上传后，任务会填写规格选项和 SKU 行的图片字段，并要求平台表单预检通过后再提交。
 

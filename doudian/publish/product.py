@@ -318,6 +318,7 @@ def list_category_property_defs(
             for o in options_raw
             if isinstance(o, dict)
         ]
+        # additions 原样保留：面料等度量属性要靠 measure_templates 拼 measure_info。
         out.append(
             {
                 "id": str(item.get("id", "")),
@@ -326,6 +327,7 @@ def list_category_property_defs(
                 "ui_type": str(additions.get("ui_type") or ""),
                 "diy_type": additions.get("diy_type"),
                 "options": options,
+                "additions": additions if isinstance(additions, dict) else {},
             }
         )
     return out

@@ -172,33 +172,40 @@ def test_natural_image_order_and_empty_enum_value():
         _check_required_publish_attrs(schema, {"itemProp": {"p-123": {"value": ""}}})
 
 
-@pytest.mark.parametrize("reject_status", [False, True])
-def test_pending_verification_updates_feishu(monkeypatch, reject_status):
-    # SimpleNamespace 拼装飞书客户端替身，用于核对状态和备注的写入参数。
+def test_formal_success_without_item_id_parses_empty_and_feishu_fails_as_data_error(
+    monkeypatch,
+):
+    """success 无 primaryId 时解析不出商品 ID；失败回写必须是「数据异常」。"""
+    # SimpleNamespace 拼飞书 loader 替身，核对写入字段。
     from types import SimpleNamespace
 
-    from apps.tmall_publish import _write_pending_verification
+    from tmall.publish.draft import parse_draft_response
     from tmall.publish import feishu_writeback
 
+    parsed = parse_draft_response(
+        {"models": {"globalMessage": {"type": "success", "successUrl": "success.htm"}}}
+    )
+    assert parsed["ok"] is True
+    assert not parsed.get("itemId")
+
     updates = []
-
-    def write_status(record_id, **fields):
-        updates.append((record_id, fields))
-        if reject_status:
-            raise ValueError("选项不存在")
-
     loader = SimpleNamespace(
-        update_publish_status=write_status,
-        client=SimpleNamespace(update_record=lambda *args: updates.append(args)),
-        app_token="mock-app", product_table="mock-table",
+        update_publish_status=lambda record_id, **fields: updates.append(fields),
+        app_token="mock-app",
+        product_table="mock-table",
     )
     monkeypatch.setattr(feishu_writeback, "build_tmall_feishu_loader", lambda: loader)
-    result = _write_pending_verification("rec-test")
-    assert result["ok"]
-    assert updates[0][1]["status"] == "已提交待核验"
-    assert "product_id" not in updates[0][1]
-    if reject_status:
-        assert "勿直接重发" in updates[1][3]["备注"]
+    out = feishu_writeback.write_publish_result(
+        "rec-test",
+        ok=False,
+        item_id=None,
+        submit_mode="formal",
+        error="正式提交返回 success，但响应中未解析到商品 ID",
+    )
+    assert out["ok"] is True
+    assert out["status"] == "数据异常"
+    assert updates[0]["status"] == "数据异常"
+    assert "已提交待核验" not in str(updates)
 
 
 def test_shop_uses_authenticated_workbench_when_schema_has_no_name(monkeypatch):

@@ -76,6 +76,15 @@ JOB_NAME = "pdd_publish"
 DEFAULT_REPORT_DIR = Path("pdd/.tmp")
 
 
+def _submit_flag(value):
+    # Python 会把非空字符串 "false" 当成真值。提交开关严格按布尔语义处理。
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in {"true", "false"}:
+        return value.strip().lower() == "true"
+    raise PublishError("do_submit 必须是布尔值 true 或 false")
+
+
 def run(payload: dict[str, Any]) -> dict[str, Any]:
     """任务入口：一条 payload 发一个商品，返回带报告的结果。"""
     ensure_run_log(JOB_NAME)
@@ -99,7 +108,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         data.get("record_id") or business.get("record_id") or business.get("记录id") or ""
     ).strip()
     feishu_filter = str(data.get("feishu_filter") or "").strip()
-    do_submit = bool(data.get("do_submit", True))
+    do_submit = _submit_flag(data.get("do_submit", True))
     do_verify = bool(data.get("verify", True))
     auto_login = bool(data.get("auto_login", True))
     cdp_url = resolve_cdp_url(data.get("cdp_url") or data.get("cdp"))
@@ -171,7 +180,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
 
     # ⓪ 队列模式：与抖店一致——没给 task_params / record_id 就按 loop 消费任务网关
     mode = str(data.get("mode") or "").strip() or (
-        "once" if (isinstance(task_params, dict) and task_params) or record_id else "loop"
+        "once" if (isinstance(task_params, dict) and task_params) or record_id or feishu_filter else "loop"
     )
 
     # ⓪-多账号：payload.accounts = [{alias, shop, channel, consumer}, ...]
@@ -277,7 +286,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         and str(task_params.get("上架状态") or "") == "已上架"
     ):
         log.info("步骤:重复上架测试，继续执行已上架商品 do_submit=%s", do_submit)
-        task_params = {**task_params, "上架状态": "待上架"}
+        task_params = {**task_params, "上架状态": "待上架", "_force_republish": True}
 
     # ② 上架：**唯一实现是 ``pdd.publish.auto_run.auto_run``**
     # （2026-12-05 真机跑通后收敛：取数 / 类目四级下钻 / 规格值登记 /
@@ -320,6 +329,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         ),
     )
     report = auto_run(run_opts)
+    record_id = record_id or str(report.get("record_id") or "").strip()
     login_summary = report.get("login") or {"mode": "auto_run"}
     log.info(
         "步骤:上架结束 goods_id=%s submitted=%s verify=%s",
@@ -341,20 +351,21 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
             )
         report["block"] = [str(error)]
 
-    if not do_submit and report.get("ok") and not report.get("submitted") and not report.get("skipped"):
-        report["dry_run"] = True
+    if not do_submit and report.get("ok") and not report.get("submitted") and not report.get("skipped") and not report.get("dry_run"):
+        report["draft_only"] = True
 
     # 提交成功后先等一段再回报：ack 之后 Scheduler 立刻领下一单，
     # 连着打会撞拼多多频控（54001）。抖店侧同样做法，见 doudian_publish.py:251。
     if report.get("ok") and do_submit and report.get("submitted"):
         delay = random.uniform(60, 120)
-        log.info("步骤:商品已上架，等待 %.1f 秒后回报任务完成", delay)
+        log.info("步骤:平台已受理提交，等待 %.1f 秒后回报任务结果", delay)
         time.sleep(delay)
 
     # ④ 回写飞书（给了 record_id 且没显式关掉才做）
     feishu_result: dict[str, Any] | None = None
     should_write = update_feishu if update_feishu is not None else bool(record_id)
-    if should_write and record_id:
+    pure_skip = report.get("skipped") and report.get("ok") and not report.get("reconciled")
+    if should_write and record_id and not pure_skip:
         try:
             feishu_result = write_publish_result(
                 record_id,
@@ -363,10 +374,19 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
                 table_id=table_id,
             )
             log.info("步骤:回写飞书 record_id=%s ok=%s", record_id, feishu_result.get("ok", True))
+            if feishu_result.get("ok") is False and (
+                report.get("submitted") or report.get("goods_id") or report.get("reconciled")
+            ):
+                report["ok"] = False
+                report.setdefault("block", []).append(
+                    feishu_result.get("warning") or "飞书回写失败，请补写，勿直接重发"
+                )
         except PddFeishuError as exc:
-            # 回写失败不影响上架结论
             feishu_result = {"ok": False, "warning": str(exc)}
             log.warning("步骤:回写飞书失败 %s", exc)
+            if report.get("submitted") or report.get("goods_id") or report.get("reconciled"):
+                report["ok"] = False
+                report.setdefault("block", []).append(f"飞书回写失败，请补写，勿直接重发: {exc}")
 
     return {
         "job": JOB_NAME,

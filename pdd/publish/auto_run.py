@@ -757,14 +757,27 @@ def auto_run(opts: AutoRunOptions) -> dict[str, Any]:
             )
             step("load_task_params", record_id=record_id, fields=len(task))
 
-        if (
-            str(task.get("上架状态") or "") == "已上架"
-            and not payload.get("force_republish")
-        ):
-            logger.info("步骤:跳过 已上架")
+        report["record_id"] = record_id
+        state = str(task.get("上架状态") or "").strip()
+        if payload.get("force_republish"):
+            task["_force_republish"] = True
+        goods_text = str(task.get("商品ID") or "").strip()
+        has_goods = goods_text.isdigit() and int(goods_text) > 0
+        if state == "已上架" and not payload.get("force_republish"):
+            logger.info("步骤:已有商品记录，跳过再次提交 status=%s", state)
+            report["skip_reason"] = f"商品状态为{state}，本次跳过提交"
             report["ok"] = True
             report["skipped"] = True
             report["block"] = []
+            return report
+        if state in {"待核验", "审核中", "已下架"} and not has_goods and not payload.get("force_republish"):
+            logger.info("步骤:状态%s且没有商品ID，不重新提交", state)
+            report["skip_reason"] = f"飞书状态为{state}，没有商品ID，未重新提交"
+            report["error"] = report["skip_reason"]
+            report["ok"] = False
+            report["skipped"] = True
+            report["reconciled"] = True
+            report["block"] = [report["skip_reason"]]
             return report
 
         # ── ③ 抖店字段归一化（标题/类目/素材/价格兜底）────────────────
@@ -816,6 +829,7 @@ def auto_run(opts: AutoRunOptions) -> dict[str, Any]:
                 decoration=len(body.get("decorationDetail") or []),
             )
             report["ok"] = True
+            report["dry_run"] = True
             report["body_path"] = str(out)
             return report
 

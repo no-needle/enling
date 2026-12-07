@@ -22,7 +22,14 @@ from common.taskhub import (
     TaskHubError,
     normalize_dispatch_envelope,
 )
-from common.taskhub.lease import LeaseKeeper, renew_interval_seconds
+from common.taskhub.lease import (
+    LeaseKeeper,
+    LeaseLost,
+    activate_lease,
+    decide_renew,
+    renew_interval_seconds,
+    reset_lease,
+)
 
 from apps.registry import (
     JobRegistryError,
@@ -73,7 +80,7 @@ def process_one_dispatch(
         logger.error("步骤:规范化失败 %s", err)
         if tid:
             try:
-                hub.ack_dispatch_task(tid, ok=False, error=err)
+                hub.ack_dispatch_task(tid, ok=False, error=err, run_id=(raw or {}).get("run_id"))
             except TaskHubError as ack_exc:
                 logger.warning("步骤:ack失败 task_id=%s err=%s", tid, ack_exc)
         return {"ok": False, "error": err, "task_id": tid, "job": ""}
@@ -95,19 +102,43 @@ def process_one_dispatch(
         pkgs or "-",
     )
     task_log = None
-    lease_state = {"until": raw.get("leased_until")}
+    lease_state = {"until": raw.get("leased_until"), "lost": False, "renew": None}
     run_id = str(raw.get("run_id") or "").strip()
+    lease_token = activate_lease(lease_state)
 
-    def _renew_lease() -> None:
+    def _renew_lease(*, required=False) -> None:
+        """续租。明确失权时 required=True 会抛错，拦住后续写入。"""
+        if lease_state.get("lost"):
+            if required:
+                raise LeaseLost("调度任务已失去租约，停止写入")
+            return
         if not task_id or not run_id:
+            if required:
+                raise LeaseLost("调度任务缺少 run_id，停止写入")
             return
+        response = None
+        error = None
         try:
-            renewed = hub.renew_dispatch_lease(task_id, run_id)
+            response = hub.renew_dispatch_lease(task_id, run_id)
         except TaskHubError as exc:
-            logger.warning("步骤:续租失败 task_id=%s err=%s", task_id, exc)
+            error = exc
+        decision = decide_renew(response, error, until=lease_state.get("until"))
+        if decision == "extend":
+            lease_state["until"] = response["leased_until"]
             return
-        if isinstance(renewed, dict) and renewed.get("leased_until"):
-            lease_state["until"] = renewed["leased_until"]
+        if decision == "keep":
+            logger.warning(
+                "步骤:续租网络失败，租约未到期，继续使用当前租约 task_id=%s",
+                task_id,
+            )
+            return
+        lease_state["lost"] = True
+        logger.warning("步骤:网关拒绝续租或租约已到期 task_id=%s", task_id)
+        if required:
+            raise LeaseLost("调度任务已失去租约，停止写入")
+
+    # 提交和回写在业务代码里调用 ensure_lease，转到这次同步续租。
+    lease_state["renew"] = lambda: _renew_lease(required=True)
 
     try:
         if pkgs:
@@ -122,6 +153,9 @@ def process_one_dispatch(
         ensure_builtin_jobs_loaded()
         # 上架经常超过默认 600 秒租约；执行期间续租，避免被回收后双发。
         with LeaseKeeper(_renew_lease, interval_sec=renew_interval_seconds()):
+            if job == "pdd_publish" and not run_id:
+                raise LeaseLost("拼多多调度任务缺少 run_id")
+            # 后台续租维持运行。写入前 ensure_lease 再同步确认，抖店/天猫/拼多多同一条规则。
             result = run_job(job, payload)
         ok = _job_ok(result)
         err = ""
@@ -140,19 +174,42 @@ def process_one_dispatch(
         err = f"{type(exc).__name__}: {exc}"
         logger.exception("步骤:run_job失败 job=%s", job)
     finally:
+        reset_lease(lease_token)
         if task_log:
             get_logger().removeHandler(task_log)
             task_log.close()
 
     if task_id:
         try:
-            report = result.get("report") if isinstance(result, dict) else None
+            result_dict = result if isinstance(result, dict) else {}
+            report = result_dict.get("report")
             detail = report if isinstance(report, dict) else {}
+            reports = result_dict.get("reports")
+            # 常驻队列把每条结果放在 reports，单次任务放在 report。
+            if (
+                not detail
+                and isinstance(reports, list)
+                and reports
+                and all(isinstance(item, dict) and item.get("skipped") for item in reports)
+            ):
+                detail = {"skipped": True, "skip_reason": "本轮任务均已跳过"}
             published_skip = ok and detail.get("skipped") is True
             dry_run = ok and not published_skip and detail.get("dry_run") is True
-            skipped = published_skip or dry_run
-            if published_skip:
-                ack_error = "商品已上架，本次跳过提交"
+            verification = detail.get("verify") or {}
+            pdd_pending = job == "pdd_publish" and ok and (
+                detail.get("submission_uncertain")
+                or (detail.get("submitted") and (
+                    verification.get("state") != "online" or verification.get("ok") is not True
+                ))
+            )
+            saved_draft = job == "pdd_publish" and ok and detail.get("draft_only") is True
+            skipped = published_skip or dry_run or pdd_pending or saved_draft
+            if pdd_pending:
+                ack_error = "提交结果待核验，请查询原商品，勿重发"
+            elif published_skip:
+                ack_error = detail.get("skip_reason") or "商品已上架，本次跳过提交"
+            elif saved_draft:
+                ack_error = "已保存草稿，未正式提交"
             elif dry_run:
                 ack_error = "试跑未提交"
             else:
@@ -171,6 +228,8 @@ def process_one_dispatch(
             )
             if ack and ack.get("status") == "失败":
                 ok, err = False, ack.get("error") or "下游生成失败"
+            elif ack and ack.get("status") == "执行中":
+                ok, err = False, "网关未接受当前执行批次的回报"
         except TaskHubError as ack_exc:
             logger.error(
                 "步骤:dispatch ack失败 task_id=%s err=%s", task_id, ack_exc

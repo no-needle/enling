@@ -505,6 +505,10 @@ def update_price(
     ``result: true``。价格三档关系仍要满足平台规则：
     ``group_price > 0``、``price ≥ group_price + 100``、``market_price > price``。
     """
+    from common.taskhub.lease import ensure_lease
+
+    # 调度失权后不再把价格打到平台。手工改价没有租约，ensure_lease 会直接返回。
+    ensure_lease()
     from .publish.commit import update_commit_info
 
     extra: dict[str, Any] = {}
@@ -521,11 +525,14 @@ def update_price(
         if weight_g is not None:
             sku["weight"] = int(weight_g)
         extra["skus"] = [sku]
-    if price is not None or group_price is not None:
-        extra["groups"] = {
-            "single_price": int(price) if price is not None else 0,
-            "group_price": int(group_price) if group_price is not None else 0,
-        }
+    # 局部更新仅发送调用方明确给出的价格，避免零值覆盖另一项。
+    groups = {
+        key: int(value)
+        for key, value in (("single_price", price), ("group_price", group_price))
+        if value is not None
+    }
+    if groups:
+        extra["groups"] = groups
     if market_price is not None:
         extra["market_price"] = int(market_price)
 

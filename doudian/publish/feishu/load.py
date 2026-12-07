@@ -270,6 +270,7 @@ def shape_task_params_from_record(record: dict[str, Any]) -> dict[str, Any]:
         "主图首图-手机": fields.get("主图首图-手机"),
         "其他图片": fields.get("其他图片"),
         "上架状态": fields.get("上架状态"),
+        "商品ID": str(fields.get("商品ID") or "").strip(),
         "记录id": str(rid).strip(),
     }
     if fields.get("详情页首图"):
@@ -551,6 +552,7 @@ class DoudianFeishuLoader:
             "主图首图-手机": fields.get("主图首图-手机"),
             "其他图片": fields.get("其他图片"),
             "上架状态": fields.get("上架状态"),
+            "商品ID": str(fields.get("商品ID") or "").strip(),
             "上架属性": attr_map[attr_name],
             "记录id": record.get("id") or record.get("record_id"),
         }

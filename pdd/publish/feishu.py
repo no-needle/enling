@@ -810,26 +810,49 @@ def write_publish_result(
 
     回写是附加动作：失败只返回 warning，不改上架结论。
     """
+    if report.get("dry_run") or (report.get("skipped") and not report.get("reconciled")):
+        return {"ok": True, "skipped": True}
+    from ._lease import _check_lease
+
     loader = loader or build_loader(app_token=app_token, table_id=table_id, client=client)
     goods_id = report.get("goods_id")
-    if report.get("ok") and report.get("submitted"):
-        status = "已上架"
-    elif report.get("ok"):
-        status = "已保存草稿"
-    else:
-        status = "数据异常"
+    verification = report.get("verify") or {}
+    state = str(verification.get("state") or "")
+    # 飞书「上架状态」只有「已上架」和「数据异常」。审核中、已下架、待核验写进备注。
+    confirmed_online = (
+        (report.get("submitted") or report.get("reconciled"))
+        and not report.get("submission_uncertain")
+        and state == "online"
+        and verification.get("ok") is True
+    )
+    status = "已上架" if confirmed_online else "数据异常"
+    state_note = {
+        "pending": "平台审核中，未确认在售",
+        "offline": "平台显示不在售",
+        "unknown": "已提交但查询结果不明",
+        "submitted": "平台已有素材，页面未确认在售",
+    }.get(state, "")
+    if report.get("submission_uncertain"):
+        state_note = "提交回执不明，请查原商品，勿直接重发"
+    elif report.get("reconciled") and not confirmed_online and not state_note:
+        state_note = "原商品未确认在售，未重新提交"
+    elif not report.get("submitted") and not report.get("reconciled") and report.get("ok"):
+        state_note = "仅保存草稿，未正式提交"
 
     detail = (
         f"goods_id={goods_id} "
         f"submit={'是' if report.get('submitted') else '否'} "
-        f"verify={(report.get('verify') or {}).get('state', '-')}"
+        f"verify={state or '-'}"
     )
+    if state_note:
+        detail = f"{detail} {state_note}"
     if report.get("error"):
         detail = f"{detail} 错误={report['error']}"
 
     link = f"https://mobile.yangkeduo.com/goods.html?goods_id={goods_id}" if goods_id else None
     last_warning = ""
     for _ in range(3):
+        _check_lease()
         try:
             loader.update_publish_status(
                 record_id,

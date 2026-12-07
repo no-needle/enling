@@ -306,7 +306,15 @@ def normalize_attr_value(raw: Any) -> list[str]:
         return [x for x in out if x]
     if isinstance(raw, dict):
         t = raw.get("text") or raw.get("name")
-        return [str(t)] if t else []
+        if t:
+            return [str(t)]
+        # 面料材质等：{纤维名: 占比} 原样序列化，留给 measure_attr 解析。
+        if raw and all(
+            str(value).strip().rstrip("%").replace(".", "", 1).isdigit()
+            for value in raw.values()
+        ):
+            return [json.dumps(raw, ensure_ascii=False)]
+        return []
     return [str(raw)]
 
 

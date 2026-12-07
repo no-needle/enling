@@ -25,6 +25,7 @@
 ------
 - 规格图写入 ``spec_values.img_url``（对齐影刀成功包）；若仍返回
   ``10013 不支持设置SKU图``，去掉 ``sku_pic`` 后重试一次
+- 面料等成分映射走 ``measure_info``（占比一位小数），禁止整段 JSON DIY
 - ``previewDetail`` 易 ``10001010A`` → 运费优先显式 ID / 名称映射
 """
 
@@ -59,6 +60,11 @@ from .anti_risk import (
     load_anti_risk_config,
     simulate_manual_prefetch,
     sleep_after_uploads,
+)
+from .measure_attr import (
+    build_measure_property_values,
+    extract_measure_template,
+    parse_composition_map,
 )
 from .feishu.product import (
     DEFAULT_FOLDERS,
@@ -407,12 +413,25 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
             )
         return resolved
 
+    def _fill_measure_or_values(definition, raw, values):
+        """成分映射优先拼 measure_info；否则走枚举/DIY。"""
+        composition = parse_composition_map(raw)
+        if composition is None and len(values) == 1:
+            composition = parse_composition_map(values[0])
+        if composition:
+            return build_measure_property_values(
+                composition,
+                template=extract_measure_template(definition),
+            )
+        return resolve_values(definition, [(name, None) for name in values])
+
     for key, raw in (attrs or {}).items():
         label = str(key).strip()
         if label in metadata:
             continue
+        composition = parse_composition_map(raw)
         values = [value.strip() for value in normalize_attr_value(raw) if value.strip()]
-        if not values:
+        if not values and composition is None:
             if raw not in (None, "", [], {}) and not (isinstance(raw, str) and not raw.strip()):
                 errors.append(f"属性「{label}」无法从任务参数读取有效值")
             continue
@@ -425,7 +444,12 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
             continue
         definition = matches[0]
         pid = definition["id"]
-        filled = resolve_values(definition, [(name, None) for name in values])
+        filled = _fill_measure_or_values(definition, raw, values)
+        if not filled and composition is None and not values:
+            continue
+        if composition and not filled:
+            errors.append(f"属性「{label}」的成分映射无法生成度量值")
+            continue
         if pid in result and result[pid] != filled:
             errors.append(f"属性「{label}」在任务中存在冲突值")
         elif filled:
@@ -436,13 +460,50 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
         if pid not in by_id or not isinstance(values, list) or not values or any(not isinstance(value, dict) for value in values):
             errors.append(f"类目属性 ID {pid} 在当前 schema 中无有效定义或取值")
             continue
-        filled = resolve_values(by_id[pid], [
-            (str(value.get("value_name") or "").strip(), str(value.get("value_id") or ""))
-            for value in values
-        ])
+        # 预填若已是 measure_info 行，直接采用（占比仍规范成小数）。
+        if all(isinstance(value.get("measure_info"), dict) for value in values):
+            composition = {}
+            for value in values:
+                info = value.get("measure_info") or {}
+                modules = info.get("values") or []
+                fiber = ""
+                pct = ""
+                for module in modules:
+                    if not isinstance(module, dict):
+                        continue
+                    if module.get("unit_name") or module.get("unit_id"):
+                        pct = str(module.get("value") or "")
+                    elif not fiber:
+                        fiber = str(module.get("value") or "")
+                if fiber and pct:
+                    composition[fiber] = pct
+            filled = (
+                build_measure_property_values(
+                    composition,
+                    template=extract_measure_template(by_id[pid]),
+                )
+                if composition
+                else list(values)
+            )
+        else:
+            composition = None
+            if len(values) == 1:
+                composition = parse_composition_map(values[0].get("value_name"))
+            if composition:
+                filled = build_measure_property_values(
+                    composition,
+                    template=extract_measure_template(by_id[pid]),
+                )
+            else:
+                filled = resolve_values(by_id[pid], [
+                    (str(value.get("value_name") or "").strip(), str(value.get("value_id") or ""))
+                    for value in values
+                ])
         if pid in result:
-            if sorted((v["value_id"], v["value_name"]) for v in result[pid]) != sorted(
-                (v["value_id"], v["value_name"]) for v in filled
+            if sorted(
+                (v.get("value_id"), v.get("value_name")) for v in result[pid]
+            ) != sorted(
+                (v.get("value_id"), v.get("value_name")) for v in filled
             ):
                 errors.append(f"属性「{by_id[pid]['label']}」的预填值与上架属性不一致")
         elif filled:
@@ -1251,6 +1312,9 @@ def publish_product(
     # ---- 6) 提交 ----
     def _submit_once(*, tag_suffix: str = "") -> None:
         """执行一次 addWithSchema，成功写商品 ID，失败写入 block。"""
+        from common.taskhub.lease import ensure_lease
+
+        ensure_lease()
         if execute_js is not None:
             resp = add_with_schema_via_browser(
                 pub,

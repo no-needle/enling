@@ -10,7 +10,7 @@ import asyncio
 import time
 
 # fastapi：
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from ..auth import require_token
 from ..models import AckBody, ProductRequeueBody, ProductStatusBody
@@ -52,6 +52,10 @@ async def tasks_next(
 def tasks_ack(request: Request, body: AckBody):
     db = _db(request)
     with db.lock:
+        current = store.get_product_by_id(db.conn, body.task_id)
+        if current and current.get("run_id") and not (body.run_id or "").strip():
+            # Worker 不能借用管理端无批次号的取消入口。
+            raise HTTPException(409, "商品任务回报缺少 run_id")
         row = store.ack_product_task(
             db.conn,
             body.task_id,

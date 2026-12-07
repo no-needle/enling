@@ -219,7 +219,7 @@ def ack_product_task(
         return current
     token = (run_id or "").strip()
     held = str(current.get("run_id") or "")
-    if token and held and token != held:
+    if token and (token != held or not current.get("leased_until") or current["leased_until"] <= _now()):
         return current
     now = _now()
     status = STATUS_OK if ok else STATUS_FAIL
@@ -822,10 +822,12 @@ def renew_dispatch_lease(
             or row["status"] != STATUS_RUNNING
             or not latest
             or latest["id"] != rid
+            or not row["leased_until"]
+            or row["leased_until"] <= _now()
+            or (row["expires_at"] and row["expires_at"] <= _now())
         ):
-            out = get_dispatch_by_id(conn, tid)
             conn.commit()
-            return out
+            return None
         now_dt = utc_now()
         until = format_iso(now_dt + timedelta(seconds=lease_seconds()))
         conn.execute(
@@ -862,8 +864,10 @@ def renew_product_lease(
         row is None
         or row.get("status") != STATUS_RUNNING
         or str(row.get("run_id") or "") != rid
+        or not row.get("leased_until")
+        or row["leased_until"] <= _now()
     ):
-        return row
+        return None
     until = format_iso(utc_now() + timedelta(seconds=lease_seconds()))
     conn.execute(
         """
@@ -873,7 +877,10 @@ def renew_product_lease(
         """,
         (until, _now(), tid, STATUS_RUNNING, rid),
     )
-    return get_product_by_id(conn, tid)
+    updated = get_product_by_id(conn, tid)
+    if updated is not None:
+        updated["renewed"] = True
+    return updated
 
 
 def promote_due_dispatch(conn: sqlite3.Connection) -> int:
@@ -1057,9 +1064,11 @@ def ack_dispatch_task(
         latest = conn.execute(
             "SELECT id FROM dispatch_log_runs WHERE task_id=? ORDER BY started_at DESC LIMIT 1", (tid,),
         ).fetchone()
-        if run_id and (not latest or latest["id"] != run_id):
-            # 租约续期会改 leased_until，同一 run_id 的回报仍然有效。
-            # 领取批次变了（run_id 不同）才拒绝，避免旧 Worker 结束新一轮。
+        if latest and (
+            not run_id or latest["id"] != run_id
+            or not row["leased_until"] or row["leased_until"] <= now
+        ):
+            # 只接受当前未到期批次的回报。续租会改变到期时刻，因此不比旧快照。
             conn.commit()
             return get_dispatch_by_id(conn, tid)
         body = json.loads(row["payload_json"] or "{}")

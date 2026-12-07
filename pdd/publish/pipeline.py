@@ -1865,6 +1865,48 @@ def _refresh_anti(cli: Any) -> bool:
         return False
 
 
+def _leased_write(action, *args, **kwargs):
+    """写请求前确认执行权，重试时也再次检查。"""
+    from ._lease import _check_lease
+
+    _check_lease()
+    return action(*args, **kwargs)
+
+
+def _record_verify_result(report, checker, goods_id, **kwargs):
+    """查询失败时保留提交回执及商品 ID，等待核验。"""
+    try:
+        details = checker(goods_id, **kwargs).to_dict()
+    except Exception as exc:
+        details = {"state": "unknown", "ok": False, "error_type": type(exc).__name__}
+    report["verify"] = details
+    _step(report, "verify", state=details.get("state"), ok=details.get("ok"))
+
+
+def _submit_once(report, committer, body):
+    """提交请求未收到响应时不能确定平台未受理，保留原商品待核验。"""
+    from copy import copy  # 浅复制客户端，仅调整此请求的重试策略，沿用已登录的 HTTP Session。
+    from requests import RequestException  # 捕获请求传输失败，避免对同一商品再次提交。
+
+    submit_client = copy(committer.client)
+    submit_client.retry_backoff_ms = ()
+    try:
+        submitted = _leased_write(GoodsCommit(submit_client).submit, body)
+    except (RequestException, PddApiError) as exc:
+        # 客户端将传输异常包装为 PddApiError，沿异常链区分业务拒绝和结果不明。
+        source = exc
+        while not isinstance(source, RequestException) and source.__cause__ is not None:
+            source = source.__cause__
+        if not isinstance(source, RequestException) and (getattr(exc, "status_code", 0) or 0) < 500:
+            raise
+        report["submission_uncertain"] = True
+        report["submitted"] = False
+        _step(report, "submit", ok=False, reason="未收到平台回执，请查询原商品")
+        return
+    _step(report, "submit", result=submitted.get("result") if isinstance(submitted, dict) else submitted)
+    report["submitted"] = True
+
+
 def _with_retry(
     fn: Callable[[], Any],
     *,
@@ -1885,6 +1927,8 @@ def _with_retry(
 
     批量上架时这条差别很实在：一张图被频控整单就废，冷却 45 秒往往能过。
     """
+    from ._lease import _LeaseLost
+
     attempt = 0
     cooldown_done = False
     while True:
@@ -1897,7 +1941,7 @@ def _with_retry(
             wait = float(os.getenv("PDD_RATE_COOLDOWN_SEC") or "45")
             logger.warning("%s 触发频控（%s），冷却 %.0fs 后重试一次", what, exc, wait)
             time.sleep(max(0.0, wait))
-        except (PddApiError, GalerieError, CommitError, PublishError):
+        except (PddApiError, GalerieError, CommitError, PublishError, _LeaseLost):
             raise
         except Exception as exc:  # noqa: BLE001 — requests 的连接/超时类异常
             attempt += 1
@@ -1946,7 +1990,7 @@ def publish_by_clone(
     report: dict[str, Any] = {"ok": False, "mode": "clone", "source_goods_id": int(opts.clone_from)}
 
     # ① 克隆
-    created = copy_commit(cli, int(opts.clone_from), opts.clone_commit_id)
+    created = _leased_write(copy_commit, cli, int(opts.clone_from), opts.clone_commit_id)
     report["goods_id"] = created.goods_id
     report["goods_commit_id"] = str(created.goods_commit_id)
     _step(
@@ -1976,8 +2020,8 @@ def publish_by_clone(
             "克隆路径需要 cat_id（update_goods_commit_info 必填）。"
             "克隆体的类目继承自源商品，所以这里要和源商品同属一个末级类目"
         )
-    updated = update_commit_info(
-        cli,
+    updated = _leased_write(
+        update_commit_info, cli,
         goods_id=created.goods_id,
         goods_commit_id=created.goods_commit_id,
         cat_id=draft.cat_id,
@@ -1990,29 +2034,69 @@ def publish_by_clone(
     gc = GoodsCommit(cli)
     body = {"goods_id": created.goods_id, "goods_commit_id": str(created.goods_commit_id)}
     if opts.do_submit:
-        submitted = gc.submit(body)
-        _step(report, "submit", result=submitted.get("result") if isinstance(submitted, dict) else submitted)
-        report["submitted"] = True
+        _submit_once(report, gc, body)
     else:
         _step(report, "submit", skipped=True, reason="do_submit=false")
         report["submitted"] = False
 
     # ④ 校验
     if opts.verify and opts.do_submit:
-        checker = verify_published
-        result = checker(
-            int(created.goods_id),
-            client=cli,
-            expect_title=draft.goods_name or None,
-            allow_pending=opts.allow_pending,
+        _record_verify_result(
+            report, verify_published, int(created.goods_id), client=cli,
+            expect_title=draft.goods_name or None, allow_pending=opts.allow_pending,
         )
-        report["verify"] = result.to_dict()
-        _step(report, "verify", state=result.state, ok=result.ok)
 
     report["ok"] = True
     if opts.report_path:
         dump_report(report, opts.report_path)
     return report
+
+
+def _recorded_goods_id(task: dict[str, Any]) -> str:
+    """飞书或任务里已经有的商品 ID。没有则返回空串。"""
+    for key in ("商品ID", "goods_id", "product_id"):
+        text = str(task.get(key) or "").strip()
+        if text.isdigit() and int(text) > 0:
+            return text
+    return ""
+
+
+def _reconcile_recorded_goods(task, client, verify_fn):
+    """已有商品 ID 时只核验原商品，不再建新商品、不再 submit。
+
+    强制重发 ``_force_republish`` 时返回 None，交给正常上架。
+    """
+    if task.get("_force_republish"):
+        return None
+    goods_text = _recorded_goods_id(task)
+    if not goods_text:
+        return None
+    checker = verify_fn or verify_published
+    try:
+        details = checker(int(goods_text), client=client, allow_pending=True)
+        if hasattr(details, "to_dict"):
+            details = details.to_dict()
+        if not isinstance(details, dict):
+            details = {"state": "unknown", "ok": False}
+    except Exception as exc:  # noqa: BLE001 — 查不到就保持数据异常，不能改去重发
+        details = {"state": "unknown", "ok": False, "error_type": type(exc).__name__}
+    online = details.get("state") == "online" and details.get("ok") is True
+    logger.info(
+        "步骤:已有商品ID=%s，只核验不重发 state=%s",
+        goods_text,
+        details.get("state"),
+    )
+    return {
+        "ok": online,
+        "reconciled": True,
+        "skipped": True,
+        "submitted": False,
+        "goods_id": int(goods_text),
+        "verify": details,
+        "block": [] if online else ["原商品未确认在售，未重新提交"],
+        "skip_reason": "已有商品ID，本次只核验未重发",
+        "steps": [],
+    }
 
 
 def publish_from_task_params(
@@ -2142,6 +2226,14 @@ def publish_from_task_params(
                 image_dir=task.get("图片目录"),
             )
 
+        held = _reconcile_recorded_goods(task, cli, verify_fn)
+        if held is not None:
+            if record_id:
+                held["record_id"] = record_id
+            if login_summary.get("mode") != "skipped":
+                held["login"] = login_summary
+            return held
+
         # ① 图片：按素材目录分流后全部换成图床 URL
         #
         # 素材包解压后运营已经按用途分了子目录（电脑端主图-其他素材 / 详情页切片 /
@@ -2240,7 +2332,7 @@ def publish_from_task_params(
         if not goods_id or not commit_id:
             creator = create_fn or create_goods
             created = _with_retry(
-                lambda: creator(cli),
+                lambda: _leased_write(creator, cli),
                 retries=opts.retries,
                 backoff=opts.retry_backoff_sec,
                 what="create_new",
@@ -2332,7 +2424,7 @@ def publish_from_task_params(
 
         # ④ 保存草稿
         saved = _with_retry(
-            lambda: gc.save_body(body),
+            lambda: _leased_write(gc.save_body, body),
             retries=opts.retries,
             backoff=opts.retry_backoff_sec,
             what="save(edit)",
@@ -2380,8 +2472,8 @@ def publish_from_task_params(
                 ]
                 floor_payload = [p for p in floor_payload if p["url"]]
                 deco = _with_retry(
-                    lambda: save_image_floors(
-                        client,
+                    lambda: _leased_write(
+                        save_image_floors, client,
                         goods_id=int(draft.goods_id),
                         goods_commit_id=draft.goods_commit_id,
                         images=floor_payload,
@@ -2426,33 +2518,17 @@ def publish_from_task_params(
         # 业务已定不做短标题，直接删掉比留个跑不到的假兜底更清楚：
         # 真报 1000132 时就按 ``ERROR_HINTS[1000132]`` 的处置走（联系类目运营）。
         if opts.do_submit:
-            submitted = _with_retry(
-                lambda: gc.submit(body),
-                retries=opts.retries,
-                backoff=opts.retry_backoff_sec,
-                what="submit",
-            )
-            _step(
-                report,
-                "submit",
-                result=submitted.get("result") if isinstance(submitted, dict) else submitted,
-            )
-            report["submitted"] = True
+            _submit_once(report, gc, body)
         else:
             _step(report, "submit", skipped=True, reason="do_submit=false（仅保存草稿）")
             report["submitted"] = False
 
         # ⑥ 校验
         if opts.verify and opts.do_submit:
-            checker = verify_fn or verify_published
-            result = checker(
-                int(goods_id),
-                client=cli,
-                expect_title=draft.goods_name or None,
-                allow_pending=opts.allow_pending,
+            _record_verify_result(
+                report, verify_fn or verify_published, int(goods_id), client=cli,
+                expect_title=draft.goods_name or None, allow_pending=opts.allow_pending,
             )
-            report["verify"] = result.to_dict()
-            _step(report, "verify", state=result.state, ok=result.ok)
 
         report["ok"] = True
         return report

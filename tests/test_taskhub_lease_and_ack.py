@@ -160,3 +160,29 @@ def test_product_renew_extends_lease(hub):
         json={"task_id": taken["task_id"], "run_id": taken["run_id"], "ok": True},
     ).json()
     assert renewed["leased_until"] > first
+
+
+def test_dispatch_rejects_missing_ack_and_expired_owner(hub):
+    client, clock = hub
+    created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"}).json()
+    claim = _take_dispatch(client).json()
+    assert claim["task_id"] == created["task_id"]
+
+    ack = {"task_id": claim["task_id"], "ok": True}
+    assert client.post("/dispatch/ack", json=ack).json()["status"] == STATUS_RUNNING
+    ack["run_id"] = claim["run_id"]
+    clock[0] += timedelta(seconds=61)
+    assert client.post("/dispatch/renew", json=ack).json()["renewed"] is False
+    assert client.post("/dispatch/ack", json=ack).json()["status"] != STATUS_OK
+
+
+def test_product_worker_cannot_ack_without_its_run_id(hub):
+    client, _ = hub
+    store.create_product_task(client.app.state.db.conn, channel="拼多多", shop="测试店", record_id="rec-test")
+    client.app.state.db.conn.commit()
+    claim = client.get("/tasks/next", params={
+        "channel": "拼多多", "shop": "测试店", "consumer": "box-a", "timeout": 0,
+    }).json()
+    ack = {"task_id": claim["task_id"], "ok": True}
+    assert client.post("/tasks/ack", json=ack).status_code == 409
+    assert client.post("/tasks/ack", json={**ack, "run_id": claim["run_id"]}).json()["status"] == STATUS_OK

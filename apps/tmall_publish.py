@@ -1115,28 +1115,6 @@ def _check_required_publish_attrs(schema, form):
         raise AutoPublishError("发布表单缺少必填属性：" + "、".join(missing))
 
 
-def _write_pending_verification(record_id):
-    """记录平台已接受提交，但商品 ID 未确认，保留原有商品 ID 和链接。"""
-    from tmall.publish.feishu_writeback import build_tmall_feishu_loader
-
-    status = "已提交待核验"
-    remark = "天猫返回正式提交成功，但未返回商品 ID。请先在商品管理核验，勿直接重发。"
-    try:
-        loader = build_tmall_feishu_loader()
-    except Exception:
-        return {"ok": False, "warning": "无法初始化天猫飞书回写，请人工核验商品"}
-    try:
-        loader.update_publish_status(record_id, status=status, remark=remark)
-        return {"ok": True, "status": status}
-    except Exception:
-        # 各店铺的飞书状态选项可能不同。状态写不进去时仍把待核验提示写入备注。
-        try:
-            loader.client.update_record(loader.app_token, loader.product_table, record_id, {"备注": remark})
-        except Exception:
-            return {"ok": False, "warning": "无法回写待核验状态或备注，请人工核验商品"}
-        return {"ok": True, "warning": "已记录待核验备注，请检查飞书状态列是否支持已提交待核验"}
-
-
 def _shop_session_path(shop):
     """按店铺隔离 Session，沿用仓库忽略规则，文件只在本地保存。"""
     from tmall.client import DEFAULT_SESSION_PATH
@@ -1214,6 +1192,37 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
                 "ok": ["已上架，跳过"],
                 "warn": [],
                 "block": [],
+            },
+        }
+    existing_id = str((task_params or {}).get("商品ID") or "").strip()
+    if (
+        payload.get("force_republish") is not True
+        and existing_id.isdigit()
+        and int(existing_id) > 0
+    ):
+        logger.info("步骤:已有商品ID=%s，未重新提交", existing_id)
+        feishu = None
+        if record_id and _flag(payload, "update_feishu", True):
+            from tmall.publish.feishu_writeback import write_publish_result
+
+            feishu = write_publish_result(
+                record_id,
+                ok=False,
+                item_id=existing_id,
+                submit_mode="formal",
+                error="已有商品ID但未确认在售，未重新提交",
+            )
+        return {
+            "ok": False,
+            "skipped": True,
+            "shop": shop,
+            "feishu": feishu,
+            "report": {
+                "skipped": True,
+                "reconciled": True,
+                "ok": [],
+                "warn": [],
+                "block": ["已有商品ID但未确认在售，未重新提交"],
             },
         }
     do_feishu = _flag(payload, "update_feishu", bool(record_id))
@@ -1548,7 +1557,10 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             max_slider_rounds = 3
         max_slider_rounds = max(1, min(max_slider_rounds, 8))
+        from common.taskhub.lease import ensure_lease
+
         for slider_round in range(max_slider_rounds):
+            ensure_lease()
             if is_formal:
                 publish_result = publish_formal(
                     client,
@@ -1664,16 +1676,20 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
 
         item_id = str(publish_result.get("itemId") or "").strip() or None
         if is_formal and result["ok"] and not item_id:
-            # 平台可能已经发布。保留成功回报，避免调度器把该单视为可直接重试的失败。
-            result["status"] = "已提交，待核验"
-            result["needs_verification"] = True
-            if do_feishu and record_id:
-                result["feishu"] = _write_pending_verification(record_id)
-            logger.warning(
-                "步骤:平台返回成功但缺少商品 ID，等待人工核验；飞书=%s",
-                result.get("feishu") or "未启用回写或未提供记录 ID",
+            # 无商品 ID 一律按失败处理，不再写虚构的「已提交待核验」。
+            submit_blob = publish_result.get("submit") or {}
+            missing_msg = (
+                "正式提交返回 success，但响应中未解析到商品 ID"
+                f"（successUrl={submit_blob.get('successUrl') or '-'}）"
             )
-            return result
+            result["ok"] = False
+            result["status"] = "数据异常"
+            result["draft"]["ok"] = False
+            result["draft"]["formError"] = missing_msg
+            publish_result = dict(publish_result)
+            publish_result["ok"] = False
+            publish_result["formError"] = missing_msg
+            logger.error("步骤:%s", missing_msg)
         if do_feishu and record_id:
             feishu_out = write_publish_result(
                 record_id,
