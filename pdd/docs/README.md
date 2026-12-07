@@ -281,8 +281,8 @@ summarize_floors(query_decoration(client, goods_id=..., goods_commit_id=...))
 
 实测（2026-12-04）：3 张图 save → `{"success": true, "result": true}`；回读 `floors=3 / image_floors=3`。
 
-**规格阶梯价**（`pipeline._sku_multipliers`）：多 SKU 时按规格值给倍数，
-价格 = 原价 × 倍数（原价指任务里的 `售价`，单位分）：
+**规格阶梯价**（`pipeline._sku_multiplier_map`）：多 SKU 时按规格值给倍数，
+价格 = 原价 × 倍数（原价优先取**该规格行**的 `价格`，整列没填才用任务里的 `售价`，单位分）：
 
 ```python
 task["规格参数1-名称"] = "数量"

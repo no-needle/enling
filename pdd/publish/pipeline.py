@@ -78,7 +78,7 @@ import time
 from pathlib import Path
 
 # typing：标注。
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 # urllib.parse：解析图片 URL 的 host。
 from urllib.parse import urlparse
@@ -780,6 +780,109 @@ def _spec_row_index(task: dict[str, Any], width: int) -> dict[tuple[str, ...], d
     return index
 
 
+def _row_price_cents(row: dict[str, Any], combo_key: Sequence[str]) -> int:
+    """规格行自带的「价格」（**元**）→ 分；没填返回 0，填错直接抛。
+
+    为什么单独抽出来：飞书规格模板表「一行一个规格组合」，价格是逐行填的
+    （「洗护瓶 19.9」这种）。多 SKU 若只拿商品级 ``售价``（= 第一行价）当基准
+    再乘倍数，所有 SKU 会被拉成同一个价 —— 1 件 10 元 / 2 件 20 元的商品
+    会变成两条 10 元（2026-12-07 修）。
+
+    返回 0 表示「这一行没填价格」，由调用方决定是退回商品级基准还是报错；
+    填了但不是数字（``"10元"``/``"￥10"``）一律抛，避免静默按 0 或按错值发出。
+    """
+    raw = row.get("价格")
+    if raw in (None, ""):
+        return 0
+    try:
+        return int(round(float(str(raw).strip().replace(",", "")) * 100))
+    except (TypeError, ValueError) as exc:
+        raise PublishError(
+            "规格「%s」的「价格」不是合法金额: %r（该列按**元**填，如 19.9）"
+            % ("/".join(combo_key), raw)
+        ) from exc
+
+
+def _fmt_combo_keys(keys: Sequence[tuple[str, ...]]) -> str:
+    """把组合键列表拼成人能读的一句话（报错和日志共用）。"""
+    return "、".join("/".join(k) for k in keys) or "(空)"
+
+
+def _to_float(value: Any, default: float) -> float:
+    """宽松转 float；空值/脏值都给 ``default``（价格倍数来自业务表，不能因为
+    一格写错就整单崩）。"""
+    if value in (None, ""):
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _limit_combos_to_rows(
+    combos: list[list[Any]],
+    row_index: dict[tuple[str, ...], dict[str, Any]],
+    task: dict[str, Any],
+) -> tuple[list[list[Any]], list[tuple[str, ...]]]:
+    """用「规格模板_list」的实际行限定 SKU 组合，返回 ``(保留的组合, 被丢弃的键)``。
+
+    为什么必须裁
+    ------------
+    ``build_spec_combinations`` 是**笛卡尔积**：款式[A,B] × 尺寸[M,L] 必得 4 个
+    组合。但飞书规格模板表是「一行一个真实在售组合」，源表只填 A/M、B/L 时，
+    A/L、B/M 是我们自己编出来的 —— 它们没有聚水潭编码、没有价格，库存只能吃
+    默认 2000。上线后店铺里就凭空多出两个本不存在的可售规格（2026-12-07 修）。
+
+    判定规则
+    --------
+    - 没有明细表（``row_index`` 为空）→ 原样返回，保持笛卡尔积老行为；
+    - 一条组合都匹配不上 → 抛错。这说明顶层「规格参数N-选择」和明细行的
+      「规格参数N-选择」不是同一套写法，继续跑就是**全部虚构 SKU**；
+    - 部分缺失 → 默认跳过并 warning；``规格组合严格``（或 ``spec_strict_combos``）
+      为真时抛错，让运营把缺的组合补进表里。
+    """
+    if not row_index:
+        return list(combos), []
+
+    combo_keys = [tuple(sv.spec_name for sv in combo) for combo in combos]
+    kept = [combo for combo, key in zip(combos, combo_keys) if key in row_index]
+    dropped = [key for key in combo_keys if key not in row_index]
+
+    if not kept:
+        raise PublishError(
+            "规格明细行与规格组合完全对不上：明细表里有 %s，按规格参数展开得到的是 %s。"
+            "请核对表里「规格参数N-选择」与顶层「规格参数N-选择」是不是同一套写法。"
+            % (_fmt_combo_keys(list(row_index)[:3]), _fmt_combo_keys(combo_keys[:3]))
+        )
+    # 明细表有、组合里没有：说明顶层「规格参数N-选择」没把这些值列全（少卖 SKU），
+    # 与「多造 SKU」是两个方向的问题，单独提一句方便运营核对。
+    combo_key_set = set(combo_keys)
+    orphan = [key for key in row_index if key not in combo_key_set]
+    if orphan:
+        logger.warning(
+            "步骤:规格明细表有 %d 行没进入组合（顶层「规格参数N-选择」可能没列全）：%s",
+            len(orphan),
+            _fmt_combo_keys(orphan[:8]),
+        )
+    if dropped:
+        detail = "规格组合在明细表里没有对应行，已跳过：%s（共 %d 个）" % (
+            _fmt_combo_keys(dropped[:8]),
+            len(dropped),
+        )
+        if str(task.get("规格组合严格") or task.get("spec_strict_combos") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            raise PublishError(
+                detail + "。当前开着「规格组合严格」，请把这些组合补进「规格模板_list」，"
+                "或关掉该开关接受跳过。"
+            )
+        logger.warning("步骤:%s", detail)
+    return kept, dropped
+
+
 def _build_multi_skus(
     task: dict[str, Any],
     cli: PddClient,
@@ -795,13 +898,21 @@ def _build_multi_skus(
 
     1. ``/glide/v2/mms/query/spec/name/list`` 拉类目可用的规格名（带 id）；
     2. ``parse_spec_selections`` 把「规格参数N-名称/选择」解析成「规格名 → 候选值」；
-    3. 笛卡尔积展开成组合，每个组合生成一条 SKU。
+    3. 笛卡尔积展开成组合，每个组合生成一条 SKU —— **但会被规格明细行裁剪**：
+       有 ``规格模板_list`` 时只保留表里真实存在的组合（见
+       :func:`_limit_combos_to_rows`）。否则源表只填 A/M、B/L 时，笛卡尔积会
+       凭空造出 A/L、B/M 两个没有编码、没有价格、库存吃默认值的可售规格。
 
-    价格：每个组合先按 ``规格倍数`` 放大**原价**，再过 :func:`_price_tiers`
-    展开三档（拼单 = 原价×2 / 单买 = 原价×4 / 参考价 = 原价×8）。
+    价格（**逐行取**，2026-12-07 修）：飞书规格模板表是「一行一个组合」，
+    ``价格`` 列是按行填的（1 件 10 元 / 2 件 20 元 很常见）。所以每个组合先取
+    该行自己的 ``价格``（元→分）当原价；只有整列都没填时才退回商品级
+    ``base_cents``。行价彼此不同说明运营已按行定价，此时不再乘 ``规格倍数``
+    （否则二次放大）；行价全部相同则保持老口径「行价 × 规格倍数」。
+    最后都过 :func:`_price_tiers` 展开三档（拼单 = 原价×2 / 单买 = 原价×4 /
+    参考价 = 原价×8）。
 
-    库存按 SKU 数均分（余数给第一条）——业务表通常只给总库存，
-    这里不做「猜每个 SKU 各多少」的动作，均分是唯一不臆造的策略。
+    库存：**不按 SKU 均分**（2026-12-05 业务决定所有 SKU 统一 2000，见
+    :func:`_default_stock`）。``total_quantity`` 只为兼容旧调用方保留，不参与计算。
     解析不到规格时返回空列表，调用方据此退回单 SKU。
     """
     from ..spec import build_spec_combinations, list_spec_names, parse_spec_selections
@@ -873,21 +984,59 @@ def _build_multi_skus(
     if not combos:
         return []
 
-    count = len(combos)
-    each = total_quantity // count if count else 0
-    remainder = total_quantity - each * count
-    # 规格阶梯价：业务上常见「1 件按原价，2/4/8 件装成倍加价」。
-    # 字段写法见 _sku_multipliers，未给时全部 1.0（老行为不变）。
-    multipliers = _sku_multipliers(task, selections, count)
-    scale_weight = str(task.get("规格倍数计重量") or "").strip().lower() in {"1", "true", "yes", "on"}
-    # 飞书规格模板表：一行一个组合，带独立的 聚水潭_编码 / 现货库存 / 规格图
+    # 飞书规格模板表：一行一个**真实**组合，带独立的 聚水潭_编码 / 现货库存 /
+    # 规格图 / 价格。笛卡尔积会造出源表没有的组合，所以先按明细行裁一次。
     row_index = _spec_row_index(task, len(combos[0]))
+    combos, _dropped = _limit_combos_to_rows(combos, row_index, task)
+    count = len(combos)
+    if not count:
+        return []
+
+    # 规格阶梯价：业务上常见「1 件按原价，2/4/8 件装成倍加价」。
+    # 字段写法见 _sku_multiplier_map，未给时全部 1.0（老行为不变）。
+    multiplier_map = _sku_multiplier_map(task, selections)
+    scale_weight = str(task.get("规格倍数计重量") or "").strip().lower() in {"1", "true", "yes", "on"}
+    # 逐行价格（元 → 分）：业务表按**规格行**填价，必须逐行取；统一用商品级
+    # ``售价``（那只等于第一行的价）会让 1 件/2 件 的 SKU 变成同一个价。
+    row_prices: dict[tuple[str, ...], int] = {}
+    for key, row in row_index.items():
+        cents = _row_price_cents(row, key)
+        if cents > 0:
+            row_prices[key] = cents
+    used_keys = {tuple(sv.spec_name for sv in combo) for combo in combos}
+    missing_price = [key for key in row_index if key in used_keys and key not in row_prices]
+    if row_prices and missing_price:
+        # 一半有价一半空 = 数据没填全。继续跑会让同一商品的两条 SKU 用两种口径
+        # 定价（一条行价、一条商品级基准），错价且事后查不出来，所以在保存前终止。
+        raise PublishError(
+            "规格价格没有填全：%s 缺「价格」（其它规格行已填）。"
+            "请把规格模板表每行的「价格」补齐，或整列都不填（走商品级售价）。"
+            % "、".join("/".join(k) for k in missing_price[:5])
+        )
+    # 行价彼此不同 = 运营已按行定价 → 再乘「规格倍数」会二次放大
+    priced_by_row = len(set(row_prices.values())) > 1
+
     skus: list[Sku] = []
-    for index, combo in enumerate(combos):
-        ratio = multipliers[index] if index < len(multipliers) else 1.0
-        multi, single, _market = _price_tiers(base_cents, task, ratio=ratio)
+    for combo in combos:
+        # 倍数有两处用途：价格档位、重量缩放。行价优先时只关掉价格那一路，
+        # 重量仍按业务配置的倍数走（两者语义独立）。
+        # 按「组合的第一组规格值」查表，不能按组合下标取 —— 两维规格时列表长度
+        # 等于第一组候选值数、组合数是乘积，下标必然错位（2026-12-07 修）。
+        weight_ratio = multiplier_map.get(combo[0].spec_name, 1.0)
         combo_key = tuple(sv.spec_name for sv in combo)
         spec_row = row_index.get(combo_key) or {}
+        price_ratio = weight_ratio
+        row_base = row_prices.get(combo_key)
+        if row_base:
+            if priced_by_row and price_ratio != 1.0:
+                logger.warning(
+                    "步骤:规格「%s」按行定价 %d 分，忽略规格倍数 %s（避免二次放大）",
+                    "/".join(combo_key), row_base, price_ratio,
+                )
+                price_ratio = 1.0
+            multi, single, _market = _price_tiers(row_base, task, ratio=price_ratio)
+        else:
+            multi, single, _market = _price_tiers(base_cents, task, ratio=price_ratio)
 
         # 库存：**统一 2000**（2026-12-05 业务决定）。
         # 为什么不取飞书「现货库存」：那个值对不上平台真实库存——
@@ -907,7 +1056,7 @@ def _build_multi_skus(
                 price=single,
                 multi_price=multi,
                 quantity=quantity,
-                weight=int(round(weight_g * ratio)) if scale_weight else weight_g,
+                weight=int(round(weight_g * weight_ratio)) if scale_weight else weight_g,
                 # 聚水潭编码逐 SKU 独立，直接取该规格行的值，不拼后缀
                 out_sku_sn=str(spec_row.get("聚水潭_编码") or "").strip(),
                 thumb_url=str(spec_row.get("规格图") or "").strip(),
@@ -917,12 +1066,11 @@ def _build_multi_skus(
     return skus
 
 
-def _sku_multipliers(
+def _sku_multiplier_map(
     task: dict[str, Any],
     selections: Sequence[tuple[Any, Sequence[str]]],
-    count: int,
-) -> list[float]:
-    """解析每个规格组合的价格倍数。
+) -> dict[str, float]:
+    """解析价格倍数，返回「第一组规格值 → 倍数」。
 
     支持两种写法（键名任选 ``规格倍数`` / ``sku_multipliers``）：
 
@@ -931,35 +1079,31 @@ def _sku_multipliers(
     2. 字典：按规格值文本取，如
        ``"规格倍数": {"1件": 1, "2件": 2, "4件": 4, "8件": 8}``。
 
-    多组规格（笛卡尔积）时按每个组合的第一组值取倍数；给的数量不够就按 1.0。
+    为什么返回 dict 而不是 list：原来返回 list，调用方按**笛卡尔积的全局下标**
+    取值。两维规格（款式[1盒,2盒] × 颜色[红,蓝]）时列表长度只有 2、组合数却有 4，
+    下标立刻错位 —— 「1盒/蓝」会拿到「2盒」的倍数。改成按组合的第一组值查表后，
+    与 docstring 描述的语义一致（2026-12-07 修）。
     """
     raw = task.get("规格倍数")
     if raw in (None, "", [], {}):
         raw = task.get("sku_multipliers")
+
+    first_values = [
+        str(v).strip() for v in ((selections[0][1] if selections else []) or [])
+    ]
+    if not first_values:
+        return {}
     if raw in (None, "", [], {}):
-        return [1.0] * count
-
-    first_values: list[str] = []
-    if selections:
-        first_values = [str(v).strip() for v in (selections[0][1] or [])]
-
-    result: list[float] = []
+        return {value: 1.0 for value in first_values}
     if isinstance(raw, dict):
-        for combo_first in first_values or [None]:
-            value = raw.get(str(combo_first)) if combo_first is not None else None
-            result.append(float(value) if value not in (None, "") else 1.0)
-        return result or [1.0] * count
+        return {value: _to_float(raw.get(value), 1.0) for value in first_values}
     if isinstance(raw, (list, tuple)):
-        for item in raw:
-            try:
-                result.append(float(item))
-            except (TypeError, ValueError):
-                result.append(1.0)
-        return result or [1.0] * count
-    try:
-        return [float(raw)] * count
-    except (TypeError, ValueError):
-        return [1.0] * count
+        return {
+            value: (_to_float(raw[index], 1.0) if index < len(raw) else 1.0)
+            for index, value in enumerate(first_values)
+        }
+    single = _to_float(raw, 1.0)
+    return {value: single for value in first_values}
 
 
 def _propertys_tid(task: dict[str, Any]) -> int:
