@@ -177,6 +177,45 @@ tmall/.tmall_session.json              # 天猫 Cookie，gitignore
   - 属性 → `goods_properties`：`pdd/attr.py`（`draco-ms/mms/template/mall`）
   - `pdd/data/category_map.json` / `property_map.json` 已降级，不要当主路径
 
+## Git 推送 / 拉取（触发词启动，不得手敲 git 命令）
+
+用户说 **「git 推送」/「推送」/「推一下」** 或 **「git 拉取」/「拉取」/「拉一下」/「拉最新代码」**
+时，直接运行对应脚本，不要自己拼 `git add` / `commit` / `push` / `merge` 序列。
+
+### 拉取
+
+```bash
+python scripts/git_pull.py
+```
+
+固定顺序：备份分支 → stash（含未跟踪）→ fetch → merge **`-X ours`** → stash pop（冲突取 `--theirs`）。
+两处都保证**冲突以本地为准**。`--dry-run` 只看差多少不动工作区。
+
+### 推送（两段式，描述必须每次重新总结）
+
+```bash
+# ① 读改动摘要（JSON：changed / untracked / excluded / unpushed_commits / suggestion）
+python scripts/git_push.py --summary --json
+
+# ② 读完摘要，自己写一条中文描述，再提交推送
+python scripts/git_push.py -m "feat(pdd): auto_run 编排入口 + 素材分流与规格登记"
+```
+
+**硬性要求**：
+
+- **描述由 Agent 读改动后重新总结，不许复用上一次的文案**，也不许写 `update` / `fix bug` 这类空话。
+- 摘要里的 `suggestion` 只是「改哪个目录、改几个文件」的草稿，要补成有信息量的中文句子：
+  `<type>(<scope>): <做了什么> + <为什么>`
+  `type` 取 `feat` / `fix` / `refactor` / `docs` / `chore`；`scope` 用顶层包名（`pdd` / `douian` / `tmall` / `taskhub` / `web` 等）。
+- 推送前脚本会自动 fetch，**落后就自动拉取**（同样冲突取本地），不要绕过它直接 `git push`。
+- 摘要里 `excluded` 非空时要在回复里说明哪些文件被挡掉（`*.bak` / `*.db` / `.tmp/` / `logs/` / `.chrome_profiles/` / `*_session.json` / `.env`），需要提交就用 `--include '模式'` 显式放开。
+
+### 禁止事项
+
+- 不建 merge commit 式的 `git pull`（会把本地改动卷进去），一律走 `scripts/git_pull.py`。
+- 不用 `git push --force`（除非用户明确要求，且要先说明会覆盖远端哪些提交）。
+- 不把 `.env`、`*_session.json`、`hub.db*`、`.tmp/`、`.chrome_profiles/` 提交进仓库。
+
 ## 沟通
 
 - 回复用户用简体中文，直接、简洁
