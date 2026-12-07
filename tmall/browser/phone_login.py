@@ -148,6 +148,9 @@ def on_qianniu_homepage(page: Any) -> bool:
 
     计划约定：URL **包含** ``QnworkbenchHome``（不要求 path 精确相等），
     且登录表单不可见，避免登录后落到带尾缀/index 的路径被误判失败。
+
+    注意：点「登录」瞬间 iframe 常会闪断（``login_form_visible`` 短暂 False），
+    **不能**单次 True 就当成功；请用 ``_wait_until_qianniu_home`` 做稳定等待。
     """
     address = urlsplit(page.url or "")
     host = (address.hostname or "").lower()
@@ -164,6 +167,58 @@ def _wait_for(page: Any, condition: Callable[[Any], bool], deadline: float, mess
         if monotonic() >= deadline:
             raise BrowserLoginError(message)
         page.wait_for_timeout(200)
+
+
+def _wait_until_qianniu_home(
+    page: Any,
+    deadline: float,
+    *,
+    stable_ms: int = 1600,
+    settle_ms: int = 800,
+) -> None:
+    """等真正进入工作台：表单持续不可见，再回刷确认 Cookie 生效。
+
+    修复：密码/短信提交后 iframe 闪断 → 误判成功 → 立刻关页签并导出过期 Session
+    （表现：类目接口 ``sessionExpired``）。
+    """
+    log = get_logger("tmall.browser.phone_login")
+    # 提交后先给跳转 / 报错浮层一点时间，避免马上读到闪断态。
+    try:
+        page.wait_for_timeout(max(0, int(settle_ms)))
+    except Exception:  # noqa: BLE001
+        pass
+    need = max(3, int(max(200, stable_ms) / 200))
+    streak = 0
+    while monotonic() < deadline:
+        if on_qianniu_homepage(page):
+            streak += 1
+            if streak >= need:
+                log.info("步骤:工作台判定已稳定 streak=%s，回刷确认", streak)
+                try:
+                    page.goto(
+                        LOGIN_URL,
+                        wait_until="domcontentloaded",
+                        timeout=max(5_000, int((deadline - monotonic()) * 1000)),
+                    )
+                except Error as exc:
+                    raise BrowserLoginError(
+                        f"登录后回刷工作台失败：{exc}"
+                    ) from None
+                try:
+                    page.wait_for_timeout(800)
+                except Exception:  # noqa: BLE001
+                    pass
+                if login_form_visible(page) or not on_qianniu_homepage(page):
+                    raise BrowserLoginError(
+                        "登录后回刷工作台仍出现登录表单，登录未真正成功"
+                    )
+                return
+        else:
+            streak = 0
+        page.wait_for_timeout(200)
+    raise BrowserLoginError(
+        "登录后未进入千牛工作台（表单可能仍在或跳转未完成）"
+    )
 
 
 def _maybe_handle_slider(page: Any, *, stage: str) -> None:
@@ -214,11 +269,40 @@ def _mysql_sms_window(sent_at: datetime) -> tuple[datetime, datetime]:
 
 
 def _click_login_button(form: Any, *, timeout_ms: int) -> None:
-    """点击短信登录提交按钮；优先稳定 class，再文案 role。"""
-    if _visible(form, LOGIN_BTN):
-        form.locator(LOGIN_BTN).first.click(timeout=timeout_ms)
-        return
-    form.get_by_role("button", name="登录", exact=True).first.click(timeout=timeout_ms)
+    """点击短信登录提交按钮；优先稳定 class，再文案 role / 纯文本。
+
+    填完验证码后按钮偶发需失焦才可点；多选择器兜底，避免「填了码却没点登录」。
+    """
+    errors: list[str] = []
+    # 1) 短信提交专用 class
+    for selector in (
+        "button.fm-button.fm-submit.sms-login",
+        "button.sms-login",
+        "button.fm-button.fm-submit",
+        "button.fm-submit",
+    ):
+        try:
+            loc = form.locator(selector).first
+            if loc.is_visible():
+                loc.click(timeout=timeout_ms)
+                return
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{selector}:{type(exc).__name__}")
+    # 2) role / 文案
+    for getter in (
+        lambda: form.get_by_role("button", name="登录", exact=True).first,
+        lambda: form.get_by_text("登录", exact=True).first,
+    ):
+        try:
+            loc = getter()
+            if loc.is_visible():
+                loc.click(timeout=timeout_ms)
+                return
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"text:{type(exc).__name__}")
+    raise BrowserLoginError(
+        "未点到短信登录按钮（" + ";".join(errors[:3]) + "）"
+    )
 
 
 def _wait_login_sms_mysql(
@@ -308,16 +392,37 @@ def ensure_phone_sms_login(
             form = _switch_to_sms_tab(page, deadline=deadline)
         log.info("步骤:填写短信验证码")
         form.locator(CODE).first.fill(code, timeout=action_ms())
+        # 失焦/短等：部分构建要 blur 后才启用「登录」按钮。
         try:
-            page.wait_for_timeout(400)
+            form.locator(CODE).first.blur(timeout=action_ms(3_000))
+        except Exception:  # noqa: BLE001
+            try:
+                form.locator(CODE).first.press("Tab", timeout=action_ms(3_000))
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            page.wait_for_timeout(500)
         except Exception:  # noqa: BLE001
             pass
-        _click_login_button(form, timeout_ms=action_ms())
-        log.info("步骤:已点击登录按钮")
+        # 填码 / 滑块后 iframe 可能重建，点击前再取一次 form。
+        form = _form(page)
+        try:
+            _click_login_button(form, timeout_ms=action_ms())
+            log.info("步骤:已点击登录按钮")
+        except BrowserLoginError:
+            # 按钮点不到时回车提交一次，仍失败再抛。
+            log.warning("步骤:登录按钮点击失败，尝试回车提交")
+            try:
+                form.locator(CODE).first.press("Enter", timeout=action_ms(5_000))
+                log.info("步骤:已对验证码框回车提交")
+            except Exception as exc:  # noqa: BLE001
+                raise BrowserLoginError(
+                    f"填写验证码后未能点击登录：{exc}"
+                ) from None
         # 提交登录后也可能再弹人机，与发码后同样走云码门。
         _maybe_handle_slider(page, stage="千牛登录提交")
-        log.info("步骤:等待进入千牛工作台")
-        _wait_for(page, on_qianniu_homepage, deadline, "登录后未进入千牛工作台")
+        log.info("步骤:等待进入千牛工作台（稳定判定，防闪断误关页）")
+        _wait_until_qianniu_home(page, deadline)
     except BrowserLoginError:
         raise
     except Error as exc:

@@ -111,8 +111,10 @@ def cookies_to_session_payload(
 ) -> dict[str, Any]:
     """组装 TmallClient.save_session 同结构。
 
-    ``build_session_payload`` 默认强校验单一 token cookie；天猫候选有多个，
-    故先本地校验，再尽量走公共组装（token_cookie_name=cookie2）。
+    调用方应已 ``filter_tmall_cookies``（保留 taobao.com + tmall.com）。
+    此处 **禁止** 再 ``domain_filter=taobao.com``：否则 sell.publish 域 Cookie
+    被丢掉——浏览器 ``page.request`` 探活能过，``requests`` 打发布站却
+    ``sessionExpired``（关页后上架起不来）。
     """
     if not _has_login_cookie(cookies):
         raise SessionImportError(
@@ -120,28 +122,29 @@ def cookies_to_session_payload(
             "请从已登录的千牛或 myseller 导出完整 Cookie（含 HttpOnly）"
         )
     try:
+        # domain_filter=None：保留入参全部 cookie（含 .tmall.com / 发布站）。
         base = build_session_payload(
             cookies,
-            domain_filter="taobao.com",
+            domain_filter=None,
             token_cookie_name=TOKEN_COOKIE_NAME,
             required_cookie_names=[],  # 已在上方做多候选校验
             source="tmall",
         )
     except BrowserSessionError:
-        # cookie2 可能不在过滤结果里（仅 tmall.com）；降级手工组装。
+        # cookie2 可能不叫这个名；降级手工组装，仍保留完整列表。
         base = {
             "token": _pick_token(cookies),
             "cookies": cookies,
             "source": "tmall",
         }
     token = base.get("token") or _pick_token(base.get("cookies") or cookies)
+    kept = list(base.get("cookies") or cookies)
     return {
         "domain": domain,
         "api_base": api_base.rstrip("/"),
         "token": token,
-        "cookies": base.get("cookies") or cookies,
+        "cookies": kept,
     }
-
 
 def write_session_payload(payload: dict[str, Any], path: str | Path) -> Path:
     """写入天猫 Session JSON。"""

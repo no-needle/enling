@@ -66,6 +66,19 @@ def export_session_from_page(
         )
     except SessionImportError as exc:
         raise PublishError(f"导出天猫 Session 失败：{exc}") from None
+    # 排障：确认发布域票是否进了 Session（缺 .tmall.com 时 HTTP 上架必挂）。
+    domains = sorted(
+        {
+            str(c.get("domain") or "")
+            for c in (payload.get("cookies") or [])
+            if isinstance(c, dict)
+        }
+    )
     path = Path(session_path) if session_path is not None else DEFAULT_SESSION_PATH
     write_session_payload(payload, path)
-    return {"ok": True, "path": str(path)}
+    return {
+        "ok": True,
+        "path": str(path),
+        "cookie_n": len(payload.get("cookies") or []),
+        "cookie_domains": domains,
+    }

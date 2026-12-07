@@ -11,12 +11,14 @@
 - **默认拒绝静默假数据**：缺品牌 / 缺规格 / 缺价库存直接 ``PublishError``。
   本色刀纸联调默认属性仅在 ``use_probe_defaults=True`` 时注入，并写入
   ``defaults_used``，避免换类目仍灌入「产妇卫生巾」等错品字段。
-- **单 SKU 切片**：多规格行数 >1 直接失败（尚未对齐 ``customSaleProp``）。
+- **多规格**：飞书多叶子写入 ``skus[]``（含展示名）；``form_build`` 组装
+  ``customSaleProp`` + ``sku``（对齐实抓「商品规格」单层）。
 
 相关知识点
 ----------
 - 飞书多维表附件：``file_token`` + ``extra=bitablePerm`` 才能稳定下载
 - 影刀「上架属性」键常带 ``*`` 号；写入天猫前要去掉，再按页面属性名匹配
+- 自定义销售属性叶子靠 ``custom_-1`` 挂到各 ``sku.props``，不是空 ``saleProp``
 """
 
 from __future__ import annotations
@@ -129,32 +131,61 @@ def _normalize_attrs(raw: Any) -> dict[str, Any]:
     return out
 
 
+def _sku_leaf_name(row: dict[str, Any], *, fallback: str = "") -> str:
+    """规格叶子展示名：优先飞书明细名 / 展示名 / 规格参数选择。"""
+    for key in (
+        "规格明细名称",
+        "展示名",
+        "规格参数1-选择",
+        "规格参数1_选择",
+        "text",
+        "name",
+        "规格名",
+    ):
+        text = field_text(row.get(key))
+        if text:
+            return text
+    return str(fallback or "").strip()
+
+
 def _normalize_skus(raw: Any) -> list[dict[str, Any]]:
-    """规格模版行 → [{price, quantity, outer_id, ...}]。
+    """规格模版行 → [{name, price, quantity, outer_id, ...}]。
 
     支持：
     - 列表行（天猫直写）
     - 抖店形 ``dict``：展示名 → 叶子（含 价格 / 现货库存 / 聚水潭_编码）
     - 单行 dict（整表当一行）
+
+    ``name`` 给 ``customSaleProp.items[].text`` / ``sku.props[].text`` 用；
+    抖店 dict 的键即展示名，flatten 时写回行内，避免丢叶子文案。
     """
     rows: list[Any] = []
     if isinstance(raw, list):
         rows = raw
     elif isinstance(raw, dict) and raw:
-        # 抖店 flatten 叶子：值是含「价格」等的 dict；否则整表当一行。
+        # 抖店 flatten 叶子：值是含「价格」等的 dict；键是展示名。
         values = list(raw.values())
         if values and all(isinstance(v, dict) for v in values):
             leaf_like = any(
                 ("价格" in v or "price" in v or "现货库存" in v or "库存" in v)
                 for v in values
             )
-            rows = values if leaf_like else [raw]
+            if leaf_like:
+                rows = []
+                for key, value in raw.items():
+                    leaf = dict(value)
+                    # 键优先作为展示名；行内已有明细名则不覆盖。
+                    if not _sku_leaf_name(leaf):
+                        leaf["展示名"] = str(key).strip()
+                    rows.append(leaf)
+            else:
+                rows = [raw]
         else:
             rows = [raw]
     else:
         return []
     skus: list[dict[str, Any]] = []
-    for row in rows:
+    for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
         # 规格表「是否上架=否」的叶子跳过。
@@ -176,7 +207,9 @@ def _normalize_skus(raw: Any) -> list[dict[str, Any]]:
         )
         if outer is None:
             outer = ""
+        name = _sku_leaf_name(row, fallback=f"规格{idx + 1}")
         item: dict[str, Any] = {
+            "name": name,
             "price": _to_number(price, default=None),
             "quantity": _to_number(qty, default=None),
             "outer_id": str(outer or "").strip(),
@@ -298,7 +331,7 @@ def map_prepare_to_publish(
 
         title / shopping_title / category_path / brand / freight_name
         attrs / skus / media{main_path, attachments} / defaults_used / raw
-        capability（单 SKU / 仓库草稿切片说明）
+        capability（sku_mode / multi_sku）
     """
     if not isinstance(task_params, dict) or not task_params:
         raise PublishError("task_params 为空，无法映射上架参数")
@@ -346,22 +379,25 @@ def map_prepare_to_publish(
     )
     if not skus:
         if use_probe_defaults:
-            skus = [{"price": 99, "quantity": 1, "outer_id": "", "raw": {}}]
+            skus = [
+                {
+                    "name": "默认规格",
+                    "price": 99,
+                    "quantity": 1,
+                    "outer_id": "",
+                    "raw": {},
+                }
+            ]
             defaults_used.append(
                 "规格：飞书未给、探针联调默认 price=99 quantity=1"
             )
         else:
             raise PublishError(
-                "飞书缺少规格模板（规格模板_list）；当前仅支持单 SKU"
+                "飞书缺少规格模板（规格模板_list）"
             )
-    if len(skus) > 1:
-        # 与 form_build / 模块 docstring 一致：多规格尚未对齐 customSaleProp，
-        # 禁止静默只上首叶子（会「调度成功、业务错品」）。
-        raise PublishError(
-            f"飞书规格共 {len(skus)} 个叶子；天猫多规格尚未实现，"
-            "请拆成单规格商品或等待 customSaleProp 支持"
-        )
     for sku in skus:
+        if not str(sku.get("name") or "").strip():
+            sku["name"] = "默认规格"
         # 价格：None/空才算缺；显式 0 保留（可能是真实零价意图），交给 form 校验。
         if sku.get("price") is None or sku.get("price") == "":
             if use_probe_defaults:
@@ -410,8 +446,10 @@ def map_prepare_to_publish(
         "defaults_used": defaults_used,
         "use_probe_defaults": bool(use_probe_defaults),
         "capability": {
-            "sku_mode": "single",
-            "multi_sku": False,
+            "sku_mode": "multi" if len(skus) > 1 else "single",
+            "multi_sku": len(skus) > 1,
+            "sku_count": len(skus),
+            "sale_prop": "customSaleProp",
         },
         "product_name": field_text(task_params.get("销售产品")),
         "raw": task_params,

@@ -80,9 +80,11 @@ def process_one_dispatch(
     task_id = env["task_id"]
     job = env["job"]
     payload = env["payload"]
-    if job == "doudian_publish" and isinstance(payload.get("shop_info"), dict):
-        # 多设备路由的信封可能仍携带首选设备，consumer 才是本次实际领取的设备。
-        payload = {**payload, "_worker_device_id": raw.get("consumer") or env.get("device_id")}
+    # 领取本机 device 写入 payload，供抖店/天猫/拼多多按 login_device_ids 选账号。
+    # 多设备路由信封里的首选设备可能不是本次 consumer，以实际领取设备为准。
+    consumer = raw.get("consumer") or env.get("device_id")
+    if consumer:
+        payload = {**payload, "_worker_device_id": consumer}
     pkgs = list(env["env_packages"] or [])
     logger.info(
         "步骤:执行调度任务 task_id=%s job=%s device=%s pkgs=%s",

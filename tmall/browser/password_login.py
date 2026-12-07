@@ -27,6 +27,7 @@ from .phone_login import (
     _maybe_handle_slider,
     _visible,
     _wait_for,
+    _wait_until_qianniu_home,
     login_form_visible,
     on_qianniu_homepage,
 )
@@ -144,11 +145,13 @@ def ensure_password_login(
             page.wait_for_timeout(400)
         except Exception:  # noqa: BLE001
             pass
+        # 点登录前再取 form，避免 fill 后 iframe 重建导致点到旧节点。
+        form = _form(page)
         _click_login_button(form, timeout_ms=action_ms())
         log.info("步骤:已点击密码登录按钮")
         _maybe_handle_slider(page, stage="千牛密码登录提交")
-        log.info("步骤:等待进入千牛工作台")
-        _wait_for(page, on_qianniu_homepage, deadline, "登录后未进入千牛工作台")
+        log.info("步骤:等待进入千牛工作台（稳定判定，防闪断误关页）")
+        _wait_until_qianniu_home(page, deadline)
     except BrowserLoginError:
         raise
     except Error as exc:

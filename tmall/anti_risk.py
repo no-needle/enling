@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""天猫上架 / 登录防风控：出现滑块或 x5sec 处罚时阻塞，等人处理后再继续。
+"""天猫上架 / 登录防风控：滑块阻塞 + 传图/提交节奏随机等待。
 
 设计取舍
 --------
@@ -8,6 +8,10 @@
 - 有 Playwright ``page`` 时：可打开 ``punish_url``，并轮询页面直至滑块消失；
   同时仍接受控制台口令 ``continue``（无 TTY / 调度器场景）。
 - 纯 Session 上架无浏览器时：只靠口令解阻；解阻后由调用方决定是否重试提交。
+- **节奏**（对齐抖店 pipeline/anti_risk，配置用 ``TMALL_*``，不改 common）：
+  1. 传图张间随机等待（默认 5–10s）
+  2. 全部传图后、提交前随机等待（默认 60–120s）
+  3. 正式上架成功后、回报完成前随机等待（默认 60–120s）
 
 相关知识点
 ----------
@@ -21,13 +25,19 @@
 
 from __future__ import annotations
 
-# os：TMALL_CAPTCHA_WAIT / 轮询秒数。
+# dataclasses：节奏配置不可变快照。
+from dataclasses import dataclass
+
+# os：TMALL_CAPTCHA_WAIT / 间隔环境变量。
 import os
+
+# random：张间 / 传图后 / 上架后抖动。
+import random
 
 # sys：stderr 提示；stdin 读解阻口令。
 import sys
 
-# time：阻塞轮询。
+# time：阻塞轮询与 sleep。
 import time
 
 # typing：结果字典 / page。
@@ -36,11 +46,15 @@ from typing import Any
 from common.runlog import get_logger
 
 __all__ = [
+    "PaceConfig",
+    "load_pace_config",
     "looks_like_slider_challenge",
     "punish_url_of",
+    "sleep_after_publish",
+    "sleep_after_uploads",
+    "sleep_between_uploads",
     "wait_for_human_slider_unblock",
 ]
-
 # 控制台解阻口令（小写）
 _UNBLOCK_WORDS = frozenset({"continue", "ok", "go", "继续", "解阻", "c"})
 
@@ -77,6 +91,171 @@ def _env_float(name: str, default: float) -> float:
         return float(raw)
     except ValueError:
         return default
+
+
+@dataclass(frozen=True)
+class PaceConfig:
+    """传图 / 提交 / 上架后的随机等待（秒）。``enabled=False`` 时全部跳过。"""
+
+    enabled: bool = True
+    # 张间：每张上传成功后、下一张前（最后一张不等）
+    upload_interval_min_sec: float = 5.0
+    upload_interval_max_sec: float = 10.0
+    # 全部传图后 → 组表/提交前
+    post_upload_min_sec: float = 60.0
+    post_upload_max_sec: float = 120.0
+    # 正式上架成功后 → 任务回报前
+    post_publish_min_sec: float = 60.0
+    post_publish_max_sec: float = 120.0
+    # 草稿 / dry 跳过长等待，避免联调干等
+    skip_long_wait_when_draft: bool = True
+
+
+def load_pace_config(raw: dict[str, Any] | None = None) -> PaceConfig:
+    """``payload.anti_risk`` / ``payload.pace`` 与 ``TMALL_*`` 环境变量合并。"""
+    data = dict(raw or {}) if isinstance(raw, dict) else {}
+
+    def _pick_bool(key: str, env: str, default: bool) -> bool:
+        if key in data:
+            v = data[key]
+            if isinstance(v, bool):
+                return v
+            return str(v).strip().lower() not in ("0", "false", "no", "off", "")
+        return _env_bool(env, default)
+
+    def _pick_float(key: str, env: str, default: float) -> float:
+        if key in data and data[key] is not None:
+            try:
+                return float(data[key])
+            except (TypeError, ValueError):
+                pass
+        return _env_float(env, default)
+
+    ulo = _pick_float(
+        "upload_interval_min_sec", "TMALL_UPLOAD_INTERVAL_MIN_SEC", 5.0
+    )
+    uhi = _pick_float(
+        "upload_interval_max_sec", "TMALL_UPLOAD_INTERVAL_MAX_SEC", 10.0
+    )
+    if uhi < ulo:
+        ulo, uhi = uhi, ulo
+    plo = _pick_float(
+        "post_upload_min_sec", "TMALL_POST_UPLOAD_WAIT_MIN_SEC", 60.0
+    )
+    phi = _pick_float(
+        "post_upload_max_sec", "TMALL_POST_UPLOAD_WAIT_MAX_SEC", 120.0
+    )
+    if phi < plo:
+        plo, phi = phi, plo
+    alo = _pick_float(
+        "post_publish_min_sec", "TMALL_POST_PUBLISH_WAIT_MIN_SEC", 60.0
+    )
+    ahi = _pick_float(
+        "post_publish_max_sec", "TMALL_POST_PUBLISH_WAIT_MAX_SEC", 120.0
+    )
+    if ahi < alo:
+        alo, ahi = ahi, alo
+    return PaceConfig(
+        enabled=_pick_bool("enabled", "TMALL_ANTI_RISK_PACE", True),
+        upload_interval_min_sec=max(0.0, ulo),
+        upload_interval_max_sec=max(0.0, uhi),
+        post_upload_min_sec=max(0.0, plo),
+        post_upload_max_sec=max(0.0, phi),
+        post_publish_min_sec=max(0.0, alo),
+        post_publish_max_sec=max(0.0, ahi),
+        skip_long_wait_when_draft=_pick_bool(
+            "skip_long_wait_when_draft",
+            "TMALL_ANTI_RISK_SKIP_LONG_WAIT_DRAFT",
+            True,
+        ),
+    )
+
+
+def _sleep_range(
+    lo: float,
+    hi: float,
+    *,
+    label: str,
+    log: Any | None = None,
+) -> float:
+    """在 [lo, hi] 内随机 sleep；两端都 ≤0 则跳过。"""
+    logger = log or get_logger("tmall.anti_risk")
+    lo_f = max(0.0, float(lo))
+    hi_f = max(0.0, float(hi))
+    if hi_f <= 0 and lo_f <= 0:
+        return 0.0
+    if hi_f < lo_f:
+        lo_f, hi_f = hi_f, lo_f
+    sec = random.uniform(lo_f, hi_f) if hi_f > lo_f else lo_f
+    logger.info(
+        "步骤:防风控%s sleep=%.1fs (范围 %.0f–%.0f)", label, sec, lo_f, hi_f
+    )
+    time.sleep(sec)
+    return sec
+
+
+def sleep_between_uploads(
+    cfg: PaceConfig,
+    *,
+    index: int,
+    total: int,
+    log: Any | None = None,
+) -> float:
+    """每张上传成功后、下一张之前随机等待（最后一张不再等）。"""
+    logger = log or get_logger("tmall.anti_risk")
+    if not cfg.enabled:
+        return 0.0
+    if total <= 1 or index >= total - 1:
+        return 0.0
+    return _sleep_range(
+        cfg.upload_interval_min_sec,
+        cfg.upload_interval_max_sec,
+        label=f"传图张间({index + 1}/{total})",
+        log=logger,
+    )
+
+
+def sleep_after_uploads(
+    cfg: PaceConfig,
+    *,
+    is_formal: bool = True,
+    log: Any | None = None,
+) -> float:
+    """全部传图成功后、提交前随机等待。"""
+    logger = log or get_logger("tmall.anti_risk")
+    if not cfg.enabled:
+        return 0.0
+    if cfg.skip_long_wait_when_draft and not is_formal:
+        logger.info("步骤:防风控传图后等待跳过（草稿）")
+        return 0.0
+    return _sleep_range(
+        cfg.post_upload_min_sec,
+        cfg.post_upload_max_sec,
+        label="传图后等提交",
+        log=logger,
+    )
+
+
+def sleep_after_publish(
+    cfg: PaceConfig,
+    *,
+    ok: bool,
+    is_formal: bool = True,
+    log: Any | None = None,
+) -> float:
+    """正式上架成功后、回报任务完成前随机等待（对齐抖店 once 回报节奏）。"""
+    logger = log or get_logger("tmall.anti_risk")
+    if not cfg.enabled or not ok:
+        return 0.0
+    if cfg.skip_long_wait_when_draft and not is_formal:
+        logger.info("步骤:防风控上架后等待跳过（草稿）")
+        return 0.0
+    return _sleep_range(
+        cfg.post_publish_min_sec,
+        cfg.post_publish_max_sec,
+        label="上架后回报前",
+        log=logger,
+    )
 
 
 def looks_like_slider_challenge(result: Any) -> bool:
@@ -224,8 +403,9 @@ def wait_for_human_slider_unblock(
                 log.info("步骤:滑块防风控已解阻 word=%s", word)
                 print("[天猫防风控] 已解阻，继续。", file=sys.stderr, flush=True)
                 return
+            # 控制台可能收到误粘贴的验证码或令牌，错误提示不回显原始输入。
             print(
-                f"[天猫防风控] 未识别「{line.strip()}」，请输入 continue",
+                "[天猫防风控] 输入无效，请输入 continue",
                 file=sys.stderr,
                 flush=True,
             )

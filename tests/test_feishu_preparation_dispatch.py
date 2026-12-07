@@ -124,6 +124,8 @@ def test_task_and_run_return_actual_execution_timing(hub):
     assert running["duration_sec"] is None
 
     done = _ack(client, claim, ok=True, result={})
+    duplicate = _ack(client, claim, ok=True, result={})
+    assert all(duplicate[key] == done[key] for key in ("started_at", "finished_at", "duration_sec"))
     assert done["started_at"] == running["started_at"]
     assert done["finished_at"] >= done["started_at"]
     assert done["duration_sec"] == done["finished_at"] - done["started_at"]
@@ -139,3 +141,14 @@ def test_task_and_run_return_actual_execution_timing(hub):
     assert latest["started_at"] >= done["started_at"]
     assert latest["finished_at"] is None
     assert latest["duration_sec"] is None
+
+
+def test_publish_success_after_deadline_before_cleanup(hub):
+    client, clock = hub
+    response = client.post(ENDPOINT, json={"job": "doudian_publish", "expire_in_sec": 10})
+    assert response.status_code == 200, response.text
+    claim = _take(client, "box-a").json()
+    clock[0] += timedelta(seconds=10)
+    done = _ack(client, claim, ok=True, result={})
+    assert done["status"] == "成功"
+    assert done["finished_at"] is not None

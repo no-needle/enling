@@ -304,6 +304,110 @@ def requeue_product_by_id(
 # ----- 设备调度 -----
 
 
+def _account_credential_slice(account: dict[str, Any]) -> dict[str, Any]:
+    """任务注入用的账号字段切片（含明文 password）。"""
+    return {
+        key: account[key]
+        for key in (
+            "account_name",
+            "login_id",
+            "phone",
+            "password",
+            "enabled",
+            "login_device_ids",
+        )
+        if key in account
+    }
+
+
+def _enrich_payload_shop_credentials(
+    conn: sqlite3.Connection,
+    body: dict[str, Any],
+    *,
+    shop_key: str = "",
+    account_name: str = "",
+) -> bool:
+    """用店铺库账号刷新 payload.shop_info 密码/手机号。
+
+    返回是否改写了 body。创建与领取任务时都会调用，避免「后配密码、旧快照仍空」
+    导致 Worker 误走短信登录。
+    """
+    from . import catalog
+
+    sk = (shop_key or body.get("shop_key") or "").strip()
+    if not sk:
+        si0 = body.get("shop_info") if isinstance(body.get("shop_info"), dict) else {}
+        sk = str(si0.get("shop_key") or "").strip()
+    if not sk:
+        return False
+    shop = catalog.get_shop_by_key(conn, sk, include_account_password=True)
+    if not shop or not shop.get("enabled"):
+        return False
+    an = (account_name or body.get("account_name") or body.get("子账号") or "").strip()
+    catalog_accounts = list(shop.get("accounts") or [])
+    by_name = {
+        str(a.get("account_name") or "").strip(): a
+        for a in catalog_accounts
+        if str(a.get("account_name") or "").strip()
+    }
+    if not by_name:
+        return False
+
+    changed = False
+    si = body.get("shop_info") if isinstance(body.get("shop_info"), dict) else None
+    if si is None:
+        if an and an in by_name:
+            accounts = [_account_credential_slice(by_name[an])]
+        else:
+            accounts = [
+                _account_credential_slice(a)
+                for a in catalog_accounts
+                if a.get("enabled")
+            ]
+        body["shop_info"] = {
+            "shop_key": sk,
+            "name": shop["name"],
+            "channel": shop["channel"],
+            "platform": shop["platform"],
+            "accounts": accounts,
+        }
+        return True
+
+    body["shop_info"].setdefault("shop_key", sk)
+    accounts = si.get("accounts")
+    if not isinstance(accounts, list) or not accounts:
+        if an and an in by_name:
+            si["accounts"] = [_account_credential_slice(by_name[an])]
+        else:
+            si["accounts"] = [
+                _account_credential_slice(a)
+                for a in catalog_accounts
+                if a.get("enabled")
+            ]
+        return True
+
+    for acc in accounts:
+        if not isinstance(acc, dict):
+            continue
+        name = str(acc.get("account_name") or "").strip()
+        src = by_name.get(name)
+        if not src:
+            continue
+        for key in ("password", "login_id", "phone", "enabled", "login_device_ids"):
+            if key not in src:
+                continue
+            new_val = src[key]
+            # 密码：库里有明文则覆盖空快照；其它字段仅缺省时补齐。
+            if key == "password":
+                if str(new_val or "").strip() and not str(acc.get("password") or "").strip():
+                    acc["password"] = new_val
+                    changed = True
+            elif key not in acc or acc.get(key) in (None, ""):
+                acc[key] = new_val
+                changed = True
+    return changed
+
+
 def create_dispatch_task(
     conn: sqlite3.Connection,
     *,
@@ -379,25 +483,9 @@ def create_dispatch_task(
                 raise ValueError("指定设备不在该账号的登录设备列表中")
             body.setdefault("子账号", an)
             body.setdefault("account_name", an)
-            if "shop_info" not in body:
-                body["shop_info"] = {
-                    "shop_key": sk,
-                    "name": shop["name"],
-                    "channel": shop["channel"],
-                    "platform": shop["platform"],
-                    "accounts": [{
-                        key: account[key]
-                        for key in (
-                            "account_name",
-                            "login_id",
-                            "phone",
-                            "password",
-                            "enabled",
-                            "login_device_ids",
-                        )
-                        if key in account
-                    }],
-                }
+        # 无论 payload 是否已带 shop_info（飞书准备/渠道复制快照），都按库刷新密码。
+        # 否则账号后补密码时旧任务仍空密码，会误走短信登录。
+        _enrich_payload_shop_credentials(conn, body, shop_key=sk, account_name=an)
     elif an:
         raise ValueError("指定账号时必须同时选择店铺")
 
@@ -772,6 +860,22 @@ def take_dispatch_task(
             if int(cur.rowcount or 0) == 1:
                 run_id = uuid.uuid4().hex
                 task_logs.start(conn, tid, run_id, did)
+                # 领取瞬间按店铺库补齐空密码，避免旧 shop_info 快照导致误走短信。
+                try:
+                    body = json.loads(row["payload_json"] or "{}")
+                except json.JSONDecodeError:
+                    body = {}
+                if isinstance(body, dict) and _enrich_payload_shop_credentials(
+                    conn,
+                    body,
+                    shop_key=str(row["shop_key"] or ""),
+                    account_name=str(row["account_name"] or ""),
+                ):
+                    conn.execute(
+                        "UPDATE dispatch_tasks SET payload_json = ?, updated_at = ? "
+                        "WHERE task_id = ?",
+                        (json.dumps(body, ensure_ascii=False), now, tid),
+                    )
                 out = get_dispatch_by_id(conn, tid)
                 out["run_id"] = run_id
                 conn.commit()
@@ -813,24 +917,18 @@ def ack_dispatch_task(
         st = row["status"]
         # 已不在执行中：幂等返回当前快照（含 cron 已回到计划中）
         if st != STATUS_RUNNING:
-            out = _dispatch_public(_row_to_dict(row))
+            out = get_dispatch_by_id(conn, tid)
             conn.commit()
             return out
 
         now = _now()
-        if row["expires_at"] and row["expires_at"] <= now:
-            # 回报可能比定时清理先到。到期后的准备结果不得触发下游或安排重试。
-            expire_due_dispatch(conn)
-            out = get_dispatch_by_id(conn, tid)
-            conn.commit()
-            return out
         latest = conn.execute(
             "SELECT id FROM dispatch_log_runs WHERE task_id=? ORDER BY started_at DESC LIMIT 1", (tid,),
         ).fetchone()
         if run_id and (not latest or latest["id"] != run_id or leased_until != row["leased_until"]):
             # 旧 Worker 的晚到回报不能结束新的领取批次。
             conn.commit()
-            return _dispatch_public(_row_to_dict(row))
+            return get_dispatch_by_id(conn, tid)
         body = json.loads(row["payload_json"] or "{}")
         config = body.get("_downstream_config") if isinstance(body, dict) else None
         is_preparation = row["job"] == "feishu_prepare_product"
@@ -838,7 +936,13 @@ def ack_dispatch_task(
             # 旧租约的晚到回报不能为新一轮执行创建下游。
             if not leased_until or leased_until != row["leased_until"] or leased_until <= now:
                 conn.commit()
-                return _dispatch_public(_row_to_dict(row))
+                return get_dispatch_by_id(conn, tid)
+            if row["expires_at"] and row["expires_at"] <= now:
+                # 上游到期后不得创建下游或重试。普通发布的有效回报仍可记录平台结果。
+                expire_due_dispatch(conn)
+                out = get_dispatch_by_id(conn, tid)
+                conn.commit()
+                return out
         if is_preparation and isinstance(result, dict):
             if not ok:
                 error = result.get("error") or error

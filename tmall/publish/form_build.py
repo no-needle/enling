@@ -9,20 +9,27 @@
 - 详情：实抓成功包在 ``descRepublicOfSell.descPageCommitParam`` 带
   ``detailParam`` + ``templateContent``（图文模块）；缺则 CHECK 报详情为空。
   本轮用已上传 CDN 图拼最小 lite 详情，不调旺铺 GetToken。
-- **防错**：多 SKU 直接失败；品牌无 text 失败；探针 pid 硬兜底仅
-  ``catId=121414004`` 时生效，避免其它类目误写护翼/产品类型。
+- **防错**：品牌无 text 失败；探针 pid 硬兜底仅 ``catId=121414004`` 时生效。
+- **多规格**：对齐实抓 ``customSaleProp``（``custom_-1`` / 商品规格）+ ``sku[]``；
+  ``saleProp`` 置空对象。叶子负 ``value`` 由文案稳定哈希生成，保证同批
+  ``props`` 与 ``items`` 一致（无需先打 UI 编辑规格）。
 
 相关知识点
 ----------
 - 短标题 10–15 汉字：``CHK_BASIC_LENGTH_*_BYTE``
 - 品牌 ``p-20000``：``{value, text}``
 - 正式成功包 jsonBody = global 字段 ∪ formValues（见 ``merge_submit_json_body``）
+- 多 SKU：``skuQuality`` 首行 ``mainSku``，其余 ``multipleMainSku``；
+  顶层 ``price``=最低价，``quantity``=库存合计
 """
 
 from __future__ import annotations
 
 # copy：深拷贝页上 formValues，避免改脏 schema 缓存。
 import copy
+
+# hashlib：自定义规格叶子 value 稳定哈希（负整数，对齐前端临时 id）。
+import hashlib
 
 # json：详情 detailParam / templateContent 要再套一层 JSON 字符串。
 import json
@@ -58,8 +65,161 @@ _BRAND_VALUE_FALLBACK = {
 # 探针类目：仅此类目允许 ``_apply_probe_fallbacks`` 硬写 pid。
 _PROBE_CAT_ID = "121414004"
 
+# 自定义销售属性维度名（实抓「商品规格」单层：name/value 均为 custom_-1）。
+_CUSTOM_SALE_PROP_NAME = "custom_-1"
+_CUSTOM_SALE_PROP_TEXT = "商品规格"
+
 _DESC_WIDTH = 620
 _SPLIT_HEIGHT = 1240
+
+
+def _custom_sale_prop_value(text: str) -> int:
+    """叶子展示名 → 负整数 value。
+
+    实抓里前端给的是临时负 id；提交只要 ``customSaleProp.items`` 与
+    ``sku.props`` 同源即可。用文案 md5 前 31bit 取负，同文案跨重试稳定。
+    """
+    digest = hashlib.md5(str(text or "").encode("utf-8")).hexdigest()
+    # 取 31bit 正数再取负，避开 0 / 正数（站点自定义叶子用负 value）。
+    n = int(digest[:8], 16) & 0x7FFFFFFF
+    return -n if n else -1
+
+
+def _fmt_sku_price(price: Any) -> str:
+    """SKU 行价格写成实抓常见两位小数字符串。"""
+    try:
+        num = float(price)
+    except (TypeError, ValueError):
+        return str(price)
+    return f"{num:.2f}"
+
+
+def _fmt_sku_stock(qty: Any) -> str:
+    """SKU 行库存写成整数字符串。"""
+    try:
+        return str(int(float(qty)))
+    except (TypeError, ValueError):
+        return str(qty if qty not in (None, "") else 0)
+
+
+def _build_custom_sale_prop_and_skus(
+    skus: list[dict[str, Any]],
+    *,
+    cat_id: str = "",
+    item_id: str = "",
+    brand_id: Any = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Any, Any]:
+    """飞书 skus → (customSaleProp, sku[], 顶层一口价, 顶层总库存)。
+
+    对齐 2026-12-07 产妇卫生巾多规格成功提交包。
+    """
+    if not skus:
+        raise PublishError("form_build 缺少有效规格 skus")
+    items: list[dict[str, Any]] = []
+    sku_rows: list[dict[str, Any]] = []
+    prices: list[float] = []
+    stocks: list[float] = []
+
+    for idx, sku in enumerate(skus):
+        if not isinstance(sku, dict):
+            raise PublishError(f"form_build 第 {idx + 1} 个规格行不是对象")
+        text = str(sku.get("name") or "").strip() or f"规格{idx + 1}"
+        value = _custom_sale_prop_value(text)
+        price = sku.get("price")
+        quantity = sku.get("quantity")
+        if quantity in (None, ""):
+            quantity = 1
+        try:
+            price_num = float(price)
+        except (TypeError, ValueError):
+            raise PublishError(f"form_build 规格「{text}」一口价无效") from None
+        if price_num <= 0:
+            raise PublishError(f"form_build 规格「{text}」一口价必须大于 0")
+        try:
+            qty_num = float(quantity)
+        except (TypeError, ValueError):
+            raise PublishError(f"form_build 规格「{text}」库存无效") from None
+        if qty_num < 0:
+            raise PublishError(f"form_build 规格「{text}」库存不能为负")
+
+        items.append({"text": text, "value": value})
+        prices.append(price_num)
+        stocks.append(qty_num)
+
+        # 首行单品、其余套餐：对齐实抓 skuQuality（多盒场景）。
+        if idx == 0:
+            quality = {"text": "单品", "value": "mainSku"}
+        else:
+            quality = {"text": "套餐", "value": "multipleMainSku"}
+        outer = str(sku.get("outer_id") or "").strip()
+        sale_prop_key = f"{_CUSTOM_SALE_PROP_NAME}-{value}"
+        row: dict[str, Any] = {
+            "cspuId": None,
+            "action": {"selected": True},
+            "skuStatus": 1,
+            "skuStock": _fmt_sku_stock(quantity),
+            "status": None,
+            "skuSizeMapping": None,
+            "disabled": None,
+            "skuForeignPrice": None,
+            "skuPrice": _fmt_sku_price(price),
+            "belongSpuId": None,
+            "skuCurrencyCode": None,
+            "skuMicPriceRule": None,
+            "skuId": None,
+            "skuQuality": quality,
+            "skuMaterialParamControl": None,
+            "skuMaterialImage": None,
+            "skuOuterId": outer,
+            "sourceSkuId": None,
+            "props": [
+                {
+                    "name": _CUSTOM_SALE_PROP_NAME,
+                    "text": text,
+                    "value": value,
+                }
+            ],
+            "salePropKey": sale_prop_key,
+            "errorInfo": {},
+            "suggestionInfo": {},
+            "readonlyFields": [],
+            "_originalIndex": idx,
+        }
+        sku_rows.append(row)
+
+    brand_q = ""
+    if brand_id not in (None, ""):
+        brand_q = f"&brandId={brand_id}"
+    async_url = (
+        f"/tmall/asyncOpt.htm?optType=salePropValueChangeAsync"
+        f"&catId={cat_id or ''}&itemId={item_id or ''}{brand_q}"
+        f"&requiredKey=keyProp"
+    )
+    custom_sale_prop = [
+        {
+            "name": _CUSTOM_SALE_PROP_NAME,
+            "value": _CUSTOM_SALE_PROP_NAME,
+            "text": _CUSTOM_SALE_PROP_TEXT,
+            "uiType": "skuUniqueTitle",
+            "showUploadImage": True,
+            "maxPropItems": 1,
+            "maxValueItems": 1000,
+            "maxValueLength": 128,
+            "uploadConfig": {
+                "mediaLocalUpload": False,
+                "mediaType": "newSucaiSelector",
+                "maxUpload": "20MB",
+                "picMaxSize": "20MB",
+            },
+            "items": items,
+            "asyncOverlay": {"url": async_url, "method": "post"},
+            "itemMessage": {},
+        }
+    ]
+    # 顶层一口价取最低价；总库存为各叶子合计（对齐实抓）。
+    top_price = min(prices) if prices else None
+    top_qty = int(sum(stocks)) if stocks else 0
+    return custom_sale_prop, sku_rows, top_price, top_qty
 
 
 # 飞书属性模版里常混入非页面属性的管理字段，写入会撞错 label（如「规格」）。
@@ -433,25 +593,6 @@ def build_form_values(
     skus = mapped.get("skus") or []
     if not isinstance(skus, list) or not skus:
         raise PublishError("form_build 缺少规格 skus")
-    if len(skus) > 1:
-        raise PublishError(
-            f"form_build 收到 {len(skus)} 个 SKU；多规格尚未实现，拒绝只吃首行"
-        )
-    first_sku = skus[0] if isinstance(skus[0], dict) else {}
-    if not isinstance(first_sku, dict):
-        raise PublishError("form_build 规格行不是对象")
-    price = first_sku.get("price")
-    quantity = first_sku.get("quantity")
-    # 一口价必须为可解析正数；0 视为无效（天猫侧也过不了）
-    try:
-        price_num = float(price)
-    except (TypeError, ValueError):
-        raise PublishError("form_build 一口价无效") from None
-    if price_num <= 0:
-        raise PublishError("form_build 一口价必须大于 0")
-    price = price if isinstance(price, (int, float)) else price_num
-    if quantity in (None, ""):
-        quantity = 1
 
     img = {
         "url": image.get("url"),
@@ -468,11 +609,6 @@ def build_form_values(
     # 实抓成功：title / shopping_title 均为 {title: [str]}
     fv["title"] = {"title": [title]}
     fv["shopping_title"] = {"title": [shopping_fit]}
-    fv["price"] = price
-    fv["quantity"] = quantity
-    outer = str(first_sku.get("outer_id") or "").strip()
-    if outer:
-        fv["outerId"] = outer
 
     _ensure_prop_maps(fv)
     bval = brand_value
@@ -489,6 +625,31 @@ def build_form_values(
     else:
         fv["keyProp"]["p-20000"] = {"text": brand}
         logger.warning("品牌「%s」无已知 value，仅写 text；可能触发品牌必填校验", brand)
+
+    # 多/单规格统一走 customSaleProp + sku[]（对齐实抓「商品规格」）。
+    g = schema.get("global") if isinstance(schema.get("global"), dict) else {}
+    cat_id = str(g.get("catId") or schema.get("cat_id") or "").strip()
+    item_id = str(g.get("id") or schema.get("item_id") or "").strip()
+    brand_id = (fv.get("keyProp") or {}).get("p-20000", {})
+    brand_id = brand_id.get("value") if isinstance(brand_id, dict) else None
+    custom_sale, sku_rows, top_price, top_qty = _build_custom_sale_prop_and_skus(
+        [x for x in skus if isinstance(x, dict)],
+        cat_id=cat_id,
+        item_id=item_id,
+        brand_id=brand_id,
+    )
+    fv["saleProp"] = {}
+    fv["customSaleProp"] = custom_sale
+    fv["sku"] = sku_rows
+    fv["price"] = top_price
+    fv["quantity"] = top_qty
+    # 单叶子时仍可写顶层 outerId（兼容旧读法）；多叶子只留在各 skuOuterId。
+    if len(sku_rows) == 1:
+        outer = str(sku_rows[0].get("skuOuterId") or "").strip()
+        if outer:
+            fv["outerId"] = outer
+    else:
+        fv.pop("outerId", None)
 
     # AI 选类预填常见附属键（货号/规格名）；有则写入。
     link_no = str(
@@ -658,6 +819,8 @@ def dump_form_sample(fv: dict[str, Any]) -> dict[str, Any]:
     """日志用摘要，避免整包刷屏。"""
     desc = fv.get("descRepublicOfSell") if isinstance(fv.get("descRepublicOfSell"), dict) else {}
     commit = desc.get("descPageCommitParam") if isinstance(desc, dict) else {}
+    custom = fv.get("customSaleProp") if isinstance(fv.get("customSaleProp"), list) else []
+    custom0 = custom[0] if custom and isinstance(custom[0], dict) else {}
     return {
         "title": fv.get("title"),
         "shopping_title": fv.get("shopping_title"),
@@ -668,6 +831,10 @@ def dump_form_sample(fv: dict[str, Any]) -> dict[str, Any]:
         "itemProp_keys": list((fv.get("itemProp") or {}).keys())[:12],
         "images_n": len(fv.get("images") or [])
         if isinstance(fv.get("images"), list)
+        else None,
+        "sku_n": len(fv.get("sku") or []) if isinstance(fv.get("sku"), list) else None,
+        "custom_sale_items": len(custom0.get("items") or [])
+        if isinstance(custom0.get("items"), list)
         else None,
         "shelfTime": fv.get("shelfTime"),
         "tmDeliveryTime": fv.get("tmDeliveryTime"),

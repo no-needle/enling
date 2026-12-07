@@ -46,6 +46,7 @@ python -m apps run tmall_publish --payload "{\"record_id\":\"reczz28hfCwYuSDp\",
 | `update_feishu` | 有 record_id 默认 true；回写上架状态/商品ID/链接/备注/时间 |
 | `write_db` | 默认 true；**正式**上架成功后写 MySQL（对齐影刀 process33 / 抖店） |
 | 滑块/x5sec | 提交或登录出现人机时**阻塞**；控制台输入 `continue` 解阻后可重试（`TMALL_CAPTCHA_WAIT`） |
+| 节奏等待 | 传图张间 5–10s；全部传图后 60–120s 再提交；正式成功后再等 60–120s 回报（`TMALL_*` / `payload.anti_risk`；草稿默认可跳过长等待） |
 | `cat_id` / 飞书 `天猫类目ID` 等 | 可选，跳过类目递归（直传叶子）；缺则按「完整类目」路径解析 |
 | `prepared_upstream_task_id` | 上游飞书准备写入；有则强制用 `task_param` |
 | `use_probe_defaults` | 默认 false；仅本色刀纸缺规格时的联调假数据 |
@@ -78,7 +79,9 @@ python -m apps run tmall_publish --payload "{\"record_id\":\"reczz28hfCwYuSDp\",
 
 ### 能力切片
 
-单 SKU；多规格叶子直接失败（尚未实现 `customSaleProp`）。
+支持多规格：飞书 `规格模板_list` 多叶子 → 提交包 `customSaleProp`（`custom_-1` /
+商品规格）+ `sku[]`（价/库存/商家编码；首行 `mainSku`，其余 `multipleMainSku`）。
+`saleProp` 置 `{}`。叶子负 `value` 由文案稳定哈希生成，与 `sku.props` 同源。
 
 ## 模块
 

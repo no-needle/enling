@@ -15,6 +15,7 @@
 - ``cat_id``：可跳过类目递归；也可写在飞书字段 ``天猫类目ID`` 等
 - ``write_db``：正式上架成功后写 MySQL（默认 True；对齐抖店 / 影刀 process33）
 - ``slider_retry``：提交遇滑块/x5sec 阻塞解阻后的重试次数（默认 3）
+- ``anti_risk`` / ``pace``：传图张间、传图后、上架后随机等待（见 ``tmall.anti_risk``）
 - ``use_probe_defaults``：仅本色刀纸联调；生产正式上架勿开
 """
 
@@ -74,7 +75,14 @@ def _select_login_account(data, shop_info) -> dict:
             "login_id": str(data.get("login_id") or ""),
             "enabled": True,
         }
+    # 调度 Worker 注入的本机 device；缺省时回退 run_device_id（单设备列表）。
     device = data.get("_worker_device_id")
+    if not device:
+        run_devs = data.get("run_device_id")
+        if isinstance(run_devs, list) and len(run_devs) == 1:
+            device = run_devs[0]
+        elif isinstance(run_devs, str) and run_devs.strip():
+            device = run_devs.strip()
     eligible = [
         account
         for account in accounts
@@ -90,10 +98,26 @@ def _select_login_account(data, shop_info) -> dict:
     }
     if requested:
         if requested not in by_name:
-            raise AutoPublishError("任务指定的天猫账号未启用或未绑定本机")
+            # 区分「名字对不上」与「有绑定但本机未注入/未命中」便于排障。
+            all_names = {
+                str(a.get("account_name") or "").strip()
+                for a in accounts
+                if str(a.get("account_name") or "").strip()
+            }
+            if requested not in all_names:
+                raise AutoPublishError(
+                    f"任务指定的天猫账号不在 shop_info：{requested}"
+                )
+            raise AutoPublishError(
+                f"任务指定的天猫账号未启用或未绑定本机"
+                f"（account={requested}, device={device or '-'}）"
+            )
         return by_name[requested]
     if len(eligible) != 1:
-        raise AutoPublishError("无法确定本机可用的唯一天猫账号")
+        raise AutoPublishError(
+            f"无法确定本机可用的唯一天猫账号（device={device or '-'}, "
+            f"eligible={len(eligible)}）"
+        )
     return eligible[0]
 
 
@@ -278,6 +302,148 @@ def _run_skeleton(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _probe_publish_category_api(page, *, referer: str) -> None:
+    """用与当前页共享 Cookie 的 page.request 打发布站类目接口。"""
+    from tmall.client import CATEGORY_CHILDREN_PATH, DEFAULT_API_BASE
+    from tmall.publish import PublishError
+    from tmall.publish.category_page import url_looks_like_login
+
+    response = None
+    try:
+        response = page.request.get(
+            DEFAULT_API_BASE + CATEGORY_CHILDREN_PATH,
+            headers={"X-Requested-With": "XMLHttpRequest", "Referer": referer},
+            timeout=15_000,
+        )
+        if url_looks_like_login(response.url):
+            raise PublishError("发布站类目响应跳转登录页")
+        try:
+            body = response.json()
+        except ValueError:
+            raise PublishError("发布站类目响应不是 JSON") from None
+        if isinstance(body, dict) and (body.get("sessionExpired") or body.get("loginUrl")):
+            raise PublishError("发布站类目响应 sessionExpired")
+        if not response.ok or not isinstance(body, dict) or not body.get("success"):
+            raise PublishError(
+                f"浏览器发布站类目探活失败（HTTP {response.status}）"
+            )
+    finally:
+        if response is not None:
+            response.dispose()
+
+
+def _capture_publish_session(page):
+    """千牛登录后进入发布站，等 SSO 沉降，探活通过后再导出 Cookie。
+
+    知识点：myseller 登录成功 ≠ sell.publish 立刻可用。需打开发布域触发
+    SSO；首次 asyncOpt 常 sessionExpired，刷新/再等一轮往往即可，不必重登千牛。
+    """
+    from tmall.client import TmallClient
+    from tmall.publish import PublishError, export_session_from_page
+    from tmall.publish.category import list_category_children
+    from tmall.publish.category_page import (
+        open_category_page,
+        url_looks_like_login,
+        url_on_publish_host,
+    )
+    from tmall.browser.phone_login import login_form_visible
+
+    last_err: Exception | None = None
+    for attempt in range(1, 4):
+        logger.info(
+            "步骤:打开天猫发布类目页，等待发布站登录态（SSO attempt=%s/3）",
+            attempt,
+        )
+        try:
+            category_page = open_category_page(page)
+        except PublishError as exc:
+            last_err = exc
+            # 掉到登录页：有登录框则交给外层账密；否则短暂等待再试。
+            if "登录页" in str(exc) or url_looks_like_login(str(getattr(page, "url", ""))):
+                if login_form_visible(page):
+                    raise PublishError(
+                        "发布站跳到登录页且出现登录表单，需要重新凭证登录"
+                    ) from exc
+            page.wait_for_timeout(2000)
+            continue
+
+        # SSO / Set-Cookie 沉降：首次进发布域常未写完票。
+        try:
+            page.wait_for_timeout(2000 if attempt == 1 else 1500)
+        except Exception:  # noqa: BLE001
+            pass
+        if attempt >= 2:
+            try:
+                page.reload(wait_until="domcontentloaded", timeout=30_000)
+                page.wait_for_timeout(1500)
+            except Exception:  # noqa: BLE001
+                pass
+            final = str(getattr(page, "url", "") or "")
+            if url_looks_like_login(final):
+                last_err = PublishError("发布站刷新后跳到登录页")
+                continue
+            if not url_on_publish_host(final):
+                last_err = PublishError(f"发布站刷新后离开发布域：{final[:160]}")
+                continue
+            category_page = {"ok": True, "url": final}
+
+        try:
+            _probe_publish_category_api(page, referer=category_page["url"])
+            last_err = None
+            break
+        except PublishError as exc:
+            last_err = exc
+            logger.warning(
+                "步骤:发布站浏览器探活未过 attempt=%s tip=%s",
+                attempt,
+                str(exc)[:160],
+            )
+            continue
+
+    if last_err is not None:
+        raise last_err
+
+    session = export_session_from_page(page)
+    logger.info(
+        "步骤:导出最新发布站 Session %s cookies=%s domains=%s",
+        session.get("path"),
+        session.get("cookie_n"),
+        session.get("cookie_domains"),
+    )
+    # HTTP 探活必须在关页前做：导出过滤若丢 tmall.com 票，这里会立刻失败，
+    # 便于重试导出/SSO，而不是关页后再炸「未上架」。
+    probe_client = TmallClient()
+    probe_client.load_session()
+    try:
+        list_category_children(probe_client)
+    except PublishError as http_exc:
+        tip = str(http_exc)
+        if "sessionExpired" not in tip and "loginUrl" not in tip:
+            raise
+        # 再导一次（此时页上 Cookie 可能已补齐），仍失败则明确归因。
+        logger.warning(
+            "步骤:HTTP Session 探活失败，重新导出后再试 tip=%s", tip[:160]
+        )
+        session = export_session_from_page(page)
+        logger.info(
+            "步骤:二次导出 Session cookies=%s domains=%s",
+            session.get("cookie_n"),
+            session.get("cookie_domains"),
+        )
+        probe_client = TmallClient()
+        probe_client.load_session()
+        try:
+            list_category_children(probe_client)
+        except PublishError as http_exc2:
+            raise PublishError(
+                "浏览器发布站探活已通过，但导出 Cookie 的 HTTP 客户端仍 "
+                f"sessionExpired（常见原因：Session 丢掉 .tmall.com 票）。"
+                f" detail={str(http_exc2)[:180]}"
+            ) from http_exc2
+    logger.info("步骤:浏览器及 HTTP Session 探活通过（类目一级）")
+    return session
+
+
 def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
     """纯接口主链：映射 → Session → 类目 → schema → 传图 → 组表 → 草稿/正式。"""
     load_envs("tmall")
@@ -288,7 +454,6 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
         PublishError,
         ai_category_submit,
         build_form_values,
-        export_session_from_page,
         fetch_publish_schema,
         map_prepare_to_publish,
         publish_formal,
@@ -356,6 +521,13 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
         phone = _account_login_phone(account)
         if not str(password).strip() and not phone:
             raise AutoPublishError("天猫任务缺少登录密码或手机号")
+        logger.info(
+            "步骤:登录方式 preference=%s account=%s has_password=%s has_phone=%s",
+            "password" if str(password).strip() else "sms",
+            account_name or "-",
+            bool(str(password).strip()),
+            bool(phone),
+        )
 
     login: dict[str, Any] = {"skipped": True}
     session_info: dict[str, Any] = {"skipped": True}
@@ -375,8 +547,35 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
                     )
                     logger.info("步骤:登录 %s", login)
                 if do_export:
-                    session_info = export_session_from_page(page)
-                    logger.info("步骤:导出 Session %s", session_info.get("path"))
+                    try:
+                        session_info = _capture_publish_session(page)
+                    except PublishError as probe_exc:
+                        tip = str(probe_exc)
+                        need_cred_login = any(
+                            hint in tip
+                            for hint in (
+                                "需要重新凭证登录",
+                                "出现登录表单",
+                                "跳到登录页且出现",
+                            )
+                        )
+                        # 仅当发布站真正露出登录表单时才 force 千牛/账密；
+                        # sessionExpired 已在 _capture 内做 SSO 沉降重试，勿空等千牛框。
+                        if not (need_cred_login and do_login and (password or phone)):
+                            raise
+                        logger.warning(
+                            "步骤:发布站出现登录墙，同页重新凭证登录 tip=%s",
+                            tip[:180],
+                        )
+                        login = do_ensure_login(
+                            page,
+                            account_name=account_name,
+                            password=password,
+                            phone=phone,
+                            force_login=True,
+                        )
+                        logger.info("步骤:强制重登 %s", login)
+                        session_info = _capture_publish_session(page)
 
         client = TmallClient()
         client.load_session()
@@ -449,9 +648,27 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
         )
         publish_url = schema.get("publish_url")
 
+        # 节奏防风控：张间 / 传图后 / 上架后（对齐抖店；配置 TMALL_* / payload.anti_risk）。
+        from tmall.anti_risk import (
+            load_pace_config,
+            looks_like_slider_challenge,
+            punish_url_of,
+            sleep_after_publish,
+            sleep_after_uploads,
+            sleep_between_uploads,
+            wait_for_human_slider_unblock,
+        )
+
+        pace_raw = payload.get("anti_risk")
+        if not isinstance(pace_raw, dict):
+            pace_raw = payload.get("pace")
+        pace_cfg = load_pace_config(pace_raw if isinstance(pace_raw, dict) else None)
+
         main_path = (mapped.get("media") or {}).get("main_path")
         if not main_path:
             raise AutoPublishError("映射结果缺少主图路径")
+        # 当前主链至少 2 张：主图 + 透明素材；张间随机等待（最后一张不等）。
+        upload_total = 2
         image = upload_main_image(
             client, main_path, referer=str(publish_url or "")
         )
@@ -459,6 +676,9 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             "步骤:传图 source=%s url=%s…",
             image.get("source"),
             str(image.get("url") or "")[:80],
+        )
+        sleep_between_uploads(
+            pace_cfg, index=0, total=upload_total, log=logger
         )
         white = upload_white_bg_image(
             client, main_path, referer=str(publish_url or ""), side=800
@@ -470,6 +690,7 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             str(white.get("url") or "")[:80],
             white.get("pix"),
         )
+        sleep_after_uploads(pace_cfg, is_formal=is_formal, log=logger)
 
         form_values = build_form_values(
             schema,
@@ -481,11 +702,6 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             k: v for k, v in schema.items() if k not in {"window_json"}
         }
         # 防风控：提交若命中 x5sec/滑块则阻塞等人，解阻后有限次重试（对齐抖店）。
-        from tmall.anti_risk import (
-            looks_like_slider_challenge,
-            punish_url_of,
-            wait_for_human_slider_unblock,
-        )
 
         do_preview = _flag(payload, "preview_draft", True)
         try:
@@ -540,13 +756,23 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             publish_result.get("itemId"),
             submit_mode,
         )
+        # 正式成功：回报前随机等待，降低「刚上架立刻下一动作」的特征。
+        sleep_after_publish(
+            pace_cfg,
+            ok=bool(publish_result.get("ok")),
+            is_formal=is_formal,
+            log=logger,
+        )
 
         cap = dict(mapped.get("capability") or {})
+        skus = mapped.get("skus") or []
+        sku_n = len(skus) if isinstance(skus, list) else 0
         cap.update(
             {
-                "sku_mode": "single",
+                "sku_mode": "multi" if sku_n > 1 else "single",
                 "submit_mode": submit_mode,
-                "multi_sku": False,
+                "multi_sku": sku_n > 1,
+                "sku_count": sku_n,
                 "formal_submit": is_formal,
             }
         )
@@ -564,7 +790,8 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
                 "freight_name": mapped.get("freight_name"),
                 "defaults_used": mapped.get("defaults_used"),
                 "use_probe_defaults": mapped.get("use_probe_defaults"),
-                "sku0": (mapped.get("skus") or [None])[0],
+                "sku0": (skus or [None])[0],
+                "sku_count": sku_n,
             },
             "capability": cap,
             "category": {
