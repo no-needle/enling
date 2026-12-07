@@ -315,19 +315,23 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
                 phone=opts.login_phone,
             )
             # ``ensure_login`` 返回 ``{ok, mode, session, cookie_count, token_present, probe}``：
-            #   mode=probe    —— 探针证明还有效，没登录
-            #   mode=reused   —— 磁盘 Session 可用
-            #   mode=browser  —— 开了浏览器重新登录
+            #   mode=reuse         —— 探针证明磁盘 Session 还有效，什么都没动
+            #   mode=browser-login —— 开了浏览器重新登录，**会话文件已被重写**
+            mode = str(summary.get("mode") or "")
             fresh = int(summary.get("cookie_count") or 0)
             logger.info(
                 "步骤:登录探针 mode=%s ok=%s Cookie=%d->%d",
-                summary.get("mode"),
+                mode,
                 summary.get("ok", True),
                 cookies,
                 fresh or cookies,
             )
-            # 只要 Cookie 数量变了（登录/刷新都可能变），就重新读一遍文件
-            if fresh and fresh != cookies:
+            # 浏览器登录过 → **无条件重读**（2026-12-07 修）。
+            # 之前只比 Cookie **条数**：而浏览器重登最常见的结果就是「同名 Cookie
+            # 换值、条数不变」，于是被判成"没变"，发布继续拿旧票据（43001）。
+            # ``ensure_login`` 用的是它自己的 PddClient，新票据只在磁盘上，
+            # 不重读这里就永远是旧会话。
+            if mode.startswith("browser") or (fresh and fresh != cookies):
                 cli.load_session()
                 cookies = len(list(cli.session.cookies))
             elif summary.get("probe") is False:

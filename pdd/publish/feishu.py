@@ -542,6 +542,63 @@ def _asset_work_dir(product: dict[str, Any]) -> Path:
     return Path("pdd/.tmp/assets") / safe
 
 
+def _iter_zip_attachment_names(product: dict[str, Any]) -> list[tuple[str, str]]:
+    """收集「可能被当作素材 zip」的附件名 → ``[(字段名, name)]``。
+
+    字段顺序对齐抖店 ``resolve_material_zip_attachment`` 的优先级：
+    选择素材 → 其他图片 → 素材附件。注意 ``选择素材`` 是关联记录，真正的附件
+    要运行时查产品素材表才拿得到，这一层看不到（只能靠抖店侧兜住）。
+    """
+    found: list[tuple[str, str]] = []
+
+    def walk(node: Any, field: str) -> None:
+        if isinstance(node, dict):
+            name = node.get("name")
+            if isinstance(name, str) and name.strip():
+                found.append((field, name.strip()))
+            for key, value in node.items():
+                if key != "name":
+                    walk(value, field)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, field)
+
+    for key in ("素材附件", "其他图片", "选择素材"):
+        walk(product.get(key), key)
+    return found
+
+
+def _check_attachment_name(field: str, name: str) -> None:
+    """附件名必须是**单个文件名**；带路径成分直接报错。
+
+    为什么在 pdd 这层拦：素材下载器把附件名直接拼成压缩包路径
+    （``doudian/publish/feishu/assets.py`` 的 ``archive_path = work / name``），
+    名字里带 ``../`` 或绝对路径就能把文件写到素材目录之外，解压成功后还会对
+    那个路径 ``unlink()``。抖店那边没有这层校验，pdd 入口先挡住。
+    """
+    text = str(name or "").strip()
+    if not text:
+        return
+    lowered = text.replace("\\", "/")
+    unsafe = (
+        text in {".", ".."}
+        or lowered.startswith("~")
+        or any(ch in text for ch in ("/", "\\", ":"))
+    )
+    if unsafe:
+        raise PddFeishuError(
+            "素材附件名不能带路径成分: %r（字段=%s）。"
+            "请在飞书里把该附件重命名成单个文件名（如 素材.zip）后重试。"
+            % (name, field)
+        )
+
+
+def _assert_safe_attachment_names(product: dict[str, Any]) -> None:
+    """下载前统一校验，避免把带路径的附件名交给 ``work / name``。"""
+    for field, name in _iter_zip_attachment_names(product):
+        _check_attachment_name(field, name)
+
+
 def prepare_images(
     product: dict[str, Any],
     *,
@@ -557,6 +614,10 @@ def prepare_images(
     用断点续传把「一次失败」变成「继续传」。
     """
     from doudian.publish.feishu.assets import AssetError, prepare_product_assets
+
+    # 先验附件名再下载：下载器是 `work / name` 直接拼路径，带 `../` 的名字会
+    # 把 zip 写到素材目录之外（2026-12-07 修）。
+    _assert_safe_attachment_names(product)
 
     # 素材下载复用抖店的 ``prepare_product_assets``，它解析 zip 附件的优先级是
     # 「选择素材 → 其他图片 → 素材附件」，而**第一优先**那条要查产品素材表，

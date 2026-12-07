@@ -43,6 +43,10 @@ from __future__ import annotations
 # dataclass：参数对象，避免十几个关键字的函数签名。
 from dataclasses import dataclass, field
 
+# decimal：金额换算。分↔元必须用 Decimal，float 会把 19.9 变成 19.899999…，
+# 再 ×100 取整就可能差 1 分。ROUND_HALF_UP 与业务口径（四舍五入到分）一致。
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
 # concurrent.futures：图片并发上传。
 #   ThreadPoolExecutor(max_workers=N)  → N 个线程同时跑上传任务
 #   as_completed(futures)              → 谁先传完先收谁（不阻塞在慢的那张上）
@@ -274,22 +278,47 @@ def _first(task: dict[str, Any], *keys: str, default: Any = None) -> Any:
 
 
 def _as_cents(value: Any, *, key: str) -> int:
-    """金额 → 分。
+    """金额 → 分，**只接受整分**（2026-12-07 收紧）。
 
-    约定（写死并在文档里说明，避免"看着像 29.9 就自动乘 100"的隐式推断）：
-    ``售价`` / ``价格`` / ``price`` 这类**裸键按分**处理（与 ``apps/jobs/pdd_publish.example.json``
-    一致）；要按元给，就用带单位的键 ``售价元`` / ``price_yuan``。
+    约定：``售价`` / ``价格`` / ``price`` / ``skus[].price`` 这类裸键**一律按分**，
+    与 ``apps/jobs/pdd_publish.example.json`` 一致；要按元给，用带单位的键
+    ``售价元`` / ``price_yuan``（走 :func:`_yuan_to_cents`）。
+
+    为什么要收紧：以前字符串分支会 ×100 当元解析，于是同一个值
+    ``售价=1990``（分）与 ``售价="1990"``（被当成 1990 元 → 199000 分）差 100 倍，
+    仅因为上游 JSON 类型变化就静默错价。现在两种写法都必须满足「整分」，
+    带小数（``"19.9"``）直接报错并提示改用 ``售价元``。
+
+    - 空值 → 0
+    - 整数 / 整值 float / 整数字符串（含千分位）→ 该整数分
+    - 带小数、非数字 → ``PublishError``
     """
     if value in (None, ""):
         return 0
-    if isinstance(value, (int,)) or (isinstance(value, float) and float(value).is_integer()):
-        return int(value)
     text = str(value).strip().replace(",", "")
     try:
-        # 带单位的键允许小数元
-        return int(round(float(text) * 100))
-    except ValueError as exc:
-        raise PublishError(f"{key} 不是合法金额: {value!r}") from exc
+        amount = Decimal(text)
+    except (InvalidOperation, ValueError) as exc:
+        raise PublishError(f"{key} 不是合法金额（分）: {value!r}") from exc
+    if not amount.is_finite():
+        raise PublishError(f"{key} 不是合法金额（分）: {value!r}")
+    if amount != amount.to_integral_value():
+        raise PublishError(
+            f"{key} 按「分」计价，必须是整数分（收到 {value!r}）；"
+            f"要按元给请改成 {key}元（如 19.9）"
+        )
+    return int(amount)
+
+
+def _yuan_to_cents(value: Any, *, key: str) -> int:
+    """元 → 分（四舍五入到分）。只给 ``售价元`` / ``市场价元`` 这类带单位的键用。"""
+    text = str(value).strip().replace(",", "")
+    try:
+        return int(
+            (Decimal(text) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
+    except (InvalidOperation, ValueError) as exc:
+        raise PublishError(f"{key} 不是合法金额（元）: {value!r}") from exc
 
 
 def _as_int(value: Any, *, key: str, default: int = 0) -> int:
@@ -344,10 +373,7 @@ def _money(
     for yuan_key in yuan_keys:
         value = task.get(yuan_key)
         if value not in (None, ""):
-            try:
-                return int(round(float(str(value).strip().replace(",", "")) * 100))
-            except ValueError as exc:
-                raise PublishError(f"{yuan_key} 不是合法金额: {value!r}") from exc
+            return _yuan_to_cents(value, key=yuan_key)
     return _as_cents(_first(task, *cents_keys), key=key)
 
 
@@ -566,9 +592,14 @@ def _build_properties(task: dict[str, Any]) -> list[dict[str, Any]]:
     # 第 2 条：接口拉来的类目模板（调用方在 _run_once 里塞进 task）
     template = task.get("商品属性模板")
     if isinstance(template, dict) and template and isinstance(attrs, dict) and attrs:
-        from ..attr import build_properties
+        from ..attr import AttrError, build_properties
 
-        built = build_properties(template, attrs)
+        try:
+            built = build_properties(template, attrs)
+        except AttrError as exc:
+            # 多选属性 / 形态不支持：attr 层抛 ValueError 子类，这里翻成编排层错误，
+            # 让它带着可读原因中止，而不是被后面的兜底路径吞成「空属性」。
+            raise PublishError(str(exc)) from exc
         if built:
             return built
 
@@ -1249,15 +1280,6 @@ def build_draft_from_task_params(
     # 三档价：参考价（商品级）按倍率算（默认 原价×8），
     # 不再靠「单买价 + 10 元」兜底。业务表若另填了「市场价」且比单买价高，也认它。
     skus = _build_skus(task)
-    single_price = max((sku.price for sku in skus), default=0)
-    market = _price_tiers(price, task)[2] if price else 0
-    explicit_market = _money(
-        task, cents_keys=("市场价", "market_price"), yuan_keys=("市场价元", "market_price_yuan"), key="市场价"
-    )
-    if explicit_market > single_price:
-        market = explicit_market
-    if single_price and market <= single_price:
-        market = single_price + 1000
 
     # 多 SKU：只有显式给了 client（能拉类目规格名）才启用。
     #
@@ -1287,6 +1309,29 @@ def build_draft_from_task_params(
                 "「规格类型信息不一致」（13000005），所以这里直接中止。"
                 "常见原因是类目规格名接口撞频控（40002/54001），冷却后重跑即可。"
             )
+
+    # 参考价必须在**最终 SKU 列表**定下来之后再算（2026-12-07 修）。
+    # 之前 market 在 ``multi`` 替换 ``skus`` 之前就按「首行原价 × 8」算完了，
+    # 于是行价 90 元那条 SKU 的单买价是 360 元、market 却还停在 80 元，
+    # 违反平台「参考价必须高于单买价」的硬规则（submit 直接拒）。
+    single_price = max((sku.price for sku in skus), default=0)
+    market = _price_tiers(price, task)[2] if price else 0
+    explicit_market = _money(
+        task,
+        cents_keys=("市场价", "market_price"),
+        yuan_keys=("市场价元", "market_price_yuan"),
+        key="市场价",
+    )
+    if explicit_market > single_price:
+        market = explicit_market
+    if single_price and market <= single_price:
+        # 兜底：高行价 SKU 会把上限顶上去，补到「最高单买价 + 10 元」
+        market = single_price + 1000
+    if single_price and market <= single_price:  # 防御性断言：兜底失效就是 bug
+        raise PublishError(
+            "商品参考价必须高于最高单买价：market_price=%d 分，最高单买价=%d 分"
+            % (market, single_price)
+        )
 
     from .commit import GalleryImage  # 局部导入：避免循环 import 时的读序问题
 
@@ -1544,21 +1589,22 @@ def _prepare_upload_item(
     text: str,
     *,
     options: PublishOptions,
-    tmp_dir_holder: list[Path | None],
+    tmp_dir: Path,
 ) -> Path | None:
     """把一条待上传输入落成本地文件路径；已托管的 URL 返回 ``None``（无需上传）。
 
     单独抽出来是为了让「准备本地文件」和「上传」两段可以在并发版里拆开跑：
-    下载远程图也是 IO，没必要卡在串行队列里，但下载目标目录要懒创建
-    （一个跑批里可能全是本地图，那就一次 mkdtemp 都不该发生）。
+    下载远程图也是 IO，没必要卡在串行队列里。
+
+    ``tmp_dir`` 由 :func:`resolve_image_urls` 用 ``TemporaryDirectory`` 建好并负责
+    清理——本函数只往里写文件，不做删除（2026-12-07 修：原来是 ``mkdtemp``
+    懒建、从不清理，残片会在系统 temp 里越积越多）。
     """
     if text.startswith(("http://", "https://")):
         if _is_pdd_hosted(text):
             return None
-        if tmp_dir_holder[0] is None:
-            tmp_dir_holder[0] = Path(tempfile.mkdtemp(prefix="pdd-img-"))
         suffix = Path(urlparse(text).path).suffix or ".jpg"
-        local = tmp_dir_holder[0] / f"img-{index}{suffix}"
+        local = tmp_dir / f"img-{index}{suffix}"
         _download(text, local, headers=options.download_headers)
         return local
 
@@ -1618,7 +1664,32 @@ def resolve_image_urls(
 
     - 已经是 ``pfs.pinduoduo.com`` / ``img.pddpic.com`` 的地址直接复用；
     - 本地文件直接走三段式上传；
-    - 远程地址先下载到临时目录，再上传（素材域名不同但接口一样）。
+    - 远程地址先下载到**临时目录**，再上传（素材域名不同但接口一样）。
+
+    **临时目录的生命周期就是这一次调用**（2026-12-07 修）：远程图落在
+    ``TemporaryDirectory`` 里，上传完（或下载/上传任一步失败）都会连同残片一起删掉。
+    之前用 ``mkdtemp`` 建了就不清理，常驻 worker 只要持续处理外链图就会把系统
+    temp 撑满。
+    """
+    with tempfile.TemporaryDirectory(prefix="pdd-img-") as tmp:
+        return _resolve_image_urls(
+            images,
+            galerie=galerie,
+            options=options,
+            client=client,
+            tmp_dir=Path(tmp),
+        )
+
+
+def _resolve_image_urls(
+    images: list[str],
+    *,
+    galerie: PddGalerie,
+    options: PublishOptions,
+    client: PddClient | None = None,
+    tmp_dir: Path,
+) -> list[str]:
+    """``resolve_image_urls`` 的实现体；``tmp_dir`` 由外壳创建并负责清理。
 
     **并发上传（2026-12-07 加）**
     ----------------------------
@@ -1646,7 +1717,6 @@ def resolve_image_urls(
     slots: list[str | None] = [None] * total
     # 待上传项：(原下标, 本地文件路径)
     pending: list[tuple[int, Path]] = []
-    tmp_dir_holder: list[Path | None] = [None]
 
     # ── 第一段：分类 + 下载远程图（顺序做，模板目录只建一次）──────────
     for index, item in enumerate(images):
@@ -1654,7 +1724,7 @@ def resolve_image_urls(
         if not text:
             continue
         local = _prepare_upload_item(
-            index, text, options=options, tmp_dir_holder=tmp_dir_holder
+            index, text, options=options, tmp_dir=tmp_dir
         )
         if local is None:
             slots[index] = text  # 已托管，直接复用

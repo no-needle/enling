@@ -59,6 +59,14 @@ from pdd.client import PddClient
 TEMPLATE_MALL_PATH = "/draco-ms/mms/template/mall"
 
 
+class AttrError(ValueError):
+    """属性组装失败（数据形态不支持 / 填错）。
+
+    单独一个类型是为了让 pipeline 能把它翻成 ``PublishError``，而不是被
+    一堆 ``except Exception`` 顺手吞掉。
+    """
+
+
 def fetch_template(
     client: PddClient,
     *,
@@ -120,20 +128,33 @@ def value_options(prop: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
-def _as_text(value: Any) -> str:
-    """飞书值可能是标量、列表、关联记录对象；统一成字符串。"""
+def _as_texts(value: Any) -> list[str]:
+    """飞书值 → 字符串列表。
+
+    列表在多选属性 / 多个关联记录时出现；**这里保留全部值**，由调用方决定
+    能不能提交（以前直接取 ``value[0]``，多选属性会被静默截断成一个值）。
+    """
     if value is None:
-        return ""
-    if isinstance(value, list):
-        if not value:
-            return ""
-        first = value[0]
-        if isinstance(first, dict):
-            return str(first.get("text") or first.get("name") or "").strip()
-        return str(first).strip()
-    if isinstance(value, dict):
-        return str(value.get("text") or value.get("name") or "").strip()
-    return str(value).strip()
+        return []
+    items = value if isinstance(value, list) else [value]
+    out: list[str] = []
+    for item in items:
+        if isinstance(item, dict):
+            text = str(item.get("text") or item.get("name") or "").strip()
+        else:
+            text = str(item or "").strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def _as_text(value: Any) -> str:
+    """（兼容保留）单值语义：多值时只取第一个。
+
+    新代码请用 :func:`_as_texts`——静默取首值正是多选属性丢值的根因。
+    """
+    texts = _as_texts(value)
+    return texts[0] if texts else ""
 
 
 def match_option(prop: dict[str, Any], text: str) -> tuple[int, str]:
@@ -177,9 +198,20 @@ def build_properties(
             continue
         module_id, prop = hit
 
-        text = _as_text(raw_value)
-        if not text:
+        texts = _as_texts(raw_value)
+        if not texts:
             continue
+        if len(texts) > 1:
+            # 影刀是逐个勾选多选值的，而纯接口这边还没用真实报文确认平台
+            # 多选属性怎么编码（多个 goods_properties 条目？一个条目多值？）。
+            # 没确认前宁可明确报错，也不静默只发第一个值 —— 后者会让商品
+            # 「适用场景=室内/户外」变成只有「室内」，而报告仍显示成功。
+            raise AttrError(
+                "属性「%s」收到 %d 个值（%s）：接口版目前只支持单值属性。"
+                "请先只保留一个值，或补一份真实的多选保存报文后再开放多值。"
+                % (name, len(texts), "、".join(texts))
+            )
+        text = texts[0]
 
         vid, content = match_option(prop, text)
         out.append(

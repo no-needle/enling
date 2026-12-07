@@ -1,0 +1,177 @@
+# -*- coding: utf-8 -*-
+"""输入侧加固（2026-12-07 修）：附件名、多选属性、外链图片临时目录。
+
+1. **附件名可写到素材目录之外**
+   素材下载器直接 ``work / name`` 当压缩包路径，附件名带 ``../`` 或绝对路径
+   就能把文件写到目录之外，解压成功后还会 ``unlink()`` 那个路径。抖店侧不校验，
+   pdd 入口这层先挡住（超过范围的文件只读不改）。
+
+2. **多选属性被静默截断成第一个值**
+   ``attr._as_text`` 对列表只取 ``value[0]``，于是「室内 / 户外」只剩「室内」。
+   平台多选编码形式还没用真实报文确认，所以现在**遇到多值明确报错**。
+
+3. **外链图片临时目录从不清理**
+   ``resolve_image_urls`` 用 ``mkdtemp`` 建目录后不管成功失败都不删，常驻 worker
+   会把系统 temp 攒满。现在整次调用包在 ``TemporaryDirectory`` 里。
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from pdd.attr import AttrError, build_properties
+from pdd.publish import pipeline
+from pdd.publish.feishu import PddFeishuError, _assert_safe_attachment_names
+
+
+# ── 附件名 ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "../../evil.zip",
+        "..\\..\\evil.zip",
+        "/etc/evil.zip",
+        "C:\\Windows\\evil.zip",
+        "sub/evil.zip",
+        "..",
+        "~/.ssh/evil.zip",
+    ],
+)
+def test_path_like_attachment_names_are_rejected(bad_name):
+    product = {"素材附件": [{"name": bad_name, "id": "tok"}]}
+
+    with pytest.raises(PddFeishuError) as excinfo:
+        _assert_safe_attachment_names(product)
+
+    assert "不能带路径成分" in str(excinfo.value)
+
+
+def test_normal_attachment_name_passes():
+    product = {
+        "素材附件": [{"name": "会阴冲洗器.zip", "id": "t1"}],
+        "其他图片": [{"name": "压缩包_会阴冲洗器.zip", "id": "t2"}],
+        "选择素材": [{"text": "会阴冲洗器-20261130025", "type": "text"}],
+    }
+
+    _assert_safe_attachment_names(product)  # 不抛即通过
+
+
+def test_nested_attachment_name_is_checked():
+    """名字藏在嵌套列表里也要扫到。"""
+    product = {"其他图片": [{"nested": [{"name": "a/b.zip"}]}]}
+
+    with pytest.raises(PddFeishuError):
+        _assert_safe_attachment_names(product)
+
+
+# ── 多选属性 ───────────────────────────────────────────────────────
+
+
+def _multi_choice_template() -> dict:
+    return {
+        "id": 42661,
+        "modules": [
+            {
+                "id": 55533,
+                "propertys": [
+                    {
+                        "id": 654789,
+                        "name_alias": "适用场景",
+                        "pid": 176,
+                        "ref_pid": 1885,
+                        "control_type": 2,
+                        "values": {
+                            "content": [
+                                {"vid": 13489, "value": "室内"},
+                                {"vid": 13490, "value": "户外"},
+                            ]
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_multi_value_attribute_raises_instead_of_truncating():
+    with pytest.raises(AttrError) as excinfo:
+        build_properties(_multi_choice_template(), {"适用场景": ["室内", "户外"]})
+
+    message = str(excinfo.value)
+    assert "适用场景" in message
+    assert "2 个值" in message
+    assert "室内、户外" in message
+
+
+def test_single_value_attribute_still_works():
+    props = build_properties(_multi_choice_template(), {"适用场景": ["室内"]})
+
+    assert len(props) == 1
+    assert props[0]["vid"] == 13489
+    assert props[0]["content"] == "室内"
+
+
+def test_pipeline_turns_attr_error_into_publish_error():
+    """attr 层的 AttrError 必须翻成编排层 PublishError，不能被兜底路径吞掉。"""
+    task = {
+        "商品属性模板": _multi_choice_template(),
+        "上架属性": {"适用场景": ["室内", "户外"]},
+    }
+
+    with pytest.raises(pipeline.PublishError) as excinfo:
+        pipeline._build_properties(task)
+
+    assert "适用场景" in str(excinfo.value)
+
+
+# ── 外链图片临时目录 ───────────────────────────────────────────────
+
+
+def _spy_temporary_directory(monkeypatch) -> dict:
+    """把 pipeline 用的 TemporaryDirectory 换成会记录 cleanup 的子类。"""
+    import tempfile as real_tempfile
+
+    seen: dict = {}
+
+    class Spy(real_tempfile.TemporaryDirectory):  # type: ignore[misc]
+        def cleanup(self) -> None:
+            seen["cleaned"] = True
+            super().cleanup()
+
+    monkeypatch.setattr(pipeline.tempfile, "TemporaryDirectory", Spy)
+    return seen
+
+
+def test_temp_dir_cleaned_after_upload(monkeypatch):
+    """已托管 URL 不需要下载，但目录照样要建了再清掉（生命周期由外壳管）。"""
+    seen = _spy_temporary_directory(monkeypatch)
+
+    urls = pipeline.resolve_image_urls(
+        ["https://pfs.pinduoduo.com/demo.jpg"],
+        galerie=object(),  # 全托管，不会真的上传
+        options=pipeline.PublishOptions(),
+    )
+
+    assert urls == ["https://pfs.pinduoduo.com/demo.jpg"]
+    assert seen.get("cleaned") is True
+
+
+def test_temp_dir_cleaned_when_download_fails(monkeypatch):
+    """下载炸了也要清理：不能把半截文件留在系统 temp 里。"""
+    seen = _spy_temporary_directory(monkeypatch)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("下载炸了")
+
+    monkeypatch.setattr(pipeline, "_download", boom)
+
+    with pytest.raises(RuntimeError):
+        pipeline.resolve_image_urls(
+            ["https://example.com/a.jpg"],
+            galerie=object(),
+            options=pipeline.PublishOptions(),
+        )
+
+    assert seen.get("cleaned") is True

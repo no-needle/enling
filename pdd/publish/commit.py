@@ -498,8 +498,12 @@ def build_body(draft: GoodsDraft) -> dict[str, Any]:
         "invoice_mode": int(_service_promise(draft).get("invoice_mode", 2)),
         "is_refundable": int(_service_promise(draft).get("is_refundable", 1)),
     }
-    if draft.goods_properties:
-        overrides["goods_properties"] = list(draft.goods_properties)
+    # 属性数组**无条件覆盖**（2026-12-07 修）：BASE_BODY 里原带的 5 条
+    # ``goods_properties`` 是抓包样品（品牌「哇爱」、材质「冰丝(粘胶纤维)」，
+    # template_pid 属于婴童尿裤类目）。原来只在非空时才覆盖，于是「该类目确实
+    # 没有属性」或「属性映射没命中」的商品会把样品属性原样发出去 —— 错品牌 +
+    # 别的类目的 template_pid。空列表就写空列表。
+    overrides["goods_properties"] = [dict(item) for item in draft.goods_properties]
     if skus is not None:
         overrides["skus"] = skus
     # 详情图楼层：抓包里 body 直接带 ``decorationDetail``（动态数组，不在
