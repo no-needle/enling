@@ -187,7 +187,7 @@ python -m apps.pdd_publish --record-id recXXXX --table-id tblXXXX --app-token ba
 取任务(take_task) → record_id → 飞书取数(复用抖店 loader) → 纯接口上架 → 飞书回写 → ack
 ```
 
-单次发布由 `pdd/publish/auto.py` 编排。先校验目标店铺会话，再从队列领取一条记录。飞书素材保存在 `pdd/.tmp/assets`，也可用 `--asset-dir` 指定目录。发布报告记录拼多多返回的图片 URL、商品 ID 和提交结果。队列确认结果在命令输出的 `acknowledged` 字段中。
+单次发布由 `pdd/publish/auto_run.py` 编排（旧模块 `pdd/publish/auto.py` 已于 2026-12-07 删除，不再保留平行实现）。先校验目标店铺会话，再按 `task_params` / `record_id` 取数。飞书素材保存在 `pdd/.tmp/assets`，也可用 `--asset-dir` 指定目录。发布报告记录拼多多返回的图片 URL、商品 ID 和提交结果。队列确认结果在命令输出的 `acknowledged` 字段中。
 
 ```powershell
 python -m apps.pdd_publish --once --shop "店铺名称"
@@ -195,7 +195,11 @@ python -m apps.pdd_publish --once --shop "店铺名称"
 
 调度任务可传 `{"job":"pdd_publish","payload":{"mode":"once","shop":"店铺名称"}}`。上架商品表需提供拼多多类目 ID、运费模板 ID 和商品素材；类目层级可在「类目ID」填写逗号分隔的数字。要仅保存草稿，可配合 `--record-id` 和 `--dry-run` 直接测试指定飞书记录。
 
-### 单次发布（`pdd/publish/auto.py`）到底做了什么
+### 单次发布（`pdd/publish/auto_run.py`）到底做了什么
+
+> 下表是 2026-12-04 记录的**原 `auto.py` 八步链路**（该模块已于 2026-12-07 删除）。
+> 现行入口 `auto_run.py` 在此基础上多了 anti-content 临时注入、类目四级在线下钻、
+> 规格值登记、素材按目录四类分流，实际步骤以 `auto_run.py` 的模块 docstring 为准。
 
 一条 `mode=once` 的 payload 依次走这八步，任何一步失败都带着原因返回并（有任务时）ack 掉：
 
@@ -315,8 +319,9 @@ task["规格倍数"] = [1, 2, 4, 8]     # 或 {"1件":1,"2件":2,"4件":4,"8件"
 2. `一级` / `二级` **唯一**命中（非唯一就跳过，避免「待产用品」这类二级名把一批商品带到同一条）；
 3. 名称互相包含且唯一（飞书写「奶粉盒」，映射里是「奶粉储存盒/奶粉盒」——实测就是这条兜住的）。
 
-`auto._prepare_record` 的取 ID 顺序：飞书 `cat_ids` / `类目ID` / `cat_id` → 本地映射（按
-`完整类目` → `渠道类目` → `三级类目` 试）。都没配到就报错，并在错误里点明缺的是哪个类目。
+`auto_run._resolve_category` 的取 ID 顺序：task 里已有 `cat_ids`（≥3 项）+ `cat_id` →
+在线四级下钻（`category_online.resolve_online`）→ 本地映射兜底（按
+`完整类目` → `渠道类目` → `渠道类目-可选` 试）。都没配到就打告警；缺 `cat_id` 时保存会失败。
 
 ```powershell
 # 店里新增类目后刷新（只读，翻商品列表反推，会同时回填 category_map.json）
@@ -1610,10 +1615,12 @@ data = client.api_post("/API_PATH", json_body={"a": 1})
     （client / session_store / goods_admin / material / spec / pipeline / galerie）。
 22. [ ] **价格三档的业务口径**：现在按平台硬规则自动兜底（单买价 = 拼单价 + 1 元、
     参考价 = 单买价 + 10 元）。业务表若给了明确单买价/参考价，应当以表为准。
-23. [x] **单次发布编排 `pdd/publish/auto.py`**（2026-12-04）：判登录态 → 取队列任务 →
+23. [x] **单次发布编排 `pdd/publish/auto.py`（已于 2026-12-07 删除，由 `auto_run.py` 取代）**（2026-12-04）：判登录态 → 取队列任务 →
     读飞书记录 → 拼 `task_params` → 素材落本地 → 传图拿 URL → 拼 157 字段 →
     `save`/`submit` → 回写飞书 → ack；配套 `tests/test_pdd_publish_auto.py` 覆盖
     「过期不取单」「正常一单的 9 个事件顺序」。
+    > 现状更正（2026-12-07）：`pdd/publish/auto.py` 与配套测试均已删除，入口统一为
+    > `pdd/publish/auto_run.py`；本条保留为历史记录。
 24. [x] **短信二次验证自动补码**（2026-12-04）：`pdd/session/_shop_browser.py::read_sms_code`
     +`_auto_sms`，接码源 `common.fnyunhao` / `common.sms`；未配置时连「获取验证码」都不点。
 25. [ ] **接码源配置**：本机根 `.env` 的 `MYSQL_*` 与 `FNYUNHAO_TOKEN` 都还是空值，

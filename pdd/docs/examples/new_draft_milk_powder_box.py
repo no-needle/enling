@@ -7,8 +7,8 @@ pipeline 的入参是「中文键的 task_params」，和 `doudian`/飞书那套
 新同学最常踩的三个坑是：
 
 1. **类目要数字 ID**：``cat_id=14883``（= 本地映射里「奶粉储存盒/奶粉盒」的末级 ID），
-   只写「奶粉盒」这种文本，pipeline 不认识（文本→ID 的兜底只在
-   ``pdd.publish.auto._prepare_record`` 那条飞书链路里做）；
+   只写「奶粉盒」这种文本，pipeline 不认识（文本→ID 的解析在
+   ``pdd.publish.auto_run._resolve_category`` 里做：先在线四级下钻，失败再落本地映射）；
 2. **价格单位是分**：``售价=890`` 表示 8.90 元；
 3. **主图可以是「已托管 URL」**：``https://pfs.pinduoduo.com/...`` 这类图床地址会直接复用，
    不下载也不上传；给本地路径（或 http 远程图）才会走 galerie 三段式上传。

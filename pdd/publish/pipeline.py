@@ -1223,6 +1223,10 @@ def build_draft_from_task_params(
     # ``goods_desc`` 是**纯文本**商品描述（在售商品的真实形态就是这样），不是详情图容器
     goods_desc = str(_first(task, "商品描述", "详情描述", "goods_desc", default="") or "")
 
+    # 属性先组出来，品牌资质要拿它和模板比对（校验不过就直接抛，别等平台 400）
+    _properties = _build_properties(task)
+    _assert_brand_qualified(task, _properties)
+
     return GoodsDraft(
         goods_id=int(gid or 0),
         goods_commit_id=str(commit_id or ""),
@@ -1243,7 +1247,7 @@ def build_draft_from_task_params(
         weight=round(weight_g / 1000.0, 3) if weight_g else 0.0,
         out_goods_sn=str(_first(task, "out_goods_sn", "聚水潭_编码", default="") or ""),
         skus=skus,
-        goods_properties=_build_properties(task),
+        goods_properties=_properties,
         cost_template_id=_resolve_cost_template_id(task, client=client),
         shipment_limit_second=_as_int(
             _first(task, "发货时效秒", "shipment_limit_second", default=172800),
@@ -1255,6 +1259,88 @@ def build_draft_from_task_params(
         ),
         propertys_tid=_propertys_tid(task),
     )
+
+
+def _assert_brand_qualified(task: dict[str, Any], props: list[dict[str, Any]]) -> None:
+    """品牌资质前置校验：类目要求品牌、但店铺没有可用品牌时**直接报错**。
+
+    为什么要在这里拦
+    ----------------
+    影刀流程（`process52`）在选完类目后会读一次「品牌」元素，并且有一条
+    ``IF 没有当前类目的品牌资质`` 的分支。纯接口侧如果照旧把 ``品牌`` 硬塞进
+    ``goods_properties``，结果是：
+
+    - 类目模板里**有**品牌属性、``values.content`` 是**空数组** → 说明这个店铺
+      在该类目下没提交过品牌资质，平台不给任何候选值；
+    - 我们仍塞 ``content: "哇爱"`` 且 ``vid: 0`` → 属性校验过不去，
+      报出来的是一句含糊的「属性校验失败」，看不出根因是资质问题。
+
+    所以这里提前判一次，把「当前类目无品牌资质」这句话直接抛给调用方。
+
+    判定规则（三条，任一命中即报错）
+    --------------------------------
+    1. 模板里有品牌属性（``pid == BRAND_PROPERTY_PID``）、且 ``required`` 为真、
+       但候选值数组为空 → 无资质；
+    2. 模板里有品牌属性，我们给的品牌文本匹配不到任何候选值（``vid`` 落成 0）
+       → 品牌不在该店铺的可选范围内；
+    3. 模板里**没有**品牌属性、但我们强行塞了一条 → 类目不接受品牌，
+       传了会被当成脏字段。
+
+    没给 ``商品属性模板`` 时整体跳过——离线兜底路径本来就没有权威候选值，
+    不该在这里拦住用户。
+    """
+    template = task.get("商品属性模板")
+    if not isinstance(template, dict) or not template:
+        return  # 离线兜底路径，无权威模板可比对
+
+    from ..attr import iter_properties, value_options
+
+    brand_prop: dict[str, Any] | None = None
+    for _module_id, prop in iter_properties(template):
+        # 注意比的是 **``pid``**，不是 ``id``：
+        #   ``id``       → ``goods_properties[].template_pid``，随类目变化
+        #                  （口水巾 342227 / 婴童尿裤 121407）
+        #   ``pid``      → ``goods_properties[].pid``，全平台固定
+        # 品牌固定是 ``pid=5``，用 ``id`` 比会永远找不到（2026-12-07 踩到）。
+        if int(prop.get("pid") or 0) == BRAND_PROPERTY_PID:
+            brand_prop = prop
+            break
+
+    brand_filled = next(
+        (p for p in props if int(p.get("pid") or 0) == BRAND_PROPERTY_PID), None
+    )
+
+    # ① 模板要求品牌，但候选值为空 —— 店铺在这个类目下没有品牌资质
+    if brand_prop is not None and bool(brand_prop.get("required")):
+        options = value_options(brand_prop)
+        if not options:
+            cat_id = _first(task, "cat_id", "类目id", default=0)
+            raise PublishError(
+                "当前类目无品牌资质：类目 cat_id=%s 必填「品牌」，但该店铺在此类目下"
+                "没有任何可选品牌（模板 values 为空）。请先在拼多多后台为该类目提交"
+                "品牌资质，或换一个不需要品牌资质的类目。" % cat_id
+            )
+
+    # ② 塞了品牌，但匹配不到候选值（vid=0 表示自由文本，平台不认）
+    if brand_prop is not None and brand_filled is not None:
+        options = value_options(brand_prop)
+        vid = int(brand_filled.get("vid") or 0)
+        content = str(brand_filled.get("content") or "")
+        if options and not vid:
+            names = [str(o.get("v_value") or o.get("value") or "") for o in options[:8]]
+            raise PublishError(
+                "品牌不在可选范围内：填写的是 %r，但该类目可选的品牌只有 %s。"
+                "请核对飞书「品牌」列，或先在后台提交该品牌的资质。" % (content, names)
+            )
+
+    # ③ 模板不要品牌，我们却塞进去了
+    if brand_prop is None and brand_filled is not None:
+        cat_id = _first(task, "cat_id", "类目id", default=0)
+        raise PublishError(
+            "当前类目不接受品牌属性：cat_id=%s 的属性模板里没有「品牌」这一项，"
+            "但任务数据里填了品牌 %r。请把飞书「品牌」列清空，或换类目。"
+            % (cat_id, brand_filled.get("content"))
+        )
 
 
 def _resolve_cost_template_id(task: dict[str, Any], *, client: Any | None = None) -> int:
