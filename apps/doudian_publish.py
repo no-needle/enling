@@ -266,6 +266,9 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
                 "或兼容字段 record_id"
             )
         ok = not bool(report.get("block"))
+        if ok and not do_submit and not report.get("skipped") and not report.get("商品ID"):
+            # 试跑没有商品 ID，网关记为已跳过，避免和正式上架成功混在一起。
+            report["dry_run"] = True
         if ok and do_submit and report.get("商品ID"):
             # 提交成功→回报完成：本单节奏的一部分；默认 40–60s，配合传图后等待使墙钟约 3 分钟。
             # 环境变量可覆盖：DOUDIAN_POST_PUBLISH_WAIT_MIN_SEC / MAX_SEC

@@ -757,6 +757,16 @@ def auto_run(opts: AutoRunOptions) -> dict[str, Any]:
             )
             step("load_task_params", record_id=record_id, fields=len(task))
 
+        if (
+            str(task.get("上架状态") or "") == "已上架"
+            and not payload.get("force_republish")
+        ):
+            logger.info("步骤:跳过 已上架")
+            report["ok"] = True
+            report["skipped"] = True
+            report["block"] = []
+            return report
+
         # ── ③ 抖店字段归一化（标题/类目/素材/价格兜底）────────────────
         task = normalize_doudian_task(task, client=None, with_assets=False)
         step("normalize", title=str(task.get("商品标题") or "")[:36])

@@ -22,6 +22,7 @@ from common.taskhub import (
     TaskHubError,
     normalize_dispatch_envelope,
 )
+from common.taskhub.lease import LeaseKeeper, renew_interval_seconds
 
 from apps.registry import (
     JobRegistryError,
@@ -94,18 +95,34 @@ def process_one_dispatch(
         pkgs or "-",
     )
     task_log = None
+    lease_state = {"until": raw.get("leased_until")}
+    run_id = str(raw.get("run_id") or "").strip()
+
+    def _renew_lease() -> None:
+        if not task_id or not run_id:
+            return
+        try:
+            renewed = hub.renew_dispatch_lease(task_id, run_id)
+        except TaskHubError as exc:
+            logger.warning("步骤:续租失败 task_id=%s err=%s", task_id, exc)
+            return
+        if isinstance(renewed, dict) and renewed.get("leased_until"):
+            lease_state["until"] = renewed["leased_until"]
+
     try:
         if pkgs:
             load_envs(*pkgs)
-        if log_spool and raw.get("run_id"):
+        if log_spool and run_id:
             try:
-                task_log = TaskLogHandler(log_spool, raw["run_id"])
+                task_log = TaskLogHandler(log_spool, run_id)
                 get_logger().addHandler(task_log)
             except sqlite3.Error:
                 logger.warning("步骤:任务日志暂存不可用 task_id=%s", task_id)
         logger.info("步骤:开始本次执行 task_id=%s", task_id)
         ensure_builtin_jobs_loaded()
-        result = run_job(job, payload)
+        # 上架经常超过默认 600 秒租约；执行期间续租，避免被回收后双发。
+        with LeaseKeeper(_renew_lease, interval_sec=renew_interval_seconds()):
+            result = run_job(job, payload)
         ok = _job_ok(result)
         err = ""
         if not ok and isinstance(result, dict):
@@ -113,9 +130,9 @@ def process_one_dispatch(
             if isinstance(result.get("report"), dict):
                 blocks = list(result["report"].get("block") or [])
             if not blocks and isinstance(result.get("reports"), list):
-                for r in result["reports"]:
-                    if isinstance(r, dict):
-                        blocks.extend(r.get("block") or [])
+                for item in result["reports"]:
+                    if isinstance(item, dict):
+                        blocks.extend(item.get("block") or [])
             err = "; ".join(str(x) for x in blocks if x) or "job ok=false"
     except (JobRegistryError, Exception) as exc:  # noqa: BLE001
         ok = False
@@ -130,21 +147,32 @@ def process_one_dispatch(
     if task_id:
         try:
             report = result.get("report") if isinstance(result, dict) else None
-            skipped = job == "doudian_publish" and ok and isinstance(report, dict) and report.get("skipped") is True
-            if raw.get("report_result") or raw.get("has_downstream") or skipped or raw.get("run_id"):
-                # 带结果和租约回报，网关在同一事务创建下游并结束上游。
-                ack = hub._call("POST", "/dispatch/ack", body={
-                    "task_id": task_id, "ok": ok, "skipped": skipped,
-                    "error": "商品已上架，本次跳过提交" if skipped else err,
-                    "result": result if raw.get("report_result") or raw.get("has_downstream") or skipped else None,
-                    "leased_until": raw.get("leased_until"), "run_id": raw.get("run_id"),
-                })
-                if ack and ack.get("status") == "失败":
-                    ok, err = False, ack.get("error") or "下游生成失败"
+            detail = report if isinstance(report, dict) else {}
+            published_skip = ok and detail.get("skipped") is True
+            dry_run = ok and not published_skip and detail.get("dry_run") is True
+            skipped = published_skip or dry_run
+            if published_skip:
+                ack_error = "商品已上架，本次跳过提交"
+            elif dry_run:
+                ack_error = "试跑未提交"
             else:
-                hub.ack_dispatch_task(task_id, ok=ok, error=err if not ok else "")
+                ack_error = err
+            send_result = bool(
+                raw.get("report_result") or raw.get("has_downstream") or skipped
+            )
+            ack = hub.ack_dispatch_task(
+                task_id,
+                ok=ok,
+                skipped=skipped,
+                error=ack_error,
+                result=result if send_result else None,
+                leased_until=lease_state.get("until"),
+                run_id=run_id or None,
+            )
+            if ack and ack.get("status") == "失败":
+                ok, err = False, ack.get("error") or "下游生成失败"
         except TaskHubError as ack_exc:
-            logger.warning(
+            logger.error(
                 "步骤:dispatch ack失败 task_id=%s err=%s", task_id, ack_exc
             )
     else:

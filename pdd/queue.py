@@ -41,6 +41,7 @@ import threading
 from typing import Any, Callable
 
 from common.taskhub import TaskHubClient, TaskHubError
+from common.taskhub.lease import LeaseKeeper, renew_interval_seconds
 
 __all__ = [
     "PddQueueError",
@@ -231,31 +232,51 @@ def run_queue_loop(
                 record_id,
             )
 
-            rid, task_params = load_task_params(
-                record_id, loader=loader, with_assets=True, asset_dir=asset_dir
-            )
-            logger.info("步骤:飞书取数完成 record_id=%s 字段=%s", rid, len(task_params))
+            def _renew_product(
+                task_id: str = str(task.get("task_id") or ""),
+                token: str = str(task.get("run_id") or ""),
+            ) -> None:
+                if not task_id or not token:
+                    return
+                try:
+                    hub.renew_product_lease(task_id, token)
+                except TaskHubError as renew_exc:
+                    logger.warning("步骤:商品续租失败 %s", renew_exc)
 
-            report = publish(
-                task_params,
-                options=PublishOptions(
-                    do_submit=do_submit,
-                    asset_dir=None,  # 图已由 load_task_params 下载到 图片目录
-                ),
-            )
-            report["task_id"] = task.get("task_id")
-            report["record_id"] = rid
-            reports.append(report)
-
-            if update_feishu:
-                result = write_publish_result(rid, report, loader=loader)
-                report["feishu"] = result
-
-            hub.ack_task(
-                task,
-                ok=bool(report.get("ok")),
-                error=str(report.get("error") or "")[:200],
-            )
+            with LeaseKeeper(_renew_product, interval_sec=renew_interval_seconds()):
+                rid, task_params = load_task_params(
+                    record_id, loader=loader, with_assets=True, asset_dir=asset_dir
+                )
+                logger.info("步骤:飞书取数完成 record_id=%s 字段=%s", rid, len(task_params))
+                if str(task_params.get("上架状态") or "") == "已上架":
+                    report = {
+                        "ok": True,
+                        "skipped": True,
+                        "block": [],
+                        "task_id": task.get("task_id"),
+                        "record_id": rid,
+                    }
+                else:
+                    report = publish(
+                        task_params,
+                        options=PublishOptions(
+                            do_submit=do_submit,
+                            asset_dir=None,  # 图已由 load_task_params 下载到 图片目录
+                        ),
+                    )
+                    report["task_id"] = task.get("task_id")
+                    report["record_id"] = rid
+                    if not report.get("ok") and not report.get("block"):
+                        report["block"] = [str(report.get("error") or "上架流程未通过")]
+                    if update_feishu:
+                        result = write_publish_result(rid, report, loader=loader)
+                        report["feishu"] = result
+                reports.append(report)
+                hub.ack_task(
+                    task,
+                    ok=bool(report.get("ok")),
+                    error="" if report.get("ok") else str(report.get("error") or report.get("block") or "")[:200],
+                )
             logger.info(
                 "步骤:任务完成 n=%s goods_id=%s ok=%s",
                 n,

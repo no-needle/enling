@@ -153,16 +153,25 @@ def build_spec_detail(
     *,
     spec_name: str = "规格",
     values: list[str],
+    value_images: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """构造新建用 ``spec_detail`` + 对应 ``spec_detail_ids`` 列表。
 
-    对齐 addWithSchema 抓包：一组业务规格 + 一组 ``is_default`` 默认规格。
+    对齐影刀成功包：规格图写在 ``spec_values[].img_url``，不写 ``sku_detail.sku_pic``
+    （部分类目写 sku_pic 会返回 10013）。
     返回 ``(spec_detail_value, [每个规格值的 id])``。
     """
     if not values:
         raise ValueError("values 不能为空")
+    images = value_images or {}
     spec_id = _frontend_spec_id()
-    spec_values = [{"id": _frontend_spec_id(), "name": name} for name in values]
+    spec_values = []
+    for name in values:
+        item: dict[str, Any] = {"id": _frontend_spec_id(), "name": name}
+        url = str(images.get(name) or "").strip()
+        if url:
+            item["img_url"] = url
+        spec_values.append(item)
     value_ids = [str(v["id"]) for v in spec_values]
     spec_block = {
         "id": spec_id,

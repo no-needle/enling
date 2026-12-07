@@ -31,16 +31,104 @@ def test_shop_matches_authenticated_info_endpoint(monkeypatch):
 
 def test_freight_uses_matching_shop_option():
     schema = {
-        "models": {"tmExtractWay": {"props": {"options": [{"text": "免邮", "value": "22"}]}}},
+        "models": {"tmExtractWay": {"props": {"options": [{"text": "免邮", "value": "223344"}]}}},
         "form_values": {"tmExtractWay": {"value": ["2"], "logistics": {"buyer": {"template": {"value": "11"}}}}},
     }
     form = {}
     _apply_publish_freight(form, schema, template_name="免邮", template_id="")
-    assert form["tmExtractWay"]["logistics"]["buyer"]["template"]["value"] == "22"
+    assert form["tmExtractWay"]["logistics"]["buyer"]["template"]["value"] == "223344"
     assert schema["form_values"]["tmExtractWay"]["logistics"]["buyer"]["template"]["value"] == "11"
     with pytest.raises(AutoPublishError):
         _apply_publish_freight({}, schema, template_name="未知模板", template_id="")
 
+
+def test_freight_matches_components_tm_extract_way():
+    """真实 publish.htm：选项在 components，不在 models.tmExtractWay。"""
+    schema = {
+        "models": {},
+        "form_values": {
+            "tmExtractWay": {
+                "value": ["2"],
+                "logistics": {"value": "1", "buyer": {"value": "1", "template": {"value": "1"}}},
+            }
+        },
+        "window_json": {
+            "components": {
+                "tmExtractWay": {
+                    "props": {
+                        "subItems": [
+                            {
+                                "name": "logistics",
+                                "subItems": [
+                                    {
+                                        "name": "buyer",
+                                        "subItems": [
+                                            {
+                                                "name": "template",
+                                                "uiType": "template",
+                                                "dataSource": [
+                                                    {
+                                                        "value": "52799572370",
+                                                        "text": "哇爱旗舰店模板【王硕宇】【0925】",
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+    }
+    form = {}
+    _apply_publish_freight(
+        form,
+        schema,
+        template_name="哇爱旗舰店模板【王硕宇】【0925】",
+        template_id="",
+    )
+    assert (
+        form["tmExtractWay"]["logistics"]["buyer"]["template"]["value"]
+        == "52799572370"
+    )
+
+
+def test_freight_falls_back_to_refresh_api(monkeypatch):
+    from types import SimpleNamespace
+
+    from apps import tmall_publish as mod
+
+    schema = {
+        "cat_id": "121414004",
+        "global": {"catId": "121414004", "id": "1"},
+        "form_values": {"tmExtractWay": {"value": ["2"], "logistics": {"buyer": {"template": {"value": "1"}}}}},
+        "window_json": {"components": {}},
+    }
+
+    class _Resp:
+        def json(self):
+            return {
+                "success": True,
+                "data": {
+                    "dataSource": [
+                        {"value": "52799572370", "text": "哇爱旗舰店模板【王硕宇】【0925】"}
+                    ]
+                },
+            }
+
+    client = SimpleNamespace(post=lambda *args, **kwargs: _Resp())
+    form = {}
+    mod._apply_publish_freight(
+        form,
+        schema,
+        template_name="哇爱旗舰店模板【王硕宇】【0925】",
+        template_id="",
+        client=client,
+    )
+    assert form["tmExtractWay"]["logistics"]["buyer"]["template"]["value"] == "52799572370"
 
 def test_details_are_separate_from_main_image():
     assert _publish_detail_paths(
@@ -111,3 +199,204 @@ def test_pending_verification_updates_feishu(monkeypatch, reject_status):
     assert "product_id" not in updates[0][1]
     if reject_status:
         assert "勿直接重发" in updates[1][3]["备注"]
+
+
+def test_shop_uses_authenticated_workbench_when_schema_has_no_name(monkeypatch):
+    monkeypatch.delenv("TMALL_SHOP_INFO_PATH", raising=False)
+    _verify_publish_shop(None, {"models": {"global": {}}}, "哇爱旗舰店", browser_shop="哇爱旗舰店")
+    with pytest.raises(AutoPublishError, match="所属店铺"):
+        _verify_publish_shop(None, {}, "哇爱旗舰店", browser_shop="其他店铺")
+    # 发布站明确返回不同店名时，不能拿工作台店名覆盖矛盾证据。
+    with pytest.raises(AutoPublishError, match="所属店铺"):
+        _verify_publish_shop(
+            None, {"models": {"global": {"shopName": "其他店铺"}}},
+            "哇爱旗舰店", browser_shop="哇爱旗舰店",
+        )
+
+
+def test_sku_images_match_name_and_bind_both_platform_fields():
+    # Path 用于模拟素材 ZIP 解压后的文件名。
+    from pathlib import Path
+
+    from apps.tmall_publish import _bind_uploaded_sku_images, _resolve_sku_image_paths
+
+    skus = [{"name": "两盒"}, {"name": "一盒"}]
+    paths = _resolve_sku_image_paths(
+        {"sku_image_paths": {"两盒": "explicit.png"}}, {}, skus,
+        [Path("一盒.jpg"), Path("两盒.jpg"), Path("未上架.jpg")], None,
+    )
+    assert paths == {"一盒": "一盒.jpg", "两盒": "explicit.png"}
+    items = [{"text": name} for name in ("一盒", "两盒")]
+    sku_rows = [{"props": [{"text": name}]} for name in ("两盒", "一盒")]
+    fields = {"customSaleProp": [{"items": items}], "sku": sku_rows}
+    _bind_uploaded_sku_images(fields, {
+        "两盒": {"url": "https://example.invalid/two.png", "pix": "800x800"},
+        "一盒": {"url": "https://example.invalid/one.jpg"},
+    })
+    assert items[0]["img"].endswith("/one.jpg")
+    assert items[1]["pix"] == "800x800"
+    assert sku_rows[0]["skuPicture"][0]["url"].endswith("/two.png")
+    assert sku_rows[1]["props"][0]["img"].endswith("/one.jpg")
+
+
+def test_ambiguous_sku_images_are_rejected():
+    from pathlib import Path
+
+    from apps.tmall_publish import _resolve_sku_image_paths
+
+    with pytest.raises(AutoPublishError, match="多张同名"):
+        _resolve_sku_image_paths({}, {}, [{"name": "两盒"}], [Path("两盒.jpg"), Path("两盒.png")], None)
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_saved_shop_session_must_pass_live_probe(monkeypatch, expired):
+    # SimpleNamespace 模拟本地缓存路径和 HTTP 客户端，测试不访问真实店铺。
+    from types import SimpleNamespace
+
+    from apps.tmall_publish import _try_cached_publish_client
+    from tmall import client, publish
+    from tmall.publish import category
+
+    path = SimpleNamespace(is_file=lambda: True)
+    calls = []
+    saved = SimpleNamespace(load_session=lambda candidate: calls.append(candidate))
+
+    def probe(current):
+        assert current is saved
+        calls.append("probe")
+        if expired:
+            raise publish.PublishError("sessionExpired")
+
+    monkeypatch.setattr(client, "TmallClient", lambda: saved)
+    monkeypatch.setattr(category, "list_category_children", probe)
+    assert _try_cached_publish_client(path) is (None if expired else saved)
+    assert calls == [path, "probe"]
+
+
+def test_shop_session_files_are_separate_and_safe():
+    from apps.tmall_publish import _shop_session_path
+
+    first = _shop_session_path("../第一店")
+    second = _shop_session_path("第二店")
+    assert first.parent == second.parent
+    assert first != second
+    assert first.name.endswith(".tmall_session.json")
+    assert "第一店" not in first.name
+
+
+def test_mobile_slot_auto_detects_three_to_four_list():
+    """抓包类目常见 threeToFourImages 顶层 list，不绑死某一商品。"""
+    from apps.tmall_publish import (
+        _apply_mobile_images,
+        _resolve_mobile_image_slot,
+    )
+
+    schema = {
+        "form_values": {
+            "mainImagesGroup": {"images": []},
+            "guideImageGroup": {"images": []},
+            "threeToFourImages": [],
+        }
+    }
+    field, shape, template = _resolve_mobile_image_slot(schema, {})
+    assert field == "threeToFourImages"
+    assert shape == "list"
+    assert template == []
+
+    form = dict(schema["form_values"])
+    _apply_mobile_images(
+        form,
+        field=field,
+        shape=shape,
+        template=template,
+        images=[{"url": "u1", "pix": "750x1000", "name": "a.jpg"}],
+    )
+    assert form["threeToFourImages"] == [
+        {"url": "u1", "pix": "750x1000", "name": "a.jpg"}
+    ]
+    # 电脑主图 / 白底不得被改写。
+    assert form["mainImagesGroup"] == {"images": []}
+    assert form["guideImageGroup"] == {"images": []}
+
+
+def test_mobile_slot_reads_fields_when_absent_from_form_values():
+    """真实 publish.htm：threeToFourImages 在 __fields__/components，初值 formValues 无键。"""
+    from apps.tmall_publish import _resolve_mobile_image_slot
+
+    schema = {
+        "form_values": {
+            "mainImagesGroup": {"images": []},
+            "guideImageGroup": {"images": []},
+        },
+        "fields": [
+            "mainImagesGroup",
+            "threeToFourImages",
+            "guideImageGroup",
+            "descForShenbiMobile",
+        ],
+        "window_json": {
+            "components": {
+                "threeToFourImages": {
+                    "props": {
+                        "name": "threeToFourImages",
+                        "uiType": "simplyImages",
+                        "label": "3:4主图",
+                        "rule": {"ratio": "3:4"},
+                        "uploadConfig": {"aspectRatio": "3:4"},
+                    }
+                }
+            }
+        },
+    }
+    field, shape, template = _resolve_mobile_image_slot(schema, {})
+    assert field == "threeToFourImages"
+    assert shape == "list"
+    assert template is None
+
+
+def test_mobile_slot_supports_dict_images_and_explicit_field():
+    from apps.tmall_publish import (
+        AutoPublishError,
+        _apply_mobile_images,
+        _resolve_mobile_image_slot,
+    )
+
+    schema = {
+        "form_values": {
+            "verticalImageGroup": {"images": [], "extra": 1},
+            "other": None,
+        }
+    }
+    field, shape, template = _resolve_mobile_image_slot(schema, {})
+    assert field == "verticalImageGroup"
+    assert shape == "dict_images"
+
+    form = dict(schema["form_values"])
+    _apply_mobile_images(
+        form,
+        field=field,
+        shape=shape,
+        template=template,
+        images=[{"url": "m", "name": "m.jpg"}],
+    )
+    assert form["verticalImageGroup"] == {"images": [{"url": "m", "name": "m.jpg"}], "extra": 1}
+
+    # 显式字段优先；误指电脑主图应拒绝。
+    with pytest.raises(AutoPublishError, match="电脑主图"):
+        _resolve_mobile_image_slot(schema, {"mobile_image_field": "mainImagesGroup"})
+
+    # 无线图位时返回 None（调用方决定跳过或报错）。
+    assert _resolve_mobile_image_slot({"form_values": {"title": "x"}}, {}) is None
+
+
+def test_mobile_slot_rejects_ambiguous_candidates():
+    from apps.tmall_publish import AutoPublishError, _resolve_mobile_image_slot
+
+    schema = {
+        "form_values": {
+            "mobileImageA": [],
+            "mobileImageB": [],
+        }
+    }
+    with pytest.raises(AutoPublishError, match="多个手机"):
+        _resolve_mobile_image_slot(schema, {})

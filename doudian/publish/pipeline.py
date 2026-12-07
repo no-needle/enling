@@ -23,7 +23,8 @@
 
 知识点
 ------
-- 部分类目 addWithSchema 报 ``10013`` 不支持 SKU 图 → 默认不写 ``sku_pic``
+- 规格图写入 ``spec_values.img_url``（对齐影刀成功包）；若仍返回
+  ``10013 不支持设置SKU图``，去掉 ``sku_pic`` 后重试一次
 - ``previewDetail`` 易 ``10001010A`` → 运费优先显式 ID / 名称映射
 """
 
@@ -66,11 +67,12 @@ from .feishu.product import (
     build_skus_from_product,
     category_names_from_product,
     ensure_first,
-    fill_category_properties,
     list_images,
     match_freight_id_from_options,
+    normalize_attr_value,
     parse_freight_template_list,
     parse_freight_template_options,
+    read_image_size,
     resolve_asset_dir,
     resolve_freight_id_safe,
     validate_main_image_aspects,
@@ -318,6 +320,203 @@ def _soft_ai_recommend_category(
         report.setdefault("warn", []).append(
             f"AI推荐类目 predictCategoryN 失败（可忽略）: {exc}"
         )
+
+
+def _attr_text(product: dict[str, Any], *keys: str) -> str:
+    """从商品顶层或「上架属性」取第一个非空文本。"""
+    attrs = product.get("上架属性")
+    attrs = attrs if isinstance(attrs, dict) else {}
+    for key in keys:
+        raw = product.get(key)
+        if raw in (None, "", [], {}):
+            raw = attrs.get(key)
+        values = [
+            value.strip()
+            for value in normalize_attr_value(raw)
+            if str(value).strip()
+        ]
+        if values:
+            return values[0]
+    return ""
+
+
+def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
+    """按当前类目校验属性标签和枚举，拒绝过期 ID、模糊命中及冲突预填。
+
+    未命中 options 时对齐影刀「新建属性」：``value_id=0`` + ``diy_type``。
+    飞书键在本类目 schema 中不存在时（如披肩无「产品名称」，但表里有
+    「产品简称__」）跳过，不阻断；简称另写入 ``short_product_name``。
+    ``asset_dir`` 保留给调用方，当前不参与改写飞书材质。
+    """
+    definitions = list_category_property_defs(schema_body)
+    by_id = {item["id"]: item for item in definitions if item["id"]}
+    # 飞书模板里「产品简称__」在有「产品名称」的类目里才进 category_properties。
+    aliases = {"产品简称": "产品名称", "产品简称__": "产品名称"}
+    metadata = {"属性模版名称", "属性模板名称", "渠道类目", "销售渠道", "自动编号"}
+    by_label = {}
+    for definition in by_id.values():
+        by_label.setdefault(definition["label"].strip(), []).append(definition)
+
+    attrs = product.get("上架属性")
+    explicit = product.get("category_properties")
+    if attrs is not None and not isinstance(attrs, dict):
+        return {}, ["上架属性必须是字段名和值组成的对象"]
+    if explicit is not None and not isinstance(explicit, dict):
+        return {}, ["category_properties 必须是属性 ID 和值组成的对象"]
+
+    result = {}
+    errors = []
+    _ = asset_dir
+
+    def resolve_values(definition, values):
+        label = definition["label"]
+        options = definition.get("options") or []
+        resolved = []
+        for name, supplied_id in values:
+            matches = {
+                option["value_id"]
+                for option in options
+                if option["value_name"].strip() == name
+            }
+            if not name or len(matches) > 1:
+                errors.append(f"属性「{label}」的值为空或存在重名选项")
+                continue
+            if matches:
+                option_id = matches.pop()
+                if not option_id or (
+                    supplied_id not in (None, "", "0") and supplied_id != option_id
+                ):
+                    errors.append(
+                        f"属性「{label}」的选项 ID 与名称「{name}」不一致"
+                    )
+                    continue
+                resolved.append({"value_id": option_id, "value_name": name})
+                continue
+            # 对齐影刀成功包：枚举没有该项（如材质 PE）时新建属性。
+            if supplied_id not in (None, "", "0"):
+                errors.append(
+                    f"属性「{label}」的值「{name}」不在当前类目允许选项中"
+                    f"（且预填 value_id={supplied_id} 无效）"
+                )
+                continue
+            diy = definition.get("diy_type")
+            if diy in (None, "", 0, "0", False):
+                diy = 1
+            resolved.append(
+                {"value_id": "0", "value_name": name, "diy_type": diy}
+            )
+        return resolved
+
+    for key, raw in (attrs or {}).items():
+        label = str(key).strip()
+        if label in metadata:
+            continue
+        values = [value.strip() for value in normalize_attr_value(raw) if value.strip()]
+        if not values:
+            if raw not in (None, "", [], {}) and not (isinstance(raw, str) and not raw.strip()):
+                errors.append(f"属性「{label}」无法从任务参数读取有效值")
+            continue
+        matches = by_label.get(aliases.get(label, label), [])
+        if not matches:
+            # 对齐影刀：本类目表单没有该字段就跳过（产品简称__ → short_product_name）。
+            continue
+        if len(matches) > 1:
+            errors.append(f"属性「{label}」无法唯一匹配当前类目字段")
+            continue
+        definition = matches[0]
+        pid = definition["id"]
+        filled = resolve_values(definition, [(name, None) for name in values])
+        if pid in result and result[pid] != filled:
+            errors.append(f"属性「{label}」在任务中存在冲突值")
+        elif filled:
+            result[pid] = filled
+
+    for key, values in (explicit or {}).items():
+        pid = str(key)
+        if pid not in by_id or not isinstance(values, list) or not values or any(not isinstance(value, dict) for value in values):
+            errors.append(f"类目属性 ID {pid} 在当前 schema 中无有效定义或取值")
+            continue
+        filled = resolve_values(by_id[pid], [
+            (str(value.get("value_name") or "").strip(), str(value.get("value_id") or ""))
+            for value in values
+        ])
+        if pid in result:
+            if sorted((v["value_id"], v["value_name"]) for v in result[pid]) != sorted(
+                (v["value_id"], v["value_name"]) for v in filled
+            ):
+                errors.append(f"属性「{by_id[pid]['label']}」的预填值与上架属性不一致")
+        elif filled:
+            result[pid] = filled
+
+    for pid, definition in by_id.items():
+        if definition.get("required") and pid not in result:
+            errors.append(f"必填属性「{definition['label']}」缺少可提交的值")
+    return result, errors
+
+
+def _detail_image_paths(folder: Path, first, main_paths: list[Path]) -> list[Path]:
+    """对齐影刀详情首图和切片，同时排除素材准备流程的电脑首图回退。"""
+    main_files = {path.resolve() for path in main_paths}
+    return [
+        path for path in ensure_first(list_images(folder), first)
+        if path.resolve() not in main_files
+    ]
+
+
+def _build_publish_sku_rows(skus, value_ids, spec_urls):
+    """按规格项 ID 组 SKU，按规格名找已上传的图片，避免按图片顺序绑错。"""
+    rows = []
+    for sku, value_id in zip(skus, value_ids, strict=True):
+        url = spec_urls.get(str(sku["name"]))
+        rows.extend(build_sku_detail(
+            price=sku["price"],
+            stock=int(sku.get("stock") or 0),
+            spec_detail_ids=[value_id],
+            sku_pic=[url] if url else None,
+            extra={"code": sku["code"]} if sku.get("code") else None,
+        ))
+    return rows
+
+
+def _looks_like_sku_pic_unsupported(text: Any) -> bool:
+    """识别 ``10013 不支持设置SKU图``（与通道风控 10013 文案区分）。"""
+    compact = str(text or "").replace(" ", "")
+    return "不支持设置SKU图" in compact
+
+
+def _sku_detail_rows(model: dict[str, Any]) -> list[dict[str, Any]]:
+    """取出 wrap_values 后的 ``sku_detail`` 行列表（可写回同一对象）。"""
+    raw = model.get("sku_detail")
+    if isinstance(raw, dict) and isinstance(raw.get("value"), list):
+        return raw["value"]
+    if isinstance(raw, list):
+        return raw
+    return []
+
+
+def _strip_sku_pics_from_model(model: dict[str, Any]) -> int:
+    """从提交 model 去掉各 SKU 的 ``sku_pic``，返回去掉条数。"""
+    removed = 0
+    for row in _sku_detail_rows(model):
+        if not isinstance(row, dict) or "sku_pic" not in row:
+            continue
+        row.pop("sku_pic", None)
+        removed += 1
+    return removed
+
+
+def _spec_image_size_errors(paths: list[Path]) -> list[str]:
+    """影刀 process46 按真实像素逐张检查规格图必须是正方形。"""
+    errors = []
+    for path in paths:
+        try:
+            width, height = read_image_size(path)
+        except (OSError, ValueError):
+            errors.append(f"规格图无法读取尺寸: {path.name}")
+            continue
+        if width <= 0 or width != height:
+            errors.append(f"规格图尺寸不符合1:1要求: {path.name} 实际={width}x{height}")
+    return errors
 
 
 def _upload_paths(
@@ -597,7 +796,9 @@ def publish_product(
         product.get("主图首图_手机_路径"),
     )
     white = list_images(asset / folders["white"])
-    detail = list_images(asset / folders["detail"])
+    detail = _detail_image_paths(
+        asset / folders["detail"], product.get("详情首图_路径"), [*pc, *phone],
+    )
     report["assets"] = {
         "pc": [p.name for p in pc],
         "phone": [p.name for p in phone],
@@ -611,23 +812,20 @@ def publish_product(
         dump_report(report, out_dir)
         return report
 
-    # 上传前硬校验：电脑 1:1、手机 3:4（只检本次会用到的张数）
-    pc_check = pc[: int(lim["pc"])]
-    phone_check = phone[: int(lim["phone"])] if phone else []
-    aspect_errors = validate_main_image_aspects(
-        pc_paths=pc_check,
-        phone_paths=phone_check,
-    )
+    # 影刀 process46 检查整个目录，且比例无像素偏差，上传上限不影响校验范围。
+    aspect_errors = validate_main_image_aspects(pc_paths=pc, phone_paths=phone, tol=0)
+    spec_files = list_images(asset / folders["spec"])
+    aspect_errors.extend(_spec_image_size_errors(spec_files))
     if aspect_errors:
         report["block"].extend(aspect_errors)
         report["hint"] = (
-            "请将电脑端主图裁成 1:1（正方形），手机端主图裁成 3:4 后再上架"
+            "请将电脑端主图和规格图裁成 1:1，手机端主图裁成 3:4 后再上架"
         )
         dump_report(report, out_dir)
         return report
     report["ok"].append(
-        f"主图比例已核对：电脑{len(pc_check)}张≈1:1"
-        + (f"，手机{len(phone_check)}张≈3:4" if phone_check else "（无手机主图）")
+        f"主图比例已核对：电脑{len(pc)}张 1:1"
+        + (f"，手机{len(phone)}张 3:4" if phone else "（无手机主图）")
     )
 
     # 精简 PRODUCT.skus 或飞书规格模板
@@ -639,6 +837,26 @@ def publish_product(
                 s["_spec_path"] = str(sp) if sp.is_file() else ""
     else:
         skus = build_skus_from_product(product, asset / folders["spec"])
+
+    if include_sku_pic:
+        names = [str(sku["name"]) for sku in skus]
+        pictured_names = {str(sku["name"]) for sku in skus if sku.get("_spec_path")}
+        duplicates = sorted(name for name in pictured_names if names.count(name) > 1)
+        if duplicates:
+            report["block"].append(f"规格名重复，无法对应规格图：{'、'.join(duplicates)}")
+            dump_report(report, out_dir)
+            return report
+
+    # 直接提供的 SKU 可指向目录之外的规格图，这些图片也必须经过相同门禁。
+    checked_specs = {path.resolve() for path in spec_files}
+    extra_specs = {
+        Path(sku["_spec_path"]).resolve() for sku in skus if sku.get("_spec_path")
+    } - checked_specs
+    spec_errors = _spec_image_size_errors(sorted(extra_specs))
+    if spec_errors:
+        report["block"].extend(spec_errors)
+        dump_report(report, out_dir)
+        return report
 
     # 标题：首张主图后标题敏感词 + getSchema 共用
     title = str(
@@ -878,16 +1096,16 @@ def publish_product(
 
     assert schema_body is not None and schema_ctx is not None
 
-    # 类目属性：飞书「上架属性」或 PRODUCT.category_properties（已是 ID 映射）
-    category_properties = product.get("category_properties")
-    if not category_properties:
-        prop_defs = list_category_property_defs(schema_body)
-        category_properties, prop_warn = fill_category_properties(
-            prop_defs, product.get("上架属性") or {}
-        )
-        report["warn"].extend(prop_warn)
+    # 统一校验飞书属性与调用方预填的 ID 映射，任何冲突都应在提交前暴露。
+    category_properties, property_errors = _resolve_publish_properties(
+        schema_body, product, asset_dir=asset
+    )
+    if property_errors:
+        report["block"].extend(property_errors)
+        dump_report(report, out_dir)
+        return report
     if category_properties:
-        report["ok"].append(f"类目属性已填 {len(category_properties)} 项")
+        report["ok"].append(f"类目属性已按当前 schema 核对 {len(category_properties)} 项")
 
     # ---- 5) model ----
     if not skus:
@@ -895,26 +1113,16 @@ def publish_product(
         dump_report(report, out_dir)
         return report
 
+    sku_images = uploaded.get("spec_pics", {}) if include_sku_pic else {}
+    # 影刀成功包把规格图放在 spec_values.img_url，sku_detail 不带 sku_pic。
     spec_detail, value_ids = build_spec_detail(
         spec_name=_spec_name_from_product(product, skus),
         values=[str(s["name"]) for s in skus],
+        value_images=sku_images,
     )
-    sku_rows: list[dict] = []
-    for sku, vid in zip(skus, value_ids):
-        extra: dict[str, Any] = {}
-        if sku.get("code"):
-            extra["code"] = sku["code"]
-        if include_sku_pic and sku["name"] in uploaded.get("spec_pics", {}):
-            extra["sku_pic"] = [uploaded["spec_pics"][sku["name"]]]
-        sku_rows.extend(
-            build_sku_detail(
-                price=sku["price"],
-                stock=int(sku.get("stock") or 0),
-                spec_detail_ids=[vid],
-                for_create=True,
-                extra=extra or None,
-            )
-        )
+    sku_rows = _build_publish_sku_rows(skus, value_ids, {})
+    if sku_images:
+        report["ok"].append(f"已按规格绑定 {len(sku_images)} 张规格图（spec_values.img_url）")
 
     market_price = max(float(s["price"]) for s in skus)
     model_extra: dict[str, Any] = {
@@ -955,8 +1163,10 @@ def publish_product(
         stock=int(skus[0].get("stock") or 0),
         freight_id=freight_id,
         market_price=market_price,
-        short_product_name=product.get("产品短标题")
-        or product.get("short_name")
+        # 影刀成功包写 short_product_name；飞书常放在「产品简称__」，本类目未必有「产品名称」。
+        short_product_name=_attr_text(
+            product, "产品短标题", "short_name", "产品简称__", "产品简称"
+        )
         or None,
         main_image_three_to_four_urls=uploaded.get("main_image_three_to_four"),
         white_background_pic_urls=uploaded.get("white_background_pic"),
@@ -1039,7 +1249,8 @@ def publish_product(
         return report
 
     # ---- 6) 提交 ----
-    try:
+    def _submit_once(*, tag_suffix: str = "") -> None:
+        """执行一次 addWithSchema，成功写商品 ID，失败写入 block。"""
         if execute_js is not None:
             resp = add_with_schema_via_browser(
                 pub,
@@ -1048,15 +1259,15 @@ def publish_product(
                 context=schema_ctx,
                 category_id=str(leaf_id),
             )
-            tag = "浏览器现签"
+            tag = "浏览器现签" + tag_suffix
         else:
-            _maybe_refresh("addWithSchema")
+            _maybe_refresh("addWithSchema" + tag_suffix)
             resp = pub.add_with_schema(
                 model=model,
                 context=schema_ctx,
                 category_id=str(leaf_id),
             )
-            tag = "直连"
+            tag = "直连" + tag_suffix
         report["add_resp"] = {
             "code": resp.get("code"),
             "msg": resp.get("msg"),
@@ -1071,9 +1282,40 @@ def publish_product(
             )
         else:
             report["block"].append(f"addWithSchema 无 product_id: {resp}")
+
+    try:
+        _submit_once()
     except Exception as exc:  # noqa: BLE001
         report["block"].append(f"addWithSchema: {exc}")
         report["hint"] = "提交失败：检查类目必填属性；确认发布页仍打开 / 签未过期"
+
+    # 部分类目接口拒 sku_pic（10013）；去掉后重试一次，避免整单失败。
+    if sku_images and any(
+        _looks_like_sku_pic_unsupported(message)
+        for message in (report.get("block") or [])
+    ):
+        stripped = _strip_sku_pics_from_model(model)
+        if stripped > 0:
+            report["warn"].append(
+                f"类目接口不支持 SKU 图（10013），已去掉 {stripped} 条 "
+                "sku_pic 后重试提交"
+            )
+            report["block"] = [
+                message
+                for message in (report.get("block") or [])
+                if not _looks_like_sku_pic_unsupported(message)
+            ]
+            report.pop("hint", None)
+            model_path.write_text(
+                json.dumps(model, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            try:
+                _submit_once(tag_suffix="+无SKU图")
+            except Exception as exc:  # noqa: BLE001
+                report["block"].append(f"addWithSchema(无SKU图重试): {exc}")
+                report["hint"] = (
+                    "去掉 SKU 图后仍提交失败：检查类目必填属性 / 签是否过期"
+                )
 
     # 发品通道风控（如 10013 非官方）打标，供外层循环阻塞
     apply_risk_flags(report)

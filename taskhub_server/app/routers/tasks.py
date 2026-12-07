@@ -51,11 +51,26 @@ async def tasks_next(
 @router.post("/tasks/ack")
 def tasks_ack(request: Request, body: AckBody):
     db = _db(request)
-    row = store.ack_product_task(
-        db.conn, body.task_id, ok=body.ok, error=body.error
-    )
-    db.conn.commit()
+    with db.lock:
+        row = store.ack_product_task(
+            db.conn,
+            body.task_id,
+            ok=body.ok,
+            error=body.error,
+            run_id=body.run_id,
+        )
+        db.conn.commit()
     return row or {"task_id": body.task_id, "ok": body.ok}
+
+
+@router.post("/tasks/renew")
+def tasks_renew(request: Request, body: AckBody):
+    """商品任务执行中延长租约。只认 task_id + run_id。"""
+    db = _db(request)
+    with db.lock:
+        row = store.renew_product_lease(db.conn, body.task_id, body.run_id or "")
+        db.conn.commit()
+    return row or {"task_id": body.task_id, "renewed": False}
 
 
 @router.get("/task-statuses")

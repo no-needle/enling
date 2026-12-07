@@ -396,7 +396,7 @@ def publish_formal(
     ok = bool(submitted.get("ok"))
     return {
         "ok": ok,
-        "status": "已上架" if ok else "上架失败",
+        "status": "已上架" if ok else "数据异常",
         "preview": preview,
         "submit": submitted,
         "itemId": submitted.get("itemId"),

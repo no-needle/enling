@@ -326,7 +326,7 @@ def fill_category_properties(
         "产品简称__": "产品名称",
         "产品简称": "产品名称",
     }
-    # 「产品简称__」仍要经 alias 填「产品名称」，不能整键跳过
+    # 「产品简称__」仅当类目有「产品名称」时写入属性；否则留给 short_product_name。
     skip = {"属性模版名称", "渠道类目", "销售渠道", "自动编号"}
 
     result: dict[str, list[dict]] = {}
@@ -339,12 +339,9 @@ def fill_category_properties(
             continue
         defn = by_label.get(label)
         if not defn:
-            for lb, d in by_label.items():
-                if label in lb or lb in label:
-                    defn = d
-                    break
-        if not defn:
-            warn.append(f"属性未匹配 schema: {key}={values}")
+            # 不模糊匹配：避免「产品简称」误撞其它字段；无定义则跳过。
+            if key not in alias:
+                warn.append(f"属性未匹配 schema: {key}={values}")
             continue
         pid = str(defn["id"])
         options = defn.get("options") or []

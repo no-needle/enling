@@ -92,7 +92,7 @@ def write_publish_result(
 
     - formal 成功 → ``已上架``
     - warehouse_draft 成功 → ``已保存草稿``
-    - 失败 → ``上架失败``
+    - 失败 → ``数据异常``（与抖店飞书回写口径一致）
     """
     rid = str(record_id or "").strip()
     if not rid:
@@ -117,21 +117,24 @@ def write_publish_result(
     link = item_detail_url(item_id) if ok else None
     publish_ms = int(time.time() * 1000) if status == "已上架" else None
 
-    try:
-        lb = loader or build_tmall_feishu_loader()
-        lb.update_publish_status(
-            rid,
-            status=status,
-            product_id=str(item_id) if item_id else None,
-            product_link=link,
-            remark=remark,
-            publish_time_ms=publish_ms,
-        )
-        return {
-            "ok": True,
-            "status": status,
-            "fields": ["上架状态", "商品ID", "商品链接", "备注", "上架时间"],
-            "record_id": rid,
-        }
-    except Exception as exc:  # noqa: BLE001 — 回写失败不抛穿
-        return {"ok": False, "warning": f"回写失败（不影响上架）: {exc}"}
+    last_warning = ""
+    for _ in range(3):
+        try:
+            lb = loader or build_tmall_feishu_loader()
+            lb.update_publish_status(
+                rid,
+                status=status,
+                product_id=str(item_id) if item_id else None,
+                product_link=link,
+                remark=remark,
+                publish_time_ms=publish_ms,
+            )
+            return {
+                "ok": True,
+                "status": status,
+                "fields": ["上架状态", "商品ID", "商品链接", "备注", "上架时间"],
+                "record_id": rid,
+            }
+        except Exception as exc:  # noqa: BLE001 — 回写失败不抛穿
+            last_warning = str(exc)
+    return {"ok": False, "warning": f"回写失败（不影响上架）: {last_warning}"}

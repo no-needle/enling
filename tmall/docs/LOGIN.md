@@ -16,7 +16,7 @@ python -m tmall login --account <账号名> --password <密码>
 python -m tmall login --phone <手机号>
 ```
 
-已有千牛工作台会话时直接返回。滑块走天猫云码（阿里 20226）。
+已有千牛工作台会话时直接返回（先稳判工作台并回刷确认，表单出现才重登；可用 `TMALL_LOGIN_REUSE_SEC` 调探测秒数，默认 8）。滑块走天猫云码（阿里 20226）。
 
 TaskHub 应用 `tmall_publish`：从 `shop_info.accounts` 选账号；有 `password` 走密码，否则用 `phone`/`login_id`/`account_name` 做短信。
 

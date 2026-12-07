@@ -13,6 +13,8 @@
 设备调度队列（多脚本 / 多平台）
 - GET  /dispatch/next       按 device_id 取调度消息（job + payload）
 - POST /dispatch/ack        确认调度任务完成/失败
+- POST /dispatch/renew      执行中按 run_id 延长租约
+- POST /tasks/renew         商品队列执行中按 run_id 延长租约
 
 鉴权：请求头 ``X-Auth-Token``；来自 ``TASKHUB_TOKEN`` 或兼容 ``GATEWAY_TOKEN``。
 BASE_URL 不能带路径（写成 ``.../tasks`` 会导致后续 404）。
@@ -28,6 +30,9 @@ import json
 
 # os：读 TASKHUB_* / GATEWAY_TOKEN。
 import os
+
+# time：ack / 续租失败后的短退避。
+import time
 
 # typing：任务 dict。
 from typing import Any
@@ -129,6 +134,28 @@ class TaskHubClient:
                 f"连不上网关 {self.base_url}：{exc.reason}"
             ) from exc
 
+    def _call_with_retry(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        attempts: int = 3,
+    ) -> dict[str, Any] | None:
+        """网络错误或 5xx 时重试。4xx 直接抛出，避免把参数错误当成暂时故障。"""
+        last: TaskHubError | None = None
+        for index in range(max(1, attempts)):
+            try:
+                return self._call(method, path, body=body)
+            except TaskHubError as exc:
+                last = exc
+                text = str(exc)
+                retryable = "连不上网关" in text or "网关 HTTP 5" in text
+                if not retryable or index + 1 >= attempts:
+                    raise
+                time.sleep(min(2 ** index, 4))
+        raise last or TaskHubError(f"网关调用失败 {method} {path}")
+
     def list_statuses(
         self,
         channel: str,
@@ -183,16 +210,22 @@ class TaskHubClient:
         *,
         ok: bool = True,
         error: str = "",
+        run_id: str | None = None,
     ) -> dict[str, Any] | None:
         """确认业务商品任务完成（ok=True）或异常（ok=False）。"""
         task_id = task.get("task_id") if isinstance(task, dict) else task
         if not task_id:
             raise TaskHubError("task 里没有 task_id")
-        return self._call(
-            "POST",
-            "/tasks/ack",
-            body={"task_id": task_id, "ok": bool(ok), "error": error or ""},
-        )
+        if run_id is None and isinstance(task, dict):
+            run_id = str(task.get("run_id") or "").strip() or None
+        body: dict[str, Any] = {
+            "task_id": task_id,
+            "ok": bool(ok),
+            "error": error or "",
+        }
+        if run_id:
+            body["run_id"] = run_id
+        return self._call_with_retry("POST", "/tasks/ack", body=body)
 
     def take_dispatch_task(
         self,
@@ -237,18 +270,50 @@ class TaskHubClient:
         *,
         ok: bool = True,
         error: str = "",
+        result: Any = None,
+        leased_until: str | None = None,
+        skipped: bool = False,
+        run_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """确认调度任务完成/失败。
+        """确认调度任务完成/失败。网络失败会重试。
 
-        网关路径：``POST /dispatch/ack``，body 同业务 ack（task_id / ok / error）。
+        网关路径：``POST /dispatch/ack``。
         """
         task_id = task.get("task_id") if isinstance(task, dict) else task
         if not task_id:
             raise TaskHubError("dispatch task 里没有 task_id")
+        if run_id is None and isinstance(task, dict):
+            run_id = str(task.get("run_id") or "").strip() or None
+        if leased_until is None and isinstance(task, dict):
+            leased_until = task.get("leased_until")
+        body: dict[str, Any] = {
+            "task_id": task_id,
+            "ok": bool(ok),
+            "skipped": bool(skipped),
+            "error": error or "",
+        }
+        if result is not None:
+            body["result"] = result
+        if leased_until:
+            body["leased_until"] = leased_until
+        if run_id:
+            body["run_id"] = run_id
+        return self._call_with_retry("POST", "/dispatch/ack", body=body)
+
+    def renew_dispatch_lease(self, task_id: str, run_id: str) -> dict[str, Any] | None:
+        """按本次 run_id 延长调度租约。"""
         return self._call(
             "POST",
-            "/dispatch/ack",
-            body={"task_id": task_id, "ok": bool(ok), "error": error or ""},
+            "/dispatch/renew",
+            body={"task_id": task_id, "run_id": run_id},
+        )
+
+    def renew_product_lease(self, task_id: str, run_id: str) -> dict[str, Any] | None:
+        """按本次 run_id 延长商品队列租约。"""
+        return self._call(
+            "POST",
+            "/tasks/renew",
+            body={"task_id": task_id, "run_id": run_id, "ok": True},
         )
 
     def heartbeat_device(

@@ -119,6 +119,8 @@ def _product_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
         "consumer": d.get("consumer") or "",
         "status": d["status"],
         "error": d.get("error") or "",
+        "leased_until": d.get("leased_until"),
+        "run_id": d.get("run_id") or "",
         "note": d.get("note") or "",
         "created_at": d.get("created_at"),
         "updated_at": d.get("updated_at"),
@@ -129,6 +131,30 @@ def _product_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
     return out
 
 
+def reclaim_expired_product_leases(conn: sqlite3.Connection) -> int:
+    """超时或无租约的「执行中」商品任务打回「排队中」。
+
+    无 ``leased_until`` 的旧行用 ``updated_at`` 超过一个租约时长判断，
+    这样升级前卡死的任务也能被下一轮领取捞回来。
+    """
+    now = _now()
+    cutoff = format_iso(utc_now() - timedelta(seconds=lease_seconds()))
+    cur = conn.execute(
+        """
+        UPDATE product_tasks
+        SET status = ?, consumer = '', leased_until = NULL, run_id = '',
+            error = '', updated_at = ?
+        WHERE status = ?
+          AND (
+            (leased_until IS NOT NULL AND leased_until < ?)
+            OR ((leased_until IS NULL OR leased_until = '') AND updated_at < ?)
+          )
+        """,
+        (STATUS_QUEUED, now, STATUS_RUNNING, now, cutoff),
+    )
+    return int(cur.rowcount or 0)
+
+
 def take_product_task(
     conn: sqlite3.Connection,
     *,
@@ -136,7 +162,8 @@ def take_product_task(
     shop: str,
     consumer: str,
 ) -> dict[str, Any] | None:
-    """原子取一条排队中商品任务。"""
+    """原子取一条排队中商品任务，并写上租约和本次 run_id。"""
+    reclaim_expired_product_leases(conn)
     ch, sh = channel.strip(), shop.strip()
     row = conn.execute(
         """
@@ -150,13 +177,23 @@ def take_product_task(
         return None
     tid = row["task_id"]
     now = _now()
+    run_id = uuid.uuid4().hex
+    leased_until = format_iso(utc_now() + timedelta(seconds=lease_seconds()))
     updated = conn.execute(
         """
         UPDATE product_tasks
-        SET status = ?, consumer = ?, updated_at = ?
+        SET status = ?, consumer = ?, leased_until = ?, run_id = ?, updated_at = ?
         WHERE task_id = ? AND status = ?
         """,
-        (STATUS_RUNNING, (consumer or "").strip(), now, tid, STATUS_QUEUED),
+        (
+            STATUS_RUNNING,
+            (consumer or "").strip(),
+            leased_until,
+            run_id,
+            now,
+            tid,
+            STATUS_QUEUED,
+        ),
     )
     # rowcount 只统计本次 UPDATE，避免把已被其他连接导入的任务再次领走。
     if updated.rowcount != 1:
@@ -170,16 +207,29 @@ def ack_product_task(
     *,
     ok: bool,
     error: str = "",
+    run_id: str | None = None,
 ) -> dict[str, Any] | None:
+    """只把「执行中」推进到终态。
+
+    带 ``run_id`` 时必须与当前领取批次一致，避免租约回收后旧 Worker 覆盖新一轮。
+    未带 ``run_id`` 仍允许结束当前执行中（管理端取消等旧调用）。
+    """
+    current = get_product_by_id(conn, task_id)
+    if current is None or current.get("status") != STATUS_RUNNING:
+        return current
+    token = (run_id or "").strip()
+    held = str(current.get("run_id") or "")
+    if token and held and token != held:
+        return current
     now = _now()
     status = STATUS_OK if ok else STATUS_FAIL
     conn.execute(
         """
         UPDATE product_tasks
-        SET status = ?, error = ?, updated_at = ?
-        WHERE task_id = ? AND status != ?
+        SET status = ?, error = ?, leased_until = NULL, updated_at = ?
+        WHERE task_id = ? AND status = ?
         """,
-        (status, error or "", now, task_id, STATUS_IMPORTED),
+        (status, error or "", now, task_id, STATUS_RUNNING),
     )
     return get_product_by_id(conn, task_id)
 
@@ -259,7 +309,8 @@ def requeue_product(
     conn.execute(
         """
         UPDATE product_tasks
-        SET status = ?, consumer = '', error = '', updated_at = ?
+        SET status = ?, consumer = '', leased_until = NULL, run_id = '',
+            error = '', updated_at = ?
         WHERE channel = ? AND shop = ? AND link_no = ? AND status = ?
         """,
         (
@@ -293,7 +344,8 @@ def requeue_product_by_id(
     conn.execute(
         """
         UPDATE product_tasks
-        SET status = ?, consumer = '', error = '', updated_at = ?
+        SET status = ?, consumer = '', leased_until = NULL, run_id = '',
+            error = '', updated_at = ?
         WHERE task_id = ? AND status IN (?, ?)
         """,
         (STATUS_QUEUED, now, task_id, STATUS_RUNNING, STATUS_FAIL),
@@ -746,6 +798,84 @@ def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
     return int(cur.rowcount or 0)
 
 
+def renew_dispatch_lease(
+    conn: sqlite3.Connection,
+    task_id: str,
+    run_id: str,
+) -> dict[str, Any] | None:
+    """延长当前领取批次的租约。run_id 不符或已不在执行中则不改。"""
+    tid = (task_id or "").strip()
+    rid = (run_id or "").strip()
+    if not tid or not rid:
+        return None
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT * FROM dispatch_tasks WHERE task_id = ?", (tid,)
+        ).fetchone()
+        latest = conn.execute(
+            "SELECT id FROM dispatch_log_runs WHERE task_id=? ORDER BY started_at DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        if (
+            row is None
+            or row["status"] != STATUS_RUNNING
+            or not latest
+            or latest["id"] != rid
+        ):
+            out = get_dispatch_by_id(conn, tid)
+            conn.commit()
+            return out
+        now_dt = utc_now()
+        until = format_iso(now_dt + timedelta(seconds=lease_seconds()))
+        conn.execute(
+            """
+            UPDATE dispatch_tasks
+            SET leased_until = ?, updated_at = ?
+            WHERE task_id = ? AND status = ?
+            """,
+            (until, _now(), tid, STATUS_RUNNING),
+        )
+        out = get_dispatch_by_id(conn, tid)
+        if out is not None:
+            out["run_id"] = rid
+            out["renewed"] = True
+        conn.commit()
+        return out
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def renew_product_lease(
+    conn: sqlite3.Connection,
+    task_id: str,
+    run_id: str,
+) -> dict[str, Any] | None:
+    """延长商品任务当前 run_id 的租约。批次不符则不改。"""
+    tid = (task_id or "").strip()
+    rid = (run_id or "").strip()
+    if not tid or not rid:
+        return None
+    row = get_product_by_id(conn, tid)
+    if (
+        row is None
+        or row.get("status") != STATUS_RUNNING
+        or str(row.get("run_id") or "") != rid
+    ):
+        return row
+    until = format_iso(utc_now() + timedelta(seconds=lease_seconds()))
+    conn.execute(
+        """
+        UPDATE product_tasks
+        SET leased_until = ?, updated_at = ?
+        WHERE task_id = ? AND status = ? AND run_id = ?
+        """,
+        (until, _now(), tid, STATUS_RUNNING, rid),
+    )
+    return get_product_by_id(conn, tid)
+
+
 def promote_due_dispatch(conn: sqlite3.Connection) -> int:
     """把到期的「计划中」任务晋级为「排队中」。返回晋级数。"""
     now = _now()
@@ -769,11 +899,13 @@ def maintenance_dispatch(conn: sqlite3.Connection) -> dict[str, int]:
         # 先过期（含执行中），再租约回收，避免过期执行中被误回收排队。
         n_expired = expire_due_dispatch(conn)
         n_reclaim = reclaim_expired_leases(conn)
+        n_product = reclaim_expired_product_leases(conn)
         n_promote = promote_due_dispatch(conn)
         conn.commit()
         return {
             "expired": n_expired,
             "reclaimed": n_reclaim,
+            "product_reclaimed": n_product,
             "promoted": n_promote,
         }
     except Exception:
@@ -925,16 +1057,20 @@ def ack_dispatch_task(
         latest = conn.execute(
             "SELECT id FROM dispatch_log_runs WHERE task_id=? ORDER BY started_at DESC LIMIT 1", (tid,),
         ).fetchone()
-        if run_id and (not latest or latest["id"] != run_id or leased_until != row["leased_until"]):
-            # 旧 Worker 的晚到回报不能结束新的领取批次。
+        if run_id and (not latest or latest["id"] != run_id):
+            # 租约续期会改 leased_until，同一 run_id 的回报仍然有效。
+            # 领取批次变了（run_id 不同）才拒绝，避免旧 Worker 结束新一轮。
             conn.commit()
             return get_dispatch_by_id(conn, tid)
         body = json.loads(row["payload_json"] or "{}")
         config = body.get("_downstream_config") if isinstance(body, dict) else None
         is_preparation = row["job"] == "feishu_prepare_product"
         if config or is_preparation:
-            # 旧租约的晚到回报不能为新一轮执行创建下游。
-            if not leased_until or leased_until != row["leased_until"] or leased_until <= now:
+            # 同一 run_id 在续租后仍可创建下游；没有 run_id 的旧调用继续核对租约快照。
+            same_run = bool(run_id) and latest and latest["id"] == run_id
+            if not same_run and (
+                not leased_until or leased_until != row["leased_until"] or leased_until <= now
+            ):
                 conn.commit()
                 return get_dispatch_by_id(conn, tid)
             if row["expires_at"] and row["expires_at"] <= now:

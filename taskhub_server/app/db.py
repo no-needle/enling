@@ -227,6 +227,13 @@ def init_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE shop_accounts ADD COLUMN password TEXT NOT NULL DEFAULT ''"
         )
+    # 商品队列补租约：崩溃或超时后才能从「执行中」回收，避免永久卡住。
+    product_columns = {row[1] for row in conn.execute("PRAGMA table_info(product_tasks)")}
+    if product_columns:
+        if "leased_until" not in product_columns:
+            conn.execute("ALTER TABLE product_tasks ADD COLUMN leased_until TEXT")
+        if "run_id" not in product_columns:
+            conn.execute("ALTER TABLE product_tasks ADD COLUMN run_id TEXT NOT NULL DEFAULT ''")
     # 用户 / 角色 / 权限（管理端 JWT + RBAC）
     from .iam import ensure_iam_schema
 

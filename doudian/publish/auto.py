@@ -49,6 +49,7 @@ from common.defaults import resolve_cdp_url
 from common.db import DbError
 from common.runlog import get_logger
 from common.taskhub import TaskHubClient, TaskHubError
+from common.taskhub.lease import LeaseKeeper, renew_interval_seconds
 
 from ..browser.auth import ensure_login as doudian_ensure_login
 from ..browser.auth import switch_shop as doudian_switch_shop
@@ -195,31 +196,46 @@ def _writeback_feishu(
         return report
 
     if report.get("block"):
-        try:
-            feishu.update_publish_status(
-                record_id,
-                status="数据异常",
-                remark="; ".join(str(x) for x in report["block"])[:500],
-            )
-            log.info("步骤:飞书回写 数据异常")
-        except FeishuLoadError:
-            pass
+        remark = "; ".join(str(x) for x in report["block"])[:500]
+        last_exc: Exception | None = None
+        for _ in range(3):
+            try:
+                feishu.update_publish_status(
+                    record_id,
+                    status="数据异常",
+                    remark=remark,
+                )
+                log.info("步骤:飞书回写 数据异常")
+                last_exc = None
+                break
+            except FeishuLoadError as exc:
+                last_exc = exc
+        if last_exc is not None:
+            report.setdefault("warn", []).append(f"飞书回写数据异常失败: {last_exc}")
+            log.warning("步骤:飞书回写数据异常失败 %s", last_exc)
         return report
 
     if do_submit and report.get("商品ID"):
-        try:
-            feishu.update_publish_status(
-                record_id,
-                status="已上架",
-                product_id=str(report.get("商品ID")),
-                product_link=str(report.get("商品链接") or ""),
-                publish_time_ms=int(time.time() * 1000),
-            )
-            report.setdefault("ok", []).append("飞书已回写已上架")
-            log.info("步骤:飞书回写 已上架 商品ID=%s", report.get("商品ID"))
-        except FeishuLoadError as exc:
-            report.setdefault("warn", []).append(f"飞书回写失败: {exc}")
-            log.warning("步骤:飞书回写失败 %s", exc)
+        last_exc = None
+        for _ in range(3):
+            try:
+                feishu.update_publish_status(
+                    record_id,
+                    status="已上架",
+                    product_id=str(report.get("商品ID")),
+                    product_link=str(report.get("商品链接") or ""),
+                    publish_time_ms=int(time.time() * 1000),
+                )
+                report.setdefault("ok", []).append("飞书已回写已上架")
+                log.info("步骤:飞书回写 已上架 商品ID=%s", report.get("商品ID"))
+                last_exc = None
+                break
+            except FeishuLoadError as exc:
+                last_exc = exc
+        if last_exc is not None:
+            # 平台已经生成商品 ID。回写失败只告警，不能把本单改成失败再重跑。
+            report.setdefault("warn", []).append(f"飞书回写已上架失败: {last_exc}")
+            log.warning("步骤:飞书回写已上架失败 %s", last_exc)
     return report
 
 
@@ -391,7 +407,8 @@ def publish_from_task_params(
                 a_bogus=signs.get("a_bogus"),
                 execute_js=make_execute_js(risk),
                 do_submit=do_submit,
-                include_sku_pic=False,
+                # 对齐影刀网页流程：有匹配图才为对应 SKU 写入图片。
+                include_sku_pic=True,
                 report_dir=asset_root.parent,
                 anti_risk=risk_cfg,
                 config=freight_cfg,
@@ -597,6 +614,7 @@ def run_auto_publish_loop(
             record_id = ""
             task_params: dict[str, Any] | None = None
             report: dict[str, Any] | None = None
+            lease_keeper = None
             try:
                 try:
                     task = hub.take_task(
@@ -617,6 +635,23 @@ def run_auto_publish_loop(
                         wait_seconds,
                     )
                     continue
+
+                lease_keeper = None
+                product_run_id = str(task.get("run_id") or "").strip()
+                if product_run_id:
+                    def _renew_product(
+                        task_id: str = str(task.get("task_id") or ""),
+                        token: str = product_run_id,
+                    ) -> None:
+                        try:
+                            hub.renew_product_lease(task_id, token)
+                        except TaskHubError as renew_exc:
+                            log.warning("步骤:商品续租失败 %s", renew_exc)
+
+                    lease_keeper = LeaseKeeper(
+                        _renew_product, interval_sec=renew_interval_seconds()
+                    )
+                    lease_keeper.__enter__()
 
                 record_id = str(task.get("record_id") or "").strip()
                 if not record_id:
@@ -767,13 +802,13 @@ def run_auto_publish_loop(
                         loader.update_publish_status(
                             rid, status="数据异常", remark=str(exc)[:500]
                         )
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as write_exc:  # noqa: BLE001
+                        log.warning("步骤:异常回写飞书失败 %s", write_exc)
                 if task:
                     try:
                         hub.ack_task(task, ok=False, error=str(exc)[:500])
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as ack_exc:  # noqa: BLE001
+                        log.warning("步骤:异常 ack 失败 %s", ack_exc)
                 fail_report = {
                     "ok": [],
                     "warn": [],
@@ -800,6 +835,9 @@ def run_auto_publish_loop(
                         log=log,
                     )
                 continue
+            finally:
+                if lease_keeper is not None:
+                    lease_keeper.__exit__(None, None, None)
     finally:
         if publish_browser is not None:
             log.info("步骤:关闭浏览器")

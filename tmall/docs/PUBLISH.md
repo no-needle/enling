@@ -112,7 +112,11 @@ python -m apps run tmall_publish --payload "{\"record_id\":\"reczz28hfCwYuSDp\",
 ## 素材与表单预检
 
 - 飞书素材压缩包沿用影刀的电脑端、手机端、详情切片及白底图目录约定。任务可用 `main_image_paths`、`mobile_image_paths`、`detail_image_paths` 和 `white_image_paths` 指定本地素材。
-- 电脑主图按文件名排序取前五张，上传前校验 1:1。手机主图校验 3:4，需按实际类目配置 `mobile_image_field`，且发布 schema 中对应字段须含 `images` 列表。
+- 电脑主图按文件名排序取前五张，上传前校验 1:1。手机主图校验 3:4；写入字段从发布 schema **自动探测**：扫 `formValues` ∪ `__fields__` ∪ `components`（常见如 `threeToFourImages`；该类目字段常只在字段清单里、初值 `formValues` 无键）。写入支持顶层 list 或含 `images` 的对象；也可显式 `mobile_image_field`。无手机图位时默认跳过；`require_mobile_images: true` 可在缺图时拦截。
 - 非默认品牌可显式提供平台确认的数字 `brand_id` 用于 AI 选类。提交预检会列出发布 schema 明确标为必填且未填的属性。
 
-仓库草稿和正式上架均会比对当前会话返回的 `shopName` 与任务中的 `shop_info.name`（或 `shop`）。默认从已登录发布表单响应读取名称。若该页面版本不返回店铺名称，可在天猫环境变量中设置已确认的 `TMALL_SHOP_INFO_PATH` 发布站相对路径，使用同一 Session 查询。手机图按类目配置，默认允许无手机图，设置 `require_mobile_images: true` 可在缺图时拦截。正式提交返回成功但缺少商品 ID 时，飞书会尝试写入「已提交待核验」。若状态列无法写入，任务会尝试记录到备注，请先核对商品再决定是否重跑。
+仓库草稿和正式上架均会比对当前会话返回的 `shopName` 与任务中的 `shop_info.name`（或 `shop`）。发布表单未返回店名时，使用同一自动化浏览器上下文中千牛工作台返回的店名。若使用仅加载 Session 文件的模式，或工作台也无法提供店名，可在天猫环境变量中设置已确认的 `TMALL_SHOP_INFO_PATH` 发布站相对路径，使用同一 Session 查询。正式提交返回成功但缺少商品 ID 时，飞书会尝试写入「已提交待核验」。若状态列无法写入，任务会尝试记录到备注，请先核对商品再决定是否重跑。
+
+单层自定义 SKU 支持规格图。素材 ZIP 内的 `规格图` 按文件名（去掉扩展名）匹配规格名称，也可设置 `sku_image_paths`（规格名到本地图片路径的映射）或在飞书规格行传一张图片附件。图片须为 1:1。上传后，任务会填写规格选项和 SKU 行的图片字段，并要求平台表单预检通过后再提交。
+
+天猫上架任务优先加载该店铺最近一次通过店铺核验的本地 Session。发布站类目探活通过后直接沿用此会话，无需启动浏览器。首次运行或 Session 失效时，任务附着统一 CDP 的自动化 Chrome，优先复用千牛浏览器会话，需要时再走凭证登录。新导出的 Cookie 通过店铺核验后才覆盖该店铺的缓存。跨店铺使用各自的 Session 文件。

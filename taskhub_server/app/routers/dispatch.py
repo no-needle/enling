@@ -112,3 +112,17 @@ def dispatch_ack(request: Request, body: AckBody):
     if child:
         publish_task_event(kind="task_created", task=child)
     return row or {"task_id": body.task_id, "ok": body.ok}
+
+
+class RenewBody(BaseModel):
+    task_id: str
+    run_id: str
+
+
+@router.post("/dispatch/renew")
+def dispatch_renew(request: Request, body: RenewBody):
+    """长任务执行中延长租约，避免被回收后再次领取。"""
+    db = _db(request)
+    with db.lock:
+        row = store.renew_dispatch_lease(db.conn, body.task_id, body.run_id)
+    return row or {"task_id": body.task_id, "renewed": False}

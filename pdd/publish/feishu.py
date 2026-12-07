@@ -817,7 +817,7 @@ def write_publish_result(
     elif report.get("ok"):
         status = "已保存草稿"
     else:
-        status = "上架失败"
+        status = "数据异常"
 
     detail = (
         f"goods_id={goods_id} "
@@ -828,15 +828,18 @@ def write_publish_result(
         detail = f"{detail} 错误={report['error']}"
 
     link = f"https://mobile.yangkeduo.com/goods.html?goods_id={goods_id}" if goods_id else None
-    try:
-        loader.update_publish_status(
-            record_id,
-            status=status,
-            product_id=str(goods_id) if goods_id else None,
-            product_link=link,
-            remark=detail[:190],
-            publish_time_ms=int(time.time() * 1000) if status == "已上架" else None,
-        )
-        return {"ok": True, "status": status, "fields": ["上架状态", "商品ID", "商品链接", "备注"]}
-    except Exception as exc:  # FeishuLoadError / FeishuApiError
-        return {"ok": False, "warning": f"回写失败（不影响上架）: {exc}"}
+    last_warning = ""
+    for _ in range(3):
+        try:
+            loader.update_publish_status(
+                record_id,
+                status=status,
+                product_id=str(goods_id) if goods_id else None,
+                product_link=link,
+                remark=detail[:190],
+                publish_time_ms=int(time.time() * 1000) if status == "已上架" else None,
+            )
+            return {"ok": True, "status": status, "fields": ["上架状态", "商品ID", "商品链接", "备注"]}
+        except Exception as exc:  # FeishuLoadError / FeishuApiError
+            last_warning = str(exc)
+    return {"ok": False, "warning": f"回写失败（不影响上架）: {last_warning}"}
