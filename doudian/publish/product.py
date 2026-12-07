@@ -28,7 +28,7 @@
   类目在 ``goods_category``；主图在 ``pic[{url}]``
 - 业务成败看 JSON ``code``/``st``；HTTP 200 空包 ≈ 缺 a_bogus
 - batchupload 成功时 ``data`` 为 CDN URL **字符串数组**
-- 接口单次最多 10 张；本包默认**一张一张**上传，张间随机间隔 5–10 秒（防风控）
+- 接口单次最多 10 张；本包默认**一张一张**上传，张间随机间隔 3–6 秒（防风控）
 """
 
 from __future__ import annotations
@@ -1285,7 +1285,7 @@ class ProductPublisher:
 
     @staticmethod
     def _upload_interval_bounds() -> tuple[float, float]:
-        """张间间隔秒数上下限（环境变量可覆盖，默认 5–10）。"""
+        """张间间隔秒数上下限（环境变量可覆盖，默认 3–6）。"""
 
         def _f(name: str, default: float) -> float:
             raw = (os.getenv(name) or "").strip()
@@ -1296,8 +1296,9 @@ class ProductPublisher:
             except ValueError:
                 return default
 
-        lo = max(0.0, _f("DOUDIAN_UPLOAD_INTERVAL_MIN_SEC", 5.0))
-        hi = max(0.0, _f("DOUDIAN_UPLOAD_INTERVAL_MAX_SEC", 10.0))
+        # 默认 3–6s：配合传图后 40–60s，单次上架墙钟约 3 分钟。
+        lo = max(0.0, _f("DOUDIAN_UPLOAD_INTERVAL_MIN_SEC", 3.0))
+        hi = max(0.0, _f("DOUDIAN_UPLOAD_INTERVAL_MAX_SEC", 6.0))
         if hi < lo:
             lo, hi = hi, lo
         return lo, hi
@@ -1331,7 +1332,7 @@ class ProductPublisher:
         - 另有表单字段 ``extra`` = ``{"request_source":"pc"}``
         - 成功响应：``data: ["https://p3-aio.ecombdimg.com/obj/..."]``（字符串数组）
         - **需要**影刀注入的 ``msToken`` / ``a_bogus``（及可选 CSRF）
-        - 默认 ``batch_size=1``：逐张上传，张间 ``DOUDIAN_UPLOAD_INTERVAL_*``（默认 5–10s）
+        - 默认 ``batch_size=1``：逐张上传，张间 ``DOUDIAN_UPLOAD_INTERVAL_*``（默认 3–6s）
         - 接口硬上限仍为 10；显式传更大 ``batch_size`` 可恢复分批
         - ``on_uploaded``：每批成功后回调本批 CDN URL 列表（用于图检 / 标题检）
 
@@ -1383,7 +1384,7 @@ class ProductPublisher:
                 last_body = part
                 if on_uploaded is not None:
                     on_uploaded(list(got))
-                # 批间间隔：默认 size=1 时即「每张上传完等 5–10 秒」
+                # 批间间隔：默认 size=1 时即「每张上传完等 3–6 秒」
                 self._sleep_between_uploads(index=bi, total=len(chunks))
             last_body = dict(last_body)
             last_body["urls"] = all_urls

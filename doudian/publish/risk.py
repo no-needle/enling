@@ -35,6 +35,9 @@ from ..session.import_cookies import (
     write_session_payload,
 )
 
+# 公共 RPA 操作统一在界面动作成功后等待，避免各流程重复计时。
+from common.browser.rpa import rpa_action
+
 DEFAULT_CREATE_URL = "https://fxg.jinritemai.com/ffa/g/create?"
 
 
@@ -145,7 +148,7 @@ class DoudianBrowserRiskSession:
         """导航到创建页并做验证码门闩；失败时仅在 owns_browser 时整体 close。"""
         if navigate and self.create_url:
             try:
-                self.page.goto(
+                rpa_action(self.page.goto,
                     self.create_url,
                     wait_until="domcontentloaded",
                     timeout=60_000,
@@ -263,11 +266,11 @@ class DoudianBrowserRiskSession:
                 _match_strict, timeout=timeout_ms
             ) as info:
                 if reload:
-                    self._page.reload(
+                    rpa_action(self._page.reload,
                         wait_until="domcontentloaded", timeout=60_000
                     )
                 elif self.create_url:
-                    self._page.goto(
+                    rpa_action(self._page.goto,
                         self.create_url,
                         wait_until="domcontentloaded",
                         timeout=60_000,
@@ -279,7 +282,7 @@ class DoudianBrowserRiskSession:
                 with self._page.expect_request(
                     _match_any, timeout=min(timeout_ms, 15000)
                 ) as info2:
-                    self._page.reload(
+                    rpa_action(self._page.reload,
                         wait_until="domcontentloaded", timeout=60_000
                     )
                 req = info2.value

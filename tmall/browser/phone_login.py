@@ -29,6 +29,9 @@ from common.sms import wait_sms_code as poll_sms_code
 # common.runlog：步骤日志（CLI 点测也能在控制台看到卡在哪一步）。
 from common.runlog import get_logger
 
+# 公共 RPA 操作统一在界面动作成功后等待，避免各流程重复计时。
+from common.browser.rpa import rpa_action, rpa_type
+
 LOGIN_URL = "https://myseller.taobao.com/home.htm/QnworkbenchHome/"
 FRAME = "#alibaba-login-box"
 # 只用短信表单专属 name，禁止 placeholder*='手机'：密码登录账号框常写
@@ -94,14 +97,14 @@ def _click_sms_tab(form: Any, *, timeout_ms: int) -> bool:
     """点短信 Tab：先稳定 class，再文案「短信登录」。"""
     if _visible(form, SMS_TAB):
         try:
-            form.locator(SMS_TAB).first.click(timeout=timeout_ms)
+            rpa_action(form.locator(SMS_TAB).first.click, timeout=timeout_ms)
             return True
         except Exception:  # noqa: BLE001
             pass
     try:
         loc = form.get_by_text("短信登录", exact=True).first
         if loc.is_visible():
-            loc.click(timeout=timeout_ms)
+            rpa_action(loc.click, timeout=timeout_ms)
             return True
     except Exception:  # noqa: BLE001
         pass
@@ -110,7 +113,7 @@ def _click_sms_tab(form: Any, *, timeout_ms: int) -> bool:
         try:
             loc = form.get_by_text(text, exact=False).first
             if loc.is_visible():
-                loc.click(timeout=timeout_ms)
+                rpa_action(loc.click, timeout=timeout_ms)
                 return True
         except Exception:  # noqa: BLE001
             continue
@@ -195,7 +198,7 @@ def _wait_until_qianniu_home(
             if streak >= need:
                 log.info("步骤:工作台判定已稳定 streak=%s，回刷确认", streak)
                 try:
-                    page.goto(
+                    rpa_action(page.goto,
                         LOGIN_URL,
                         wait_until="domcontentloaded",
                         timeout=max(5_000, int((deadline - monotonic()) * 1000)),
@@ -221,10 +224,16 @@ def _wait_until_qianniu_home(
     )
 
 
-def _maybe_handle_slider(page: Any, *, stage: str) -> None:
+def _maybe_handle_slider(
+    page: Any,
+    *,
+    stage: str,
+    wait_appear_sec: float | None = None,
+) -> None:
     """发码 / 登录后短等人机；云码优先，失败则防风控阻塞等人（对齐上架侧）。
 
     自动过码失败且控件仍在时：``wait_for_human_slider_unblock``，不立刻抛错狂重试。
+    ``wait_appear_sec``：传给 ``ensure_login_no_captcha``，密码登录可略加长。
     """
     # 延迟导入：避免顶层拉起 opencv/jfbym；单测可 monkeypatch 本函数或模块入口。
     from tmall.anti_risk import wait_for_human_slider_unblock
@@ -236,7 +245,9 @@ def _maybe_handle_slider(page: Any, *, stage: str) -> None:
     )
 
     try:
-        ensure_login_no_captcha(page, stage=stage)
+        ensure_login_no_captcha(
+            page, stage=stage, wait_appear_sec=wait_appear_sec
+        )
         return
     except TmallSliderError as exc:
         reason = str(exc) or "千牛登录人机验证自动处理失败"
@@ -284,7 +295,7 @@ def _click_login_button(form: Any, *, timeout_ms: int) -> None:
         try:
             loc = form.locator(selector).first
             if loc.is_visible():
-                loc.click(timeout=timeout_ms)
+                rpa_action(loc.click, timeout=timeout_ms)
                 return
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{selector}:{type(exc).__name__}")
@@ -296,7 +307,7 @@ def _click_login_button(form: Any, *, timeout_ms: int) -> None:
         try:
             loc = getter()
             if loc.is_visible():
-                loc.click(timeout=timeout_ms)
+                rpa_action(loc.click, timeout=timeout_ms)
                 return
         except Exception as exc:  # noqa: BLE001
             errors.append(f"text:{type(exc).__name__}")
@@ -373,10 +384,10 @@ def ensure_phone_sms_login(
         _wait_for(page, login_form_visible, deadline, "千牛登录表单加载超时")
         form = _switch_to_sms_tab(page, deadline=deadline)
         log.info("步骤:已切入短信登录，填写手机号")
-        form.locator(PHONE).first.fill(phone, timeout=action_ms())
-        # 与抖店一致：先点发送，再记 sent_at；无滑块时也短等，降低同秒入库竞态。
-        form.get_by_text(SEND_CODE, exact=True).first.click(timeout=action_ms())
+        rpa_type(form.locator(PHONE).first, phone, timeout=action_ms())
+        # 先记录发码时间，避免把点击后等待期间已入库的短信过滤掉。
         sent_at = datetime.now()
+        rpa_action(form.get_by_text(SEND_CODE, exact=True).first.click, timeout=action_ms())
         log.info("步骤:已点获取验证码 sent_at=%s", sent_at.strftime("%Y-%m-%d %H:%M:%S"))
         _maybe_handle_slider(page, stage="千牛登录发送验证码")
         try:
@@ -391,13 +402,13 @@ def ensure_phone_sms_login(
         if not _sms_ready(form):
             form = _switch_to_sms_tab(page, deadline=deadline)
         log.info("步骤:填写短信验证码")
-        form.locator(CODE).first.fill(code, timeout=action_ms())
+        rpa_type(form.locator(CODE).first, code, timeout=action_ms())
         # 失焦/短等：部分构建要 blur 后才启用「登录」按钮。
         try:
             form.locator(CODE).first.blur(timeout=action_ms(3_000))
         except Exception:  # noqa: BLE001
             try:
-                form.locator(CODE).first.press("Tab", timeout=action_ms(3_000))
+                rpa_action(form.locator(CODE).first.press, "Tab", timeout=action_ms(3_000))
             except Exception:  # noqa: BLE001
                 pass
         try:
@@ -413,7 +424,7 @@ def ensure_phone_sms_login(
             # 按钮点不到时回车提交一次，仍失败再抛。
             log.warning("步骤:登录按钮点击失败，尝试回车提交")
             try:
-                form.locator(CODE).first.press("Enter", timeout=action_ms(5_000))
+                rpa_action(form.locator(CODE).first.press, "Enter", timeout=action_ms(5_000))
                 log.info("步骤:已对验证码框回车提交")
             except Exception as exc:  # noqa: BLE001
                 raise BrowserLoginError(

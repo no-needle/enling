@@ -9,9 +9,10 @@
   同时仍接受控制台口令 ``continue``（无 TTY / 调度器场景）。
 - 纯 Session 上架无浏览器时：只靠口令解阻；解阻后由调用方决定是否重试提交。
 - **节奏**（对齐抖店 pipeline/anti_risk，配置用 ``TMALL_*``，不改 common）：
-  1. 传图张间随机等待（默认 5–10s）
-  2. 全部传图后、提交前随机等待（默认 60–120s）
-  3. 正式上架成功后、回报完成前随机等待（默认 60–120s）
+  1. 传图张间随机等待（默认 3–6s）
+  2. 全部传图后、提交前随机等待（默认 40–60s）
+  3. 正式上架成功后、回报完成前随机等待（默认 40–60s）
+  目标：单次正式上架墙钟约 3 分钟（业务操作 + 上述等待）
 
 相关知识点
 ----------
@@ -95,18 +96,22 @@ def _env_float(name: str, default: float) -> float:
 
 @dataclass(frozen=True)
 class PaceConfig:
-    """传图 / 提交 / 上架后的随机等待（秒）。``enabled=False`` 时全部跳过。"""
+    """传图 / 提交 / 上架后的随机等待（秒）。``enabled=False`` 时全部跳过。
+
+    默认档位按「单次正式上架墙钟约 3 分钟」估：业务操作约 1–1.5 分钟，
+    故意等待合计约 1.5 分钟（张间 + 传图后 + 上架后）。
+    """
 
     enabled: bool = True
     # 张间：每张上传成功后、下一张前（最后一张不等）
-    upload_interval_min_sec: float = 5.0
-    upload_interval_max_sec: float = 10.0
+    upload_interval_min_sec: float = 3.0
+    upload_interval_max_sec: float = 6.0
     # 全部传图后 → 组表/提交前
-    post_upload_min_sec: float = 60.0
-    post_upload_max_sec: float = 120.0
+    post_upload_min_sec: float = 40.0
+    post_upload_max_sec: float = 60.0
     # 正式上架成功后 → 任务回报前
-    post_publish_min_sec: float = 60.0
-    post_publish_max_sec: float = 120.0
+    post_publish_min_sec: float = 40.0
+    post_publish_max_sec: float = 60.0
     # 草稿 / dry 跳过长等待，避免联调干等
     skip_long_wait_when_draft: bool = True
 
@@ -132,26 +137,26 @@ def load_pace_config(raw: dict[str, Any] | None = None) -> PaceConfig:
         return _env_float(env, default)
 
     ulo = _pick_float(
-        "upload_interval_min_sec", "TMALL_UPLOAD_INTERVAL_MIN_SEC", 5.0
+        "upload_interval_min_sec", "TMALL_UPLOAD_INTERVAL_MIN_SEC", 3.0
     )
     uhi = _pick_float(
-        "upload_interval_max_sec", "TMALL_UPLOAD_INTERVAL_MAX_SEC", 10.0
+        "upload_interval_max_sec", "TMALL_UPLOAD_INTERVAL_MAX_SEC", 6.0
     )
     if uhi < ulo:
         ulo, uhi = uhi, ulo
     plo = _pick_float(
-        "post_upload_min_sec", "TMALL_POST_UPLOAD_WAIT_MIN_SEC", 60.0
+        "post_upload_min_sec", "TMALL_POST_UPLOAD_WAIT_MIN_SEC", 40.0
     )
     phi = _pick_float(
-        "post_upload_max_sec", "TMALL_POST_UPLOAD_WAIT_MAX_SEC", 120.0
+        "post_upload_max_sec", "TMALL_POST_UPLOAD_WAIT_MAX_SEC", 60.0
     )
     if phi < plo:
         plo, phi = phi, plo
     alo = _pick_float(
-        "post_publish_min_sec", "TMALL_POST_PUBLISH_WAIT_MIN_SEC", 60.0
+        "post_publish_min_sec", "TMALL_POST_PUBLISH_WAIT_MIN_SEC", 40.0
     )
     ahi = _pick_float(
-        "post_publish_max_sec", "TMALL_POST_PUBLISH_WAIT_MAX_SEC", 120.0
+        "post_publish_max_sec", "TMALL_POST_PUBLISH_WAIT_MAX_SEC", 60.0
     )
     if ahi < alo:
         alo, ahi = ahi, alo

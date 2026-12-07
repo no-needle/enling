@@ -15,9 +15,9 @@ from tmall.anti_risk import (
 def test_load_pace_config_defaults():
     cfg = load_pace_config(None)
     assert cfg.enabled is True
-    assert cfg.upload_interval_min_sec == 5.0
-    assert cfg.post_upload_min_sec == 60.0
-    assert cfg.post_publish_min_sec == 60.0
+    assert cfg.upload_interval_min_sec == 3.0
+    assert cfg.post_upload_min_sec == 40.0
+    assert cfg.post_publish_min_sec == 40.0
 
 
 def test_sleep_between_uploads_skips_last(monkeypatch):

@@ -32,6 +32,9 @@ from .phone_login import (
     on_qianniu_homepage,
 )
 
+# 公共 RPA 操作统一在界面动作成功后等待，避免各流程重复计时。
+from common.browser.rpa import rpa_action, rpa_type
+
 # 影刀密码 Tab；与 sms-login-tab-item 对称。
 PASSWORD_TAB = (
     "a.password-login-tab-item, "
@@ -61,7 +64,7 @@ def _password_ready(form: Any) -> bool:
 def _click_password_tab(form: Any, *, timeout_ms: int) -> bool:
     if _visible(form, PASSWORD_TAB):
         try:
-            form.locator(PASSWORD_TAB).first.click(timeout=timeout_ms)
+            rpa_action(form.locator(PASSWORD_TAB).first.click, timeout=timeout_ms)
             return True
         except Exception:  # noqa: BLE001
             pass
@@ -69,7 +72,7 @@ def _click_password_tab(form: Any, *, timeout_ms: int) -> bool:
         try:
             loc = form.get_by_text(text, exact=True).first
             if loc.is_visible():
-                loc.click(timeout=timeout_ms)
+                rpa_action(loc.click, timeout=timeout_ms)
                 return True
         except Exception:  # noqa: BLE001
             continue
@@ -100,9 +103,9 @@ def _switch_to_password_tab(page: Any, *, deadline: float) -> Any:
 
 def _click_login_button(form: Any, *, timeout_ms: int) -> None:
     if _visible(form, LOGIN_BTN):
-        form.locator(LOGIN_BTN).first.click(timeout=timeout_ms)
+        rpa_action(form.locator(LOGIN_BTN).first.click, timeout=timeout_ms)
         return
-    form.get_by_role("button", name="登录", exact=True).first.click(timeout=timeout_ms)
+    rpa_action(form.get_by_role("button", name="登录", exact=True).first.click, timeout=timeout_ms)
 
 
 def ensure_password_login(
@@ -139,8 +142,8 @@ def ensure_password_login(
         _wait_for(page, login_form_visible, deadline, "千牛登录表单加载超时")
         form = _switch_to_password_tab(page, deadline=deadline)
         log.info("步骤:已切入密码登录，填写账号")
-        form.locator(ACCOUNT).first.fill(account, timeout=action_ms())
-        form.locator(PASSWORD).first.fill(secret, timeout=action_ms())
+        rpa_type(form.locator(ACCOUNT).first, account, timeout=action_ms())
+        rpa_type(form.locator(PASSWORD).first, secret, timeout=action_ms())
         try:
             page.wait_for_timeout(400)
         except Exception:  # noqa: BLE001
@@ -149,7 +152,8 @@ def ensure_password_login(
         form = _form(page)
         _click_login_button(form, timeout_ms=action_ms())
         log.info("步骤:已点击密码登录按钮")
-        _maybe_handle_slider(page, stage="千牛密码登录提交")
+        # 密码提交后 NC「向右滑动验证」可能晚于按钮响应弹出，多等一会再过码。
+        _maybe_handle_slider(page, stage="千牛密码登录提交", wait_appear_sec=4.0)
         log.info("步骤:等待进入千牛工作台（稳定判定，防闪断误关页）")
         _wait_until_qianniu_home(page, deadline)
     except BrowserLoginError:

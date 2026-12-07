@@ -7,6 +7,8 @@
 ``22222``→``20225``），识别不了阿里 ``#nocaptcha`` / 拼图滑块。天猫登录应走
 影刀阿里滑块约定：云码 **type=``20226``**，tip（约高 30）与底图（约高 180）
 上下拼接后识距，再按 ``(distance-24-10)/320 * bg_css_w`` 换算拖距。
+纯轨道「向右滑动验证」不调云码：慢速拖到右端（无过冲，约 3 秒），通过后靠
+「验证通过」/ ``btn_ok`` 判定，避免手柄仍在误判未过码。
 
 知识点速览
 ----------
@@ -62,6 +64,15 @@ DRAG_SEL = (
     "[class*='slide-btn']"
 )
 
+# 纯 NC 轨道（「向右滑动验证」）：宽度比整块 #nocaptcha 更接近真实拖距。
+TRACK_SEL = (
+    "#nc_1_n1t, "
+    "#nc_1_scale, "
+    ".nc_scale, "
+    ".nc-lang-cnt, "
+    "#nc_1_wrapper .nc_scale"
+)
+
 # 拼图/处罚层（比裸 nocaptcha 更强的信号）。
 PUZZLE_SEL = (
     "#baxia-dialog-content, "
@@ -94,8 +105,28 @@ CAPTCHA_TEXTS = (
     "点击按钮开始验证",
     "请按住滑块",
     "向右拖动",
+    "向右滑动验证",
     "拖动完成上方拼图",
 )
+
+# 纯轨道 NC（无拼图缺口）：文案命中则优先慢速拖到底，不先走云码拼图。
+PURE_NC_TEXTS = (
+    "向右滑动验证",
+    "请按住滑块，拖动到最右边",
+    "请按住滑块拖动到最右边",
+)
+
+# 阿里 NC 通过后手柄常仍在 DOM，必须靠文案/样式判定，否则会误当成未过码。
+PASS_TEXTS = (
+    "验证通过",
+    "验证成功",
+    "通过验证",
+)
+
+# 慢拖参数：纯 NC 对速度敏感，过快/过冲易失败；不改 common.human_drag 默认。
+_NC_DRAG_STEPS = 78
+_NC_DRAG_HOLD_MS = 320
+_NC_DRAG_SETTLE_MS = 1_200
 
 # 影刀按高度挑 tip / 底图（容差 ±5）。
 _TIP_H = 30
@@ -160,12 +191,46 @@ def _h_match(h: int | None, target: int) -> bool:
     return h is not None and abs(int(h) - int(target)) <= _H_TOL
 
 
+def _scope_has_text(page: Any, texts: tuple[str, ...]) -> bool:
+    """主文档 / 登录 iframe 内是否可见任一文案。"""
+    for scope in _scopes(page):
+        for text in texts:
+            try:
+                if scope.get_by_text(text, exact=False).first.is_visible():
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+    return False
+
+
+def _nc_already_passed(page: Any) -> bool:
+    """阿里 NC 是否已显示通过（手柄可能仍可见）。"""
+    if _scope_has_text(page, PASS_TEXTS):
+        return True
+    for scope in _scopes(page):
+        for sel in (
+            "#nc_1_n1z.btn_ok",
+            ".btn_ok.nc_iconfont",
+            ".nc_iconfont.btn_ok",
+            "#nc_1_n1z[class*='btn_ok']",
+        ):
+            try:
+                if scope.locator(sel).first.is_visible():
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+    return False
+
+
 def captcha_actionable(page: Any) -> bool:
     """是否出现**必须处理**的滑块/拼图（可选人机：没有则不应阻塞登录）。
 
     判定（任一即可）：可见拖动手柄、腾讯/处罚 iframe、明确拖动文案。
     不把单独的 ``#nocaptcha`` / ``[class*=baxia]`` 当命中——登录页常驻易误检。
+    已显示「验证通过」时返回 False，避免通过后手柄仍在导致死循环。
     """
+    if _nc_already_passed(page):
+        return False
     if _tencent_iframe_visible(page):
         return True
     if _pick_drag(page) is not None:
@@ -177,13 +242,7 @@ def captcha_actionable(page: Any) -> bool:
                 return True
         except Exception:  # noqa: BLE001
             pass
-        for text in CAPTCHA_TEXTS:
-            try:
-                if scope.get_by_text(text, exact=False).first.is_visible():
-                    return True
-            except Exception:  # noqa: BLE001
-                continue
-    return False
+    return _scope_has_text(page, CAPTCHA_TEXTS)
 
 
 # 兼容旧名：成功判定 / 拖后是否消失也走「可操作」语义。
@@ -236,6 +295,30 @@ def _pick_panel(page: Any) -> Any | None:
         if hit is not None:
             return hit
     return None
+
+
+def _pick_track(page: Any) -> Any | None:
+    """优先取 NC 轨道节点，避免用整块 nocaptcha 宽算出过大拖距。"""
+    for scope in _scopes(page):
+        hit = _find_visible(scope, TRACK_SEL)
+        if hit is not None:
+            return hit
+    return _pick_panel(page)
+
+
+def _looks_like_pure_nc(page: Any) -> bool:
+    """「向右滑动验证」类纯轨道：文案命中且无拼图提示时优先慢速拖到底。"""
+    if _tencent_iframe_visible(page):
+        return False
+    for scope in _scopes(page):
+        try:
+            if scope.locator("#baxia-dialog-content, .baxia-dialog-content").first.is_visible():
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+    if _scope_has_text(page, ("拖动完成上方拼图", "拼图验证")):
+        return False
+    return _scope_has_text(page, PURE_NC_TEXTS)
 
 
 def _click_refresh(page: Any) -> bool:
@@ -331,9 +414,14 @@ def _panel_css_width(page: Any) -> float:
 
 
 def _drag_to_track_end(page: Any) -> bool:
-    """无拼图纯 NC：把手柄拖到轨道右端（不调云码）。"""
+    """无拼图纯 NC：慢速把手柄拖到轨道右端（不调云码）。
+
+    速度：``steps≈78`` + 按下静置 ``320ms``，全程约 2.5–3.5s，避免瞬移。
+    过冲：``overshoot_px=0``，纯「拖到最右」过冲回拉极易失败。
+    """
+    log = get_logger("tmall.browser.slider_captcha")
     drag = _pick_drag(page)
-    panel = _pick_panel(page)
+    track = _pick_track(page)
     if drag is None:
         return False
     try:
@@ -341,15 +429,36 @@ def _drag_to_track_end(page: Any) -> bool:
         if not dbox:
             return False
         track_w = float(dbox["width"])
-        if panel is not None:
-            pbox = panel.bounding_box()
-            if pbox and float(pbox.get("width") or 0) > track_w:
-                track_w = float(pbox["width"])
-        dx = max(40.0, track_w - float(dbox["width"]) - 4.0)
-        human_drag(page, drag, dx, 0.0)
-        page.wait_for_timeout(800)
-        return not captcha_hint_visible(page) or _pick_drag(page) is None
-    except Exception:  # noqa: BLE001
+        if track is not None:
+            tbox = track.bounding_box()
+            if tbox and float(tbox.get("width") or 0) > track_w:
+                track_w = float(tbox["width"])
+        # 留 2px 余量贴右端；过小会被风控当未完成。
+        dx = max(48.0, track_w - float(dbox["width"]) - 2.0)
+        log.info(
+            "步骤:纯NC慢速拖到底 dx=%.1f track_w=%.1f btn_w=%.1f steps=%s hold_ms=%s",
+            dx,
+            track_w,
+            float(dbox["width"]),
+            _NC_DRAG_STEPS,
+            _NC_DRAG_HOLD_MS,
+        )
+        human_drag(
+            page,
+            drag,
+            dx,
+            0.0,
+            steps=_NC_DRAG_STEPS,
+            hold_ms=_NC_DRAG_HOLD_MS,
+            overshoot_px=0.0,
+        )
+        page.wait_for_timeout(_NC_DRAG_SETTLE_MS)
+        if _nc_already_passed(page):
+            return True
+        # 通过后文案偶发延迟；手柄消失或不可再操作也算成功。
+        return not captcha_hint_visible(page)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("步骤:纯NC拖动失败 err=%s", type(exc).__name__)
         return False
 
 
@@ -389,9 +498,23 @@ def solve_ali_slider_with_jfbym(
     attempts = max(1, int(attempts))
 
     for i in range(attempts):
-        log.info("步骤:阿里滑块云码20226 attempt=%s/%s", i + 1, attempts)
+        log.info("步骤:阿里滑块处理 attempt=%s/%s", i + 1, attempts)
         if not captcha_hint_visible(page):
             return True
+        if _nc_already_passed(page):
+            return True
+
+        # 「向右滑动验证」：先慢速拖到底，失败再走拼图云码。
+        if _looks_like_pure_nc(page):
+            log.info("步骤:识别为纯NC轨道，优先慢速拖到底")
+            if _drag_to_track_end(page):
+                return True
+            # 拖完仍在：刷新后再试一次纯轨道，再进入云码分支。
+            if i == 0:
+                _click_refresh(page)
+                page.wait_for_timeout(600)
+                if _drag_to_track_end(page):
+                    return True
 
         images: list[bytes] = []
 
@@ -424,7 +547,7 @@ def solve_ali_slider_with_jfbym(
 
         drag = _pick_drag(page)
         if image_for_api is None:
-            # 无拼图图：尝试纯轨道拖到底
+            # 无拼图图：再试纯轨道拖到底
             log.info("步骤:未拿到拼图图，尝试纯 NC 拖到底")
             if _drag_to_track_end(page):
                 return True
@@ -454,13 +577,22 @@ def solve_ali_slider_with_jfbym(
             continue
 
         try:
-            human_drag(page, drag, float(dx), 0.0)
+            # 拼图也放慢：步数/静置加长，过冲略减，降低「甩得太快」拒识。
+            human_drag(
+                page,
+                drag,
+                float(dx),
+                0.0,
+                steps=max(56, _NC_DRAG_STEPS - 10),
+                hold_ms=_NC_DRAG_HOLD_MS,
+                overshoot_ratio=0.03,
+            )
         except SliderCaptchaError as exc:
             log.warning("步骤:拖动失败 err=%s", exc)
             continue
 
-        page.wait_for_timeout(1_200)
-        if not captcha_hint_visible(page) or _pick_drag(page) is None:
+        page.wait_for_timeout(_NC_DRAG_SETTLE_MS)
+        if _nc_already_passed(page) or not captcha_hint_visible(page):
             log.info("步骤:阿里滑块已过 via=%s attempt=%s", via, i + 1)
             return True
 

@@ -41,6 +41,9 @@ from common.runlog import get_logger
 
 from .login import BrowserLoginError
 
+# 公共 RPA 操作统一在界面动作成功后等待，避免各流程重复计时。
+from common.browser.rpa import rpa_action
+
 __all__ = [
     "resolve_shop_name",
     "shop_name_matches",
@@ -173,7 +176,7 @@ def _click_first_visible(page: Any, selectors: list[str], *, timeout_ms: int) ->
                 continue
             if not loc.is_visible(timeout=min(1500, timeout_ms)):
                 continue
-            loc.click(timeout=min(timeout_ms, 8000))
+            rpa_action(loc.click, timeout=min(timeout_ms, 8000))
             return True
         except Exception:  # noqa: BLE001
             continue
@@ -189,12 +192,12 @@ def _dismiss_retry_if_any(page: Any) -> None:
             ".auxo-modal-wrap >> text=重试"
         )
         if scoped.count() and scoped.first.is_visible(timeout=2000):
-            scoped.first.click(timeout=3000)
+            rpa_action(scoped.first.click, timeout=3000)
             time.sleep(0.8)
             return
         btn = page.get_by_role("button", name=re.compile(r"重试"))
         if btn.count() and btn.first.is_visible(timeout=1500):
-            btn.first.click(timeout=3000)
+            rpa_action(btn.first.click, timeout=3000)
             time.sleep(0.8)
     except Exception:  # noqa: BLE001
         pass
@@ -331,7 +334,7 @@ def select_account_shop(page: Any, shop: str, *, timeout_ms: int | None = None) 
                 continue
             _scroll_item_if_near_bottom(page, item, container)
             try:
-                item.click(timeout=8000)
+                rpa_action(item.click, timeout=8000)
             except Exception as exc:  # noqa: BLE001
                 log.warning("步骤:点击店铺失败 text=%r err=%s", text[:40], exc)
                 continue
@@ -379,7 +382,7 @@ def _click_matching_role_items(
                 continue
             _scroll_item_if_near_bottom(page, item, container)
             try:
-                item.click(timeout=8000)
+                rpa_action(item.click, timeout=8000)
                 _wait_logining_gone(page)
                 return True
             except Exception:  # noqa: BLE001

@@ -72,15 +72,19 @@ GOODS_DETAIL_URL_TMPL = (
 
 @dataclass(frozen=True)
 class AntiRiskConfig:
-    """防风控开关与间隔（可由 env / payload 覆盖）。"""
+    """防风控开关与间隔（可由 env / payload 覆盖）。
+
+    默认档位按「单次正式上架墙钟约 3 分钟」估：业务操作约 1.5–2 分钟，
+    传图后等待约 40–60 秒；循环发品时单间再留 45–75 秒冷却。
+    """
 
     enabled: bool = True
-    # 单间：本单结束后 → 下一单开始上传前（默认 2–4 分钟）
-    interval_min_sec: float = 120.0
-    interval_max_sec: float = 240.0
-    # 传图全部成功后 → 调 getSchema/addWithSchema 前（默认 60–120 秒）
-    post_upload_min_sec: float = 120.0
-    post_upload_max_sec: float = 240.0
+    # 单间：本单结束后 → 下一单开始上传前（默认约 45–75 秒）
+    interval_min_sec: float = 45.0
+    interval_max_sec: float = 75.0
+    # 传图全部成功后 → 调 getSchema/addWithSchema 前（默认 40–60 秒）
+    post_upload_min_sec: float = 40.0
+    post_upload_max_sec: float = 60.0
     simulate_prefetch: bool = True
     block_on_risk: bool = True
     # 下一单上传前随机打开列表或刚上架详情
@@ -129,18 +133,18 @@ def load_anti_risk_config(
         return _env_float(env, default)
 
     amin = _pick_float(
-        "interval_min_sec", "DOUDIAN_PUBLISH_INTERVAL_MIN_SEC", 120.0
+        "interval_min_sec", "DOUDIAN_PUBLISH_INTERVAL_MIN_SEC", 45.0
     )
     amax = _pick_float(
-        "interval_max_sec", "DOUDIAN_PUBLISH_INTERVAL_MAX_SEC", 240.0
+        "interval_max_sec", "DOUDIAN_PUBLISH_INTERVAL_MAX_SEC", 75.0
     )
     if amax < amin:
         amin, amax = amax, amin
     pumin = _pick_float(
-        "post_upload_min_sec", "DOUDIAN_POST_UPLOAD_WAIT_MIN_SEC", 60.0
+        "post_upload_min_sec", "DOUDIAN_POST_UPLOAD_WAIT_MIN_SEC", 40.0
     )
     pumax = _pick_float(
-        "post_upload_max_sec", "DOUDIAN_POST_UPLOAD_WAIT_MAX_SEC", 120.0
+        "post_upload_max_sec", "DOUDIAN_POST_UPLOAD_WAIT_MAX_SEC", 60.0
     )
     if pumax < pumin:
         pumin, pumax = pumax, pumin

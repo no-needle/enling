@@ -181,7 +181,7 @@ class PublishOptions:
     # 54001「操作太过频繁」；拼多多接口比抖店轻，1.5–3 秒足以把突发打散。
     # 设成 (0, 0) 关掉（批量测试用）。
     upload_interval_sec: tuple[float, float] = (1.5, 3.0)
-    # 图片传完到 save 之间的缓冲（秒，随机区间）。抖店默认等 60–120 秒再提交，
+    # 图片传完到 save 之间的缓冲（秒，随机区间）。抖店默认等 40–60 秒再提交，
     # pdd 是纯接口、风控面小，默认 0；要和抖店同节奏时传 (60, 120)。
     post_upload_wait_sec: tuple[float, float] = (0.0, 0.0)
 
@@ -1666,7 +1666,7 @@ def publish_from_task_params(
         report["image_urls"] = image_urls
 
         # 传完图到保存之间的缓冲。抖店侧实测「传完立刻提交」容易触发风控，
-        # 那边默认等 60–120 秒；pdd 纯接口、风控面小，默认不等待，
+        # 那边默认等 40–60 秒；pdd 纯接口、风控面小，默认不等待，
         # 需要跟抖店同节奏时把 options.post_upload_wait_sec 设成 (60, 120)。
         wait_low, wait_high = (opts.post_upload_wait_sec or (0.0, 0.0))[:2]
         wait_low, wait_high = max(0.0, float(wait_low)), max(0.0, float(wait_high))

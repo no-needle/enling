@@ -58,6 +58,9 @@ from .shop_switch import (
     select_account_shop,
 )
 
+# 公共 RPA 操作统一在界面动作成功后等待，避免各流程重复计时。
+from common.browser.rpa import rpa_action
+
 __all__ = [
     "ensure_login",
     "switch_shop",
@@ -114,21 +117,21 @@ def logout(page: Any, *, timeout_ms: int = 60_000) -> None:
                 break
             menu = page.locator(selector).first
             if menu.is_visible():
-                menu.hover(timeout=min(1000, remaining()))
+                rpa_action(menu.hover, timeout=min(1000, remaining()))
                 if not (entry.count() == 1 and entry.is_visible()):
-                    menu.click(timeout=min(1000, remaining()))
+                    rpa_action(menu.click, timeout=min(1000, remaining()))
         if entry.count() != 1 or not entry.is_visible():
             raise BrowserLoginError("抖店账号菜单中未找到唯一可见的「退出登录」入口")
 
         # 先注册响应等待，再点击。Cookie 和 CSRF 由当前页面自行处理。
         with page.expect_response(is_logout_response, timeout=remaining()) as pending:
-            entry.click(timeout=min(5000, remaining()))
+            rpa_action(entry.click, timeout=min(5000, remaining()))
             dialog = page.get_by_role("dialog").filter(has_text="退出")
             if dialog.count() == 1 and dialog.is_visible():
                 for label in ("确认退出", "退出登录", "确定"):
                     confirm = dialog.get_by_role("button", name=label, exact=True)
                     if confirm.count() == 1 and confirm.is_visible():
-                        confirm.click(timeout=min(5000, remaining()))
+                        rpa_action(confirm.click, timeout=min(5000, remaining()))
                         break
         if not pending.value.ok:
             raise BrowserLoginError("抖店 SSO 退登请求失败")
@@ -284,7 +287,7 @@ def ensure_login(
     # —— 打开登录入口（商家后台 URL；未登录会跳登录页）——
     if navigate and home_url:
         try:
-            page.goto(home_url, wait_until="domcontentloaded", timeout=60_000)
+            rpa_action(page.goto, home_url, wait_until="domcontentloaded", timeout=60_000)
         except Exception as exc:  # noqa: BLE001
             raise BrowserLoginError(f"打开登录/商家页失败: {exc}") from exc
         # 给跳转与主页关键元素一点渲染时间
@@ -445,7 +448,7 @@ def ensure_login(
                         phone_login_done = False
                         log.warning("步骤:短信登录控件未就绪，刷新后重试: %s", exc)
                         try:
-                            page.reload(wait_until="domcontentloaded", timeout=30_000)
+                            rpa_action(page.reload, wait_until="domcontentloaded", timeout=30_000)
                         except Exception as reload_exc:  # noqa: BLE001
                             log.warning("步骤:登录页刷新失败: %s", reload_exc)
                         time.sleep(max(1.0, float(poll_sec)))

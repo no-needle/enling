@@ -19,7 +19,7 @@ def test_capture_orders_navigation_probe_and_export(monkeypatch, expired):
         json=lambda: {"sessionExpired": True} if expired else {"success": True},
         dispose=lambda: steps.append("dispose"),
     )
-    page = SimpleNamespace(request=SimpleNamespace(
+    page = SimpleNamespace(url=url, request=SimpleNamespace(
         get=lambda *args, **kwargs: steps.append("browser-probe") or response,
     ))
     monkeypatch.setattr(category_page, "open_category_page", lambda page: steps.append("navigate") or {"url": url})
@@ -29,7 +29,7 @@ def test_capture_orders_navigation_probe_and_export(monkeypatch, expired):
     if expired:
         with pytest.raises(publish.PublishError, match="sessionExpired"):
             _capture_publish_session(page)
-        assert steps == ["navigate", "browser-probe", "dispose"]
+        assert steps == ["navigate", "browser-probe", "dispose"] * 3
     else:
         assert _capture_publish_session(page) == {"path": "mock"}
         assert steps == ["navigate", "browser-probe", "dispose", "export", "load", "http-probe"]

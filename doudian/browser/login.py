@@ -57,6 +57,9 @@ from ..session.import_cookies import (
     write_session_payload,
 )
 
+# 公共 RPA 操作统一在界面动作成功后等待，避免各流程重复计时。
+from common.browser.rpa import rpa_action
+
 # 默认打开商家后台首页（对齐影刀登录流程 / process61 入口）。
 DEFAULT_HOME_URL = "https://fxg.jinritemai.com/ffa/mshop/homepage/index"
 DEFAULT_LOGIN_URL = "https://fxg.jinritemai.com/login/common"
@@ -163,9 +166,9 @@ def _connect_and_prepare(
 
     try:
         if navigate and home_url:
-            page.goto(home_url, wait_until="domcontentloaded", timeout=60_000)
+            rpa_action(page.goto, home_url, wait_until="domcontentloaded", timeout=60_000)
         elif reload:
-            page.reload(wait_until="domcontentloaded", timeout=60_000)
+            rpa_action(page.reload, wait_until="domcontentloaded", timeout=60_000)
     except Exception as exc:
         browser.close()
         pw.stop()

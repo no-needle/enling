@@ -47,6 +47,9 @@ from .login import BrowserLoginError, cookies_indicate_logged_in, url_looks_like
 # 接码：默认 MySQL；可选蜂鸟（业务侧 wait_login_sms_code，不改 common 签名）
 from .sms_code import SmsCodeError, resolve_sms_provider, wait_login_sms_code
 
+# 公共 RPA 操作统一在界面动作成功后等待，避免各流程重复计时。
+from common.browser.rpa import rpa_action, rpa_type
+
 __all__ = [
     "resolve_login_phone",
     "phone_login_enabled",
@@ -187,7 +190,7 @@ def _visible(page: Any, selector: str, *, timeout_ms: int = 1200) -> bool:
 
 def _click_first(page: Any, selector: str, *, timeout_ms: int = 5000) -> bool:
     try:
-        page.locator(selector).first.click(timeout=timeout_ms)
+        rpa_action(page.locator(selector).first.click, timeout=timeout_ms)
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -201,7 +204,7 @@ def _click_text(page: Any, text: str, *, timeout_ms: int = 2500) -> bool:
             loc = page.get_by_text(str(text), exact=False)
         if loc.count() <= 0:
             return False
-        loc.first.click(timeout=timeout_ms)
+        rpa_action(loc.first.click, timeout=timeout_ms)
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -210,16 +213,7 @@ def _click_text(page: Any, text: str, *, timeout_ms: int = 2500) -> bool:
 def _fill_first(page: Any, selector: str, text: str, *, timeout_ms: int = 8000) -> bool:
     try:
         loc = page.locator(selector).first
-        loc.click(timeout=timeout_ms)
-        try:
-            loc.fill(str(text), timeout=timeout_ms)
-            if loc.input_value(timeout=timeout_ms) == str(text):
-                return True
-        except Exception:  # noqa: BLE001
-            pass
-        # 部分表单依赖键盘事件更新状态。只在已定位的输入框内清空并逐字输入。
-        loc.press("ControlOrMeta+a", timeout=timeout_ms)
-        loc.press_sequentially(str(text), timeout=timeout_ms)
+        rpa_type(loc, text, timeout=timeout_ms)
         return loc.input_value(timeout=timeout_ms) == str(text)
     except Exception:  # noqa: BLE001
         return False
@@ -238,7 +232,7 @@ def _check_agree(page: Any) -> None:
         except Exception:  # noqa: BLE001
             pass
         try:
-            box.check(force=True, timeout=3000)
+            rpa_action(box.check, force=True, timeout=3000)
             return
         except Exception:  # noqa: BLE001
             pass
@@ -461,12 +455,12 @@ def ensure_phone_sms_login(
     log.info("步骤:已填手机号")
 
     # 点发送验证码；影刀 delay_after=10，给短信/滑块留时间
+    # 先记发码时刻，操作后的等待不能把刚入库的短信排除。
+    sent_at = datetime.now()
     if not _click_first(page, _SEL_SEND_CODE, timeout_ms=8000):
         # 有的文案是「获取验证码」
         if not _click_first(page, 'text="获取验证码"', timeout_ms=3000):
             raise BrowserLoginError("未点到「发送验证码」")
-    # 点击瞬间：蜂鸟筛 time>=sent_at；mysql 作 since/not_before，避免旧码
-    sent_at = datetime.now()
     summary["sent_code"] = True
     summary["sent_at"] = sent_at.strftime("%Y-%m-%d %H:%M:%S")
     log.info(

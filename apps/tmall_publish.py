@@ -27,16 +27,25 @@ import json
 # os：读 TMALL_SLIDER_SUBMIT_RETRY 等防风控开关。
 import os
 
+# re 将图片文件名拆成数字段和文字段，按图片序号排列。
+import re
+
 # typing：payload。
 from typing import Any
 
 # Path：素材与联调输出目录。
 from pathlib import Path
 
+# UUID 为每单素材分配目录，避免下载器复用上一单同名文件。
+from uuid import uuid4
+
 from common.envload import load_envs
 from common.runlog import get_logger
 
 from .registry import register
+
+# 公共 RPA 操作统一在界面动作成功后等待，避免各流程重复计时。
+from common.browser.rpa import rpa_action
 
 JOB_NAME = "tmall_publish"
 logger = get_logger(JOB_NAME)
@@ -374,7 +383,7 @@ def _capture_publish_session(page):
             pass
         if attempt >= 2:
             try:
-                page.reload(wait_until="domcontentloaded", timeout=30_000)
+                rpa_action(page.reload, wait_until="domcontentloaded", timeout=30_000)
                 page.wait_for_timeout(1500)
             except Exception:  # noqa: BLE001
                 pass
@@ -444,6 +453,219 @@ def _capture_publish_session(page):
     return session
 
 
+def _verify_publish_shop(client, schema, expected_shop):
+    """以同一个 HTTP 会话查询的店铺名称为准，避免用千牛账号昵称代替店铺。"""
+    models = schema.get("models") or {}
+    window = schema.get("window_json") or {}
+    global_model = models.get("global") or window.get("global") or {}
+    candidates = (global_model, global_model.get("shopInfo"), models.get("shopInfo"))
+    info_path = (os.getenv("TMALL_SHOP_INFO_PATH") or "").strip()
+    if info_path:
+        # 店铺信息接口因页面版本而异。仅接受发布站相对路径，避免把登录态请求发往外站。
+        if not info_path.startswith("/") or info_path.startswith("//") or "\\" in info_path:
+            raise AutoPublishError("TMALL_SHOP_INFO_PATH 必须是发布站相对路径")
+        try:
+            response = client.get(info_path)
+            response.raise_for_status()
+            body = response.json()
+        except (ValueError, OSError):
+            raise AutoPublishError("读取当前天猫店铺信息失败") from None
+        if not isinstance(body, dict):
+            raise AutoPublishError("天猫店铺信息响应格式无效")
+        data = body.get("data") or {}
+        candidates = (body, data, data.get("shopInfo") if isinstance(data, dict) else None)
+
+    names = {
+        value.strip()
+        for candidate in candidates if isinstance(candidate, dict)
+        for value in (candidate.get("shopName"),)
+        if isinstance(value, str) and value.strip()
+    }
+    if len(names) != 1:
+        raise AutoPublishError("当前天猫会话未返回唯一店铺名称，无法核验目标店铺")
+    if expected_shop not in names:
+        raise AutoPublishError("当前天猫会话所属店铺与任务指定店铺不同")
+
+
+def _apply_publish_freight(form, schema, *, template_name, template_id):
+    """按名称匹配发布表单给出的选项，避免静默使用另一店铺的默认模板。"""
+    extract = (schema.get("form_values") or {}).get("tmExtractWay")
+    model = (schema.get("models") or {}).get("tmExtractWay") or {}
+    if template_name and not template_id:
+        pending = [model]
+        matches = set()
+        # 表单组件可把选项嵌在 props 下，逐层查找精确匹配的名称及数字 ID。
+        while pending:
+            node = pending.pop()
+            if isinstance(node, dict):
+                label = str(node.get("text") or node.get("label") or node.get("name") or "").strip()
+                value = str(node.get("value") or node.get("id") or "").strip()
+                if label == template_name and value.isdecimal():
+                    matches.add(value)
+                pending.extend(node.values())
+            elif isinstance(node, list):
+                pending.extend(node)
+        if len(matches) != 1:
+            raise AutoPublishError("发布表单中无法唯一匹配指定运费模板，请核对名称或提供 freight_template_id")
+        template_id = matches.pop()
+    if not template_id:
+        if isinstance(extract, dict):
+            form["tmExtractWay"] = extract
+        else:
+            form.pop("tmExtractWay", None)
+        return
+    if not template_id.isdecimal():
+        raise AutoPublishError("freight_template_id 必须为数字 ID")
+    # 保留 schema 的物流结构，只替换买家运费模板的 value。
+    way = dict(extract) if isinstance(extract, dict) else {"value": ["2"], "etc": None}
+    logistics = dict(way.get("logistics") or {"value": "1"})
+    buyer = dict(logistics.get("buyer") or {"value": "1"})
+    template = dict(buyer.get("template") or {})
+    buyer["template"] = {**template, "value": template_id}
+    logistics["buyer"] = buyer
+    form["tmExtractWay"] = {**way, "logistics": logistics}
+
+
+def _publish_detail_paths(payload, task_params, workdir, *, download_media):
+    """接收明确的详情图片路径，也可复用飞书单图下载器逐张获取详情附件。"""
+    from tmall.publish.feishu_map import download_main_image
+
+    paths = payload.get("detail_image_paths") or task_params.get("detail_image_paths") or []
+    if not isinstance(paths, list) or any(not isinstance(path, str) or not path.strip() for path in paths):
+        raise AutoPublishError("detail_image_paths 必须为列表，且每个路径均为非空字符串")
+    attachments = task_params.get("详情图") or task_params.get("素材详情图") or []
+    if paths or not attachments:
+        return paths
+    if not download_media or not isinstance(attachments, list):
+        raise AutoPublishError("详情图需要有效附件或 detail_image_paths")
+    # 每张附件用独立目录，避免同名图片覆盖后导致素材错配。
+    return [
+        str(download_main_image({"素材主图": [attachment]}, workdir=workdir / f"detail-{index}"))
+        for index, attachment in enumerate(attachments)
+    ]
+
+
+def _image_order(path):
+    # 偶数段是文字，奇数段是数字。相同序号用原文件名打破并列，保证顺序稳定。
+    parts = re.split(r"([0-9]+)", path.name.casefold())
+    return tuple(int(part) if index % 2 else part for index, part in enumerate(parts)), path.name
+
+
+def _publish_asset_paths(payload, task_params, workdir):
+    """复用影刀目录约定和仓库现有的飞书压缩包处理。"""
+    from doudian.publish.feishu.assets import (
+        AssetError, prepare_product_assets, resolve_material_zip_attachment,
+    )
+    from tmall.publish.feishu_map import download_main_image
+
+    download_media = _flag(payload, "download_media", True)
+    roots = {
+        "main": "电脑端主图-其他素材",
+        "mobile": "手机端主图-其他素材",
+        "detail": "详情页切片-其他素材",
+        "white": "白底图",
+    }
+    paths = {}
+    for slot in roots:
+        supplied = payload.get(f"{slot}_image_paths") or task_params.get(f"{slot}_image_paths") or []
+        if not isinstance(supplied, list) or any(not isinstance(path, str) or not path.strip() for path in supplied):
+            raise AutoPublishError(f"{slot}_image_paths 必须是图片路径列表")
+        paths[slot] = supplied
+
+    source = dict(task_params)
+    source["素材附件"] = source.get("素材附件") or source.get("素材压缩包") or source.get("素材")
+    if download_media and any(source.get(key) for key in ("选择素材", "其他图片", "素材附件")):
+        try:
+            attachment, _ = resolve_material_zip_attachment(source)
+            # 下载到任务独有目录，并固定归档名，防止附件文件名越出该目录。
+            archive_source = {
+                key: source.get(key) for key in ("主图首图-电脑", "主图首图-手机", "详情页首图")
+            }
+            archive_source["素材附件"] = [{**attachment, "name": "material.zip"}]
+            root = prepare_product_assets(archive_source, work_dir=workdir / "archive")
+        except (AssetError, OSError) as exc:
+            raise AutoPublishError("下载或解压天猫素材包失败，请检查飞书附件及目录结构") from exc
+        for slot, folder in roots.items():
+            if not paths[slot]:
+                paths[slot] = [
+                    str(path) for path in sorted((root / folder).glob("*"), key=_image_order)
+                    if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
+                ]
+        if any(path.is_dir() and "规格图" in path.name and any(path.iterdir()) for path in root.rglob("*")):
+            raise AutoPublishError("素材包含规格图，当前类目的规格图提交结构尚未确认")
+
+    if not paths["main"]:
+        if not download_media:
+            raise AutoPublishError("关闭素材下载时需要提供 main_image_paths")
+        first = source.get("主图首图-电脑")
+        paths["main"] = [str(download_main_image(
+            {**source, "素材主图": first or source.get("素材主图")}, workdir=workdir / "main",
+        ))]
+    if not paths["detail"]:
+        paths["detail"] = _publish_detail_paths(payload, task_params, workdir, download_media=download_media)
+    return paths
+
+
+def _validate_publish_image_ratio(paths, *, width_ratio, height_ratio, label):
+    """读取真实像素尺寸，按整数交叉相乘校验比例，避免扩展名或浮点误差。"""
+    import cv2  # imdecode 解析图片，返回的 shape 含宽高。
+    import numpy as np  # fromfile 读取中文路径，供 OpenCV 解码。
+
+    for index, path in enumerate(paths, start=1):
+        try:
+            data = np.fromfile(path, dtype=np.uint8)
+            image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+        except (OSError, cv2.error):
+            image = None
+        if image is None:
+            raise AutoPublishError(f"{label}第 {index} 张无法读取")
+        height, width = image.shape[:2]
+        if width * height_ratio != height * width_ratio:
+            raise AutoPublishError(f"{label}第 {index} 张为 {width}×{height}，需要 {width_ratio}:{height_ratio}")
+
+
+def _check_required_publish_attrs(schema, form):
+    """仅检查发布表单明确标为必填的属性，避免等到提交才报告漏填。"""
+    missing = []
+    for block in ("keyProp", "bindProp", "itemProp"):
+        values = form.get(block) or {}
+        for field in schema.get(block) or []:
+            if not field.get("required") or not field.get("id"):
+                continue
+            value = values.get(field["id"])
+            # 枚举控件的外层对象可以存在，但没有选项 value 时仍未填写。
+            if isinstance(value, dict) and "value" in value:
+                value = value["value"]
+            if isinstance(value, str):
+                value = value.strip()
+            if value in (None, "", [], {}):
+                missing.append(field.get("label") or field["id"])
+    if missing:
+        raise AutoPublishError("发布表单缺少必填属性：" + "、".join(missing))
+
+
+def _write_pending_verification(record_id):
+    """记录平台已接受提交，但商品 ID 未确认，保留原有商品 ID 和链接。"""
+    from tmall.publish.feishu_writeback import build_tmall_feishu_loader
+
+    status = "已提交待核验"
+    remark = "天猫返回正式提交成功，但未返回商品 ID。请先在商品管理核验，勿直接重发。"
+    try:
+        loader = build_tmall_feishu_loader()
+    except Exception:
+        return {"ok": False, "warning": "无法初始化天猫飞书回写，请人工核验商品"}
+    try:
+        loader.update_publish_status(record_id, status=status, remark=remark)
+        return {"ok": True, "status": status}
+    except Exception:
+        # 各店铺的飞书状态选项可能不同。状态写不进去时仍把待核验提示写入备注。
+        try:
+            loader.client.update_record(loader.app_token, loader.product_table, record_id, {"备注": remark})
+        except Exception:
+            return {"ok": False, "warning": "无法回写待核验状态或备注，请人工核验商品"}
+        return {"ok": True, "warning": "已记录待核验备注，请检查飞书状态列是否支持已提交待核验"}
+
+
 def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
     """纯接口主链：映射 → Session → 类目 → schema → 传图 → 组表 → 草稿/正式。"""
     load_envs("tmall")
@@ -474,20 +696,23 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             f"未知 submit_mode={submit_mode!r}，仅支持 warehouse_draft|formal"
         )
     is_formal = submit_mode == "formal"
+    shop = str(shop).strip()
+    if not shop:
+        raise AutoPublishError("天猫上架任务需要提供目标店铺名称")
 
     task_params = _resolve_task_params(payload)
     record_id = _resolve_record_id(payload, task_params)
     do_feishu = _flag(payload, "update_feishu", bool(record_id))
     # 对齐抖店 write_db：仅正式上架成功后落 MySQL；草稿默认不写。
     do_write_db = _flag(payload, "write_db", True)
-    workdir = Path(payload.get("media_dir") or "logs/tmall_publish_media")
+    workdir = Path(payload.get("media_dir") or "logs/tmall_publish_media") / uuid4().hex
     use_probe_defaults = _flag(payload, "use_probe_defaults", False)
 
     try:
         mapped = map_prepare_to_publish(
             task_params,
             workdir=workdir,
-            download_media=_flag(payload, "download_media", True),
+            download_media=False,  # 素材由发布编排统一下载和校验。
             use_probe_defaults=use_probe_defaults,
         )
     except PublishError as exc:
@@ -600,6 +825,11 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             cat_resolved.get("path") or cat_resolved.get("path_names"),
         )
 
+        brand = str(mapped.get("brand") or "").strip()
+        brand_id = str(payload.get("brand_id") or task_params.get("brand_id") or "").strip()
+        if brand_id and not brand_id.isdecimal():
+            raise AutoPublishError("brand_id 必须是数字 ID")
+        brand_value = int(brand_id) if brand_id else (129665155 if brand == "哇爱" else None)
         publish_url_hint = None
         if _flag(payload, "ai_category_submit", True):
             try:
@@ -612,8 +842,6 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
                             id_path.append(int(node["id"]))
                         except (TypeError, ValueError):
                             pass
-                brand = str(mapped.get("brand") or "").strip()
-                brand_value = 129665155 if brand == "哇爱" else None
                 ai = ai_category_submit(
                     client,
                     cat_id=cat_id,
@@ -646,7 +874,40 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             len(schema.get("fields") or []),
             (schema.get("global") or {}).get("id"),
         )
+        _verify_publish_shop(client, schema, shop)
+        logger.info("步骤:当前天猫会话与任务店铺一致")
         publish_url = schema.get("publish_url")
+        asset_paths = _publish_asset_paths(payload, task_params, workdir)
+        main_paths = asset_paths["main"][:5]
+        detail_paths = asset_paths["detail"]
+        mobile_paths = asset_paths["mobile"]
+        if _flag(payload, "require_mobile_images", False) and not mobile_paths:
+            raise AutoPublishError("当前任务要求手机主图，请提供 3:4 手机素材")
+        _validate_publish_image_ratio(main_paths, width_ratio=1, height_ratio=1, label="电脑主图")
+        _validate_publish_image_ratio(mobile_paths, width_ratio=3, height_ratio=4, label="手机主图")
+        mobile_field = str(payload.get("mobile_image_field") or "").strip()
+        mobile_template = (schema.get("form_values") or {}).get(mobile_field)
+        if mobile_paths and (
+            mobile_field in {"mainImagesGroup", "guideImageGroup"}
+            or not isinstance(mobile_template, dict)
+            or not isinstance(mobile_template.get("images"), list)
+        ):
+            raise AutoPublishError("手机主图需要目标类目已确认的 mobile_image_field，且字段须包含 images 列表")
+        if is_formal and not detail_paths:
+            raise AutoPublishError("正式上架需要独立详情图，请提供飞书详情图或 detail_image_paths")
+        if (
+            task_params.get("规格图") or payload.get("sku_image_paths")
+            or any(
+                isinstance(sku.get("raw"), dict) and (sku["raw"].get("规格图") or sku["raw"].get("规格图片") or sku["raw"].get("_spec_path"))
+                for sku in mapped.get("skus") or []
+            )
+        ):
+            raise AutoPublishError("检测到规格图，当前 API 未确认规格图提交结构，请使用影刀流程")
+        freight = {}
+        _apply_publish_freight(
+            freight, schema, template_name=str(mapped.get("freight_name") or "").strip(),
+            template_id=str(payload.get("freight_template_id") or task_params.get("freight_template_id") or "").strip(),
+        )
 
         # 节奏防风控：张间 / 传图后 / 上架后（对齐抖店；配置 TMALL_* / payload.anti_risk）。
         from tmall.anti_risk import (
@@ -664,40 +925,46 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             pace_raw = payload.get("pace")
         pace_cfg = load_pace_config(pace_raw if isinstance(pace_raw, dict) else None)
 
-        main_path = (mapped.get("media") or {}).get("main_path")
-        if not main_path:
-            raise AutoPublishError("映射结果缺少主图路径")
-        # 当前主链至少 2 张：主图 + 透明素材；张间随机等待（最后一张不等）。
-        upload_total = 2
-        image = upload_main_image(
-            client, main_path, referer=str(publish_url or "")
-        )
-        logger.info(
-            "步骤:传图 source=%s url=%s…",
-            image.get("source"),
-            str(image.get("url") or "")[:80],
-        )
-        sleep_between_uploads(
-            pace_cfg, index=0, total=upload_total, log=logger
-        )
-        white = upload_white_bg_image(
-            client, main_path, referer=str(publish_url or ""), side=800
-        )
-        mapped = dict(mapped)
-        mapped["white_bg_image"] = white
-        logger.info(
-            "步骤:透明素材图 url=%s… pix=%s",
-            str(white.get("url") or "")[:80],
-            white.get("pix"),
-        )
+        # 所有上传共用既有图间等待。按电脑、透明素材、手机、详情顺序组织。
+        uploads = [("main", path) for path in main_paths]
+        uploads.append(("white", (asset_paths["white"] or main_paths)[0]))
+        uploads += [("mobile", path) for path in mobile_paths] + [("detail", path) for path in detail_paths]
+        images = {"main": [], "white": [], "mobile": [], "detail": []}
+        for index, (slot, path) in enumerate(uploads):
+            uploaded = (
+                upload_white_bg_image(client, path, referer=str(publish_url or ""), side=800)
+                if slot == "white" else upload_main_image(client, path, referer=str(publish_url or ""))
+            )
+            images[slot].append(uploaded)
+            sleep_between_uploads(pace_cfg, index=index, total=len(uploads), log=logger)
+        image = images["main"][0]
+        detail_images = images["detail"]
+        mapped = {**mapped, "main_images": images["main"][1:], "white_bg_image": images["white"][0]}
+        logger.info("步骤:素材上传完成 电脑=%s 手机=%s 详情=%s", len(main_paths), len(mobile_paths), len(detail_paths))
         sleep_after_uploads(pace_cfg, is_formal=is_formal, log=logger)
 
         form_values = build_form_values(
             schema,
             mapped,
             image=image,
+            detail_images=detail_images,
+            brand_value=brand_value,
             shelf_to_warehouse=not is_formal,
         )
+        brand_option = (form_values.get("keyProp") or {}).get("p-20000") or {}
+        if brand_id and (not isinstance(brand_option, dict) or str(brand_option.get("value")) != brand_id):
+            raise AutoPublishError("发布表单返回的品牌 ID 与任务指定 brand_id 不一致")
+        _check_required_publish_attrs(schema, form_values)
+        if mobile_paths:
+            form_values[mobile_field] = {
+                **mobile_template,
+                "images": [
+                    {key: img[key] for key in ("url", "pix", "name") if key in img}
+                    for img in images["mobile"]
+                ],
+            }
+        form_values.pop("tmExtractWay", None)
+        form_values.update(freight)
         schema_for_submit = {
             k: v for k, v in schema.items() if k not in {"window_json"}
         }
@@ -827,6 +1094,17 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
         }
 
         item_id = str(publish_result.get("itemId") or "").strip() or None
+        if is_formal and result["ok"] and not item_id:
+            # 平台可能已经发布。保留成功回报，避免调度器把该单视为可直接重试的失败。
+            result["status"] = "已提交，待核验"
+            result["needs_verification"] = True
+            if do_feishu and record_id:
+                result["feishu"] = _write_pending_verification(record_id)
+            logger.warning(
+                "步骤:平台返回成功但缺少商品 ID，等待人工核验；飞书=%s",
+                result.get("feishu") or "未启用回写或未提供记录 ID",
+            )
+            return result
         if do_feishu and record_id:
             feishu_out = write_publish_result(
                 record_id,
@@ -916,8 +1194,9 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
                 )[:800]
             )
         return result
-    except PublishError as exc:
-        if do_feishu and record_id:
+    except (PublishError, AutoPublishError) as exc:
+        # 比例和字段预检也写回飞书。提交结果已回写的失败保留原先的错误明细。
+        if do_feishu and record_id and "draft" not in result:
             try:
                 result["feishu"] = write_publish_result(
                     record_id,

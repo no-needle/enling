@@ -36,11 +36,14 @@ from .phone_login import (
 # 密码路径（有 password 时优先）。
 from .password_login import ensure_password_login
 
+# 公共 RPA 操作统一在界面动作成功后等待，避免各流程重复计时。
+from common.browser.rpa import rpa_action
+
 
 def open_login_page(page, url=None):
     """按配置打开工作台入口，允许网站正常跳转到登录页。"""
     try:
-        page.goto(
+        rpa_action(page.goto,
             url or os.getenv("TMALL_LOGIN_URL") or LOGIN_URL,
             wait_until="domcontentloaded",
             timeout=30_000,

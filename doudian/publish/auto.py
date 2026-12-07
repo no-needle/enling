@@ -11,8 +11,8 @@
    c. 复用已开页面，核对顶栏店名。店铺不符时退出并重新登录，再核对店名。
    d. 下素材 → 创建页采签 → ``publish_product`` 接口上架
    e. 本单收尾：飞书回写 → MySQL 写本单 → ack（**不关浏览器**）
-   f. 防风控：传图后等 60–120 秒再上架；命中通道风控阻塞等人 ``continue``；
-      单间再等 2–4 分钟，下一单上传前随机逛 ``/ffa/g/list`` 或刚上架详情
+   f. 防风控：传图后等 40–60 秒再上架；命中通道风控阻塞等人 ``continue``；
+      单间再等 45–75 秒，下一单上传前随机逛 ``/ffa/g/list`` 或刚上架详情
    g. 单笔异常只记日志/ack「数据异常」，**不退出循环**
    h. 队列空：默认**不退出**，保持浏览器登录，按 ``wait_seconds`` 继续轮询
 4. 仅 ``max_tasks`` 达上限、或 ``exit_when_empty=True``、或进程被中断时关浏览器
@@ -82,6 +82,9 @@ from .risk import (
     make_execute_js,
 )
 
+# 公共 RPA 操作统一在界面动作成功后等待，避免各流程重复计时。
+from common.browser.rpa import rpa_action
+
 
 class AutoPublishError(Exception):
     """自动上架编排失败。"""
@@ -139,7 +142,7 @@ def _verify_publish_shop(
             response_shop = ""
             doudian_switch_shop(page, target)
         else:
-            page.goto(resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
+            rpa_action(page.goto, resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
 
         current = current_shop()
         matches = current == target
@@ -576,7 +579,7 @@ def run_auto_publish_loop(
         try:
             publish_browser = DoudianPublishBrowser()
             publish_browser.open()
-            publish_browser.page.goto(
+            rpa_action(publish_browser.page.goto,
                 resolve_home_url(),
                 wait_until="domcontentloaded",
                 timeout=60_000,
@@ -734,7 +737,7 @@ def run_auto_publish_loop(
                             )
                         )
 
-                # 单间随机间隔 2–4 分钟，再逛列表/刚上架详情，然后才下一单上传
+                # 单间随机间隔 45–75 秒，再逛列表/刚上架详情，然后才下一单上传
                 sleep_publish_interval(
                     risk_cfg, do_submit=do_submit, log=log
                 )

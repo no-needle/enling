@@ -7,11 +7,11 @@
 
 1. 解析类目 / 运费
 2. 传图前核对主图比例：电脑端约 **1:1**、手机端约 **3:4**；不符则写入 ``block`` 中止
-3. ``batchupload`` 传图（默认一张一张，张间随机间隔 5–10 秒）
+3. ``batchupload`` 传图（默认一张一张，张间随机间隔 3–6 秒）
    - 每张上传后：``getBadWordHint`` 图片检测 + ``submitPredictTask``
    - **首张电脑主图后**：标题敏感词 → AI 推荐类目 ``predictCategoryN``（软）
      → **立刻 ``getSchema``**
-4. 其余图继续传完 → 随机等 60–120 秒 → 填属性 / 拼 model → ``addWithSchema``
+4. 其余图继续传完 → 随机等 40–60 秒 → 填属性 / 拼 model → ``addWithSchema``
 5. （``getSchema`` 不再等全部传完；AI 推荐不覆盖飞书类目）
 
 签名策略
@@ -327,7 +327,7 @@ def _upload_paths(
     *,
     on_each: Any | None = None,
 ) -> list[str]:
-    """batchupload；默认逐张上传，张间随机间隔 5–10 秒。
+    """batchupload；默认逐张上传，张间随机间隔 3–6 秒。
 
     ``on_each(latest_url, urls_so_far)``：每张成功后回调（图检 / 标题检）。
     """
@@ -868,7 +868,7 @@ def publish_product(
         k: (len(v) if isinstance(v, list) else v) for k, v in uploaded.items()
     }
 
-    # ---- 3.5) 全部传图成功后随机等 60–120 秒，再拼 model / addWithSchema ----
+    # ---- 3.5) 全部传图成功后随机等 40–60 秒，再拼 model / addWithSchema ----
     waited = sleep_after_uploads(risk_cfg, do_submit=do_submit)
     if waited > 0:
         report.setdefault("ok", []).append(f"传图后等待提交 {waited:.0f}s")

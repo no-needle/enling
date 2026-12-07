@@ -46,7 +46,7 @@ python -m apps run tmall_publish --payload "{\"record_id\":\"reczz28hfCwYuSDp\",
 | `update_feishu` | 有 record_id 默认 true；回写上架状态/商品ID/链接/备注/时间 |
 | `write_db` | 默认 true；**正式**上架成功后写 MySQL（对齐影刀 process33 / 抖店） |
 | 滑块/x5sec | 提交或登录出现人机时**阻塞**；控制台输入 `continue` 解阻后可重试（`TMALL_CAPTCHA_WAIT`） |
-| 节奏等待 | 传图张间 5–10s；全部传图后 60–120s 再提交；正式成功后再等 60–120s 回报（`TMALL_*` / `payload.anti_risk`；草稿默认可跳过长等待） |
+| 节奏等待 | 目标单次正式约 3 分钟：张间 3–6s；传图后 40–60s 再提交；正式成功后再等 40–60s 回报（`TMALL_*` / `payload.anti_risk`；草稿默认可跳过长等待） |
 | `cat_id` / 飞书 `天猫类目ID` 等 | 可选，跳过类目递归（直传叶子）；缺则按「完整类目」路径解析 |
 | `prepared_upstream_task_id` | 上游飞书准备写入；有则强制用 `task_param` |
 | `use_probe_defaults` | 默认 false；仅本色刀纸缺规格时的联调假数据 |
@@ -108,3 +108,11 @@ python -m apps run tmall_publish --payload "{\"record_id\":\"reczz28hfCwYuSDp\",
 
 - 登录：`LOGIN.md`
 - 接口探活：`PUBLISH_PROBE.md`
+
+## 素材与表单预检
+
+- 飞书素材压缩包沿用影刀的电脑端、手机端、详情切片及白底图目录约定。任务可用 `main_image_paths`、`mobile_image_paths`、`detail_image_paths` 和 `white_image_paths` 指定本地素材。
+- 电脑主图按文件名排序取前五张，上传前校验 1:1。手机主图校验 3:4，需按实际类目配置 `mobile_image_field`，且发布 schema 中对应字段须含 `images` 列表。
+- 非默认品牌可显式提供平台确认的数字 `brand_id` 用于 AI 选类。提交预检会列出发布 schema 明确标为必填且未填的属性。
+
+仓库草稿和正式上架均会比对当前会话返回的 `shopName` 与任务中的 `shop_info.name`（或 `shop`）。默认从已登录发布表单响应读取名称。若该页面版本不返回店铺名称，可在天猫环境变量中设置已确认的 `TMALL_SHOP_INFO_PATH` 发布站相对路径，使用同一 Session 查询。手机图按类目配置，默认允许无手机图，设置 `require_mobile_images: true` 可在缺图时拦截。正式提交返回成功但缺少商品 ID 时，飞书会尝试写入「已提交待核验」。若状态列无法写入，任务会尝试记录到备注，请先核对商品再决定是否重跑。

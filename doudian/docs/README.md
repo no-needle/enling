@@ -152,7 +152,7 @@ python -m doudian product resolve-category \
 
 1. `resolve_category_by_names`（多数无需 a_bogus）
 2. 运费：优先 `freight_id` / 名称映射；`previewDetail` 易风控仅作兜底
-3. `batch_upload_images`：默认一张一张上传，张间 5–10 秒；可显式 `batch_size` 分批（需风控）
+3. `batch_upload_images`：默认一张一张上传，张间 3–6 秒；可显式 `batch_size` 分批（需风控）
 4. `getSchema` / `addWithSchema`：**推荐页内现签**（`execute_js` → `browser_sign`）；直连需当次 `a_bogus`
 5. 默认不写 `sku_pic`（部分类目 `10013`）
 

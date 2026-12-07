@@ -16,6 +16,9 @@ from typing import Any
 # urllib.parse：urlsplit 拆 host，判断是否落在 sell.publish.tmall.com。
 from urllib.parse import urlsplit
 
+# 公共 RPA 操作统一在界面动作成功后等待，避免各流程重复计时。
+from common.browser.rpa import rpa_action
+
 DEFAULT_CATEGORY_PAGE_URL = (
     "https://sell.publish.tmall.com/tmall/ai/category.htm"
 )
@@ -58,7 +61,7 @@ def open_category_page(page: Any, *, url: str | None = None) -> dict[str, Any]:
     """
     target = resolve_category_page_url(url)
     try:
-        page.goto(target, wait_until="load", timeout=30_000)
+        rpa_action(page.goto, target, wait_until="load", timeout=30_000)
     except Exception as exc:  # noqa: BLE001 — Playwright Error 等
         raise PublishError(f"打开天猫类目页失败：{exc}") from None
     final = str(getattr(page, "url", "") or "")
