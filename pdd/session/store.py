@@ -2,7 +2,7 @@
 
 本文件职责
 ----------
-1. **多账号隔离**：每个店铺账号一份 Session 文件，落在 ``pdd/.pdd_sessions/<别名>.json``，
+1. **多账号隔离**：每个店铺账号一份 Session 文件，落在 ``pdd/.pdd_sessions/<渠道>_<店铺名>.json``，
    再配一份索引 ``accounts.json`` 记录别名 → 店铺名 / 脱敏 token / Cookie 数量 /
    探活状态 / 最后更新时间。
 2. **原子落盘**：写文件走「临时文件 → ``os.replace``」，避免进程被杀时留下半截 JSON。
@@ -98,7 +98,32 @@ STATUS_UNKNOWN = "unknown"
 # Windows 文件名禁用字符 + 控制字符。中文、空格、波浪号都允许（杰哥的店铺名是中文）。
 _UNSAFE_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
-# 别名最大长度：够写「哇爱-拼多多-旗舰店-A」，又不至于撞 Windows 260 字符路径上限。
+# 别名里的**装饰分隔符**：中文店铺名中间常插 ``-`` ``－`` ``·`` 让人看着舒服
+# （``哇爱-旗舰店``），但它们对识别店铺没有任何意义，而且会造成「同一个店两种写法
+# 两个文件」的问题。命名时统一剔除，让 ``哇爱-旗舰店`` 和 ``哇爱旗舰店`` 指向
+# 同一个文件（2026-12-07 杰哥定的规则：文件叫 ``pdd_哇爱旗舰店.json``）。
+#
+# **注意不要包含下划线 ``_``**：渠道前缀本身是 ``pdd_``，把下划线当装饰符会
+# 把前缀也吃掉（``pdd_xxx`` → ``pddxxx``）。
+_ALIAS_DECOR = re.compile(r'[-－—–·•\s]+')
+
+# 渠道前缀：**2026-12-07 起所有 session 文件统一命名 `<渠道>_<店铺名>`**。
+#
+# 为什么加前缀
+# ------------
+# 之前只写店铺名（``哇爱-旗舰店.json``），一个目录里还好；但拼多多、抖店、天猫、
+# 快手如果将来共用一个账号目录，或者同一个人在不同渠道开了同名店铺，
+# 「只看店铺名」就分不清是哪家的凭证。加上渠道前缀后：
+#
+#     哇爱-旗舰店.json            →  pdd_哇爱旗舰店.json
+#     哇爱婴童用品旗舰店.json      →  pdd_哇爱婴童用品旗舰店.json
+#
+# ``AccountStore`` 是 pdd 包私有的，所以这里前缀写死 ``pdd``；抖店/天猫各有
+# 自己的 session 模块，将来要统一时把各自的前缀传进来即可。
+CHANNEL_PREFIX = "pdd"
+
+# 别名最大长度：前缀占 4 个字符，留 44 给店铺名——够写「哇爱拼多多旗舰店A」，
+# 又不至于撞 Windows 260 字符路径上限。
 _MAX_ALIAS_LEN = 48
 
 __all__ = [
@@ -107,9 +132,11 @@ __all__ = [
     "STATUS_ACTIVE",
     "STATUS_EXPIRED",
     "STATUS_UNKNOWN",
+    "CHANNEL_PREFIX",
     "AccountMeta",
     "AccountStore",
     "cookie_fingerprint",
+    "legacy_alias",
     "merge_cookies",
     "normalize_alias",
     "mask_token",
@@ -132,18 +159,55 @@ def resolve_store_dir(default: Path = DEFAULT_SESSION_DIR) -> Path:
 
 
 def normalize_alias(raw: str) -> str:
-    """把用户给的账号别名规整成安全文件名。
+    """把用户给的账号别名规整成安全文件名，并补上渠道前缀。
 
-    - 去掉首尾空白与结尾的点（Windows 不允许文件名以 ``.`` 或空格结尾）；
-    - 剔除 ``<>:"/\\|?*`` 与控制字符（换成 ``_``）；
-    - 空值直接报错——别名是主键，不能靠猜。
+    **命名规则（2026-12-07 起）**：``<渠道>_<店铺名>``，例如 ``pdd_哇爱旗舰店``。
+
+    处理顺序：
+
+    1. 去首尾空白与结尾的点（Windows 不允许文件名以 ``.`` 或空格结尾）；
+    2. **去掉装饰分隔符** ``-`` ``－`` ``·`` 和空白 —— ``哇爱-旗舰店`` 和
+       ``哇爱旗舰店`` 是同一个店，不该落成两个文件；
+    3. 剔除 ``<>:"/\\|?*`` 与控制字符（换成 ``_``）；
+    4. **补渠道前缀**（已带 ``pdd_`` 就不重复加，避免 ``pdd_pdd_xxx``）。
+
+    空值直接报错——别名是主键，不能靠猜。
+
+    兼容性：``哇爱-旗舰店`` / ``哇爱旗舰店`` / ``pdd_哇爱-旗舰店`` / ``pdd_哇爱旗舰店``
+    四种写法都得到 ``pdd_哇爱旗舰店``，磁盘上只会有一个文件。
+
+    历史文件由 :meth:`AccountStore.migrate_legacy_files` 一次性改名迁过来。
     """
     text = (raw or "").strip()
     if not text:
-        raise ValueError("账号别名不能为空（例如 --account 哇爱-旗舰店）")
+        raise ValueError("账号别名不能为空（例如 --account 哇爱旗舰店）")
+    # 先剥掉渠道前缀再清装饰符，否则 ``pdd_哇爱`` 里的下划线可能被后续规则误伤
+    prefix = CHANNEL_PREFIX + "_"
+    had_prefix = text.startswith(prefix)
+    if had_prefix:
+        text = text[len(prefix):]
+    text = _ALIAS_DECOR.sub("", text)          # 去装饰分隔符
     text = _UNSAFE_FILENAME.sub("_", text).strip(" .")
     if not text:
         raise ValueError(f"账号别名全是非法字符: {raw!r}")
+    body = text[: _MAX_ALIAS_LEN - len(prefix)]
+    return prefix + body
+
+
+def legacy_alias(raw: str) -> str:
+    """老命名（``<店铺名>.json``，无渠道前缀、保留原装饰符）的形式。
+
+    只用于**读旧文件时兜底**，以及迁移时识别「哪些文件还没改名」。
+
+    例：``pdd_哇爱-旗舰店`` → ``哇爱-旗舰店``；``哇爱旗舰店`` → ``哇爱旗舰店``。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    prefix = CHANNEL_PREFIX + "_"
+    if text.startswith(prefix):
+        text = text[len(prefix):]
+    text = _UNSAFE_FILENAME.sub("_", text).strip(" .")
     return text[:_MAX_ALIAS_LEN]
 
 
@@ -387,8 +451,22 @@ class AccountStore:
     # ---------------------------------------------------------------- 路径
 
     def path_for(self, alias: str) -> Path:
-        """别名 → Session 文件路径。路径由别名派生，业务侧不需要关心目录细节。"""
-        return self.root / f"{normalize_alias(alias)}.json"
+        """别名 → Session 文件路径。路径由别名派生，业务侧不需要关心目录细节。
+
+        **优先返回新命名（``pdd_xxx.json``）**；新文件不存在但**老文件**
+        （``xxx.json``）在，就返回老文件——这样改名迁移前后都能跑，
+        用户手里的旧脚本不会因为命名规则变更突然失效。
+        """
+        new_path = self.root / f"{normalize_alias(alias)}.json"
+        if new_path.is_file():
+            return new_path
+        old = legacy_alias(alias)
+        if old:
+            old_path = self.root / f"{old}.json"
+            if old_path.is_file():
+                return old_path
+        # 两边都没有：返回新路径，让上层按「文件不存在」报错（错误信息里是新路径）
+        return new_path
 
     def session_path_for(self, alias: str) -> Path:
         """同 ``path_for``，名字更贴近调用方语义（Session 文件）。"""
@@ -605,13 +683,113 @@ class AccountStore:
         if path.is_file():
             path.unlink()
             removed = True
+        # 老命名文件一并清掉，避免 remove 之后还能被 legacy 兜底读回来
+        old = legacy_alias(alias)
+        if old:
+            old_path = self.root / f"{old}.json"
+            if old_path.is_file() and old_path != path:
+                old_path.unlink()
+                removed = True
         with _file_lock(self.lock_path):
             data = self._read_index()
             data.setdefault("accounts", {}).pop(key, None)
+            # 索引里可能还留着老 key（迁移前登记的），一并清
+            if old:
+                data.setdefault("accounts", {}).pop(old, None)
             if data.get("default") == key:
                 data["default"] = ""
             self._write_index(data)
         return removed
+
+    def migrate_legacy_files(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """把**老命名**的 Session 文件与索引条目迁到 ``<渠道>_<店铺名>``。
+
+        背景
+        ----
+        2026-12-07 之前文件名就是店铺名（``哇爱-旗舰店.json``），之后统一加
+        渠道前缀（``pdd_哇爱-旗舰店.json``）。这个函数负责一次性把磁盘上的
+        老文件改名、并同步 ``accounts.json`` 里的 key / ``session_file`` 字段。
+
+        幂等：跑第二遍什么都匹配不到，直接返回空结果。
+
+        :param dry_run: 只报告要改什么，不动文件。
+
+        返回 ``{"renamed": [(老文件, 新文件)], "index_keys": [(老key, 新key)],
+        "skipped": [...], "dry_run": bool}``。``skipped`` 是同名新文件已存在、
+        需要人工确认的条目（不覆盖用户数据）。
+        """
+        report: dict[str, Any] = {
+            "dry_run": dry_run,
+            "renamed": [],
+            "index_keys": [],
+            "skipped": [],
+        }
+        prefix = CHANNEL_PREFIX + "_"
+
+        # ① 改文件名
+        #
+        # 判定标准不是「有没有前缀」，而是 **`normalize_alias(name) != name`**：
+        # 上一轮迁移产生过 ``pdd_哇爱-旗舰店.json``（有前缀但带装饰符），
+        # 只看前缀会把它当「已迁移」漏掉（2026-12-07 修正）。
+        if self.root.is_dir():
+            for path in sorted(self.root.glob("*.json")):
+                name = path.stem
+                if name == INDEX_FILE_NAME.rsplit(".", 1)[0]:
+                    continue  # accounts.json 本身
+                try:
+                    new_name = normalize_alias(name)
+                except ValueError:
+                    report["skipped"].append({"old": path.name, "reason": "别名清洗后为空"})
+                    continue
+                if new_name == name:
+                    continue  # 已经是最终形态
+                new_path = self.root / f"{new_name}.json"
+                if new_path.exists():
+                    report["skipped"].append(
+                        {"old": path.name, "new": new_path.name, "reason": "目标已存在"}
+                    )
+                    continue
+                if not dry_run:
+                    path.rename(new_path)
+                report["renamed"].append((path.name, new_path.name))
+
+        # ② 改索引 key
+        data = self._read_index()
+        accounts = data.get("accounts") or {}
+        changed = False
+        for old_key in list(accounts.keys()):
+            try:
+                new_key = normalize_alias(old_key)
+            except ValueError:
+                continue
+            if new_key == old_key:
+                continue
+            if new_key in accounts:
+                report["skipped"].append(
+                    {"old_key": old_key, "new_key": new_key, "reason": "索引里已有新 key"}
+                )
+                continue
+            raw = dict(accounts.pop(old_key))
+            raw["alias"] = new_key
+            # session_file 指向的文件名也换掉（绝对路径保持目录不变）
+            session_file = str(raw.get("session_file") or "")
+            if session_file:
+                raw["session_file"] = str(Path(session_file).with_name(f"{new_key}.json"))
+            accounts[new_key] = raw
+            report["index_keys"].append((old_key, new_key))
+            changed = True
+        if data.get("default"):
+            try:
+                fixed = normalize_alias(str(data["default"]))
+            except ValueError:
+                fixed = str(data["default"])
+            if fixed != data["default"]:
+                data["default"] = fixed
+                changed = True
+        if changed and not dry_run:
+            data["accounts"] = accounts
+            self._write_index(data)
+        return report
 
     # ------------------------------------------------------- Cookie 头导入
 

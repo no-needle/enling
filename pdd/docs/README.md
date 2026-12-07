@@ -109,7 +109,7 @@ python -m apps apps/jobs/pdd_session_refresh.example.json
 
 Cookie 的 `expires` 表示浏览器记录的期限。持久化时间、最近探测成功时间以及守护器默认的 20 秒同步间隔都不能推算服务端何时让登录失效。以任务返回的 `checked_at` 和 `refreshed_at` 分别查看验证与刷新时间。会话存放在 Git 已忽略的本地账号目录。
 
-**多账号已支持**：一个仓库目录管多个店铺（`pdd/.pdd_sessions/<别名>.json`），
+**多账号已支持**：一个仓库目录管多个店铺（`pdd/.pdd_sessions/<渠道>_<店铺名>.json`），
 每个账号的 Cookie 在每次请求后自动比对指纹并**实时落盘**，另有 `session watch`
 守护进程持续从各账号的 Chrome（不同调试端口）把刷新后的 Cookie 同步回来。
 见「多账号：两个店铺同时跑」一节。
@@ -627,7 +627,7 @@ python -m pdd session watch --once
 | 项 | 说明 |
 |----|------|
 | 默认路径（单账号） | `pdd/.pdd_session.json`（已 gitignore） |
-| 多账号路径 | `pdd/.pdd_sessions/<别名>.json` |
+| 多账号路径 | `pdd/.pdd_sessions/<渠道>_<店铺名>.json` |
 | 结构 | `domain` / `api_base` / `token` / `cookies[]`，多账号版额外有 `shop_name` / `status` / `revision` / `updated_at` |
 | token | 取自 Cookie `PASS_ID`；索引里只存脱敏值（前后 4 位） |
 | 强校验 | `PASS_ID`（缺失直接报错，不写半残 Session） |

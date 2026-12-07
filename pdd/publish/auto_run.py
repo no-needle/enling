@@ -123,10 +123,23 @@ class AutoRunOptions:
     shop: str | None = None
     # account：多账号 Session 别名（``pdd/.pdd_sessions/<别名>.json``）。
     # 拼多多有「店铺名」和「登录账号别名」不是一回事的场景（一个账号管多店），
-    # 所以两者分开；不给 account 就用 shop 当别名去找 Session 文件。
+    # 所以两者分开；不给 account 就用 shop 去反查别名。
     account: str | None = None
     cdp_url: str | None = None
     session_path: str | Path | None = None
+    # auto_login：会话掉线时**自动刷新**。
+    # ``ensure_login`` 的策略是「先探针、必要才登录」——已登录时只多一次只读请求，
+    # 掉线了才开浏览器/走登录流程。关掉它就退化成「读文件即用」，
+    # Cookie 一过期整单直接报「会话已过期」（2026-12-07 踩到）。
+    auto_login: bool = True
+    # 登录凭据（走账密登录时用）。
+    # **注意：``login_account`` 是拼多多登录账号名（手机号/账号），
+    # 不是 session 别名 ``pdd_哇爱旗舰店``**——两者完全不同，别混用。
+    # 都不给就从环境变量 ``PDD_LOGIN_ACCOUNT`` / ``PDD_LOGIN_PASSWORD`` 取。
+    login_account: str | None = None
+    login_password: str | None = None
+    # 登录用的手机号（走短信验证码时用），不给则取 PDD_LOGIN_PHONE。
+    login_phone: str | None = None
 
     # ── 草稿复用 ───────────────────────────────────────────────────
     # 给了 goods_id + commit_id 就编辑已有草稿，不新建壳（避免后台堆空壳）
@@ -171,6 +184,60 @@ class AutoRunOptions:
 # ─────────────────────────────────────────────────── 准备动作
 
 
+def _resolve_account_alias(query: str) -> str:
+    """把「店铺名 / 别名 / 显示名」解析成 ``AccountStore`` 认可的那个别名。
+
+    为什么需要这一步
+    ----------------
+    ``pdd/.pdd_sessions/accounts.json`` 里，账号是有三套名字的：
+
+    .. code-block:: json
+
+        "哇爱-旗舰店": {
+          "alias": "哇爱-旗舰店",          ← 决定 session 文件名
+          "display_alias": "哇爱-旗舰店",
+          "shop_name": "哇爱旗舰店"        ← 拼多多后台显示的店铺名
+        }
+
+    而 ``PddClient(account=...)`` 只认 ``alias`` 去拼 ``<alias>.json``。
+    业务数据里给的是**店铺名**（``哇爱旗舰店``，没有横杠），直接传下去就会
+    找 ``哇爱旗舰店.json`` —— 而真实文件叫 ``哇爱-旗舰店.json``，于是报
+    ``session file not found``（2026-12-07 踩到）。
+
+    解析顺序：**别名精确命中 → shop_name 命中 → display_alias 命中 → 原样返回**。
+    原样返回是为了不改变「用户明确给了一个没登记过的别名」时的旧行为，
+    让上层报出原本的错误信息。
+    """
+    text = str(query or "").strip()
+    if not text:
+        return text
+    try:
+        from ..session.store import AccountStore, normalize_alias
+
+        store = AccountStore()
+        # ① 别名精确命中：直接用（返回**归一化后**的写法，保证日志里看到的是
+        #    磁盘上真名，而不是用户随手写的简写）
+        if store.exists(text):
+            return normalize_alias(text)
+        # ② 按店铺名 / 显示名反查别名（大小写与空格差异也容忍）。
+        #    注意 ``shop_name`` 存的是后台店铺名（``哇爱旗舰店``，没有横杠），
+        #    和别名（``pdd_哇爱-旗舰店``）本来就不是一个东西，所以必须反查。
+        target = text.replace(" ", "").lower()
+        for meta in store.list_accounts():
+            for candidate in (meta.alias, meta.display_alias, meta.shop_name):
+                if candidate and candidate.replace(" ", "").lower() == target:
+                    logger.info(
+                        "步骤:账号解析 %r -> 别名 %r（按 %r 命中）",
+                        text,
+                        meta.alias,
+                        candidate,
+                    )
+                    return meta.alias
+    except Exception as exc:  # noqa: BLE001 — 解析失败就退回原值，让上层报原始错误
+        logger.warning("步骤:账号解析失败（沿用原值 %r）%s: %s", text, type(exc).__name__, exc)
+    return text
+
+
 def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
     """建 client 并加载店铺会话。
 
@@ -185,20 +252,103 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
     - ``pipeline`` 内部：规格名 / 规格值 / 属性模板 / 运费模板撞频控时，
       ``_refresh_anti`` 现采一份再重试（那会儿图片已经传完了）。
     """
+    # Session 别名：payload 显式给的 account 优先；否则拿店铺名去反查别名
+    # （店铺名和别名经常不同名，见 :func:`_resolve_account_alias` 的说明）。
+    alias = _resolve_account_alias(opts.account or shop)
     cli = PddClient(
-        # Session 别名：优先 payload 给的 account，否则用店铺名（多数店铺同名）
-        account=opts.account or shop,
+        account=alias,
         auto_persist=False,
         session_path=opts.session_path,
     )
-    cli.load_session()
+    try:
+        cli.load_session()
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        # 把「文件不存在」翻译成「该用哪个别名」——原始报错只给路径，
+        # 用户看不出「店铺名 ≠ 账号别名」这层（2026-12-07 就是这样卡住的）。
+        available: list[str] = []
+        try:
+            from ..session.store import AccountStore
+
+            for meta in AccountStore().list_accounts():
+                label = meta.alias
+                if meta.shop_name and meta.shop_name != meta.alias:
+                    label += "（店铺名 %s）" % meta.shop_name
+                available.append(label)
+        except Exception:  # noqa: BLE001 — 列不出来就只报路径
+            pass
+        hint = "；已登记的账号：" + "、".join(available) if available else ""
+        raise PublishError(
+            "店铺「%s」解析出的账号别名是 %r，但读不到它的 Session 文件（%s）。%s\n"
+            "修法二选一：\n"
+            "  ① 同步浏览器 Cookie：python -m pdd session sync-browser --account \"%s=9222\"\n"
+            "  ② 直接用已登记的别名：--account %s"
+            % (
+                shop,
+                alias,
+                exc,
+                hint,
+                shop,
+                available[0].split("（")[0] if available else alias,
+            )
+        ) from exc
     cookies = len(list(cli.session.cookies))
-    logger.info("步骤:会话就绪 shop=%s Cookie=%d", shop, cookies)
+    logger.info("步骤:会话就绪 shop=%s alias=%s Cookie=%d", shop, alias, cookies)
+
+    # **会话过期自动刷新**。
+    # ``ensure_login`` 会先发一个只读探针（``/glide/v2/mms/query/...``），
+    # 登录态还在就什么都不做；被判 ``43001 会话已过期`` 才走「开浏览器 / 等登录 /
+    # 读短信验证码」那套流程，登完把新 Cookie 写回同一个 Session 文件。
+    # 不调它的话，Cookie 一旦过期整单直接失败（2026-12-07 真机踩到）。
+    if opts.auto_login:
+        try:
+            from ..login import PddLoginError, ensure_login
+
+            summary = ensure_login(
+                session_path=cli.session_path,
+                cdp_url=opts.cdp_url,
+                # **不要传 account=alias**：那个参数是「拼多多登录账号名」
+                # （手机号 / 登录 ID），不是 session 别名。传错会拿
+                # ``pdd_哇爱旗舰店`` 去当账号填进登录表单（2026-12-07 修正）。
+                # 不传时 ensure_login 自己读 PDD_LOGIN_ACCOUNT。
+                account=opts.login_account,
+                password=opts.login_password,
+                phone=opts.login_phone,
+            )
+            # ``ensure_login`` 返回 ``{ok, mode, session, cookie_count, token_present, probe}``：
+            #   mode=probe    —— 探针证明还有效，没登录
+            #   mode=reused   —— 磁盘 Session 可用
+            #   mode=browser  —— 开了浏览器重新登录
+            fresh = int(summary.get("cookie_count") or 0)
+            logger.info(
+                "步骤:登录探针 mode=%s ok=%s Cookie=%d->%d",
+                summary.get("mode"),
+                summary.get("ok", True),
+                cookies,
+                fresh or cookies,
+            )
+            # 只要 Cookie 数量变了（登录/刷新都可能变），就重新读一遍文件
+            if fresh and fresh != cookies:
+                cli.load_session()
+                cookies = len(list(cli.session.cookies))
+            elif summary.get("probe") is False:
+                logger.warning("步骤:登录探针未通过但也未刷新成功，继续尝试")
+        except PddLoginError as exc:
+            raise PublishError(
+                "店铺「%s」的登录态已失效，自动刷新也失败了：%s\n"
+                "手工兜底：python -m pdd session sync-browser --account \"%s=9222\""
+                % (shop, exc, shop)
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 — 探针本身出错不该阻断上架
+            logger.warning("步骤:登录探针异常（继续用现有 Cookie）%s: %s", type(exc).__name__, exc)
+
     if not cookies:
         raise PublishError(
-            f"店铺「{shop}」没有可用会话，先执行: python -m pdd session sync-browser --account \"{shop}=9222\""
+            "店铺「%s」的 Session 文件在，但里面没有 Cookie（alias=%r）。"
+            "重新同步一次：python -m pdd session sync-browser --account \"%s=9222\""
+            % (shop, alias, shop)
         )
     return cli
+
 
 
 def _with_anti(cli: PddClient, cdp_url: str | None, fn: Any) -> Any:

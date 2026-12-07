@@ -102,7 +102,12 @@ _SELECTORS = {
     ),
     "account_tab": (
         'text=账号登录',
+        'text=密码登录',
+        'text=账号密码登录',
         'div:has-text("账号登录")',
+        'div:has-text("密码登录")',
+        '[class*="accountLogin"]',
+        '[class*="passwordLogin"]',
     ),
     # 账号密码登录（主路径）
     "account": (
@@ -463,12 +468,28 @@ def _apply_password_login(
     每一步单独 try：DOM 变了就停在那一步并给人工提示，外面继续轮询 ``PASS_ID``。
     """
     steps: dict[str, Any] = {
+        "account_tab_clicked": False,
         "account_filled": False,
         "password_filled": False,
         "captcha_filled": False,
         "submit_clicked": False,
         "challenge_rounds": 0,
     }
+
+    # **先切到「账号登录」tab**。
+    # 拼多多登录页首屏默认是「扫码登录」，此时页面上根本没有账号/密码输入框，
+    # 直接 _try_fill 会全部超时失败，最后只留下「账号或密码输入框没找到」
+    # （2026-12-07 真机：自动化停在扫码页不动就是这个原因）。
+    # 切换是 SPA 内的，点完要等一小会儿让表单渲染出来。
+    tab_hit = _try_click(page, _SELECTORS["account_tab"], click_timeout_ms)
+    steps["account_tab_clicked"] = bool(tab_hit)
+    steps["account_tab_selector"] = tab_hit
+    if tab_hit:
+        time.sleep(0.9)
+    else:
+        # 没找到 tab 不代表一定在扫码页：有些灰度形态首屏就是账密表单，
+        # 所以这里只记录不返回，交给下面的 _try_fill 判定。
+        steps["account_tab_hint"] = "没找到「账号登录」tab，按首屏即表单继续尝试"
 
     steps["account_selector"] = _try_fill(page, _SELECTORS["account"], account, click_timeout_ms)
     steps["account_filled"] = bool(steps["account_selector"])

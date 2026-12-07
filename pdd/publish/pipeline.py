@@ -43,10 +43,22 @@ from __future__ import annotations
 # dataclass：参数对象，避免十几个关键字的函数签名。
 from dataclasses import dataclass, field
 
+# concurrent.futures：图片并发上传。
+#   ThreadPoolExecutor(max_workers=N)  → N 个线程同时跑上传任务
+#   as_completed(futures)              → 谁先传完先收谁（不阻塞在慢的那张上）
+#   Future.result()                    → 取结果，内部异常会在这里重新抛出
+# 为什么用线程而不是 asyncio：整条链路（requests / CookieJar / galerie）都是同步阻塞风格，
+# 改成 async 要重写 client 层；上传是 IO 密集型，线程池足够，GIL 在等网络时不占 CPU。
+import concurrent.futures
+
 # json：报告落盘。
 import json
 
-# logging：与 common.runlog 一致的 logger。
+# logging：标准库日志。这里只用来兜底，**真正输出走 common.runlog**。
+# 原因见下面 logger 的赋值——`logging.getLogger(__name__)` 会得到一个
+# `pdd.publish.pipeline` 的独立 logger，而 runlog 只配置 `app.*` 这一棵树，
+# 独立 logger 没人设级别，effective level 落到 root 的 WARNING，
+# 于是全链路 22 个 `logger.info("步骤:…")` 一条都打不出来。
 import logging
 
 # os：读 PDD_RATE_COOLDOWN_SEC（频控长冷却秒数）。
@@ -98,7 +110,19 @@ from .images import AssetImageError, split_asset_images
 # 运费模板名 → cost_template_id（先按店铺写死，渠道模板接口出来再换在线查）。
 from .freight import resolve_cost_template_id
 
-logger = logging.getLogger(__name__)
+# logger 必须走 common.runlog，不能直接 ``logging.getLogger(__name__)``。
+#
+# ``common.runlog.get_logger("pdd.publish.pipeline")`` 返回的是
+# ``logging.getLogger("app.pdd.publish.pipeline")``——runlog 只在 ``app``
+# 这一棵树下挂了 FileHandler/StreamHandler 并把级别设成 INFO。
+# 早先这里写的是 ``logging.getLogger(__name__)``（即 ``pdd.publish.pipeline``），
+# 那个 logger 不在 ``app`` 树下、没人给它设级别，effective level 就落回 root 的
+# WARNING，于是 ``logger.info("步骤:…")`` 全被丢弃：报告里 11 个步骤都有记录，
+# 日志里却只剩 ``draft`` 之后 368 秒的空白（2026-12-07 排查「耗时到底花在哪」
+# 时才发现）。改完之后每个步骤的耗时都能在 logs/pdd_publish/*.log 里按时间差读出来。
+from common.runlog import get_logger
+
+logger = get_logger("pdd.publish.pipeline")
 
 # 已经托管在拼多多图床的地址不需要再上传一次（省一次配额，也避免重复转码）。
 PDD_IMAGE_HOSTS = ("pfs.pinduoduo.com", "img.pddpic.com", "promo.pddpic.com")
@@ -180,7 +204,24 @@ class PublishOptions:
     # 逐张上传之间的等待（秒，随机区间）。一次性把几十张图打上去会回
     # 54001「操作太过频繁」；拼多多接口比抖店轻，1.5–3 秒足以把突发打散。
     # 设成 (0, 0) 关掉（批量测试用）。
+    #
+    # **并发模式下这个值失效**：多线程下「第 N 张再等」没有意义（线程本来就在
+    # 交替跑），等待时间改由 ``upload_concurrency`` 这个总闸控制。
     upload_interval_sec: tuple[float, float] = (1.5, 3.0)
+    # 图片并发上传的线程数（2026-12-07 加，杰哥要求「最多一次开 10 个并发」）。
+    #
+    # 为什么能并发：上传三段式里前两段在 ``mms.pinduoduo.com``（要 Cookie），
+    # 真正耗时的是第三段 ``file.pinduoduo.com/v3/store_image``——它是个纯文件域，
+    # 只认 ``upload_sign`` 不认登录态，所以多张图可以同时往里灌字节。
+    # 串行跑 22 张实测要 265 秒（占整单 88%），并发 10 后预期降到 40 秒上下。
+    #
+    # 取值：1 = 退化成原来的串行（保留这条路径便于排查风控问题）；
+    # 默认 10；环境变量 ``PDD_UPLOAD_CONCURRENCY`` 可覆盖。
+    # 不要盲目往上加：一次 20+ 个 TLS 连接打 ``file.pinduoduo.com`` 容易触发
+    # 连接层限流（``SSLError: UNEXPECTED_EOF_WHILE_READING``）。
+    upload_concurrency: int = field(
+        default_factory=lambda: _env_int("PDD_UPLOAD_CONCURRENCY", 10, low=1, high=32)
+    )
     # 图片传完到 save 之间的缓冲（秒，随机区间）。抖店默认等 60–120 秒再提交，
     # pdd 是纯接口、风控面小，默认 0；要和抖店同节奏时传 (60, 120)。
     post_upload_wait_sec: tuple[float, float] = (0.0, 0.0)
@@ -193,10 +234,29 @@ def _now() -> str:
 
 
 def _step(report: dict[str, Any], name: str, **detail: Any) -> None:
-    """往报告里追加一条步骤记录：批量排查时按 ``steps`` 顺序读即可。"""
+    """往报告里追加一条步骤记录：批量排查时按 ``steps`` 顺序读即可。
+
+    **耗时是自动补的**：每次调用记下当时的 ``time.monotonic()``，把「上一条步骤
+    到这一条」的间隔写进**上一条**的 ``elapsed_sec``。这样调用方不用在每个
+    ``_step`` 前后手工掐表（一条链路二十几个步骤，漏一个统计就废了），而报告里
+    拿到的又是真正「这一步干了多久」。
+
+    为什么用 ``monotonic`` 而不是 ``time.time()``：系统对时（NTP 校时）会让
+    ``time.time()`` 跳变，可能出现负数耗时；``monotonic`` 保证只增不减。
+
+    ``at`` 仍保留人类可读的墙钟时间，方便和平台侧日志对齐。
+    """
+    now_mono = time.monotonic()
+    previous = report.get("_last_step_mono")
+    steps = report.setdefault("steps", [])
+    if previous is not None and steps:
+        # 区间耗时记到上一条上：上一条是「开始」，这一条是「结束」
+        steps[-1]["elapsed_sec"] = round(now_mono - float(previous), 3)
+    report["_last_step_mono"] = now_mono
+
     entry = {"step": name, "at": _now()}
     entry.update(detail)
-    report.setdefault("steps", []).append(entry)
+    steps.append(entry)
     logger.info("步骤:%s %s", name, json.dumps(detail, ensure_ascii=False)[:400])
 
 
@@ -239,6 +299,24 @@ def _as_int(value: Any, *, key: str, default: int = 0) -> int:
         return int(float(str(value).strip()))
     except (TypeError, ValueError) as exc:
         raise PublishError(f"{key} 不是整数: {value!r}") from exc
+
+
+def _env_int(name: str, default: int, *, low: int, high: int) -> int:
+    """读整数型环境变量并夹到 ``[low, high]``；读不懂就用默认值。
+
+    为什么不用 ``int(os.getenv(...))``：环境变量是人工填的，写错（空串、
+    ``10个``、``1O``）不该让整单上架崩在 dataclass 默认值求值这一步——
+    默认值是在**导入模块时**求值的，那里抛异常会连 ``import`` 都过不去。
+    """
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        logger.warning("环境变量 %s=%r 不是整数，回退默认值 %d", name, raw, default)
+        return default
+    return max(low, min(high, value))
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -1231,6 +1309,74 @@ def _download(url: str, target: Path, *, headers: dict[str, str], timeout: float
     return target
 
 
+def _prepare_upload_item(
+    index: int,
+    text: str,
+    *,
+    options: PublishOptions,
+    tmp_dir_holder: list[Path | None],
+) -> Path | None:
+    """把一条待上传输入落成本地文件路径；已托管的 URL 返回 ``None``（无需上传）。
+
+    单独抽出来是为了让「准备本地文件」和「上传」两段可以在并发版里拆开跑：
+    下载远程图也是 IO，没必要卡在串行队列里，但下载目标目录要懒创建
+    （一个跑批里可能全是本地图，那就一次 mkdtemp 都不该发生）。
+    """
+    if text.startswith(("http://", "https://")):
+        if _is_pdd_hosted(text):
+            return None
+        if tmp_dir_holder[0] is None:
+            tmp_dir_holder[0] = Path(tempfile.mkdtemp(prefix="pdd-img-"))
+        suffix = Path(urlparse(text).path).suffix or ".jpg"
+        local = tmp_dir_holder[0] / f"img-{index}{suffix}"
+        _download(text, local, headers=options.download_headers)
+        return local
+
+    candidate = Path(text)
+    if options.asset_dir is not None and not candidate.is_absolute():
+        candidate = Path(options.asset_dir) / candidate
+    if not candidate.is_file():
+        raise PublishError(f"图片不存在: {text}")
+    return candidate
+
+
+def _upload_one(
+    index: int,
+    total: int,
+    local: Path,
+    *,
+    galerie: PddGalerie,
+    options: PublishOptions,
+    tail_jitter_sec: float = 0.0,
+) -> str:
+    """在某个工作线程里上传一张图，返回拼多多图床 URL。
+
+    只碰 ``galerie`` 自己的状态（``bucket_tag`` / ``file_host``），不改调用方的
+    循环变量，所以多线程同时进来是安全的：``bucket_tag`` 是**同一个值**反复写，
+    ``file_host`` 是「查到哪个用哪个」（各线程可能拿到不同 CDN 节点，都能用）。
+
+    ``tail_jitter_sec``：传完在本线程里随机等一小会儿再返回。**必须放在线程内**
+    ——放到调用方的 ``as_completed`` 循环里就变成串行等待了（12 张 × 0.25 秒
+    白等 3 秒，正是第一版踩的坑）。
+
+    异常不吞：``ThreadPoolExecutor`` 会把 ``Future.result()`` 处的异常重新抛出来，
+    上层据此知道是哪张图失败（日志里带 ``第 index+1/total 张``）。
+    """
+    galerie.bucket_tag = options.gallery_bucket_tag or galerie.bucket_tag
+    started = time.time()
+    url = galerie.upload_image(local)
+    logger.info(
+        "步骤:图片上传完成 第 %d/%d 张 %s 耗时 %.1fs",
+        index + 1,
+        total,
+        local.name,
+        time.time() - started,
+    )
+    if tail_jitter_sec > 0:
+        time.sleep(random.uniform(0, tail_jitter_sec))
+    return url
+
+
 def resolve_image_urls(
     images: list[str],
     *,
@@ -1242,47 +1388,108 @@ def resolve_image_urls(
 
     - 已经是 ``pfs.pinduoduo.com`` / ``img.pddpic.com`` 的地址直接复用；
     - 本地文件直接走三段式上传；
-    - 远程地址先下载到 ``asset_dir``，再上传（素材域名不同但接口一样）。
+    - 远程地址先下载到临时目录，再上传（素材域名不同但接口一样）。
 
-    每传完一张按 ``options.upload_interval_sec`` 随机歇一下：一口气连传几十张
-    会回 54001（操作太过频繁），而这步失败会拖垮整条上架。最后一张不等。
+    **并发上传（2026-12-07 加）**
+    ----------------------------
+    串行跑 22 张实测 265 秒，占了整单 88%——瓶颈全在这一步。三段式里前两段
+    （``get_signature`` / ``get_endpoint``）是毫秒级的小 JSON，第三段
+    ``v3/store_image`` 才是把几 MB 图片字节灌上去，所以真正值得并行的是它。
+    这里直接把整段 ``upload_image`` 丢进 ``ThreadPoolExecutor``：
+
+    - 并发数取 ``options.upload_concurrency``（默认 10，见该字段的说明）；
+    - **返回顺序与输入顺序严格一致**：先在结果数组里占好位，谁传完就往对应下标
+      回填，最后按序过滤掉空位——gallery 的第 N 张必须还是第 N 张；
+    - 并发 > 1 时不再按 ``upload_interval_sec`` 逐张 sleep（多线程下「第几张」
+      这个概念已经乱了），改为在**每张传完**后抖一下 0–0.5 秒，把尾部请求打散；
+    - 并发 = 1 时行为与改动前完全一致，方便排查风控。
+
+    哪一张失败整步就失败（上架少一张主图比整单失败更糟），错误信息里带上
+    第几张和第几张的文件名。
     """
-    out: list[str] = []
-    tmp_dir = None
+    concurrency = max(1, int(getattr(options, "upload_concurrency", 1) or 1))
     low, high = (options.upload_interval_sec or (0.0, 0.0))[:2]
     low, high = max(0.0, float(low)), max(0.0, float(high))
+    total = len(images)
+
+    # slots 用「下标 → URL」占位，保证输出顺序 = 输入顺序（并发完成顺序是乱的）
+    slots: list[str | None] = [None] * total
+    # 待上传项：(原下标, 本地文件路径)
+    pending: list[tuple[int, Path]] = []
+    tmp_dir_holder: list[Path | None] = [None]
+
+    # ── 第一段：分类 + 下载远程图（顺序做，模板目录只建一次）──────────
     for index, item in enumerate(images):
         text = str(item or "").strip()
         if not text:
             continue
-
-        if text.startswith(("http://", "https://")) and _is_pdd_hosted(text):
-            out.append(text)
-            continue
-
-        local: Path | None = None
-        if text.startswith(("http://", "https://")):
-            if tmp_dir is None:
-                tmp_dir = Path(tempfile.mkdtemp(prefix="pdd-img-"))
-            suffix = Path(urlparse(text).path).suffix or ".jpg"
-            local = tmp_dir / f"img-{index}{suffix}"
-            _download(text, local, headers=options.download_headers)
+        local = _prepare_upload_item(
+            index, text, options=options, tmp_dir_holder=tmp_dir_holder
+        )
+        if local is None:
+            slots[index] = text  # 已托管，直接复用
         else:
-            candidate = Path(text)
-            if options.asset_dir is not None and not candidate.is_absolute():
-                candidate = Path(options.asset_dir) / candidate
-            if not candidate.is_file():
-                raise PublishError(f"图片不存在: {text}")
-            local = candidate
+            pending.append((index, local))
 
-        galerie.bucket_tag = options.gallery_bucket_tag or galerie.bucket_tag
-        out.append(galerie.upload_image(local))
-        if high > 0 and index + 1 < len(images):
-            pause = random.uniform(low, max(low, high))
-            if pause > 0:
-                logger.info("步骤:上传间隔 %.1fs（第 %d/%d 张）", pause, index + 1, len(images))
-                time.sleep(pause)
-    return out
+    if not pending:
+        return [u for u in slots if u]
+
+    # ── 第二段：并发上传 ────────────────────────────────────────────
+    if concurrency <= 1 or len(pending) <= 1:
+        # 串行：保留原行为（含逐张 sleep），排查风控时按这个跑
+        for done, (index, local) in enumerate(pending, start=1):
+            slots[index] = _upload_one(
+                index, total, local, galerie=galerie, options=options
+            )
+            if high > 0 and done < len(pending):
+                pause = random.uniform(low, max(low, high))
+                if pause > 0:
+                    logger.info("步骤:上传间隔 %.1fs（%d/%d）", pause, done, len(pending))
+                    time.sleep(pause)
+        return [u for u in slots if u]
+
+    logger.info(
+        "步骤:图片并发上传 待传=%d 并发=%d（跳过逐张间隔）", len(pending), concurrency
+    )
+    started = time.time()
+    errors: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(concurrency, len(pending)),
+        thread_name_prefix="pdd-upload",
+    ) as pool:
+        future_map = {
+            pool.submit(
+                _upload_one,
+                index,
+                total,
+                local,
+                galerie=galerie,
+                options=options,
+                # 尾部抖动放在线程里并发进行，不能放到下面的收集循环（那会串行）
+                tail_jitter_sec=0.5,
+            ): (index, local)
+            for index, local in pending
+        }
+        for future in concurrent.futures.as_completed(future_map):
+            index, local = future_map[future]
+            try:
+                slots[index] = future.result()
+            except Exception as exc:  # noqa: BLE001 — 收集后统一报，同时保留其他张的结果
+                errors.append("第 %d 张 %s: %s: %s" % (index + 1, local.name, type(exc).__name__, exc))
+                logger.error("步骤:图片上传失败 第 %d/%d 张 %s %s", index + 1, total, local.name, exc)
+    elapsed = time.time() - started
+    logger.info(
+        "步骤:图片并发上传结束 成功=%d 失败=%d 耗时=%.1fs",
+        len(pending) - len(errors),
+        len(errors),
+        elapsed,
+    )
+    if errors:
+        raise PublishError(
+            "图片上传有 %d 张失败（并发=%d）：\n  %s"
+            % (len(errors), concurrency, "\n  ".join(errors[:10]))
+        )
+    return [u for u in slots if u]
 
 
 # ─────────────────────────────────────────────────────── 主流程
@@ -1808,8 +2015,42 @@ def publish_from_task_params(
 
 
 def dump_report(report: dict[str, Any], path: str | Path) -> Path:
-    """把报告写成 JSON（父目录自动建）。"""
+    """把报告写成 JSON（父目录自动建）。
+
+    落盘前做两件收尾：
+
+    1. 把最后一条步骤的耗时补上（否则最后一步永远停在 0，因为要等「下一条」
+       才能算出区间）；
+    2. 删掉 ``_last_step_mono`` 这类以下划线开头的内部记账字段——它们是
+       ``time.monotonic()`` 的瞬时值，对读报告的人没有意义，留着只会让人以为
+       那是业务字段。
+    """
+    report.pop("_last_step_mono", None)
+    steps = report.get("steps") or []
+    if steps and "elapsed_sec" not in steps[-1]:
+        # 最后一步没有「下一条」来收尾，用 started_at→finished_at 兜个底
+        try:
+            started = _parse_at(report.get("started_at"))
+            finished = _parse_at(report.get("finished_at"))
+            if started and finished and finished >= started:
+                steps[-1]["elapsed_sec"] = round((finished - started).total_seconds(), 3)
+        except Exception:  # noqa: BLE001 — 兜底失败就留空，不影响主报告
+            pass
+
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return target
+
+
+def _parse_at(value: Any) -> Any:
+    """把 ``_now()`` 产出的 ISO 字符串解析回 ``datetime``；解析不了返回 ``None``。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
