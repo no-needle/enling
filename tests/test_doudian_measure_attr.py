@@ -2,16 +2,19 @@
 
 from doudian.publish.measure_attr import (
     build_measure_property_values,
+    format_measure_percent,
     parse_composition_map,
     percent_as_decimal,
 )
 from doudian.publish.pipeline import _resolve_publish_properties
 
 
-def test_percent_as_decimal_forces_one_place():
+def test_format_measure_percent_matches_yingdao():
+    # 影刀成功包整数写 "20"；带小数才保留小数位。
+    assert format_measure_percent("20") == "20"
+    assert format_measure_percent("20%") == "20"
+    assert format_measure_percent(50.5) == "50.5"
     assert percent_as_decimal("20") == "20.0"
-    assert percent_as_decimal("20%") == "20.0"
-    assert percent_as_decimal(50.5) == "50.5"
 
 
 def test_parse_composition_from_json_string_and_dict():
@@ -37,8 +40,10 @@ def test_build_measure_rows_match_yingdao_shape():
     assert first["measure_info"]["template_id"] == 873
     values = first["measure_info"]["values"]
     assert values[0]["value"] == "聚酰胺纤维（锦纶/尼龙）"
-    assert values[1]["value"] == "20.0"
+    # 与 value_name 数字同串，不能是 "20.0"。
+    assert values[1]["value"] == "20"
     assert values[1]["unit_name"] == "%"
+    assert first["value_name"] == f"{values[0]['value']}{values[1]['value']}%"
 
 
 def test_resolve_properties_uses_measure_info_not_diy_json():
@@ -75,5 +80,6 @@ def test_resolve_properties_uses_measure_info_not_diy_json():
     assert len(rows) == 3
     assert all("measure_info" in row for row in rows)
     assert all(row.get("diy_type") is None for row in rows)
-    assert rows[0]["measure_info"]["values"][1]["value"] == "20.0"
+    assert rows[0]["measure_info"]["values"][1]["value"] == "20"
+    assert rows[0]["value_name"] == "聚酰胺纤维（锦纶/尼龙）20%"
     assert '{"聚酰胺' not in str(rows)

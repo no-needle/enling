@@ -25,7 +25,7 @@
 ------
 - 规格图写入 ``spec_values.img_url``（对齐影刀成功包）；若仍返回
   ``10013 不支持设置SKU图``，去掉 ``sku_pic`` 后重试一次
-- 面料等成分映射走 ``measure_info``（占比一位小数），禁止整段 JSON DIY
+- 面料等成分映射走 ``measure_info``（占比与 value_name 同串，对齐影刀），禁止整段 JSON DIY
 - ``previewDetail`` 易 ``10001010A`` → 运费优先显式 ID / 名称映射
 """
 

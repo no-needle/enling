@@ -4,8 +4,9 @@
 背景
 ----
 飞书「面料材质」常是 ``{"纤维名": "20", ...}`` 或同形 JSON 字符串。
-若整段 JSON 当 DIY ``value_name`` 提交，抖店会报 10013「必须填写小数」。
-影刀网页成功包拆成多条 ``measure_info``（模板 873：成分名 + 占比%）。
+若整段 JSON 当 DIY ``value_name`` 提交，抖店会报 10013「必须填写小数」
+或「必须与 measure_info 匹配」。影刀成功包拆成多条 ``measure_info``
+（模板 873：成分名 + 占比%）。
 
 本模块不绑死「面料材质」四个字：只要值能解析成「名称 → 数值占比」映射，
 就按度量结构提交；schema 若带 measure 模板则优先用模板里的 id。
@@ -13,7 +14,8 @@
 相关知识点
 ----------
 - ``measure_info.template_id`` / ``module_id`` / ``unit_id`` 来自 getSchema additions
-- 占比在 measure 里写成一位小数（``20.0``），满足「必须填写小数」
+- 影刀成功包：占比整数写 ``"20"``（不是 ``"20.0"``），且与 ``value_name`` 里的数字
+  **同一串字**；平台会把 measure 拼成「名称+占比+%」再和 ``value_name`` 比对
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ __all__ = [
     "DEFAULT_COMPOSITION_TEMPLATE",
     "build_measure_property_values",
     "extract_measure_template",
+    "format_measure_percent",
     "parse_composition_map",
     "percent_as_decimal",
 ]
@@ -49,8 +52,23 @@ _PERCENT_IN_NAME = re.compile(
 )
 
 
+def format_measure_percent(raw: Any) -> str:
+    """占比写成与影刀成功包一致的文本。
+
+    整数 ``20`` → ``"20"``；带小数 ``50.5`` → ``"50.5"``。
+    同一串字同时用于 ``measure_info.values[].value`` 和 ``value_name``，
+    避免出现 ``value_name=20%`` / measure=``20.0`` 对不上。
+    """
+    text = str(raw).strip().rstrip("%").strip()
+    value = float(text)
+    if value == int(value):
+        return str(int(value))
+    # 去掉多余尾零，保留真实小数位（50.50 → 50.5）。
+    return f"{value:.10f}".rstrip("0").rstrip(".")
+
+
 def percent_as_decimal(raw: Any) -> str:
-    """占比统一成一位小数字符串，避免接口拒整数。"""
+    """兼容旧调用：返回一位小数。新组包请用 ``format_measure_percent``。"""
     text = str(raw).strip().rstrip("%").strip()
     value = float(text)
     return f"{value:.1f}"
@@ -202,13 +220,12 @@ def build_measure_property_values(
         fiber = str(name).strip()
         if not fiber:
             continue
-        decimal_pct = percent_as_decimal(pct)
-        display_pct = decimal_pct.rstrip("0").rstrip(".") if "." in decimal_pct else decimal_pct
-        # value_name 与成功包一致用「名称 + 占比%」；measure 内占比强制小数。
+        # 对齐影刀成功包：measure 里的占比与 value_name 数字必须逐字相同。
+        pct_text = format_measure_percent(pct)
         rows.append(
             {
                 "value_id": "",
-                "value_name": f"{fiber}{display_pct}{tpl['unit_name']}",
+                "value_name": f"{fiber}{pct_text}{tpl['unit_name']}",
                 "measure_info": {
                     "template_id": int(tpl["template_id"]),
                     "values": [
@@ -222,7 +239,7 @@ def build_measure_property_values(
                             "module_id": int(tpl["percent_module_id"]),
                             "prefix": "",
                             "suffix": "",
-                            "value": decimal_pct,
+                            "value": pct_text,
                             "unit_id": int(tpl["unit_id"]),
                             "unit_name": str(tpl["unit_name"]),
                         },

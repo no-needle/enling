@@ -7,13 +7,13 @@ Chrome 136+ 对**默认 User Data** 禁用 DevTools（含 Playwright
 ``remote-debugging-pipe``），不能直接 ``launch_persistent_context`` 日常目录。
 
 做法：首次（或显式强制）把日常 ``Default`` 拷到 ``.chrome_automation_profile``，
-再用 Playwright 持久打开这份拷贝，并带 ``--remote-debugging-port``（与
+再启动独立的自动化 Chrome，并带 ``--remote-debugging-port``（与
 ``CHROME_CDP`` 对齐），供蜂鸟换票等 ``connect_over_cdp`` 附着同一进程。
 登录态写在该目录里，**下次应复用**，不要每次强制从日常 Chrome 覆盖。
 
 同步开关 ``DOUDIAN_CHROME_SYNC_PROFILE``：
 - 默认 / ``0``：仅当自动化目录尚无 ``Default`` 时同步一次
-- ``1``：每次启动强制覆盖（会丢掉 profile 内已保存的登录，仅在要「重新灌日常态」时用）
+- ``1``：仅在新启动 Chrome 时强制覆盖（会丢掉 profile 内已保存的登录，仅在要「重新灌日常态」时用）
 
 降低「被控制」指纹（默认开启）
 ------------------------------
@@ -29,7 +29,7 @@ Chrome 会顶栏黄条提示「不受支持的命令行标记」。
 约束
 ----
 - 若要从日常同步：请先完全退出日常 Chrome
-- 关闭本运行时时会关掉自动化那扇窗；日常 Chrome 可之后再开
+- 正常上架结束只释放 Playwright 连接，Chrome 和抖店标签保留给下一单
 
 标准库 / 第三方
 --------------
@@ -43,11 +43,16 @@ import os
 # Path：profile。
 from pathlib import Path
 
+# urlsplit 按域名解析标签页，防止把其它业务的页面当成抖店。
+from urllib.parse import urlsplit
+
 # typing：摘要。
 from typing import Any
 
 from common.browser.launch import (
+    ChromeLaunchError,
     chrome_profile_locked,
+    ensure_chrome_cdp,
     find_chrome_executable,
     parse_cdp_port,
     probe_cdp,
@@ -163,7 +168,7 @@ def build_persistent_launch_kwargs(
 
 
 class DoudianPublishBrowser:
-    """持有「日常登录态拷贝」的 Playwright persistent context。"""
+    """在统一自动化 Chrome 中取用抖店标签，任务结束释放连接。"""
 
     def __init__(
         self,
@@ -208,6 +213,12 @@ class DoudianPublishBrowser:
         log = get_logger("doudian.browser.runtime")
         profile = Path(self.user_data_dir)
 
+        cdp = self.cdp_url = resolve_cdp_url()
+        # 先附着已启动的统一 Chrome，避免同步 profile 时触碰运行中的登录态。
+        if probe_cdp(cdp):
+            log.info("步骤:复用已启动的抖店自动化 Chrome cdp=%s", cdp)
+            return self._open_via_cdp(cdp)
+
         if self.sync_from_daily:
             try:
                 self._last_sync = sync_daily_default_profile(profile)
@@ -220,23 +231,22 @@ class DoudianPublishBrowser:
                 self._last_sync.get("elapsed_sec"),
             )
 
-        cdp = resolve_cdp_url()
-        self.cdp_url = cdp
-        locked = chrome_profile_locked(profile)
-        if locked:
-            # 同目录已被占用：若统一 CDP 已通，附着同一进程（勿再 launch 抢锁）
+        if chrome_profile_locked(profile):
+            # 同一 profile 被占用时，只允许附着，避免第二个进程抢目录。
             if probe_cdp(cdp):
-                log.info(
-                    "步骤:自动化 profile 已占用且 CDP 可用，改为附着 cdp=%s profile=%s",
-                    cdp,
-                    profile,
-                )
                 return self._open_via_cdp(cdp)
-            raise BrowserLoginError(
-                "自动化 Chrome 目录仍被占用，且统一 CDP 不可用，无法附着。"
-                "请关闭相关 Chrome 后重试，或确认 CHROME_CDP / DOUDIAN_CHROME_CDP "
-                f"指向已开调试口的自动化窗。\nuser_data_dir={profile}\ncdp={cdp}"
-            )
+            raise BrowserLoginError("自动化 Chrome 目录被占用，但统一 CDP 不可用")
+
+        if not self.headless:
+            try:
+                # 独立进程不归 Playwright 管理，释放当前任务连接后仍能接下一单。
+                ensure_chrome_cdp(
+                    cdp, user_data_dir=profile, prefer_default_profile=False,
+                )
+            except ChromeLaunchError as exc:
+                raise BrowserLoginError(str(exc)) from exc
+            log.info("步骤:启动常驻抖店自动化 Chrome cdp=%s profile=%s", cdp, profile)
+            return self._open_via_cdp(cdp)
 
         try:
             from playwright.sync_api import sync_playwright
@@ -284,6 +294,16 @@ class DoudianPublishBrowser:
         self._page = pages[0] if pages else self._context.new_page()
         return self
 
+    def _select_cdp_page(self):
+        """只复用抖店页或空标签，保留同窗其他业务正在使用的页面。"""
+        pages = [page for page in self._context.pages if not page.is_closed()]
+        home_host = urlsplit(self.home_url).hostname
+        for page in pages:
+            host = urlsplit(page.url).hostname
+            if host and (host == home_host or host == "fxg.jinritemai.com" or host == "fxg-sso.jinritemai.com"):
+                return page
+        return next((page for page in pages if page.url == "about:blank"), None) or self._context.new_page()
+
     def _open_via_cdp(self, cdp: str) -> "DoudianPublishBrowser":
         """profile 已由带调试口的自动化 Chrome 占用时，CDP 附着复用。"""
         try:
@@ -303,8 +323,7 @@ class DoudianPublishBrowser:
                 )
             self._context = contexts[0]
             self._attached_via_cdp = True
-            pages = list(self._context.pages)
-            self._page = pages[0] if pages else self._context.new_page()
+            self._page = self._select_cdp_page()
         except BrowserLoginError:
             self.close()
             raise

@@ -55,7 +55,11 @@ from ..browser.auth import ensure_login as doudian_ensure_login
 from ..browser.auth import switch_shop as doudian_switch_shop
 from ..browser.login import BrowserLoginError, resolve_home_url
 from ..browser.runtime import DoudianPublishBrowser
-from ..browser.shop_switch import read_current_shop_name, resolve_shop_name
+from ..browser.shop_switch import (
+    read_current_shop_name,
+    resolve_shop_name,
+    shop_name_matches,
+)
 from .feishu.assets import AssetError, prepare_product_assets
 from .feishu.load import (
     DoudianFeishuLoader,
@@ -146,17 +150,9 @@ def _verify_publish_shop(
             rpa_action(page.goto, resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
 
         current = current_shop()
-        matches = current == target
-        if not response_shop and not matches:
-            # 页面顶栏可能把店铺类型和营业标签拼在完整店名后，只接受已知的附加文字。
-            display_name = " ".join(current.split())
-            expected = " ".join(target.split())
-            allowed = {expected, f"{expected} 正常营业"}
-            for shop_type in ("旗舰店", "专卖店", "专营店"):
-                if expected.endswith(shop_type):
-                    allowed.update({f"{expected} {shop_type}", f"{expected} {shop_type} 正常营业"})
-            matches = display_name in allowed
-        if not matches:
+        # 与切店同一套：页面顶栏常把「专卖店 / 正常营业 / 店铺信息」整段拼进来，
+        # 不能要求整串相等；任务店名出现在当前文案里即视为同一家。
+        if not shop_name_matches(current, target):
             raise AutoPublishError(f"无法确认上架店铺，任务店铺={target}，当前店铺={current or '未识别'}")
     finally:
         page.remove_listener("response", capture_shop_response)
