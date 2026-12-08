@@ -57,6 +57,7 @@ __all__ = [
     "Sku",
     "GoodsDraft",
     "GoodsCommit",
+    "minimal_submit_body",
     "cents_to_yuan",
     "yuan_to_cents",
 ]
@@ -517,6 +518,60 @@ def build_body(draft: GoodsDraft) -> dict[str, Any]:
     if draft.prefill_white_pic:
         overrides["prefillWhitePic"] = draft.prefill_white_pic
     return _build_template_body(overrides)
+
+
+def minimal_submit_body(
+    body: dict[str, Any],
+    *,
+    is_onsale: bool = True,
+    crawler_info: str = "",
+) -> dict[str, Any]:
+    """把整包 edit body 裁成 ``commit/submit`` 真正要的 6 个字段。
+
+    **为什么不能直接拿 157 字段去 submit**（2026-12-07 抓包对照）
+
+    前端点「提交」时，``/glide/v2/mms/edit/commit/submit`` 的 body 只有::
+
+        {
+          "goods_commit_id": "208155199979",
+          "goods_id": 1039372408265,
+          "is_onsale": true,
+          "third_type": 0,
+          "if_allow_submit_mall_checking": true,
+          "crawlerInfo": "<与 anti-content 头相同的串>"
+        }
+
+    而 ``/glide/mms/goodsCommit/action/edit`` 才是 157 字段的整包回传。
+    两个接口职责不同：edit 负责「把表单存下来」，submit 负责「按已存的单子提交」。
+
+    早先我们把同一份 157 字段 body 同时发给两个接口。多带的字段里
+    ``check_status`` / ``is_draft`` 这类**状态位**会被服务端当成本次操作要写的值，
+    于是 submit 阶段又把商品状态改了一遍——提交后状态不对，但接口回 success=true，
+    排查时没有任何线索。
+
+    :param body: ``build_body`` 产出的整包 body（取 id 和 third_type 用）
+    :param is_onsale: **是不是「真发布」**。这个字段直接决定提交后的商品状态：
+
+        - ``True``  → 发布上架（2026-12-08 手动点击抓包确认：用户点「发布」时传 true）
+        - ``False`` → 只提交成草稿/待审，商品留在后台不进审核队列
+
+        早先默认传 ``False``（当时以为「提交 = 提交审核」），结果上架流程跑完全程、
+        ``submitted=true``，但店里商品一直停在草稿态——手动去后台点「发布」
+        立刻就能上。**所以默认值改成 True**。
+
+    :param crawler_info: 抓包里 ``crawlerInfo`` 与请求头 ``anti-content`` **完全一致**。
+        不传也能过（服务端不校验），对齐前端时把当前 anti-content 传进来。
+    """
+    result: dict[str, Any] = {
+        "goods_commit_id": str(body.get("goods_commit_id") or ""),
+        "goods_id": int(body.get("goods_id") or 0),
+        "is_onsale": bool(is_onsale),
+        "third_type": int(body.get("third_type") or 0),
+        "if_allow_submit_mall_checking": True,
+    }
+    if crawler_info:
+        result["crawlerInfo"] = crawler_info
+    return result
 
 
 class GoodsCommit:

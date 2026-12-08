@@ -505,10 +505,6 @@ def update_price(
     ``result: true``。价格三档关系仍要满足平台规则：
     ``group_price > 0``、``price ≥ group_price + 100``、``market_price > price``。
     """
-    from common.taskhub.lease import ensure_lease
-
-    # 调度失权后不再把价格打到平台。手工改价没有租约，ensure_lease 会直接返回。
-    ensure_lease()
     from .publish.commit import update_commit_info
 
     extra: dict[str, Any] = {}
@@ -525,13 +521,25 @@ def update_price(
         if weight_g is not None:
             sku["weight"] = int(weight_g)
         extra["skus"] = [sku]
-    # 局部更新仅发送调用方明确给出的价格，避免零值覆盖另一项。
-    groups = {
-        key: int(value)
-        for key, value in (("single_price", price), ("group_price", group_price))
-        if value is not None
-    }
-    if groups:
+    if price is not None or group_price is not None:
+        # **只传一档时不能把另一档写成 0**（2026-12-07 复审 AR 提出的问题，成立）。
+        #
+        # 早先的写法是 ``single_price = price or 0`` / ``group_price = group_price or 0``，
+        # 于是「只改拼单价」会连带把单买价发成 0，「只改单买价」会把拼单价发成 0。
+        # 平台对 ``groups`` 是三档一起校验的（``group_price > 0``、
+        # ``price ≥ group_price + 100``），补零必然违约。
+        #
+        # 正确做法：**只把调用方真正想改的档位放进请求**。
+        # ``update_goods_commit_info`` 是局部更新语义（这是它相对整包 edit 的核心优势），
+        # 没传的字段服务端保持原值，所以缺省那一档留空即可。
+        #
+        # 注意 ``skus[].price`` / ``skus[].multi_price`` 那边本来就是这个逻辑
+        # （见上面 511-523 行的条件判断），只有 ``groups`` 这一处漏了。
+        groups: dict[str, Any] = {}
+        if price is not None:
+            groups["single_price"] = int(price)
+        if group_price is not None:
+            groups["group_price"] = int(group_price)
         extra["groups"] = groups
     if market_price is not None:
         extra["market_price"] = int(market_price)

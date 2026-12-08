@@ -302,6 +302,41 @@ def _ensure_browser(opts: AutoRunOptions, *, shop: str) -> dict[str, Any]:
         return {"launched": False, "cdp_url": opts.cdp_url}
 
 
+def _strip_channel_suffix(text: str) -> str:
+    """剥掉店铺名里带的**渠道后缀**，返回纯店铺名。
+
+    为什么需要
+    ----------
+    飞书「销售店铺」列经常把渠道一起写进去：
+
+        哇爱旗舰店_拼多多
+        哇爱旗舰店-拼多多
+
+    但 ``AccountStore`` 里登记的 shop_name 是 ``哇爱旗舰店``（不带渠道）。
+    直接拿带后缀的串去匹配必然对不上，``normalize_alias`` 又会把它原样拼成
+    ``pdd_哇爱旗舰店_拼多多``，然后报 ``session file not found``
+    （2026-12-08 踩到）。
+
+    只剥**已知渠道后缀**，不做模糊删除：店铺名本身可能就含下划线或数字，
+    乱删会误伤。剥完是空串时保留原值。
+    """
+    value = str(text or "").strip()
+    if not value:
+        return value
+    for suffix in (
+        "_拼多多", "-拼多多", "拼多多",
+        "_抖音", "-抖音", "抖音",
+        "_抖店", "-抖店", "抖店",
+        "_天猫", "-天猫", "天猫",
+        "_淘宝", "-淘宝", "淘宝",
+        "_快手", "-快手", "快手",
+        "_小红书", "-小红书", "小红书",
+    ):
+        if value.endswith(suffix) and len(value) > len(suffix):
+            return value[: -len(suffix)].strip(" -_")
+    return value
+
+
 def _resolve_account_alias(query: str) -> str:
     """把「店铺名 / 别名 / 显示名」解析成 ``AccountStore`` 认可的那个别名。
 
@@ -334,26 +369,80 @@ def _resolve_account_alias(query: str) -> str:
 
         store = AccountStore()
         # ① 别名精确命中：直接用（返回**归一化后**的写法，保证日志里看到的是
-        #    磁盘上真名，而不是用户随手写的简写）
-        if store.exists(text):
-            return normalize_alias(text)
+        #    磁盘上真名，而不是用户随手写的简写）。
+        #
+        #    先试原串，再试「剥掉渠道后缀」的串。顺序很重要：
+        #    ``哇爱旗舰店_拼多多`` 归一化后是 ``pdd_哇爱旗舰店_拼多多``（不存在），
+        #    剥掉 ``_拼多多`` 得 ``哇爱旗舰店`` → ``pdd_哇爱旗舰店``（存在）。
+        #    2026-12-08 漏了这一步，直接报 session file not found。
+        for probe in (text, _strip_channel_suffix(text)):
+            if probe and store.exists(probe):
+                return normalize_alias(probe)
         # ② 按店铺名 / 显示名反查别名（大小写与空格差异也容忍）。
         #    注意 ``shop_name`` 存的是后台店铺名（``哇爱旗舰店``，没有横杠），
         #    和别名（``pdd_哇爱-旗舰店``）本来就不是一个东西，所以必须反查。
-        target = text.replace(" ", "").lower()
-        for meta in store.list_accounts():
-            for candidate in (meta.alias, meta.display_alias, meta.shop_name):
-                if candidate and candidate.replace(" ", "").lower() == target:
-                    logger.info(
-                        "步骤:账号解析 %r -> 别名 %r（按 %r 命中）",
-                        text,
-                        meta.alias,
-                        candidate,
-                    )
-                    return meta.alias
+        #
+        #    **还要再试一次「剥掉渠道后缀」的写法**：飞书「销售店铺」常写成
+        #    ``哇爱旗舰店_拼多多``，而登记的 shop_name 是 ``哇爱旗舰店``。
+        #    2026-12-08 就是因为没剥后缀，报 session file not found。
+        for probe in (text, _strip_channel_suffix(text)):
+            if not probe:
+                continue
+            target = probe.replace(" ", "").lower()
+            for meta in store.list_accounts():
+                for candidate in (meta.alias, meta.display_alias, meta.shop_name):
+                    if candidate and candidate.replace(" ", "").lower() == target:
+                        logger.info(
+                            "步骤:账号解析 %r -> 别名 %r（按 %r 命中）",
+                            text,
+                            meta.alias,
+                            candidate,
+                        )
+                        return meta.alias
     except Exception as exc:  # noqa: BLE001 — 解析失败就退回原值，让上层报原始错误
         logger.warning("步骤:账号解析失败（沿用原值 %r）%s: %s", text, type(exc).__name__, exc)
     return text
+
+
+def _make_sms_code_provider(phone: str | None):
+    """给 ``ensure_login(code_provider=...)`` 造一个「查库取短信验证码」的回调。
+
+    拼多多账号登录的完整链路是**三段**，任一段都可能拦人：
+
+    1. 账号 + 密码
+    2. **图形验证码**——由 ``pdd.login.default_captcha_solver`` 截图后送云码
+       （``common.jfbym``）识别，不需要这里插手；
+    3. **短信二次验证**——即本函数负责的那段。
+
+    第 3 段以前是空的（``code_provider=None``），所以登录一旦弹短信就只能等到
+    超时，然后报「自动刷新也失败了」。现在接上公共接码 ``common.sms``：
+    它轮询 MySQL 里的接码表，只认「点获取验证码之后」收到的新短信，
+    默认 10 次 × 6 秒，够覆盖运营商延迟。
+
+    :param phone: 接收验证码的手机号（``PDD_LOGIN_PHONE``）。为空时返回 None——
+        没有手机号查库无从谈起，让 ``ensure_login`` 保持原来的「等人手动输」行为。
+    :return: 无参回调，返回验证码字符串；取不到返回空串
+        （``_apply_sms_verify`` 会按「没拿到」处理，不会把空串填进输入框）。
+    """
+    target = str(phone or "").strip()
+    if not target:
+        return None
+
+    def _provider() -> str:
+        try:
+            from common.sms import wait_sms_code
+
+            code = wait_sms_code(target) or ""
+            if code:
+                logger.info("步骤:短信接码成功 phone=%s code=****", target[-4:])
+            else:
+                logger.warning("步骤:短信接码未取到 phone=%s", target[-4:])
+            return code
+        except Exception as exc:  # noqa: BLE001 — 接码失败不该中断登录流程
+            logger.warning("步骤:短信接码异常 %s: %s", type(exc).__name__, exc)
+            return ""
+
+    return _provider
 
 
 def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
@@ -456,6 +545,18 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
         try:
             from ..login import PddLoginError, ensure_login
 
+            # 短信验证码来源：**数据库接码**（``common.sms.wait_sms_code``）。
+            #
+            # 为什么必须显式传：``ensure_login`` 的 ``code_provider`` 默认 None，
+            # 不传的话登录遇到短信二次验证只能干等到超时，最后走人工兜底——
+            # 等于「自动登录」只做了一半（2026-12-08 补上）。
+            #
+            # 只在有手机号时才构造：没手机号无从查库。接码内部自带轮询
+            # （默认 10 次 × 6 秒）和「只认点击之后的新短信」时间窗，
+            # 所以直接包成同步回调即可。
+            _login_phone = opts.login_phone or (os.getenv("PDD_LOGIN_PHONE") or "").strip() or None
+            _code_provider = _make_sms_code_provider(_login_phone)
+
             summary = ensure_login(
                 session_path=cli.session_path,
                 cdp_url=opts.cdp_url,
@@ -465,7 +566,10 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
                 # 不传时 ensure_login 自己读 PDD_LOGIN_ACCOUNT。
                 account=opts.login_account,
                 password=opts.login_password,
-                phone=opts.login_phone,
+                phone=_login_phone,
+                # 图形验证码由 ensure_login 默认的 cloud-code 识别处理；
+                # 这里补的是**短信验证码**（二次验证），两者是不同环节。
+                code_provider=_code_provider,
                 # **浏览器没登录就强制登录**，别让 ``mode=reuse`` 短路掉。
                 # ``ensure_login`` 的 reuse 判据是「磁盘 Cookie 的 HTTP 探针有效」，
                 # 而我们要的是「**浏览器里**已登录」（anti-content 从浏览器抓）。

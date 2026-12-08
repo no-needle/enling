@@ -135,9 +135,22 @@ _SELECTORS = {
         'text=发送验证码',
     ),
     "submit": (
+        # 顺序=优先级。拼多多不同弹层/不同版本的提交按钮文案不一样：
+        #   账号密码登录页 → 「登录」
+        #   短信二次验证弹层 → 「确定」/「确认」/「验证」
+        #   部分新版只有一个箭头图标 → 用 type=submit 兜
+        'button[type="submit"]',
         'button:has-text("登录")',
         'div[role="button"]:has-text("登录")',
+        'button:has-text("确定")',
+        'button:has-text("确认")',
+        'button:has-text("验证")',
+        'button:has-text("提交")',
+        'div[role="button"]:has-text("确定")',
+        'div[role="button"]:has-text("确认")',
         'text=登录',
+        'text=确定',
+        'text=确认',
     ),
     "refresh_captcha": (
         "text=点击刷新",
@@ -346,12 +359,33 @@ def _try_fill(page: Any, selectors: tuple[str, ...], value: str, timeout_ms: int
 
 
 def _try_click(page: Any, selectors: tuple[str, ...], timeout_ms: int = 8000) -> str | None:
-    """按候选选择器逐个试点击，返回命中的选择器。"""
+    """按候选选择器逐个试点击，返回命中的选择器。
+
+    **两段式点击**（2026-12-08 修正）：先按原样 ``page.click(sel)``，失败再用
+    ``locator(sel).first.click()`` 兜一次。
+
+    为什么需要第二段：``page.click`` 是 **strict 模式**——一个选择器如果匹配到
+    多个元素（``text=登录`` 会同时命中页面顶部的「账号登录」页签、「欢迎登录」
+    标题和真正的登录按钮），它直接抛 strict violation，而不是点第一个。
+    于是 ``_apply_sms_verify`` 填完验证码后点不动登录按钮，函数返回
+    ``submit_clicked=False``，表现就是「验证码填进去了但没提交」。
+
+    ``.first`` 是 Playwright 的「取第一个匹配」语义，正好符合我们要的行为：
+    候选选择器按优先级排好，第一个匹配到的通常就是目标元素。常见文案切换
+    （「登录」/「确定」/「确认」）靠 ``_SELECTORS`` 里的顺序保证命中。
+    """
     for selector in selectors:
         try:
             page.click(selector, timeout=timeout_ms)
             return selector
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — strict violation / 未命中，进第二段
+            pass
+        try:
+            locator = page.locator(selector)
+            if locator.count() > 0:
+                locator.first.click(timeout=timeout_ms)
+                return f"{selector} >> first"
+        except Exception:  # noqa: BLE001 — 换下一个候选
             continue
     return None
 
@@ -570,14 +604,28 @@ def _apply_sms_verify(
     与抖店 `doudian/browser/phone_login.py` 用的是同一套公共接码。
     """
     steps: dict[str, Any] = {"sms_required": False, "code_filled": False}
+
+    # 先给页面一点时间把短信验证框渲染出来。
+    #
+    # 调用方（``browser_login``）是在 ``_apply_password_login`` 刚点完登录后
+    # 紧接着调本函数的，此时短信验证弹层往往还在动画/请求里，立刻找选择器
+    # 会命中 0 个，函数直接返回 ``sms_required=False``，看起来像「没弹短信」，
+    # 实际是查得太早。这里最多等 6 秒（12 × 500ms），出现了就往下走。
     selector = None
-    for candidate in _SELECTORS["sms_code"]:
+    for _ in range(12):
+        for candidate in _SELECTORS["sms_code"]:
+            try:
+                if page.locator(candidate).count() > 0:
+                    selector = candidate
+                    break
+            except Exception:  # noqa: BLE001
+                continue
+        if selector:
+            break
         try:
-            if page.locator(candidate).count() > 0:
-                selector = candidate
-                break
-        except Exception:  # noqa: BLE001
-            continue
+            page.wait_for_timeout(500)
+        except Exception:  # noqa: BLE001 — 页面跳走了就不用等了
+            break
     if not selector:
         return steps
 
@@ -597,9 +645,30 @@ def _apply_sms_verify(
 
     filled = _try_fill(page, (selector,), code, click_timeout_ms)
     steps["code_filled"] = bool(filled)
-    if filled:
-        steps["submit_selector"] = _try_click(page, _SELECTORS["submit"], click_timeout_ms)
-        steps["submit_clicked"] = bool(steps["submit_selector"])
+    if not filled:
+        steps["hint"] = "验证码已取到但没能填进输入框，请手动输入"
+        return steps
+
+    # 填完必须**立刻点提交**，否则验证码留在框里、页面不会往下走。
+    # 2026-12-08 之前这里点不动的原因在 ``_try_click``：``text=登录`` 一次命中
+    # 多个元素，Playwright strict 模式直接抛错，候选全挂后静默返回 None。
+    steps["submit_selector"] = _try_click(page, _SELECTORS["submit"], click_timeout_ms)
+    steps["submit_clicked"] = bool(steps["submit_selector"])
+
+    # 点完给页面一点时间反应，再回读一次「验证码框还在不在」。
+    # 还在 = 这次提交没被接受（码错了 / 按钮点到了别处），把情况记进 steps
+    # 让上层日志能看出来，而不是干等 600 秒超时。
+    if steps["submit_clicked"]:
+        try:
+            page.wait_for_timeout(1500)
+            still_there = page.locator(selector).count() > 0
+            steps["verified"] = not still_there
+            if still_there:
+                steps["hint"] = "已点提交，但验证码输入框仍在——可能码错或需重新获取"
+        except Exception:  # noqa: BLE001 — 页面跳转/关闭都会抛，视为已提交
+            steps["verified"] = True
+    else:
+        steps["hint"] = "验证码已填入，但没找到可点击的提交按钮，请在浏览器里手动点一下"
     return steps
 
 
@@ -661,6 +730,7 @@ def browser_login(
     mode: str = "auto",
     domain: str = DEFAULT_DOMAIN,
     api_base: str = DEFAULT_API_BASE,
+    clear_stale_cookies: bool = False,
 ) -> dict[str, Any]:
     """在（新拉起的）Chrome 里完成登录，成功后把 Cookie 落成 Session。
 
@@ -674,8 +744,18 @@ def browser_login(
 
     任何一步 DOM 不匹配都降级为人工完成，不会让整条链路失败。
 
+    :param clear_stale_cookies: **进页面之前先清掉浏览器里该域的 Cookie**。
+        2026-12-08 踩到的坑：上架流程会先把磁盘 Session 里的 Cookie 注入浏览器
+        （``_sync_cookies_to_browser``），注入的是**已经失效的 PASS_ID**。随后
+        本函数进循环第 1 圈就 ``cookies_have_pass_id()`` 判真、直接存盘返回，
+        账密登录那段代码根本没机会跑；``ensure_login`` 再探针才发现「会话已过期」，
+        整条链路 1 秒内失败，日志里看起来像「自动刷新也失败了」。
+
+        强制重登（``force=True``）时必须传 ``True``，先把陈旧 Cookie 清干净，
+        循环里才不会误判成「已登录」。
+
     :param captcha_solver: 入参是 playwright ``page``，返回图形验证码字符串；
-        默认用 ``default_captcha_solver``（截图 + 云码 ``common.jfbym``）。
+        默认用 ``default_captcha_solver``（截图 + 云码 ``common.jfby​m``）。
     :param code_provider: 无参回调，返回短信验证码字符串
         （通常包 ``common.sms.wait_sms_code`` / ``common.fnyunhao.wait_sms_code``）。
     :return: 摘要（``session`` / ``cookie_count`` / ``token_present`` / ``final_url`` / ``auto``）
@@ -699,13 +779,41 @@ def browser_login(
         # 「暂留例外」——一个账号一套目录，两个店铺不能共用同一份 Cookie。
         from .session.store import normalize_alias
 
+        target_profile = Path(".chrome_profiles") / normalize_alias(account or "default")
+
+        # ── 先清场：关掉占着 CDP 端口的其它 Chrome ────────────────────
+        #
+        # 端口只有一个。9222 上通常已经挂着 ``.chrome_automation_profile``
+        # 那个 Chrome（其它流程用的），此时 ``ensure_chrome_cdp`` 起不来新的，
+        # 只会**附着到已有进程**——于是「想要 A 的 profile，实际用的是 B」，
+        # 两个店铺的登录态互相污染（2026-12-08 杰哥要求启动前清场）。
+        #
+        # ``keep_user_data_dir`` 传本账号的 profile 目录：万一占着的那个
+        # **正好就是**要用的 profile，就不关（省一次冷启动）。
+        # 需要保留现场调试时设 ``PDD_LOGIN_KILL_CDP_CHROME=0`` 关掉清场。
+        if (os.getenv("PDD_LOGIN_KILL_CDP_CHROME") or "1").strip() not in ("0", "false", "no", "off"):
+            try:
+                from common.browser.launch import close_chrome_on_cdp_port
+
+                swept = close_chrome_on_cdp_port(cdp, keep_user_data_dir=target_profile)
+                if swept.get("closed"):
+                    print(
+                        f"[pdd.login] 已关闭占用 {swept['port']} 端口的 Chrome: "
+                        f"{swept['closed']}（为 {target_profile.name} 的 profile 让位）"
+                    )
+                elif swept.get("kept"):
+                    print(
+                        f"[pdd.login] 端口 {swept['port']} 上已有同 profile 的 Chrome"
+                        f"（pid={swept['kept']}），直接复用"
+                    )
+            except Exception as exc:  # noqa: BLE001 — 清场失败就让 ensure_chrome_cdp 自己处理
+                print(f"[pdd.login] 清场失败（继续尝试拉起）: {type(exc).__name__}: {exc}")
+
         chrome = ensure_chrome_cdp(
             cdp,
             auto_launch=auto_launch,
             prefer_default_profile=False,
-            user_data_dir=str(
-                Path(".chrome_profiles") / normalize_alias(account or "default")
-            ),
+            user_data_dir=str(target_profile),
         )
     except ChromeLaunchError as exc:
         raise PddLoginError(str(exc)) from exc
@@ -721,6 +829,35 @@ def browser_login(
     }
 
     pw, browser, page = _connect(cdp, navigate_url=target_url if navigate else None)
+
+    # 清掉陈旧 Cookie（只在强制重登时做，见 docstring 的 clear_stale_cookies）。
+    #
+    # 为什么必须清：``cookies_have_pass_id`` 只判断「有没有 PASS_ID」这个键，
+    # 判断不了它是否还有效。注入进来的旧 PASS_ID 会让循环第 1 圈就误判成
+    # 「已登录」，账密/短信登录整段被跳过，最后在 ensure_login 的探针那里
+    # 才暴露「会话已过期」——现场表现就是「自动刷新也失败了」。
+    #
+    # 清完要重新导航到登录页：清 Cookie 会让当前页面变成未登录态，
+    # 部分前端状态（比如已点开的扫码页签）不会自己刷新。
+    if clear_stale_cookies:
+        cleared = 0
+        try:
+            for ctx in browser.contexts:
+                try:
+                    cleared += len(ctx.cookies())
+                    ctx.clear_cookies()
+                except Exception:  # noqa: BLE001 — 某个 context 异常不影响其它
+                    continue
+        except Exception:  # noqa: BLE001 — 整体失败就按原样继续
+            pass
+        if cleared:
+            print(f"[pdd.login] 已清除 {cleared} 个陈旧 Cookie，重新打开登录页")
+        if navigate:
+            try:
+                page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+            except Exception:  # noqa: BLE001 — 导航失败也让循环自己轮询
+                pass
+
     deadline = time.time() + max(1.0, float(timeout_sec))
     last_url = ""
     last_n = 0
@@ -873,6 +1010,17 @@ def ensure_login(
         auto_launch=auto_launch,
         timeout_sec=timeout_sec,
         poll_sec=poll_sec,
+        # 只有「强制重登」才清 Cookie。
+        #
+        # 走到这一行说明上一段探针已经失败（或调用方 force=True 直接跳过探针），
+        # 也就是浏览器里那份 PASS_ID 一定是坏的/过期的。不清掉它，
+        # ``browser_login`` 的循环第一圈就会 ``cookies_have_pass_id()`` 判真、
+        # 立刻返回，账密登录根本没机会执行——2026-12-08 的
+        # 「自动刷新也失败了：登录后探针仍失败」就是这么来的。
+        #
+        # 非强制路径（force=False 且探针成功）在上面就 return 了，不会到这里，
+        # 所以正常的「复用登录态」不受影响，不会每次跑任务都清一遍 Cookie。
+        clear_stale_cookies=True,
     )
 
     # 登录拿到 Cookie 后再探一次：确认服务端真的认这组 Cookie

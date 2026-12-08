@@ -61,6 +61,137 @@ class ChromeLaunchError(BrowserSessionError):
     """无法探测或拉起带调试端口的 Chrome。"""
 
 
+def _chrome_pids_on_port(port: int) -> list[int]:
+    """列出**占着指定 CDP 端口**的 chrome.exe 进程号。
+
+    两种识别方式取并集，避免漏：
+
+    1. ``--remote-debugging-port=<port>`` 出现在命令行里 —— 最准，直接命中
+       「谁在提供 CDP」；
+    2. TCP 端口处于 LISTENING 且拥有者是 chrome.exe —— 兜底，覆盖命令行
+       被截断或读取失败的情况。
+    """
+    pids: set[int] = set()
+
+    # ① 命令行匹配
+    try:
+        if sys.platform.startswith("win"):
+            out = subprocess.run(
+                [
+                    "wmic", "process", "where",
+                    "name='chrome.exe'", "get", "ProcessId,CommandLine", "/format:csv",
+                ],
+                capture_output=True, text=True, timeout=10,
+            ).stdout
+        else:
+            out = subprocess.run(
+                ["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=10
+            ).stdout
+        marker = f"--remote-debugging-port={port}"
+        for line in out.splitlines():
+            if marker not in line:
+                continue
+            # wmic csv 形如: Node,CommandLine,ProcessId（末尾一段是 pid）
+            tail = line.rstrip().rsplit(",", 1)[-1].strip() if sys.platform.startswith("win") else line.split(None, 1)[0].strip()
+            if tail.isdigit():
+                pids.add(int(tail))
+    except Exception:  # noqa: BLE001 — 拿不到就靠第 ② 步
+        pass
+
+    # ② 端口 LISTENING 的拥有者
+    try:
+        if sys.platform.startswith("win"):
+            out = subprocess.run(
+                ["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True, timeout=10
+            ).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                local, state, pid_text = parts[1], parts[3], parts[4]
+                if f":{port}" not in local or state.upper() != "LISTENING":
+                    continue
+                if pid_text.isdigit():
+                    pids.add(int(pid_text))
+    except Exception:  # noqa: BLE001
+        pass
+
+    return sorted(pids)
+
+
+def close_chrome_on_cdp_port(
+    cdp_url: str,
+    *,
+    keep_user_data_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """关掉占用该 CDP 端口的 Chrome，为「换 profile 重新拉起」清场。
+
+    为什么需要
+    ----------
+    ``pdd.login.browser_login`` 想用**账号专属** profile
+    （``.chrome_profiles/<账号>``）起 Chrome，但 9222 端口通常已被
+    ``.chrome_automation_profile`` 的那个 Chrome 占着。端口只有一个，
+    后者起不来，``ensure_chrome_cdp`` 就只能附着到已有进程上——
+    结果是「想用 A 的 profile，实际用的是 B 的」，登录态互相污染。
+
+    清掉占用者再起，profile 才是自己那份。
+
+    :param keep_user_data_dir: 若占用者的 ``--user-data-dir`` 与它相同，
+        **不关**（已经是要用那份 profile，关掉纯属浪费一次冷启动）。
+    :return: ``{"closed": [pid...], "kept": pid|None, "port": int}``
+    """
+    port = parse_cdp_port(cdp_url)
+    pids = _chrome_pids_on_port(port)
+    if not pids:
+        return {"closed": [], "kept": None, "port": port}
+
+    keep = str(keep_user_data_dir or "").strip()
+    closed: list[int] = []
+    kept: int | None = None
+
+    for pid in pids:
+        if keep:
+            try:
+                if sys.platform.startswith("win"):
+                    out = subprocess.run(
+                        [
+                            "wmic", "process", "where", f"ProcessId={pid}",
+                            "get", "CommandLine", "/format:list",
+                        ],
+                        capture_output=True, text=True, timeout=10,
+                    ).stdout
+                else:
+                    out = subprocess.run(
+                        ["ps", "-p", str(pid), "-o", "args="],
+                        capture_output=True, text=True, timeout=10,
+                    ).stdout
+                if keep in out:
+                    kept = pid
+                    continue
+            except Exception:  # noqa: BLE001 — 读不到就当需要关
+                pass
+        try:
+            # /T 连子进程一起收（Chrome 是一棵树），/F 强制
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"]
+                if sys.platform.startswith("win")
+                else ["kill", "-9", str(pid)],
+                capture_output=True, text=True, timeout=15,
+            )
+            closed.append(pid)
+        except Exception:  # noqa: BLE001 — 单个失败不影响其余
+            continue
+
+    if closed:
+        # 端口释放需要一点时间，不然紧接着的 ensure_chrome_cdp 会误判"还占着"
+        for _ in range(20):
+            if not probe_cdp(f"http://127.0.0.1:{port}", timeout_sec=0.3):
+                break
+            time.sleep(0.25)
+
+    return {"closed": closed, "kept": kept, "port": port}
+
+
 def parse_cdp_port(cdp_url: str, *, default: int = 9222) -> int:
     """从 ``http://127.0.0.1:9222`` 解析端口；解析失败回落 default。"""
     m = re.search(r":(\d+)(?:/|$)", (cdp_url or "").strip())

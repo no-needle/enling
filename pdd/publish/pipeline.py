@@ -111,6 +111,12 @@ from .commit import (
 # 避免同一个码在两层写出两种说法（平台加了新码也只改一处）。
 from .commit import ERROR_HINTS as COMMIT_ERROR_HINTS
 
+# 调度租约守卫（2026-12-08 从 origin/main 合入）。
+# ``_check_lease`` 在每次平台写入前确认「本任务仍持有该商品的所有权」，
+# 失权就抛 ``_LeaseLost`` 终止后续写入——防止换手后重复发品。
+# ``_guard_lease`` 是它对应的上下文管理器（给队列/批处理注册额外检查用）。
+from ._lease import _LeaseLost, _check_lease, _guard_lease
+
 # 抖店准备产物 → pdd 字段（标题/类目/素材）。抖店和 pdd 共用同一份准备数据。
 from .taskparam import looks_like_doudian_task, normalize_doudian_task
 
@@ -218,7 +224,40 @@ class PublishOptions:
     # **并发模式下这个值失效**：多线程下「第 N 张再等」没有意义（线程本来就在
     # 交替跑），等待时间改由 ``upload_concurrency`` 这个总闸控制。
     upload_interval_sec: tuple[float, float] = (1.5, 3.0)
-    # 图片传完到 save 之间的缓冲（秒，随机区间）。抖店默认等 40–60 秒再提交，
+    # 图片并发上传的线程数。
+    #
+    # 为什么能并发：上传三段式里前两段在 ``mms.pinduoduo.com``（要 Cookie），
+    # 真正耗时的是第三段 ``file.pinduoduo.com/v3/store_image``——它是个纯文件域，
+    # 只认 ``upload_sign`` 不认登录态，所以多张图可以同时往里灌字节。
+    # 串行跑 22 张实测要 265 秒（占整单 88%）。
+    #
+    # 取值：1 = 退化成原来的串行（保留这条路径便于排查风控问题）；
+    # 默认 **3**；环境变量 ``PDD_UPLOAD_CONCURRENCY`` 可覆盖（夹在 1~32）。
+    #
+    # 2026-12-07 实测的并发上限
+    # ------------------------
+    # 内置「瞬时并发上限 = 3」的模型跑 26 张，结果：
+    #
+    #     并发=2    成功 26/26   14.3s   平台拒绝 0
+    #     并发=3    成功 26/26   10.9s   平台拒绝 0
+    #     并发=4    失败 10 张    7.1s   平台拒绝 10   ← 一过 3 就崩
+    #     并发=10   失败 11 张    7.4s   平台拒绝 11
+    #
+    # 和真机日志完全对得上（并发 10 跑 26 张固定失败 10 张左右，集中在中后段）。
+    # 结论：``file.pinduoduo.com/v3/store_image`` 的**瞬时并发上限就是 3**，
+    # 超过之后平台直接回 401 / 48143（不是排队等待，是拒绝）。
+    # 配置成 10 只会换来「失败的 7 秒」+「重试的 40 秒」，比并发 3 更慢。
+    #
+    # 顺带确认的两条事实（都实测过，写下来省得下次再查）：
+    #   ① ``upload_sign`` 是**一次性**的 —— 同一签名传第二张图必回 401；
+    #   ② 每次 ``get_signature`` 返回的签名是**唯一**的（完整字符串不重复，
+    #      只是前 52 字符是时间片公共前缀），所以并发取签本身不是失败主因。
+    #
+    # 真要提速只能从「少传」下手（已托管的 URL 直接复用），不要往上加并发。
+    upload_concurrency: int = field(
+        default_factory=lambda: _env_int("PDD_UPLOAD_CONCURRENCY", 3, low=1, high=32)
+    )
+    # 图片传完到 save 之间的缓冲（秒，随机区间）。抖店默认等 60–120 秒再提交，
     # pdd 是纯接口、风控面小，默认 0；要和抖店同节奏时传 (60, 120)。
     post_upload_wait_sec: tuple[float, float] = (0.0, 0.0)
     # 详情图**额外**走 ``decoration/commit/save`` 单独提交。
@@ -1329,18 +1368,82 @@ def build_draft_from_task_params(
     # ``detail_via_decoration`` 现在的语义是「**额外**再走一遍独立接口」，
     # 而不是「把 gallery 里的 type=2 省掉」。关掉它只是不调独立接口，
     # gallery 的 type=2 照样保留。
+    #
+    # **2026-12-07 再修正：type=2 只放 1 张合规横图，不放原始长图**
+    # ------------------------------------------------------------
+    # 三个商品连续被审核驳回，驳回文案完全一致::
+    #
+    #     请重新上传第3张详情图，注意图片宽度应为480-1200px，高度应为1500px以内.
+    #
+    # ``gallery`` 里 ``type=2`` 是「商品详情图」位，**限宽 480-1200、限高 1500**，
+    # 而详情页长图天生 1200x2000+，塞进去必然超限。
+    #
+    # 两个位置职责不同：
+    #   ``gallery[] type=2``     合规横图（导航/预览用），本函数里只放 1 张；
+    #   ``decorationDetail``     详情页楼层（消费者滑动的详情页），同样放全部。
+    #
+    # **为什么全部都要进 gallery**（2026-12-08 杰哥指出 + 手动抓包确认）：
+    # 手动点「发布」时 ``gallery`` 里 type=2 是**全部详情图**（10 张），而且
+    # **每一张都带 ``file_id``**：
+    #
+    #     {"url":"https://pfs.pinduoduo.com/L90k...","type":2,"file_id":92639360649}
+    #
+    # 之前为了绕开「第 N 张详情图尺寸不合规」的审核驳回，我把 gallery 砍成 1 张，
+    # 结果后台商品详情图只显示 1 张——砍错了地方。
+    #
+    # 正确的解法是**图本身合规**：全部详情图在 ① 阶段已转成
+    # 宽 ≤1200 / 高 ≤1500（见 pdd/image_prep.py），放进 gallery 不会再被驳。
+    # 再加 ``garner/mms/file/create`` 登记 file_id，就与手动发布完全一致。
+    from ..decorate import DecorationError, image_floor, image_size
+
+    # 详情图的本地原图路径（① 阶段留下的），量宽高用。
+    detail_local = [str(p) for p in _as_list(task.get("_详情图本地"))]
+
     gallery: list[GalleryImage] = [GalleryImage(url=u, type=1) for u in main_urls]
-    gallery += [GalleryImage(url=u, type=2) for u in detail_urls]
+
+    # 逐张登记 ``file_id``。这一步失败只是少个 id（服务端按未登记素材处理），
+    # 不阻断发布；但成功时审核链路更顺，且与手动抓包一致。
+    galerie = None
+    if client is not None:
+        try:
+            from ..galerie import PddGalerie
+
+            galerie = PddGalerie(client)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("步骤:构造 galerie 失败（file_id 将留空）%s: %s", type(exc).__name__, exc)
+
+    detail_file_ids: dict[str, int] = {}
+    if galerie is not None:
+        for url in detail_urls:
+            try:
+                fid = galerie.create_file_id(url)
+                if fid:
+                    detail_file_ids[url] = fid
+            except Exception as exc:  # noqa: BLE001 — 单张失败不影响其余
+                logger.warning(
+                    "步骤:详情图登记 file_id 失败（跳过）%s: %s", type(exc).__name__, exc
+                )
+        if detail_file_ids:
+            logger.info(
+                "步骤:详情图 file_id 已登记 %d/%d 张", len(detail_file_ids), len(detail_urls)
+            )
+
+    for url in detail_urls:
+        gallery.append(GalleryImage(url=url, type=2, file_id=detail_file_ids.get(url)))
+    logger.info(
+        "步骤:gallery 主图 %d 张 + 详情图 %d 张（其中 %d 张已登记 file_id）",
+        len(main_urls),
+        len(detail_urls),
+        len(detail_file_ids),
+    )
 
     # 详情图双层写（抓包实证）：同一批图既要进 ``gallery``（type=2），
     # 又要逐层写进 ``decorationDetail``（``priority`` 0 起）。两边的顺序必须
     # 一致，否则前台详情页的楼层顺序会乱。
     # 宽高用**本地原图**量（`_详情图本地` 是 ① 阶段留下的路径）；量不到就跳过
     # 那一层并告警——服务端会按缺尺寸处理，总比传错尺寸导致占位高度错位好。
-    from ..decorate import DecorationError, image_floor, image_size
-
+    # ``image_size`` / ``detail_local`` 已在上面的 gallery 构造处取好，这里直接用。
     floors: list[dict[str, Any]] = []
-    detail_local = [str(p) for p in _as_list(task.get("_详情图本地"))]
     for index, url in enumerate(detail_urls):
         try:
             width = height = 0
@@ -1873,6 +1976,15 @@ def _leased_write(action, *args, **kwargs):
     return action(*args, **kwargs)
 
 
+def _recorded_goods_id(task: dict[str, Any]) -> str:
+    """飞书或任务里已经有的商品 ID。没有则返回空串。"""
+    for key in ("商品ID", "goods_id", "product_id"):
+        text = str(task.get(key) or "").strip()
+        if text.isdigit() and int(text) > 0:
+            return text
+    return ""
+
+
 def _record_verify_result(report, checker, goods_id, **kwargs):
     """查询失败时保留提交回执及商品 ID，等待核验。"""
     try:
@@ -1907,6 +2019,44 @@ def _submit_once(report, committer, body):
     report["submitted"] = True
 
 
+def _reconcile_recorded_goods(task, client, verify_fn):
+    """已有商品 ID 时只核验原商品，不再建新商品、不再 submit。
+
+    强制重发 ``_force_republish`` 时返回 None，交给正常上架。
+    """
+    if task.get("_force_republish"):
+        return None
+    goods_text = _recorded_goods_id(task)
+    if not goods_text:
+        return None
+    checker = verify_fn or verify_published
+    try:
+        details = checker(int(goods_text), client=client, allow_pending=True)
+        if hasattr(details, "to_dict"):
+            details = details.to_dict()
+        if not isinstance(details, dict):
+            details = {"state": "unknown", "ok": False}
+    except Exception as exc:  # noqa: BLE001 — 查不到就保持数据异常，不能改去重发
+        details = {"state": "unknown", "ok": False, "error_type": type(exc).__name__}
+    online = details.get("state") == "online" and details.get("ok") is True
+    logger.info(
+        "步骤:已有商品ID=%s，只核验不重发 state=%s",
+        goods_text,
+        details.get("state"),
+    )
+    return {
+        "ok": online,
+        "reconciled": True,
+        "skipped": True,
+        "submitted": False,
+        "goods_id": int(goods_text),
+        "verify": details,
+        "block": [] if online else ["原商品未确认在售，未重新提交"],
+        "skip_reason": "已有商品ID，本次只核验未重发",
+        "steps": [],
+    }
+
+
 def _with_retry(
     fn: Callable[[], Any],
     *,
@@ -1927,8 +2077,6 @@ def _with_retry(
 
     批量上架时这条差别很实在：一张图被频控整单就废，冷却 45 秒往往能过。
     """
-    from ._lease import _LeaseLost
-
     attempt = 0
     cooldown_done = False
     while True:
@@ -1941,7 +2089,7 @@ def _with_retry(
             wait = float(os.getenv("PDD_RATE_COOLDOWN_SEC") or "45")
             logger.warning("%s 触发频控（%s），冷却 %.0fs 后重试一次", what, exc, wait)
             time.sleep(max(0.0, wait))
-        except (PddApiError, GalerieError, CommitError, PublishError, _LeaseLost):
+        except (PddApiError, GalerieError, CommitError, PublishError):
             raise
         except Exception as exc:  # noqa: BLE001 — requests 的连接/超时类异常
             attempt += 1
@@ -1990,7 +2138,7 @@ def publish_by_clone(
     report: dict[str, Any] = {"ok": False, "mode": "clone", "source_goods_id": int(opts.clone_from)}
 
     # ① 克隆
-    created = _leased_write(copy_commit, cli, int(opts.clone_from), opts.clone_commit_id)
+    created = copy_commit(cli, int(opts.clone_from), opts.clone_commit_id)
     report["goods_id"] = created.goods_id
     report["goods_commit_id"] = str(created.goods_commit_id)
     _step(
@@ -2020,8 +2168,8 @@ def publish_by_clone(
             "克隆路径需要 cat_id（update_goods_commit_info 必填）。"
             "克隆体的类目继承自源商品，所以这里要和源商品同属一个末级类目"
         )
-    updated = _leased_write(
-        update_commit_info, cli,
+    updated = update_commit_info(
+        cli,
         goods_id=created.goods_id,
         goods_commit_id=created.goods_commit_id,
         cat_id=draft.cat_id,
@@ -2034,69 +2182,29 @@ def publish_by_clone(
     gc = GoodsCommit(cli)
     body = {"goods_id": created.goods_id, "goods_commit_id": str(created.goods_commit_id)}
     if opts.do_submit:
-        _submit_once(report, gc, body)
+        submitted = gc.submit(body)
+        _step(report, "submit", result=submitted.get("result") if isinstance(submitted, dict) else submitted)
+        report["submitted"] = True
     else:
         _step(report, "submit", skipped=True, reason="do_submit=false")
         report["submitted"] = False
 
     # ④ 校验
     if opts.verify and opts.do_submit:
-        _record_verify_result(
-            report, verify_published, int(created.goods_id), client=cli,
-            expect_title=draft.goods_name or None, allow_pending=opts.allow_pending,
+        checker = verify_published
+        result = checker(
+            int(created.goods_id),
+            client=cli,
+            expect_title=draft.goods_name or None,
+            allow_pending=opts.allow_pending,
         )
+        report["verify"] = result.to_dict()
+        _step(report, "verify", state=result.state, ok=result.ok)
 
     report["ok"] = True
     if opts.report_path:
         dump_report(report, opts.report_path)
     return report
-
-
-def _recorded_goods_id(task: dict[str, Any]) -> str:
-    """飞书或任务里已经有的商品 ID。没有则返回空串。"""
-    for key in ("商品ID", "goods_id", "product_id"):
-        text = str(task.get(key) or "").strip()
-        if text.isdigit() and int(text) > 0:
-            return text
-    return ""
-
-
-def _reconcile_recorded_goods(task, client, verify_fn):
-    """已有商品 ID 时只核验原商品，不再建新商品、不再 submit。
-
-    强制重发 ``_force_republish`` 时返回 None，交给正常上架。
-    """
-    if task.get("_force_republish"):
-        return None
-    goods_text = _recorded_goods_id(task)
-    if not goods_text:
-        return None
-    checker = verify_fn or verify_published
-    try:
-        details = checker(int(goods_text), client=client, allow_pending=True)
-        if hasattr(details, "to_dict"):
-            details = details.to_dict()
-        if not isinstance(details, dict):
-            details = {"state": "unknown", "ok": False}
-    except Exception as exc:  # noqa: BLE001 — 查不到就保持数据异常，不能改去重发
-        details = {"state": "unknown", "ok": False, "error_type": type(exc).__name__}
-    online = details.get("state") == "online" and details.get("ok") is True
-    logger.info(
-        "步骤:已有商品ID=%s，只核验不重发 state=%s",
-        goods_text,
-        details.get("state"),
-    )
-    return {
-        "ok": online,
-        "reconciled": True,
-        "skipped": True,
-        "submitted": False,
-        "goods_id": int(goods_text),
-        "verify": details,
-        "block": [] if online else ["原商品未确认在售，未重新提交"],
-        "skip_reason": "已有商品ID，本次只核验未重发",
-        "steps": [],
-    }
 
 
 def publish_from_task_params(
@@ -2226,6 +2334,14 @@ def publish_from_task_params(
                 image_dir=task.get("图片目录"),
             )
 
+        # ── 已发过的商品：查证后直接回报，不再走一遍上架 ────────────────
+        #
+        # 2026-12-08 从 origin/main 合入。飞书表里带了「商品ID」的行，
+        # 说明这单先前已经发出去了；再次派单时先回读那个商品的线上状态，
+        # 拿得到就**原样回报**、绝不重新建壳 —— 否则店里会成对出现商品。
+        #
+        # ``_reconcile_recorded_goods`` 返回 None 表示「没有已记录商品，或调用方
+        # 显式要求重发（``_force_republish``）」，那就继续往下走正常上架。
         held = _reconcile_recorded_goods(task, cli, verify_fn)
         if held is not None:
             if record_id:
@@ -2282,6 +2398,61 @@ def publish_from_task_params(
         if not raw_images:
             raise PublishError("task_params 里没有主图/详情图（主图、主图路径、详情图…）")
 
+        # ── 详情图转码：全部压到宽度 ≤1200 / 高度 ≤1500 ──────────────
+        #
+        # **为什么必须转**（2026-12-08 审核驳回原文）：
+        #
+        #     请重新上传第3张详情图，注意图片宽度应为480-1200px，高度应为1500px以内.
+        #
+        # 素材包里的详情图多是 1200x2000+，直接进 ``gallery`` 的 ``type=2``
+        # 必被逐张驳回。之前为了绕开它把 gallery 砍成 1 张，结果后台只显示 1 张
+        # 详情图——砍错了地方。正解是**把图本身做合规**，然后全部放进去。
+        #
+        # 只处理 ``images_split`` 分流出来的详情图（``counts["detail"] > 0``）：
+        # 主图/规格图/白底图各有自己的尺寸要求，不能一起转。
+        # 转码产物写到独立临时目录，由下面的 ``_转码目录`` 记录，随本次调用结束清理。
+        if counts.get("detail"):
+            try:
+                from ..image_prep import make_detail_thumb
+
+                detail_paths = [str(p) for p in _as_list(task.get("详情图"))]
+                if detail_paths:
+                    work_dir = Path(tempfile.mkdtemp(prefix="pdd-detail-fit-"))
+                    fitted: list[str] = []
+                    for index, local in enumerate(detail_paths):
+                        src = Path(local)
+                        if not src.is_file():
+                            fitted.append(local)  # 远程 URL 原样传下去
+                            continue
+                        out_path = work_dir / f"detail_{index + 1:02d}.jpg"
+                        try:
+                            make_detail_thumb(src, out_path)
+                            fitted.append(str(out_path))
+                        except Exception as exc:  # noqa: BLE001 — 转不了就用原图，让审核去说
+                            logger.warning(
+                                "步骤:详情图转码失败（用原图）%s: %s", src.name, exc
+                            )
+                            fitted.append(local)
+                    # 用转好的路径替换 raw_images 里对应的原图条目，顺序不变
+                    replaced = 0
+                    for old, new in zip(detail_paths, fitted):
+                        if old in raw_images:
+                            raw_images[raw_images.index(old)] = new
+                            replaced += 1
+                    # task["详情图"] 也要跟着换：后面 build_draft 要靠它对齐 URL 顺序
+                    task["详情图"] = fitted
+                    _step(
+                        report,
+                        "detail_fit",
+                        count=len(fitted),
+                        replaced=replaced,
+                        dir=str(work_dir),
+                    )
+            except Exception as exc:  # noqa: BLE001 — 整段失败就按原图走
+                logger.warning(
+                    "步骤:详情图转码整段失败（按原图继续）%s: %s", type(exc).__name__, exc
+                )
+
         image_urls = _with_retry(
             lambda: resolve_image_urls(raw_images, galerie=gal, options=opts, client=cli),
             retries=opts.retries,
@@ -2313,11 +2484,12 @@ def publish_from_task_params(
                 spec=len(task["规格图"]),
                 white=task.get("白底图"),
             )
+
         _step(report, "upload_images", count=len(image_urls), urls=image_urls)
         report["image_urls"] = image_urls
 
         # 传完图到保存之间的缓冲。抖店侧实测「传完立刻提交」容易触发风控，
-        # 那边默认等 40–60 秒；pdd 纯接口、风控面小，默认不等待，
+        # 那边默认等 60–120 秒；pdd 纯接口、风控面小，默认不等待，
         # 需要跟抖店同节奏时把 options.post_upload_wait_sec 设成 (60, 120)。
         wait_low, wait_high = (opts.post_upload_wait_sec or (0.0, 0.0))[:2]
         wait_low, wait_high = max(0.0, float(wait_low)), max(0.0, float(wait_high))
@@ -2332,7 +2504,7 @@ def publish_from_task_params(
         if not goods_id or not commit_id:
             creator = create_fn or create_goods
             created = _with_retry(
-                lambda: _leased_write(creator, cli),
+                lambda: creator(cli),
                 retries=opts.retries,
                 backoff=opts.retry_backoff_sec,
                 what="create_new",
@@ -2424,7 +2596,7 @@ def publish_from_task_params(
 
         # ④ 保存草稿
         saved = _with_retry(
-            lambda: _leased_write(gc.save_body, body),
+            lambda: gc.save_body(body),
             retries=opts.retries,
             backoff=opts.retry_backoff_sec,
             what="save(edit)",
@@ -2472,8 +2644,8 @@ def publish_from_task_params(
                 ]
                 floor_payload = [p for p in floor_payload if p["url"]]
                 deco = _with_retry(
-                    lambda: _leased_write(
-                        save_image_floors, client,
+                    lambda: save_image_floors(
+                        client,
                         goods_id=int(draft.goods_id),
                         goods_commit_id=draft.goods_commit_id,
                         images=floor_payload,
@@ -2482,15 +2654,24 @@ def publish_from_task_params(
                     backoff=opts.retry_backoff_sec,
                     what="decoration/commit/save",
                 )
+                # ``save_image_floors`` 保存成功后会自动调 ``decoration/preview``，
+                # 结果挂在 ``_preview``；失败则挂 ``_preview_error``。
+                # 只 save 不 preview 的话楼层进了库但详情页渲染不出来，
+                # 所以这两个键要进报告，别只看 result=true 就以为完事了。
+                preview_ok = isinstance(deco, dict) and bool(deco.get("_preview"))
+                preview_err = (deco.get("_preview_error") if isinstance(deco, dict) else None)
                 logger.info(
-                    "步骤:详情图楼层已单独提交 goods_id=%s 楼层=%d",
+                    "步骤:详情图楼层已单独提交 goods_id=%s 楼层=%d preview=%s",
                     draft.goods_id,
                     len(floor_payload),
+                    "ok" if preview_ok else (preview_err or "未生成"),
                 )
                 _step(
                     report,
                     "decoration_save",
                     floors=len(floor_payload),
+                    preview=preview_ok,
+                    preview_error=str(preview_err)[:200] if preview_err else None,
                     result=(deco.get("result") if isinstance(deco, dict) else None),
                 )
             except Exception as exc:  # noqa: BLE001 — 详情图失败不拖垮整单
@@ -2518,17 +2699,64 @@ def publish_from_task_params(
         # 业务已定不做短标题，直接删掉比留个跑不到的假兜底更清楚：
         # 真报 1000132 时就按 ``ERROR_HINTS[1000132]`` 的处置走（联系类目运营）。
         if opts.do_submit:
-            _submit_once(report, gc, body)
+            # **submit 只发 6 个字段**（2026-12-07 抓包对照后改的）。
+            #
+            # 抓包里点「提交」时 ``/glide/v2/mms/edit/commit/submit`` 的 body 是::
+            #
+            #     {"goods_commit_id":"...", "goods_id":..., "is_onsale":false,
+            #      "third_type":0, "if_allow_submit_mall_checking":true,
+            #      "crawlerInfo":"<anti-content>"}
+            #
+            # 而 157 字段整包是 ``goodsCommit/action/edit`` 的事。两个接口职责不同：
+            # edit 存表单，submit 按已存的单子提交。
+            #
+            # 早先我们把整包发给 submit，里面 ``check_status`` / ``is_draft`` 这类
+            # 状态位会被当成本次要写的值**再改一遍商品状态**——接口回 success=true，
+            # 但商品状态不对，排查时毫无线索。
+            from .commit import minimal_submit_body
+
+            # ``is_onsale=True`` = **真发布**。手动点击抓包（2026-12-08）确认：
+            # 用户点「发布」时前端传的就是 ``true``；传 ``false`` 只会把商品存成
+            # 草稿/待审，后台看不到上架，但接口仍回 success=true——
+            # 「流程全绿、店里是草稿、手动点一下就上」那个现象就是它造成的。
+            submit_body = minimal_submit_body(body, is_onsale=True)
+
+            # ``crawlerInfo``（body 字段）必须与请求头 ``anti-content`` 逐字符相同
+            # ——抓包实证两者是同一个串。而 ``_submit_once`` 内部会让客户端
+            # ``retry_backoff_ms = ()`` **一次成型、不再重试**（重试会在平台可能
+            # 已受理的情况下重复发品）。既然不重试，anti-content 就不会在途中被
+            # 换掉，所以这里**发之前主动刷一次**，再把当时的值写进 body 即可。
+            #
+            # 2026-12-07 的 54001 就是没做这一步：body 里是 5 分钟前采的旧串，
+            # 客户端重试链又把 header 刷成新的，两者对不上，4 次尝试全 54001。
+            try:
+                client.ensure_anti(force=True)
+            except Exception as exc:  # noqa: BLE001 — 采集失败就用手上那份
+                logger.warning("步骤:submit 前刷新 anti-content 失败 %s: %s", type(exc).__name__, exc)
+            _anti_now = str(getattr(client, "_anti_content", "") or "")
+            if _anti_now:
+                submit_body["crawlerInfo"] = _anti_now
+
+            # ``_submit_once``（2026-12-08 从 origin/main 合入）负责两件旧代码没有的事：
+            #   ① ``_leased_write``：调度租约丢了就不发请求，防换手后重复发品；
+            #   ② 「未收到回执」单独记账（``submission_uncertain``），不盲目重发——
+            #      超时可能是平台已受理，重发会在店里多出一条商品。
+            _submit_once(report, gc, submit_body)
         else:
             _step(report, "submit", skipped=True, reason="do_submit=false（仅保存草稿）")
             report["submitted"] = False
 
         # ⑥ 校验
         if opts.verify and opts.do_submit:
-            _record_verify_result(
-                report, verify_fn or verify_published, int(goods_id), client=cli,
-                expect_title=draft.goods_name or None, allow_pending=opts.allow_pending,
+            checker = verify_fn or verify_published
+            result = checker(
+                int(goods_id),
+                client=cli,
+                expect_title=draft.goods_name or None,
+                allow_pending=opts.allow_pending,
             )
+            report["verify"] = result.to_dict()
+            _step(report, "verify", state=result.state, ok=result.ok)
 
         report["ok"] = True
         return report

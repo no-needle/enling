@@ -223,7 +223,17 @@ def build_properties(
                 "vid": vid,
                 # 选到选项时 value 留空、值放 content；自由文本两个都写
                 "value": "" if vid else content,
-                "value_unit": "",
+                # **单位必须从模板取**（2026-12-08 修）。
+                #
+                # 早先这里写死空串，于是「长度」「容量」「净含量」这类**带单位的
+                # 数值属性**被填成 value=600 / value_unit=""，submit 直接拒：
+                #
+                #     600123 属性[长度]校验错误： 属性长度缺少单位
+                #
+                # 模板里每个属性自带 ``value_unit``（类目 15390 的「长度」是 "mm"），
+                # 照抄即可。纯选项类属性该字段本身是空串，读出来也是空串，
+                # 对它们没有任何副作用。
+                "value_unit": str(prop.get("value_unit") or "").strip(),
                 "content": content,
             }
         )

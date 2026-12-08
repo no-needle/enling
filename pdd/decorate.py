@@ -38,6 +38,9 @@ from __future__ import annotations
 # json：上报/日志里打印楼层摘要。
 import json
 
+# time：生成 preview_key（毫秒时间戳字符串）。前端也是这么造的。
+import time
+
 # Path：本地图片路径。
 from pathlib import Path
 
@@ -49,7 +52,9 @@ from pdd.galerie import PddGalerie
 
 __all__ = [
     "DECORATION_SAVE_PATH",
+    "DECORATION_PREVIEW_PATH",
     "DECORATION_QUERY_PATHS",
+    "FLOOR_ID_BASE",
     "DecorationError",
     "image_floor",
     "image_size",
@@ -59,11 +64,20 @@ __all__ = [
 
 # 前台「保存商详」调的就是这个 forward 路径（不是 /gorse/... 直连）。
 DECORATION_SAVE_PATH = "/glide/forward/gorse/mms/goods/decoration/commit/save"
+# 保存完紧接着生成预览（用同一个 ``preview_key``）。不调它详情页渲染不出来。
+DECORATION_PREVIEW_PATH = "/glide/forward/gorse/mms/goods/decoration/preview"
 # 读回商详：forward 与直连都试一遍（两者在不同版本里切换过）。
 DECORATION_QUERY_PATHS = (
     "/glide/forward/gorse/mms/goods/decoration/commit/query/V2",
     "/gorse/mms/goods/decoration/commit/query/V2",
 )
+
+# 楼层 ``floor_id`` 的固定基准值。
+#
+# 2026-12-07 抓包（goods_id=1039365859974，19 层详情图）：**所有楼层的 floor_id
+# 全都是同一个值 126389800000**，不是递增。早先按 ``基准 + priority`` 递增生成，
+# 与前端行为不符——楼层 id 只是本地占位，服务端按数组顺序落库。
+FLOOR_ID_BASE = 126389800000
 
 
 class DecorationError(Exception):
@@ -199,6 +213,42 @@ def _floor_from_item(item: Any, *, galerie: PddGalerie | None) -> dict[str, Any]
     return image_floor(url, width, height)
 
 
+def _slim_floor(floor: dict[str, Any]) -> dict[str, Any]:
+    """把 :func:`image_floor` 的完整结构裁成 ``decoration/commit/save`` 要的形状。
+
+    2026-12-07 抓包（19 层详情图）里每一层只有三个键::
+
+        {"type": "image", "floor_id": 126389800000,
+         "content_list": [{"img_url": "...", "file_id": null,
+                           "height": 1200, "width": 1200}]}
+
+    对比 :func:`image_floor` 的产物，多了 ``key`` / ``priority`` / 十几个 null 键。
+    这些多出来的键对 ``goodsCommit/action/edit`` 的 ``decorationDetail`` 是必要的
+    （服务端按前端结构反序列化，缺键会被判未知楼层），但对
+    ``decoration/commit/save`` 的 ``decoration_floor_list`` 是噪音——
+    照抄抓包最稳，少传一个字段就可能不被识别。
+
+    ``floor_id`` 统一用 :data:`FLOOR_ID_BASE`，不随顺序递增（抓包里 19 层全同）。
+    """
+    content: list[dict[str, Any]] = []
+    for item in floor.get("content_list") or []:
+        if not isinstance(item, dict):
+            continue
+        content.append(
+            {
+                "img_url": item.get("img_url"),
+                "file_id": item.get("file_id"),
+                "height": item.get("height"),
+                "width": item.get("width"),
+            }
+        )
+    return {
+        "type": floor.get("type") or "image",
+        "floor_id": FLOOR_ID_BASE,
+        "content_list": content,
+    }
+
+
 def save_image_floors(
     client: PddClient,
     *,
@@ -206,6 +256,8 @@ def save_image_floors(
     goods_commit_id: str | int,
     images: Sequence[Any] | Iterable[Any],
     galerie: PddGalerie | None = None,
+    preview_key: str | None = None,
+    generate_preview: bool = True,
 ) -> dict[str, Any]:
     """按顺序写入详情页图片楼层，返回服务端原始响应。
 
@@ -213,19 +265,54 @@ def save_image_floors(
         - ``{"url": "https://pfs.pinduoduo.com/...", "width": 984, "height": 1500}``
         - 本地文件路径（会先上传图床并自动量宽高）
     :param galerie: 传本地路径时必需；``client`` 已登录时默认 ``PddGalerie(client)``
+    :param preview_key: 毫秒时间戳字符串。抓包里前端自己生成、保存和预览共用同一个值。
+        不传就现造一个。
+    :param generate_preview: 保存成功后接着调 ``decoration/preview``。
+        **这一步不能少**：只 save 不 preview，楼层进了库但详情页渲染不出来。
+
+    **2026-12-07 修正的三处**（对照真实抓包）：
+
+    1. body 里补 ``preview_key`` —— 早先完全没传；
+    2. 楼层用 :func:`_slim_floor` 裁剪成抓包形状（去掉 priority 等多余键、
+       ``floor_id`` 统一）；
+    3. 保存后补 ``decoration/preview`` 调用，与保存共用同一个 ``preview_key``。
     """
-    floors = [_floor_from_item(item, galerie=galerie) for item in images or []]
+    floors = [_slim_floor(_floor_from_item(item, galerie=galerie)) for item in images or []]
     if not floors:
         raise DecorationError("没有任何图片楼层可保存")
+
+    key = str(preview_key or "").strip()
+    if not key:
+        # 前端用的是毫秒时间戳字符串（抓包值 1796630754457）
+        key = str(int(time.time() * 1000))
+
     body = {
         "goods_id": int(goods_id),
         "goods_commit_id": int(goods_commit_id),
         "decoration_floor_list": floors,
+        "preview_key": key,
     }
     try:
         data = client.api_post(DECORATION_SAVE_PATH, json_body=body)
     except PddApiError as exc:
         raise DecorationError(f"商详保存失败: {exc}") from exc
+
+    if generate_preview:
+        try:
+            preview = client.api_post(
+                DECORATION_PREVIEW_PATH,
+                json_body={
+                    "goods_commit_id": int(goods_commit_id),
+                    "goods_id": int(goods_id),
+                    "preview_key": key,
+                },
+            )
+            if isinstance(data, dict):
+                data["_preview"] = preview
+        except PddApiError as exc:
+            # 预览生成失败不等于楼层没写进去——把原因挂上，让调用方决定是否在意
+            if isinstance(data, dict):
+                data["_preview_error"] = str(exc)
     return data
 
 

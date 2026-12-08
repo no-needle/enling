@@ -196,11 +196,24 @@ def process_one_dispatch(
             published_skip = ok and detail.get("skipped") is True
             dry_run = ok and not published_skip and detail.get("dry_run") is True
             verification = detail.get("verify") or {}
+            # ``pdd_pending``：提交结果「不确定、需要人工去查原商品」才算待核验。
+            #
+            # **只看 ``verify.ok``，不再比对 ``state != "online"``**（2026-12-08 修）。
+            #
+            # 原来那句 ``state != "online"`` 会把 ``state="submitted"`` 也判成待核验。
+            # 而 ``submitted`` 在 ``pdd.goods.verify_published`` 里的含义是：
+            # 「商品页是前端壳抓不到内容，但**后台已有素材**（latest_material 非空）」
+            # ——这恰恰是「平台已受理、发布流程走完」的正常终态，不是异常。
+            #
+            # 拿它当待核验的后果：整单明明 ``submitted=True``、``job ok=True``，
+            # taskhub 里却被标成「已跳过 / 提交结果待核验，请查询原商品，勿重发」。
+            #
+            # 现在交给 ``verify.ok`` 统一判断：``verify_published`` 内部已经区分了
+            # online / pending(allow_pending) / submitted(allow_pending) / offline / unknown，
+            # 只有真正判不出来或明确不在线时 ``ok`` 才是 False。
             pdd_pending = job == "pdd_publish" and ok and (
                 detail.get("submission_uncertain")
-                or (detail.get("submitted") and (
-                    verification.get("state") != "online" or verification.get("ok") is not True
-                ))
+                or (detail.get("submitted") and verification.get("ok") is not True)
             )
             saved_draft = job == "pdd_publish" and ok and detail.get("draft_only") is True
             skipped = published_skip or dry_run or pdd_pending or saved_draft

@@ -51,6 +51,12 @@ import json
 # mimetypes：图片 MIME 推断。
 import mimetypes
 
+# random + string：``create_file_id`` 要造一个 7 位随机文件名。
+# 平台抓包里传的就是这种串（如 ``Rsr0PGF``），既不像业务名也不做校验，
+# 但 ``name`` 字段必填，所以按同样形状随机生成。
+import random
+import string
+
 # Path：统一处理 str / Path 两种入参。
 from pathlib import Path
 
@@ -265,6 +271,61 @@ class PddGalerie:
                 body=body,
             )
         return url
+
+    def create_file_id(self, url: str, *, extension: str = "jpeg", name: str = "") -> int | None:
+        """把一张已上传的图床 URL 注册成平台「文件记录」，返回 ``file_id``。
+
+        **抓包来源**（2026-12-08，商家后台手动点「发布」）：
+
+            POST https://mms.pinduoduo.com/garner/mms/file/create
+            {"url": "https://pfs.pinduoduo.com/L90k...jpeg",
+             "extension": "jpeg", "name": "Rsr0PGF"}
+
+        随后 ``goodsCommit/action/edit`` 的 ``gallery[]`` 里，同一张图就带上
+        ``"file_id": 92639360649``。而我们之前一直是 ``file_id: null``。
+
+        ``file_id`` 是平台内部的素材记录号，详情图/楼层图带上它，服务端才认
+        「这张图是本店素材库里的」，审核链路也更顺。缺它的表现不是直接报错，
+        而是图能显示、审核却挑毛病（尺寸提示之类），很难查。
+
+        :param url: ``store_image`` 拿到的 ``pfs.pinduoduo.com/...`` 地址
+        :param extension: 文件扩展名，JPEG 图填 ``jpeg``（与文件名无关）
+        :param name: 平台侧文件名，抓包里是 7 位随机串；留空自动生成
+        :return: 整数 ``file_id``；服务端没回这个字段时返回 ``None``
+            （调用方保持 ``null`` 即可，不算失败）
+        """
+        target = str(url or "").strip()
+        if not target.startswith(("http://", "https://")):
+            raise GalerieError(f"create_file_id 需要 http(s) 地址，收到: {url!r}")
+
+        # 抓包里 name 是 7 位大小写混合串，像随机 ID 而不像业务名；照抄即可，
+        # 服务端不校验内容，但字段本身是必填。
+        file_name = name.strip() or "".join(
+            random.choice(string.ascii_letters) for _ in range(7)
+        )
+        body = {"url": target, "extension": extension, "name": file_name}
+        try:
+            data = self.client.api_post("/garner/mms/file/create", json_body=body)
+        except Exception as exc:  # noqa: BLE001 — 上层可按需降级
+            raise GalerieError(f"garner/mms/file/create 失败: {exc}", body={}) from exc
+
+        # 返回值形状在不同版本里变过，按几个常见位置找：result.file_id / result.id / file_id
+        candidates: list[Any] = []
+        result = data.get("result") if isinstance(data, dict) else None
+        if isinstance(result, dict):
+            candidates += [result.get("file_id"), result.get("id"), result.get("fileId")]
+        elif isinstance(result, (int, str)):
+            candidates.append(result)
+        if isinstance(data, dict):
+            candidates += [data.get("file_id"), data.get("id")]
+
+        for value in candidates:
+            try:
+                if value is not None and str(value).strip().isdigit():
+                    return int(value)
+            except (TypeError, ValueError):
+                continue
+        return None
 
     @staticmethod
     def _extract_url(body: Any) -> str | None:

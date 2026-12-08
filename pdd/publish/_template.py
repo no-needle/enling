@@ -56,7 +56,19 @@ BASE_BODY: dict[str, Any] = {'goods_id': 0,
  'goods_commit_check': [],
  'reject_reason': [],
  'reject_status': '',
- 'check_status': 9,
+ # ``check_status``：商品的审核/编辑状态位。
+ #
+ # **2026-12-07 抓包修正：0，不是 9。**
+ # 模块 docstring 早就写着「以可发布那份为准（check_status: 0）」，
+ # 但常量里填的一直是空草稿版的 9——文档与实现矛盾，属于漏改。
+ #
+ # 抓包实证（goods_id=1039372408265，用户点「提交」后触发的 edit）：
+ #     "check_status": 0, "is_draft": true, "is_auto_save": false
+ # 提交（``/glide/v2/mms/edit/commit/submit``）紧接着就成功了。
+ #
+ # 9 是「空草稿」状态：用 9 提交，服务端会把这单当异常草稿处理，
+ # 表现为提交后状态不对（而不是直接报错），很难查。按抓包改 0。
+ 'check_status': 0,
  'goods_name': '',
  'carousel_video': [],
  'detail_video': [],
@@ -69,6 +81,19 @@ BASE_BODY: dict[str, Any] = {'goods_id': 0,
  'spu': {},
  'isbn_properties_related': {'isInit': True},
  'propertys_standard': [],
+ # ``is_draft``：这一单在服务端眼里是不是「草稿」。
+ #
+ # **2026-12-08 抓包定论：必须是 False。**
+ #
+ # 两次手动抓包对照：
+ #   2026-12-07 ``1039372408265`` → ``is_draft: true``  商品停在待审/草稿
+ #   2026-12-08 ``1039381289804`` → ``is_draft: false`` 点「发布」后正常上架
+ #
+ # ``true`` 的字面意思就是「这是草稿」，服务端收到后即便后续 submit 带了
+ # ``is_onsale: true``，商品也只会留在草稿区——现场表现就是「流程全绿、
+ # 接口回 success、后台还是草稿、手动点一下发布就能上」。
+ #
+ # 昨天从这里改成了 True（依据是 12-07 那份抓包），方向反了，现在改回来。
  'is_draft': False,
  'goods_name_prefix': '',
  'name_prefix': '',

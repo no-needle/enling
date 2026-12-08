@@ -818,11 +818,23 @@ def write_publish_result(
     goods_id = report.get("goods_id")
     verification = report.get("verify") or {}
     state = str(verification.get("state") or "")
-    # 飞书「上架状态」只有「已上架」和「数据异常」。审核中、已下架、待核验写进备注。
+    # 飞书「上架状态」这个单选只有「已上架」和「数据异常」两个值，中间态一律
+    # 写进备注。所以这里要先定「算不算上架成功」。
+    #
+    # **``submitted`` 也算成功**（2026-12-08 杰哥指出 + 修）：
+    #
+    # 旧条件要求 ``state == "online"`` 严格相等，把 ``submitted`` 排除在外。
+    # 而 ``submitted`` 在 ``pdd.goods.verify_published`` 里的含义是：
+    # 「商品页是前端壳、抓不到线上内容，但**后台已有素材**（latest_material 非空）」
+    # ——这正是「平台已受理、发布流程走完」的正常终态。
+    #
+    # 排除它的后果就是这次现场：整单 ``submitted=True``、``job ok=True``、
+    # 商品在后台正常，飞书却被写成「数据异常」，上架时间/商品链接也没写。
+    # 用「严格等 online」当唯一成功判据，在商品页改版/壳页时就必然误判。
     confirmed_online = (
         (report.get("submitted") or report.get("reconciled"))
         and not report.get("submission_uncertain")
-        and state == "online"
+        and state in ("online", "submitted")
         and verification.get("ok") is True
     )
     status = "已上架" if confirmed_online else "数据异常"
@@ -830,7 +842,7 @@ def write_publish_result(
         "pending": "平台审核中，未确认在售",
         "offline": "平台显示不在售",
         "unknown": "已提交但查询结果不明",
-        "submitted": "平台已有素材，页面未确认在售",
+        "submitted": "后台已有素材，商品页为前端壳未直接确认在售",
     }.get(state, "")
     if report.get("submission_uncertain"):
         state_note = "提交回执不明，请查原商品，勿直接重发"
