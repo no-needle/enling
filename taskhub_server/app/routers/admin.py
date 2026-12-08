@@ -141,6 +141,7 @@ def admin_create_device(request: Request, body: AdminCreateDevice):
                 db.conn,
                 device_id=body.device_id,
                 display_name=body.display_name,
+                ip_address=body.ip_address or "",
                 note=body.note,
                 enabled=body.enabled,
             )
@@ -160,6 +161,7 @@ def admin_update_device(
             db.conn,
             device_id,
             display_name=body.display_name,
+            ip_address=body.ip_address,
             note=body.note,
             enabled=body.enabled,
         )

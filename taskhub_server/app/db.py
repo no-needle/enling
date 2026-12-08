@@ -175,6 +175,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS devices (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             device_id TEXT NOT NULL UNIQUE,
+            ip_address TEXT NOT NULL DEFAULT '',
             display_name TEXT NOT NULL DEFAULT '',
             note TEXT NOT NULL DEFAULT '',
             enabled INTEGER NOT NULL DEFAULT 1,
@@ -320,7 +321,7 @@ def _migrate_dispatch_columns(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_device_columns(conn: sqlite3.Connection) -> None:
-    """旧库 devices 补心跳列。"""
+    """旧库补齐设备心跳和管理员登记的 IP 地址。"""
     cols = {
         str(r[1])
         for r in conn.execute("PRAGMA table_info(devices)").fetchall()
@@ -328,6 +329,7 @@ def _migrate_device_columns(conn: sqlite3.Connection) -> None:
     if not cols:
         return
     alters: list[tuple[str, str]] = [
+        ("ip_address", "TEXT NOT NULL DEFAULT ''"),
         ("device_heartbeat_at", "TEXT"),
         ("rpa_heartbeat_at", "TEXT"),
         ("rpa_service", "TEXT NOT NULL DEFAULT ''"),

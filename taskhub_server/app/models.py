@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+# ipaddress：解析 IPv4 和 IPv6，校验网页登记的设备地址。
+from ipaddress import ip_address
+
 # typing：任意 JSON。
 from typing import Any
 
@@ -165,14 +168,34 @@ class AdminBatchDispatch(BaseModel):
     task_ids: list[str] = Field(default_factory=list)
 
 
-class AdminCreateDevice(BaseModel):
+class _DeviceAddressBody(BaseModel):
+    """统一校验新增和编辑设备时提交的地址。"""
+
+    ip_address: str | None = None
+
+    @field_validator("ip_address")
+    @classmethod
+    def _validate_ip_address(cls, value: str | None) -> str | None:
+        # 编辑时省略字段保留旧值，明确提交空字符串则清除地址。
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            return ""
+        try:
+            return str(ip_address(value))
+        except ValueError:
+            raise ValueError("请输入有效的 IPv4 或 IPv6 地址") from None
+
+
+class AdminCreateDevice(_DeviceAddressBody):
     device_id: str
     display_name: str = ""
     note: str = ""
     enabled: bool = True
 
 
-class AdminUpdateDevice(BaseModel):
+class AdminUpdateDevice(_DeviceAddressBody):
     display_name: str | None = None
     note: str | None = None
     enabled: bool | None = None

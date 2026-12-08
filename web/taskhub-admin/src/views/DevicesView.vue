@@ -8,6 +8,9 @@
     <el-table :data="rows" v-loading="loading" border stripe>
       <el-table-column prop="device_id" label="device_id" min-width="120" />
       <el-table-column prop="display_name" label="显示名" width="140" />
+      <el-table-column label="设备 IP" min-width="150" show-overflow-tooltip>
+        <template #default="{ row }">{{ row.ip_address || '—' }}</template>
+      </el-table-column>
       <el-table-column label="设备在线" width="100">
         <template #default="{ row }">
           <el-tag :type="row.device_online ? 'success' : 'danger'" size="small">
@@ -55,6 +58,10 @@
         <el-form-item label="显示名">
           <el-input v-model="form.display_name" />
         </el-form-item>
+        <el-form-item label="设备 IP">
+          <el-input v-model.trim="form.ip_address" placeholder="例如 192.168.1.20" clearable />
+          <div class="muted">填写 Worker 的 IP，支持 IPv4 和 IPv6，可留空。</div>
+        </el-form-item>
         <el-form-item label="备注">
           <el-input v-model="form.note" type="textarea" :rows="2" />
         </el-form-item>
@@ -86,6 +93,7 @@ let pollTimer = null
 const form = reactive({
   device_id: '',
   display_name: '',
+  ip_address: '',
   note: '',
   enabled: true,
 })
@@ -94,6 +102,7 @@ function openCreate() {
   editing.value = false
   form.device_id = ''
   form.display_name = ''
+  form.ip_address = ''
   form.note = ''
   form.enabled = true
   show.value = true
@@ -103,6 +112,7 @@ function openEdit(row) {
   editing.value = true
   form.device_id = row.device_id
   form.display_name = row.display_name || ''
+  form.ip_address = row.ip_address || ''
   form.note = row.note || ''
   form.enabled = !!row.enabled
   show.value = true
@@ -131,6 +141,7 @@ async function onSave() {
     if (editing.value) {
       await updateDevice(form.device_id, {
         display_name: form.display_name,
+        ip_address: form.ip_address,
         note: form.note,
         enabled: form.enabled,
       })
@@ -141,7 +152,11 @@ async function onSave() {
     show.value = false
     await load()
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || e.message || '保存失败')
+    const detail = e?.response?.data?.detail
+    const validationError = Array.isArray(detail) && detail.some(
+      (error) => error.loc?.includes('ip_address'),
+    )
+    ElMessage.error(validationError ? '请输入有效的 IPv4 或 IPv6 地址' : detail || e.message || '保存失败')
   } finally {
     saving.value = false
   }
