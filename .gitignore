@@ -1,7 +1,9 @@
 # 分层 .env：根公共 + 各业务包；只提交 *.example
 .env
-**/.env
+
 !**/.env.example
+# 放行仓库根目录下各直属文件夹的 .env。
+!/*/.env
 .bianjie_session.json
 *.bianjie_session.json
 .bianjie_devices.json
