@@ -943,6 +943,7 @@ def take_dispatch_task(
         now = _now()
         leased_until = format_iso(utc_now() + timedelta(seconds=secs))
         # 领取时读取子账号的设备列表，修改绑定后对尚未领取的任务即时生效。
+        # 写事务只保护单条任务的领取，任务实际执行在 Worker 上，不占用数据库锁。
         # 争用时换下一条，最多试若干次
         for _ in range(8):
             row = conn.execute(
@@ -950,10 +951,6 @@ def take_dispatch_task(
                 SELECT * FROM dispatch_tasks
                 WHERE status = ?
                   AND job != 'doudian_prepare_feishu'
-                  AND (job != 'feishu_prepare_product' OR NOT EXISTS (
-                      SELECT 1 FROM dispatch_tasks AS preparation
-                      WHERE preparation.job = 'feishu_prepare_product' AND preparation.status = '执行中'
-                  ))
                   AND (device_id = '' OR device_id = ?)
                   AND (device_ids_json = '[]' OR ? IN (SELECT value FROM json_each(device_ids_json)))
                   AND (next_run_at IS NULL OR next_run_at <= ?)

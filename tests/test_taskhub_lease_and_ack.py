@@ -29,6 +29,39 @@ def _take_dispatch(client, device="box-a"):
     return client.get("/dispatch/next", params={"device_id": device, "timeout": 0})
 
 
+def test_feishu_retry_can_run_alongside_another_device(hub):
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        first = store.create_dispatch_task(
+            db.conn, job="feishu_prepare_product", device_id="box-a",
+        )
+        second = store.create_dispatch_task(
+            db.conn, job="feishu_prepare_product", device_id="box-b",
+        )
+        db.conn.commit()
+
+    failed_run = _take_dispatch(client, "box-b").json()
+    assert failed_run["task_id"] == second["task_id"]
+    failed = client.post("/dispatch/ack", json={
+        "task_id": failed_run["task_id"],
+        "run_id": failed_run["run_id"],
+        "ok": False,
+        "error": "飞书查询失败",
+    })
+    assert failed.json()["status"] == STATUS_FAIL
+
+    first_run = _take_dispatch(client, "box-a").json()
+    assert first_run["task_id"] == first["task_id"]
+    queued = client.post(f"/api/admin/dispatch-tasks/{second['task_id']}/run-now")
+    assert queued.json()["status"] == STATUS_QUEUED
+    retry = _take_dispatch(client, "box-b").json()
+    assert retry["task_id"] == second["task_id"]
+    assert retry["status"] == STATUS_RUNNING
+    assert retry["run_id"] != failed_run["run_id"]
+    assert _take_dispatch(client, "box-b").status_code == 204
+
+
 def test_dispatch_renew_keeps_same_run_from_reclaim(hub):
     client, clock = hub
     created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"})
