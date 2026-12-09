@@ -27,6 +27,9 @@ from contextlib import contextmanager
 # typing：生成器。
 from typing import Iterator
 
+# python-dotenv：读取仓库根目录数据库配置，不把其他配置注入进程。
+from dotenv import dotenv_values
+
 # 包根：taskhub_server/
 _PKG_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_DB = _PKG_ROOT / "data" / "hub.db"
@@ -73,9 +76,12 @@ def resolve_db_path(explicit: str | Path | None = None) -> Path:
     """解析数据库文件路径。"""
     if explicit is not None:
         return Path(explicit)
-    env = (os.getenv("TASKHUB_DB_PATH") or "").strip()
-    if env:
-        return Path(env)
+    configured = os.getenv("TASKHUB_DB_PATH")
+    if configured is None:
+        configured = dotenv_values(_PKG_ROOT.parent / ".env").get("TASKHUB_DB_PATH")
+    if configured and configured.strip():
+        # 服务管理器可能使用不同工作目录。相对配置统一以仓库根为准。
+        return (_PKG_ROOT.parent / Path(configured.strip()).expanduser()).resolve()
     return _DEFAULT_DB
 
 

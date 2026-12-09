@@ -170,6 +170,9 @@ export async function deleteApp(jobName) {
 
 export async function listDispatch(params = {}) {
   const { data } = await client().get('/api/admin/dispatch-tasks', { params })
+  if (!Array.isArray(data?.items)) {
+    throw new Error('任务接口未返回列表，请检查管理端 API 地址与反向代理配置')
+  }
   return data
 }
 

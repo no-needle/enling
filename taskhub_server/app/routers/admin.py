@@ -12,7 +12,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 # FastAPI 提供路由、权限依赖与 HTTP 错误响应。
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from common.taskhub import TaskHubClient, TaskHubError
 
@@ -826,6 +826,7 @@ def admin_requeue_product(request: Request, task_id: str):
 @router.get("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:read"))])
 def admin_list_dispatch(
     request: Request,
+    response: Response,
     device_id: str | None = None,
     status: str | None = None,
     job: str | None = None,
@@ -833,15 +834,19 @@ def admin_list_dispatch(
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
 ):
-    items = store.list_dispatch_tasks(
-        _db(request).conn,
-        device_id=device_id,
-        status=status,
-        job=job,
-        q=q,
-        limit=limit + 1,
-        offset=offset,
-    )
+    db = _db(request)
+    with db.lock:
+        items = store.list_dispatch_tasks(
+            db.conn,
+            device_id=device_id,
+            status=status,
+            job=job,
+            q=q,
+            limit=limit + 1,
+            offset=offset,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    request.state.dispatch_list_count = min(len(items), limit)
     return {"items": items[:limit], "has_more": len(items) > limit}
 
 

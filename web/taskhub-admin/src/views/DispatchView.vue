@@ -58,6 +58,7 @@
       </el-button>
     </div>
 
+    <el-alert v-if="listError" :title="listError" type="error" :closable="false" />
     <el-table
       :data="rows"
       v-loading="loading"
@@ -603,6 +604,7 @@ const detailShops = ref([])
 const detailLoading = ref(false)
 let detailRequest = 0
 const rows = ref([])
+const listError = ref('')
 const page = ref(1)
 const hasMore = ref(false)
 const pageSize = 50
@@ -986,6 +988,7 @@ function resetFilters() {
 async function loadPage(targetPage, query = { ...appliedFilter }) {
   const sequence = ++loadSequence
   loading.value = true
+  listError.value = ''
   try {
     const data = await listDispatch({
       q: query.q || undefined,
@@ -1004,7 +1007,12 @@ async function loadPage(targetPage, query = { ...appliedFilter }) {
     rows.value = data.items || []
     hasMore.value = Boolean(data.has_more)
   } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || e.message || '加载失败')
+    if (sequence !== loadSequence) return
+    const detail = e?.response?.data?.detail
+    const status = e?.response?.status
+    const reason = typeof detail === 'string' ? detail : e.message
+    listError.value = [status ? `任务列表请求失败（HTTP ${status}）` : '任务列表请求失败', reason]
+      .filter(Boolean).join(' · ')
   } finally {
     if (sequence === loadSequence) loading.value = false
   }

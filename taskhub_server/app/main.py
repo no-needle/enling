@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import AsyncIterator
 
 # fastapi / cors：
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import store, task_logs
@@ -80,7 +80,14 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
         with capture_server_log():
             try:
                 async with runtime(app):
-                    _log.info("TaskHub Server 已启动")
+                    db = app.state.db
+                    with db.lock:
+                        dispatch_count = db.conn.execute("SELECT COUNT(*) FROM dispatch_tasks").fetchone()[0]
+                        product_count = db.conn.execute("SELECT COUNT(*) FROM product_tasks").fetchone()[0]
+                    _log.info(
+                        "TaskHub Server 已启动 db=%s 任务队列=%s 渠道队列=%s",
+                        db.path.resolve(), dispatch_count, product_count,
+                    )
                     yield
                     _log.info("TaskHub Server 正在停止")
             except Exception:
@@ -104,6 +111,24 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
     @app.get("/health")
     def health():
         return {"ok": True}
+
+    @app.middleware("http")
+    async def log_dispatch_list(request: Request, call_next):
+        if request.method != "GET" or request.url.path != "/api/admin/dispatch-tasks":
+            return await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception:
+            _log.exception("任务列表请求失败")
+            raise
+        # 不记录请求头或筛选值，日志仅用于区分未请求、拒绝和查询为空。
+        _log.info(
+            "任务列表 HTTP %s items=%s filtered=%s",
+            response.status_code,
+            getattr(request.state, "dispatch_list_count", "-"),
+            any(request.query_params.get(key) for key in ("q", "job", "status", "device_id")),
+        )
+        return response
 
     app.include_router(tasks.router)
     app.include_router(dispatch.router)
