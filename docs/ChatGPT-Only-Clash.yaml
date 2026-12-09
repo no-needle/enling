@@ -7,6 +7,9 @@
 # 2. 导入副本并切换为当前配置，在 GPT 组选择节点。
 # 3. 将代理模式设为「规则 / Rule」，按下方域名规则分流。
 # 4. 浏览器使用系统代理即可，未匹配的流量由 MATCH,DIRECT 直连。
+# 5. Git HTTPS 若未进入 Clash，可单独为 GitHub 设代理，端口以客户端实际 mixed-port 为准：
+#    git config --global http.https://github.com.proxy http://127.0.0.1:7890
+#    SSH 远端不读取 Git 的 HTTP 代理设置。
 #
 # 蜂鸟说明（2026-12-04）：
 # - 本机「完全绕过代理」访问 fnyunhao.com 正常；经系统代理 CONNECT 后再 TLS 会 EOF。
@@ -121,8 +124,12 @@ rules:
   - DOMAIN-SUFFIX,larkoffice.com,DIRECT
   - DOMAIN-SUFFIX,larksuitecdn.com,DIRECT
 
-  # Git HTTPS 远端使用 github.com。域名匹配覆盖该主机上的所有仓库。
-  - DOMAIN,github.com,GPT
+  # GitHub 网页、Git HTTPS、API、源码下载、发布附件及静态资源。
+  - DOMAIN-SUFFIX,github.com,GPT
+  - DOMAIN-SUFFIX,githubusercontent.com,GPT
+  - DOMAIN-SUFFIX,githubassets.com,GPT
+  - DOMAIN-SUFFIX,github.io,GPT
+  - DOMAIN-SUFFIX,githubapp.com,GPT
 
   # ======== ChatGPT / OpenAI 走代理 ========
   - DOMAIN-SUFFIX,chatgpt.com,GPT
