@@ -26,6 +26,7 @@ from . import store, task_logs
 from .db import Database
 from .events import get_event_hub
 from .seed import maybe_seed
+from .server_log import capture_server_log
 from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, settings_api, tasks, ws
 
 _log = logging.getLogger("taskhub_server")
@@ -35,7 +36,7 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
     """创建应用；可注入 db_path（单测用临时文件）。"""
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async def runtime(app: FastAPI) -> AsyncIterator[None]:
         db = Database(db_path)
         maybe_seed(db.conn)
         app.state.db = db
@@ -73,6 +74,18 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
             except asyncio.CancelledError:
                 pass
             db.close()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        with capture_server_log():
+            try:
+                async with runtime(app):
+                    _log.info("TaskHub Server 已启动")
+                    yield
+                    _log.info("TaskHub Server 正在停止")
+            except Exception:
+                _log.exception("TaskHub Server 生命周期异常")
+                raise
 
     app = FastAPI(
         title="TaskHub Server",

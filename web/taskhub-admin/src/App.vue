@@ -16,6 +16,7 @@
         <el-menu-item v-if="can('shop:read')" index="/shops">店铺管理</el-menu-item>
         <el-menu-item v-if="can('dispatch:read')" index="/dispatch">任务管理</el-menu-item>
         <el-menu-item v-if="can('product:read')" index="/product">渠道队列（兼容）</el-menu-item>
+        <el-menu-item v-if="can('log:read')" index="/logs">运行日志</el-menu-item>
         <el-menu-item v-if="can('user:admin')" index="/users">用户管理</el-menu-item>
         <el-menu-item v-if="can('role:admin')" index="/roles">角色权限</el-menu-item>
       </el-menu>

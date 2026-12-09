@@ -10,7 +10,7 @@
           style="width: 220px"
           @change="onAppChange"
         >
-          <el-option v-for="a in apps" :key="a" :label="a" :value="a" />
+          <el-option v-for="a in apps" :key="a" :label="a === 'taskhub_server' ? 'Server 后台' : a" :value="a" />
         </el-select>
       </el-form-item>
       <el-form-item>
@@ -83,6 +83,10 @@ function formatSize(n) {
 async function loadApps() {
   try {
     apps.value = await fetchLogApps()
+    if (!app.value && apps.value.includes('taskhub_server')) {
+      app.value = 'taskhub_server'
+    }
+    if (app.value) await onAppChange()
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '加载失败')
   }
@@ -99,6 +103,9 @@ async function onAppChange() {
   loadingFiles.value = true
   try {
     files.value = await fetchLogFiles(app.value)
+    if (app.value === 'taskhub_server' && files.value.length) {
+      await onFileSelect(files.value[0])
+    }
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '加载文件失败')
   } finally {

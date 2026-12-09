@@ -88,11 +88,12 @@ def read_log_file(
     if not path.is_file():
         raise FileNotFoundError(fname)
 
-    data = path.read_bytes()
-    truncated = False
-    if len(data) > max_bytes:
-        data = data[-max_bytes:]
-        truncated = True
+    # 从文件末尾读固定大小，避免查看正在增长的日志时读取整个文件。
+    with path.open("rb") as stream:
+        size = stream.seek(0, 2)
+        truncated = size > max_bytes
+        stream.seek(max(0, size - max_bytes))
+        data = stream.read(max_bytes)
     text = data.decode("utf-8", errors="replace")
     if truncated and "\n" in text:
         text = text.split("\n", 1)[-1]
