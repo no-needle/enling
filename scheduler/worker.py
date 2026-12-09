@@ -44,6 +44,7 @@ from apps.registry import (
 )
 
 from .heartbeat import HeartbeatReporter
+from .managed_update import UpdateAgent
 from .task_logs import TaskLogHandler, TaskLogSpool
 
 QUEUE_MODE_DISPATCH = "dispatch"
@@ -360,6 +361,10 @@ def run_worker(
     ensure_run_log("scheduler")
     log = get_logger("scheduler")
     client = hub or TaskHubClient()
+    update_agent = UpdateAgent(client, did)
+    if update_agent.key:
+        # 维护期间需要及时回报预检和重启结果。
+        wait = min(wait, 5)
     ensure_builtin_jobs_loaded()
     print(
         f"scheduler 启动中 device_id={did} base={client.base_url} "
@@ -383,6 +388,12 @@ def run_worker(
         while True:
             if max_tasks and processed >= max_tasks:
                 break
+
+            # 只有上一个任务退出并回报后，才允许本机更新。
+            try:
+                update_agent.poll()
+            except Exception as exc:
+                log.warning("步骤:设备更新检查失败 type=%s", type(exc).__name__)
 
             try:
                 raw = client.take_dispatch_task(did, wait_seconds=wait)

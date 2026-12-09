@@ -12,6 +12,9 @@ from contextlib import asynccontextmanager
 # logging：tick 异常。
 import logging
 
+# os：仅在本机注册重启任务后启用更新协调器。
+import os
+
 # pathlib：临时测试库。
 from pathlib import Path
 
@@ -25,9 +28,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import store, task_logs
 from .db import Database
 from .events import get_event_hub
+from .managed_update import Coordinator, paused as update_paused
 from .seed import maybe_seed
 from .server_log import capture_server_log
 from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, settings_api, tasks, ws
+from .routers import managed_update
 
 _log = logging.getLogger("taskhub_server")
 
@@ -53,7 +58,8 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
                             next_log_cleanup = now + 3600
                             task_logs.cleanup(db.conn)
                             task_logs.cleanup_local()
-                        stats = store.maintenance_dispatch(db.conn)
+                        # 排空期间不把仍可能在运行的过期租约当成已结束。
+                        stats = {} if update_paused(db.conn) else store.maintenance_dispatch(db.conn)
                     if stats.get("reclaimed") or stats.get("promoted"):
                         _log.info(
                             "维护 reclaim=%s promote=%s",
@@ -65,6 +71,24 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
                 await asyncio.sleep(2)
 
         tick = asyncio.create_task(_promote_loop())
+        stop_update = asyncio.Event()
+
+        async def update_loop():
+            coordinator = await asyncio.to_thread(Coordinator)
+            while not stop_update.is_set():
+                try:
+                    await asyncio.to_thread(coordinator.tick, db)
+                except Exception:
+                    _log.exception("版本更新协调失败")
+                try:
+                    await asyncio.wait_for(stop_update.wait(), timeout=2)
+                except TimeoutError:
+                    continue
+
+        update_tick = (
+            asyncio.create_task(update_loop())
+            if os.getenv("TASKHUB_UPDATE_RESTART_TASK", "").strip() else None
+        )
         try:
             yield
         finally:
@@ -73,6 +97,9 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
                 await tick
             except asyncio.CancelledError:
                 pass
+            if update_tick:
+                stop_update.set()
+                await update_tick
             db.close()
 
     @asynccontextmanager
@@ -133,6 +160,8 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
     app.include_router(tasks.router)
     app.include_router(dispatch.router)
     app.include_router(heartbeat.router)
+    app.include_router(managed_update.admin)
+    app.include_router(managed_update.worker)
     app.include_router(auth_api.router)
     app.include_router(admin.router)
     app.include_router(iam_admin.router)

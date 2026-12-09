@@ -1,0 +1,155 @@
+"""管理员更新批次 API 和绑定设备身份的 Worker 控制接口。"""
+
+# hmac：常量时间比较单设备更新密钥。
+from hmac import compare_digest
+# json / os：读取 Server 本机配置的设备密钥表。
+import json
+import os
+# time：标记设备最近一次控制轮询。
+import time
+from typing import Literal
+
+# FastAPI 和 Pydantic：校验更新配置并限制接口权限。
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from .. import catalog, managed_update as update
+from ..auth import require_admin, require_token
+
+async def require_update_admin(principal: dict = Depends(require_admin)):
+    # Worker 共用的网关口令不能发起软件更新，必须使用登录后的管理员身份。
+    permissions = set(principal.get("permissions", ()))
+    if principal.get("auth_type") != "jwt" or not {"user:admin", "role:admin"} <= permissions:
+        raise HTTPException(403, "仅登录后的管理员可管理版本更新")
+
+
+admin = APIRouter(prefix="/api/admin/managed-update", dependencies=[Depends(require_update_admin)])
+worker = APIRouter(prefix="/api/managed-update", dependencies=[Depends(require_token)])
+
+
+class LocalTarget(BaseModel):
+    path: str = Field(min_length=1, max_length=1024)
+    service: str = Field(min_length=1, max_length=256)
+
+
+class UpdateRequest(BaseModel):
+    server: LocalTarget
+    workers: dict[str, LocalTarget] = Field(max_length=100)
+
+
+class WorkerPoll(BaseModel):
+    device: str = Field(max_length=128)
+    boot: str = Field(max_length=64)
+    version: str = Field(max_length=64)
+    batch: str = Field(default="", max_length=64)
+    report: str = Field(default="", max_length=32)
+    error: str = Field(default="", max_length=512)
+
+
+class StoppedTask(BaseModel):
+    task_id: str
+    consumer: str
+    queue: Literal["dispatch", "product"]
+
+
+def _keys():
+    try:
+        keys = json.loads(os.getenv("TASKHUB_UPDATE_WORKER_KEYS", "{}"))
+    except ValueError:
+        return {}
+    return keys if isinstance(keys, dict) else {}
+
+
+@admin.get("")
+def status(request: Request):
+    db = request.app.state.db
+    with db.lock:
+        state = update.read(db.conn)
+        if state:
+            state["running_tasks"] = update.running(db.conn)
+            devices = {item["device_id"]: item for item in catalog.list_devices(db.conn)}
+            for key, item in state["workers"].items():
+                item["online"] = devices.get(key, {}).get("rpa_online", False)
+                item["agent_online"] = time.time() - item.get("last_seen", 0) < 60
+    return state
+
+
+@admin.post("")
+def start(request: Request, body: UpdateRequest):
+    service = os.getenv("TASKHUB_UPDATE_RESTART_TASK", "").strip()
+    if not service:
+        raise HTTPException(400, "Server 未配置本机更新重启计划任务")
+    if body.server.service != service:
+        raise HTTPException(400, "Server 重启计划任务与本机配置不一致")
+    unregistered = set(body.workers) - {key for key, value in _keys().items() if isinstance(value, str) and len(value) >= 24}
+    if unregistered:
+        raise HTTPException(400, f"设备未配置独立更新密钥：{'、'.join(sorted(unregistered))}")
+    db = request.app.state.db
+    with db.lock:
+        devices = {item["device_id"] for item in catalog.list_devices(db.conn, enabled_only=True)}
+        if set(body.workers) - devices:
+            raise HTTPException(400, "更新批次只能包含已启用的 Worker 设备")
+        try:
+            return update.start(db.conn, body.server.model_dump(), {k: v.model_dump() for k, v in body.workers.items()})
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+
+@admin.post("/retry")
+def retry(request: Request):
+    db = request.app.state.db
+    with db.lock:
+        state = update.read(db.conn)
+        if state.get("phase") != "blocked":
+            raise HTTPException(409, "当前阶段不可重试")
+        resume = state.get("resume_phase", "workers")
+        if resume == "verify":
+            for item in state["workers"].values():
+                if item.get("reported_version") and item["reported_version"] != state["target"]:
+                    item.update(status="已检查", boot=item.get("reported_boot"), error="")
+                    resume = "workers"
+                elif item["status"] != "已更新":
+                    item.update(status="待核验", error="")
+        else:
+            for item in state["workers"].values():
+                if item["status"] in ("失败", "重启中"):
+                    item.update(status="已检查" if resume == "workers" else "等待", error="")
+        update.phase(state, "workers" if resume == "server_restart" else resume)
+        update.save(db.conn, state)
+        return state
+
+
+@admin.post("/confirm-stopped")
+def confirm_stopped(request: Request, body: StoppedTask):
+    db = request.app.state.db
+    with db.lock:
+        state = update.read(db.conn)
+        try:
+            update.confirm_stopped(db.conn, state, body.task_id, body.consumer, body.queue)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    return status(request)
+
+
+@admin.post("/abort")
+def abort(request: Request):
+    db = request.app.state.db
+    with db.lock:
+        state = update.read(db.conn)
+        if state.get("phase") not in {"drain", "prepare"} and not (
+            state.get("phase") == "blocked" and state.get("resume_phase") in {"drain", "prepare"}
+        ):
+            raise HTTPException(409, "设备可能已更新，须完成版本核验后才能恢复领单")
+        update.phase(state, "aborted")
+        update.save(db.conn, state)
+        return state
+
+
+@worker.post("/poll")
+def poll(request: Request, body: WorkerPoll, x_update_key: str = Header(default="")):
+    expected = _keys().get(body.device)
+    if not isinstance(expected, str) or len(expected) < 24 or not compare_digest(expected.encode(), x_update_key.encode()):
+        raise HTTPException(403, "设备更新身份校验失败")
+    db = request.app.state.db
+    with db.lock:
+        return update.worker_poll(db.conn, body.device, body)

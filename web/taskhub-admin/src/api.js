@@ -168,6 +168,14 @@ export async function deleteApp(jobName) {
   return data
 }
 
+export async function managedUpdate(action, body) {
+  const url = '/api/admin/managed-update'
+  const response = action === 'status'
+    ? await client().get(url)
+    : await client().post(action === 'start' ? url : `${url}/${action}`, body)
+  return response.data
+}
+
 export async function listDispatch(params = {}) {
   const { data } = await client().get('/api/admin/dispatch-tasks', { params })
   if (!Array.isArray(data?.items)) {

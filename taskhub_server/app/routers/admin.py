@@ -38,7 +38,7 @@ from ..models import (
     AdminUpdateDispatchPayload,
     AdminUpdateShop,
 )
-from .. import catalog, logs_view, store, task_logs
+from .. import catalog, logs_view, managed_update, store, task_logs
 
 router = APIRouter(
     prefix="/api/admin",
@@ -812,8 +812,10 @@ def admin_import_product(request: Request, body: AdminImportProduct):
 )
 def admin_cancel_product(request: Request, task_id: str):
     db = _db(request)
-    row = store.cancel_product(db.conn, task_id)
-    db.conn.commit()
+    with db.lock:
+        _guard_update_running_tasks(db.conn, [task_id])
+        row = store.cancel_product(db.conn, task_id)
+        db.conn.commit()
     if not row:
         raise HTTPException(404, "task not found")
     return row
@@ -825,8 +827,10 @@ def admin_cancel_product(request: Request, task_id: str):
 )
 def admin_requeue_product(request: Request, task_id: str):
     db = _db(request)
-    row = store.requeue_product_by_id(db.conn, task_id)
-    db.conn.commit()
+    with db.lock:
+        _guard_update_running_tasks(db.conn, [task_id])
+        row = store.requeue_product_by_id(db.conn, task_id)
+        db.conn.commit()
     if not row:
         raise HTTPException(404, "task not found")
     return row
@@ -958,6 +962,7 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
 def admin_batch_dispatch(request: Request, body: AdminBatchDispatch):
     db = _db(request)
     with db.lock:
+        _guard_update_running_tasks(db.conn, body.task_ids)
         if body.action.strip().lower() == "resume" and any(
             (store.get_dispatch_by_id(db.conn, task_id) or {}).get("job") == "legacy_channel_copy"
             for task_id in body.task_ids
@@ -1046,6 +1051,7 @@ def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpd
 def admin_cancel_dispatch(request: Request, task_id: str):
     db = _db(request)
     with db.lock:
+        _guard_update_running_tasks(db.conn, [task_id])
         row = store.cancel_dispatch(db.conn, task_id)
         db.conn.commit()
     if not row:
@@ -1076,6 +1082,7 @@ def admin_pause_dispatch(request: Request, task_id: str):
 def admin_requeue_dispatch(request: Request, task_id: str):
     db = _db(request)
     with db.lock:
+        _guard_update_running_tasks(db.conn, [task_id])
         before = store.get_dispatch_by_id(db.conn, task_id)
         if before and before["job"] == "legacy_channel_copy":
             raise HTTPException(409, before["payload"]["copy_note"])
@@ -1123,12 +1130,21 @@ def admin_run_now_dispatch(request: Request, task_id: str):
 def admin_delete_dispatch(request: Request, task_id: str):
     db = _db(request)
     with db.lock:
+        _guard_update_running_tasks(db.conn, [task_id])
         ok = store.delete_dispatch(db.conn, task_id)
         db.conn.commit()
     if not ok:
         raise HTTPException(404, "task not found")
     publish_task_event(kind="task_deleted", task_id=task_id)
     return {"ok": True, "task_id": task_id}
+
+
+def _guard_update_running_tasks(conn, task_ids):
+    # 维护排空以 Worker 自然完成为准，后台操作不能提前移除执行中的任务。
+    if managed_update.paused(conn) and set(task_ids).intersection(
+        row["task_id"] for row in managed_update.running(conn)
+    ):
+        raise HTTPException(409, "维护期间请等待执行中的任务自然结束")
 
 
 @router.get("/dispatch-tasks/{task_id}/runs", dependencies=[Depends(require_perm("dispatch:read"))])

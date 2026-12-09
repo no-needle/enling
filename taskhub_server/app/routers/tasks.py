@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from ..auth import require_token
 from ..models import AckBody, ProductRequeueBody, ProductStatusBody
-from .. import store
+from .. import managed_update, store
 
 router = APIRouter(tags=["product-tasks"], dependencies=[Depends(require_token)])
 
@@ -37,9 +37,11 @@ async def tasks_next(
     while True:
         # 与管理端导入共用写锁，避免兼容客户端同时领走正在导入的商品。
         with db.lock:
-            task = store.take_product_task(
-                db.conn, channel=channel, shop=shop, consumer=consumer
-            )
+            task = None
+            if not managed_update.paused(db.conn):
+                task = store.take_product_task(
+                    db.conn, channel=channel, shop=shop, consumer=consumer
+                )
             db.conn.commit()
         if task:
             return task
@@ -110,8 +112,11 @@ def task_status(request: Request, body: ProductStatusBody):
 @router.post("/tasks/requeue")
 def tasks_requeue(request: Request, body: ProductRequeueBody):
     db = _db(request)
-    row = store.requeue_product(
-        db.conn, channel=body.channel, shop=body.shop, link_no=body.link_no
-    )
-    db.conn.commit()
+    with db.lock:
+        if managed_update.paused(db.conn):
+            raise HTTPException(409, "维护期间暂不可重置渠道任务")
+        row = store.requeue_product(
+            db.conn, channel=body.channel, shop=body.shop, link_no=body.link_no
+        )
+        db.conn.commit()
     return row or {"ok": True}

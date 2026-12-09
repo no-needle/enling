@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from ..auth import require_token
 from ..events import publish_task_event
 from ..models import AckBody
-from .. import store, task_logs
+from .. import managed_update, store, task_logs
 
 router = APIRouter(tags=["dispatch"], dependencies=[Depends(require_token)])
 
@@ -42,7 +42,7 @@ async def dispatch_next(
     deadline = time.monotonic() + float(timeout)
     while True:
         with db.lock:
-            task = store.take_dispatch_task(db.conn, device_id=device_id)
+            task = None if managed_update.paused(db.conn) else store.take_dispatch_task(db.conn, device_id=device_id)
         if task:
             publish_task_event(kind="task_updated", task=task)
             # 信封 device_id：指定设备用路由键；任意设备填领取方便于 Worker 侧日志

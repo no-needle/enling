@@ -35,6 +35,21 @@ copy doudian\.env.example doudian\.env
 - **业务 `.env`**：如 `bianjie/.env`、`doudian/.env`（见各包 `.env.example`）
 - 加载：`common.envload.load_envs("doudian")`（先根后包）
 
+## 批次更新并重启（可选）
+
+管理端「设备管理 → 更新并重启」会：暂停领单 → 各机 `git` 快进拉代码 → 触发本机 Windows 计划任务重启服务 → 核验版本后再恢复领单。完整说明见 [`docs/TaskHub批次更新.md`](docs/TaskHub批次更新.md)。
+
+环境变量写在**各机**根 `.env`（或服务进程环境），示例见 [`.env.example`](.env.example)：
+
+| 变量 | 谁配 | 作用 |
+|------|------|------|
+| `TASKHUB_UPDATE_BRANCH` | Server / 各 Worker（可选） | 允许拉取的远端分支，**默认 `main`** |
+| `TASKHUB_UPDATE_RESTART_TASK` | Server / 各 Worker **各自** | Windows「任务计划程序」任务名；网页同名字段须一致 |
+| `TASKHUB_UPDATE_WORKER_KEYS` | **仅 Server** | `{"设备ID":"密钥"}` JSON，密钥 ≥24 字符 |
+| `TASKHUB_UPDATE_WORKER_KEY` | **每台 Worker** | 该设备自己的密钥，须出现在 Server 的 `WORKER_KEYS` 里 |
+
+网页「代码目录」默认示例为 `D:\waai_automation`；「重启计划任务」举例：`TaskHub Server Restart` / `TaskHub Worker Restart`（须先在本机建好同名计划任务）。
+
 ## 三个服务怎么跑
 
 本机联调调度链路需要开 **3 个进程**（网关 → 管理页 → Worker）。细节见 [`taskhub_server/README.md`](taskhub_server/README.md)。

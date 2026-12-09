@@ -1,9 +1,11 @@
 <template>
   <div>
-    <el-form :inline="true" class="toolbar">
+    <!-- 工具栏用 div，避免「更新并重启」弹层挂在 el-form 里被当成表单项布局 -->
+    <div class="toolbar">
       <el-button type="success" @click="openCreate">添加设备</el-button>
       <el-button @click="load">刷新</el-button>
-    </el-form>
+      <ManagedUpdateDialog v-if="hasPerm('user:admin') && hasPerm('role:admin')" :devices="rows" />
+    </div>
 
     <el-table :data="rows" v-loading="loading" border stripe>
       <el-table-column prop="device_id" label="device_id" min-width="120" />
@@ -84,6 +86,8 @@ import { onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } fro
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { createDevice, deleteDevice, listDevices, updateDevice } from '../api'
 import { formatDateTime } from '../utils/datetime'
+import { hasPerm } from '../auth'
+import ManagedUpdateDialog from './ManagedUpdateDialog.vue'
 
 const loading = ref(false)
 const saving = ref(false)
@@ -210,6 +214,10 @@ onUnmounted(() => {
 
 <style scoped>
 .toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   margin-bottom: 8px;
 }
 .muted {
