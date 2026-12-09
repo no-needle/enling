@@ -1,0 +1,335 @@
+/**
+ * 任务列表后台缓存。
+ *
+ * 离开任务页后仍保留列表与 WebSocket；再进入时优先用缓存，
+ * 仅在筛选变化、空表、出错或断线重连时补查当前页。
+ */
+import { computed, reactive, ref } from 'vue'
+import { connectTaskSocket, listApps, listDispatch } from '../api'
+
+const SNAPSHOT_KEY = 'taskhub_dispatch_list_snapshot'
+const PAGE_SIZE = 50
+
+const emptyFilter = () => ({ q: '', job: '', device_id: '', status: '' })
+
+function readSnapshot() {
+  try {
+    const raw = sessionStorage.getItem(SNAPSHOT_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || !Array.isArray(parsed.items)) return null
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+const snapshot = readSnapshot()
+const snapshotFilter = {
+  ...emptyFilter(),
+  ...(snapshot?.filter && typeof snapshot.filter === 'object' ? snapshot.filter : {}),
+}
+
+export const rows = ref(snapshot?.items || [])
+export const loading = ref(false)
+export const listError = ref('')
+export const page = ref(Number(snapshot?.page) > 0 ? Number(snapshot.page) : 1)
+export const hasMore = ref(Boolean(snapshot?.has_more))
+export const pageSize = PAGE_SIZE
+export const listLoaded = ref(rows.value.length > 0)
+export const wsOk = ref(false)
+export const allApps = ref([])
+export const filter = reactive({ ...snapshotFilter })
+export const appliedFilter = reactive({ ...snapshotFilter })
+
+const activePage = ref(false)
+let loadSequence = 0
+let manualLoadDepth = 0
+let openedSocket = false
+let ws = null
+let wsRetryTimer = null
+let appsLoading = null
+let started = false
+
+function filterActive(query = appliedFilter) {
+  return Object.values(query).some(Boolean)
+}
+
+function sameFilter(a, b) {
+  return a.q === b.q
+    && a.job === b.job
+    && a.device_id === b.device_id
+    && a.status === b.status
+}
+
+function slimRow(row) {
+  return {
+    task_id: row.task_id,
+    status: row.status,
+    job: row.job,
+    device_id: row.device_id || '',
+    device_ids: Array.isArray(row.device_ids) ? row.device_ids : [],
+    priority: row.priority,
+    schedule_type: row.schedule_type,
+    schedule_expr: row.schedule_expr || '',
+    next_run_at: row.next_run_at || null,
+    created_at: row.created_at || null,
+    updated_at: row.updated_at || null,
+    error: row.error ? String(row.error).slice(0, 180) : '',
+    payload: row.payload && typeof row.payload === 'object'
+      ? {
+          upstream_task_id: row.payload.upstream_task_id,
+          downstream_task_id: row.payload.downstream_task_id,
+        }
+      : {},
+  }
+}
+
+function writeSnapshot() {
+  try {
+    sessionStorage.setItem(
+      SNAPSHOT_KEY,
+      JSON.stringify({
+        saved_at: Date.now(),
+        page: page.value,
+        has_more: hasMore.value,
+        filter: { ...appliedFilter },
+        items: rows.value.map(slimRow),
+      }),
+    )
+  } catch {
+    /* 隐私模式或配额满时忽略快照 */
+  }
+}
+
+function rowMatchesFilter(row, query = appliedFilter) {
+  if (query.job && row.job !== query.job) return false
+  if (query.device_id && row.device_id !== query.device_id
+    && !row.device_ids?.includes(query.device_id)) return false
+  if (query.status && row.status !== query.status) return false
+  if (query.q) {
+    const q = query.q.toLowerCase()
+    const blob = `${row.task_id} ${row.job} ${row.device_id || ''} ${row.error || ''}`.toLowerCase()
+    if (!blob.includes(q)) return false
+  }
+  return true
+}
+
+function applyWsEvent(msg) {
+  if (!msg || !msg.type) return
+  if (msg.type === 'hello') {
+    wsOk.value = true
+    return
+  }
+  if (msg.type === 'task_deleted') {
+    const tid = msg.task_id || msg.task?.task_id
+    if (!tid) return
+    rows.value = rows.value.filter((row) => row.task_id !== tid)
+    writeSnapshot()
+    return
+  }
+  if (msg.type !== 'task_updated' && msg.type !== 'task_created') return
+  const task = msg.task
+  if (!task?.task_id) return
+  const idx = rows.value.findIndex((row) => row.task_id === task.task_id)
+  if (!rowMatchesFilter(task)) {
+    if (idx >= 0) {
+      rows.value.splice(idx, 1)
+      writeSnapshot()
+      // 当前页被筛出后补一格，避免留下空洞且不每条变化都狂刷。
+      if (activePage.value && !loading.value && !manualLoadDepth) {
+        void loadPage(page.value, { ...appliedFilter }, { quiet: true })
+      }
+    }
+    return
+  }
+  if (idx >= 0) {
+    rows.value[idx] = { ...rows.value[idx], ...task }
+  } else if (page.value === 1 && msg.type === 'task_created') {
+    rows.value.unshift(task)
+    if (rows.value.length > PAGE_SIZE) {
+      rows.value.pop()
+      hasMore.value = true
+    }
+  }
+  writeSnapshot()
+}
+
+function stopWs() {
+  if (wsRetryTimer) {
+    clearTimeout(wsRetryTimer)
+    wsRetryTimer = null
+  }
+  if (ws) {
+    try {
+      ws.onclose = null
+      ws.close()
+    } catch {
+      /* ignore */
+    }
+    ws = null
+  }
+  wsOk.value = false
+}
+
+function startWs() {
+  stopWs()
+  try {
+    ws = connectTaskSocket((msg) => applyWsEvent(msg))
+    ws.onopen = () => {
+      wsOk.value = true
+      // 重连只补当前筛选页；手动查询进行中时不抢。
+      if (openedSocket && !loading.value && !manualLoadDepth) {
+        void loadPage(page.value, { ...appliedFilter }, { quiet: true })
+      }
+      openedSocket = true
+    }
+    ws.onclose = () => {
+      wsOk.value = false
+      wsRetryTimer = setTimeout(startWs, 3000)
+    }
+    ws.onerror = () => {
+      wsOk.value = false
+    }
+  } catch {
+    wsOk.value = false
+    wsRetryTimer = setTimeout(startWs, 5000)
+  }
+}
+
+export async function ensureApps() {
+  if (allApps.value.length) return allApps.value
+  if (appsLoading) return appsLoading
+  appsLoading = listApps()
+    .then((items) => {
+      allApps.value = items || []
+      return allApps.value
+    })
+    .catch(() => {
+      allApps.value = []
+      return allApps.value
+    })
+    .finally(() => {
+      appsLoading = null
+    })
+  return appsLoading
+}
+
+export async function loadPage(targetPage, query = { ...appliedFilter }, options = {}) {
+  const { quiet = false, manual = false } = options
+  const sequence = ++loadSequence
+  if (manual) manualLoadDepth += 1
+  loading.value = true
+  if (!quiet) listError.value = ''
+  try {
+    const data = await listDispatch({
+      q: query.q || undefined,
+      job: query.job || undefined,
+      device_id: query.device_id || undefined,
+      status: query.status || undefined,
+      limit: PAGE_SIZE,
+      offset: (targetPage - 1) * PAGE_SIZE,
+    })
+    if (sequence !== loadSequence) return null
+    if (targetPage > 1 && !data.items?.length) {
+      return await loadPage(1, query, options)
+    }
+    Object.assign(appliedFilter, {
+      q: query.q || '',
+      job: query.job || '',
+      device_id: query.device_id || '',
+      status: query.status || '',
+    })
+    page.value = targetPage
+    rows.value = data.items || []
+    hasMore.value = Boolean(data.has_more)
+    listLoaded.value = true
+    listError.value = ''
+    writeSnapshot()
+    return data
+  } catch (error) {
+    if (sequence !== loadSequence) return null
+    const detail = error?.response?.data?.detail
+    const status = error?.response?.status
+    const reason = typeof detail === 'string' ? detail : error.message
+    listError.value = [status ? `任务列表请求失败（HTTP ${status}）` : '任务列表请求失败', reason]
+      .filter(Boolean)
+      .join(' · ')
+    return null
+  } finally {
+    if (manual) manualLoadDepth = Math.max(0, manualLoadDepth - 1)
+    if (sequence === loadSequence) loading.value = false
+  }
+}
+
+export function load(query = { ...filter }) {
+  return loadPage(1, { ...query }, { manual: true })
+}
+
+export function resetFilters() {
+  Object.assign(filter, emptyFilter())
+  return load(emptyFilter())
+}
+
+export function applyTaskResponse(previousRow, task) {
+  if (previousRow && rows.value.find((row) => row.task_id === previousRow.task_id) === previousRow) {
+    applyWsEvent({ type: 'task_updated', task })
+  }
+}
+
+/**
+ * 进入任务页：对齐路由 status，决定用缓存还是重新查询。
+ * routeStatus 为 null/undefined 表示路由没有 status 参数，应清掉总览遗留筛选。
+ */
+export async function enterPage(routeStatus) {
+  activePage.value = true
+  ensureStarted()
+  void ensureApps()
+
+  const status = String(routeStatus || '').trim()
+  const routeChanged = status !== filter.status || status !== appliedFilter.status
+  if (status) {
+    filter.status = status
+  } else if (filter.status || appliedFilter.status) {
+    // 无 ?status= 的入口要清掉总览点进来的状态筛选。
+    filter.status = ''
+  }
+
+  const needReload = !listLoaded.value
+    || Boolean(listError.value)
+    || routeChanged
+    || (!rows.value.length && !filterActive(appliedFilter))
+    || (!rows.value.length && status)
+    || (!status && filterActive({ ...appliedFilter, status: appliedFilter.status }) && appliedFilter.status)
+
+  if (needReload && !loading.value) {
+    if (status || routeChanged || !listLoaded.value || listError.value) {
+      await load({ ...filter, status })
+    } else {
+      await loadPage(page.value, { ...appliedFilter }, { manual: true })
+    }
+  }
+}
+
+export function leavePage() {
+  activePage.value = false
+  // 不断开 WebSocket，后台继续收事件并维护缓存。
+}
+
+export function ensureStarted() {
+  if (started) return
+  started = true
+  startWs()
+  void ensureApps()
+}
+
+export function resetConnection() {
+  openedSocket = false
+  startWs()
+}
+
+export const hasActiveFilter = computed(() => filterActive(appliedFilter))
+
+export function filtersEqual(a, b) {
+  return sameFilter(a, b)
+}

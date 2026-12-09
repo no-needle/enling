@@ -157,9 +157,9 @@
       </el-table-column>
     </el-table>
     <div class="task-pagination">
-      <el-button :disabled="loading || page === 1" @click="loadPage(page - 1)">上一页</el-button>
+      <el-button :disabled="loading || page === 1" @click="goPage(page - 1)">上一页</el-button>
       <span>第 {{ page }} 页</span>
-      <el-button :disabled="loading || !hasMore" @click="loadPage(page + 1)">下一页</el-button>
+      <el-button :disabled="loading || !hasMore" @click="goPage(page + 1)">下一页</el-button>
     </div>
 
     <el-dialog v-model="showPayload" title="任务参数 JSON" width="min(760px, 92vw)" destroy-on-close>
@@ -447,23 +447,40 @@
 </template>
 
 <script setup>
+defineOptions({ name: 'DispatchView' })
+
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { hasPerm, isLoggedIn } from '../auth'
 import JsonNode from '../components/JsonNode.vue'
+import {
+  allApps,
+  applyTaskResponse,
+  appliedFilter,
+  enterPage,
+  filter,
+  hasMore,
+  leavePage,
+  listError,
+  load,
+  loadPage,
+  loading,
+  page,
+  resetFilters,
+  rows,
+  wsOk,
+} from '../stores/dispatchList'
 import { formatDateTime, formatUnixSeconds } from '../utils/datetime'
 import {
   batchDispatch,
   cancelDispatch,
-  connectTaskSocket,
   createDispatch,
   deleteDispatch,
   fetchDispatchLog,
   fetchDispatchRuns,
   listApps,
   listDevices,
-  listDispatch,
   listShops,
   pauseDispatch,
   requeueDispatch,
@@ -472,7 +489,6 @@ import {
 } from '../api'
 
 const statuses = ['计划中', '等待上游', '等待重试', '排队中', '已暂停', '执行中', '取消中', '成功', '已跳过', '失败']
-const loading = ref(false)
 const creating = ref(false)
 const showCreate = ref(false)
 const showPayload = ref(false)
@@ -603,27 +619,12 @@ const detailTask = ref(null)
 const detailShops = ref([])
 const detailLoading = ref(false)
 let detailRequest = 0
-const rows = ref([])
-const listError = ref('')
-const page = ref(1)
-const hasMore = ref(false)
-const pageSize = 50
-let loadSequence = 0
-let openedSocket = false
-let activePage = true
-let wasDeactivated = false
-let listLoaded = false
 const selected = ref([])
 const apps = ref([])
-const allApps = ref([])
 const shops = ref([])
 const devices = ref([])
-const wsOk = ref(false)
-let ws = null
-let wsRetryTimer = null
+let pageVisible = true
 const route = useRoute()
-const filter = reactive({ q: '', job: '', device_id: '', status: '' })
-const appliedFilter = reactive({ ...filter })
 const form = reactive({
   job: '',
   env_packages_text: '',
@@ -978,47 +979,8 @@ async function openCreate() {
   }
 }
 
-function load() {
-  return loadPage(1, { ...filter })
-}
-
-function resetFilters() {
-  Object.assign(filter, { q: '', job: '', device_id: '', status: '' })
-  return load()
-}
-
-async function loadPage(targetPage, query = { ...appliedFilter }) {
-  const sequence = ++loadSequence
-  loading.value = true
-  listError.value = ''
-  try {
-    const data = await listDispatch({
-      q: query.q || undefined,
-      job: query.job || undefined,
-      device_id: query.device_id || undefined,
-      status: query.status || undefined,
-      limit: pageSize,
-      offset: (targetPage - 1) * pageSize,
-    })
-    if (sequence !== loadSequence) return
-    if (targetPage > 1 && !data.items?.length) {
-      return await loadPage(1, query)
-    }
-    Object.assign(appliedFilter, query)
-    page.value = targetPage
-    rows.value = data.items || []
-    hasMore.value = Boolean(data.has_more)
-    listLoaded = true
-  } catch (e) {
-    if (sequence !== loadSequence) return
-    const detail = e?.response?.data?.detail
-    const status = e?.response?.status
-    const reason = typeof detail === 'string' ? detail : e.message
-    listError.value = [status ? `任务列表请求失败（HTTP ${status}）` : '任务列表请求失败', reason]
-      .filter(Boolean).join(' · ')
-  } finally {
-    if (sequence === loadSequence) loading.value = false
-  }
+function goPage(targetPage) {
+  return loadPage(targetPage, { ...appliedFilter }, { manual: true })
 }
 
 function findRelatedTask(taskId) {
@@ -1218,146 +1180,36 @@ async function batch(action) {
   }
 }
 
-function rowMatchesFilter(row) {
-  const filter = appliedFilter
-  if (filter.job && row.job !== filter.job) return false
-  if (filter.device_id && row.device_id !== filter.device_id
-    && !row.device_ids?.includes(filter.device_id)) return false
-  if (filter.status && row.status !== filter.status) return false
-  if (filter.q) {
-    const q = filter.q.toLowerCase()
-    const blob = `${row.task_id} ${row.job} ${row.device_id || ''} ${row.error || ''}`.toLowerCase()
-    if (!blob.includes(q)) return false
-  }
-  return true
-}
-
-function applyTaskResponse(previousRow, task) {
-  // 请求期间可能已收到实时推送。仅在原行仍在时合并响应，避免覆盖后续状态。
-  if (previousRow && rows.value.find((row) => row.task_id === previousRow.task_id) === previousRow) {
-    applyWsEvent({ type: 'task_updated', task })
-  }
-}
-
-function applyWsEvent(msg) {
-  if (!msg || !msg.type) return
-  if (msg.type === 'hello') {
-    wsOk.value = true
-    return
-  }
-  if (msg.type === 'task_deleted') {
-    const tid = msg.task_id || msg.task?.task_id
-    if (!tid) return
-    rows.value = rows.value.filter((r) => r.task_id !== tid)
-    return
-  }
-  if (msg.type === 'task_updated' || msg.type === 'task_created') {
-    const task = msg.task
-    if (!task?.task_id) return
-    const idx = rows.value.findIndex((r) => r.task_id === task.task_id)
-    if (!rowMatchesFilter(task)) {
-      if (idx >= 0) rows.value.splice(idx, 1)
-      return
-    }
-    if (idx >= 0) {
-      rows.value[idx] = { ...rows.value[idx], ...task }
-    } else if (page.value === 1 && msg.type === 'task_created') {
-      rows.value.unshift(task)
-      if (rows.value.length > pageSize) {
-        rows.value.pop()
-        hasMore.value = true
-      }
-    }
-  }
-}
-
-function startWs() {
-  stopWs()
-  try {
-    ws = connectTaskSocket((msg) => applyWsEvent(msg))
-    ws.onopen = () => {
-      wsOk.value = true
-      // 重连补查不能覆盖正在执行的显式查询或翻页。
-      if (openedSocket && !loading.value) void loadPage(page.value)
-      openedSocket = true
-    }
-    ws.onclose = () => {
-      wsOk.value = false
-      wsRetryTimer = setTimeout(startWs, 3000)
-    }
-    ws.onerror = () => {
-      wsOk.value = false
-    }
-  } catch {
-    wsOk.value = false
-    wsRetryTimer = setTimeout(startWs, 5000)
-  }
-}
-
-function stopWs() {
-  if (wsRetryTimer) {
-    clearTimeout(wsRetryTimer)
-    wsRetryTimer = null
-  }
-  if (ws) {
-    try {
-      ws.onclose = null
-      ws.close()
-    } catch {
-      /* ignore */
-    }
-    ws = null
-  }
-  wsOk.value = false
-}
-
 onMounted(() => {
-  // 总览点状态跳转时带 ?status=，进入后按该状态查询。
-  const status = String(route.query.status || '').trim()
-  if (status) filter.status = status
+  pageVisible = true
   taskLogTimer = setInterval(() => {
-    if (activePage) void readTaskLog({ quiet: true })
+    if (pageVisible) void readTaskLog({ quiet: true })
   }, 3000)
-  // 应用列表用于筛选选项，任务查询无需等待应用列表请求结束。
-  listApps().then((items) => { allApps.value = items }).catch(() => { allApps.value = [] })
-  void load()
-  startWs()
+  void enterPage(route.query.status)
 })
 
 onActivated(() => {
-  activePage = true
-  // 空白首屏可能来自暂时不可用的网关。重新进入时只补查失败或无筛选的空列表。
-  if (wasDeactivated && !loading.value
-    && (!listLoaded || listError.value || (!rows.value.length && !Object.values(appliedFilter).some(Boolean)))) {
-    if (listLoaded) void loadPage(page.value)
-    else void load()
-  }
-  wasDeactivated = false
+  pageVisible = true
+  void enterPage(route.query.status)
 })
 
-let lastRouteStatus = String(route.query.status || '').trim()
 watch(
-  () => route.name === 'dispatch' ? String(route.query.status || '').trim() : null,
-  (status) => {
-    // 离开缓存页时保留查询，回到普通入口时清除上一次总览带来的筛选。
-    if (status === null) return
-    const routeStatus = status || lastRouteStatus
-    lastRouteStatus = status
-    if (routeStatus && (status !== filter.status || status !== appliedFilter.status)) {
-      filter.status = status
-      void load()
-    }
+  () => (route.name === 'dispatch' ? String(route.query.status || '').trim() : null),
+  (status, previous) => {
+    // 首次回调交给 onMounted/onActivated；这里只处理同页 query.status 变化。
+    if (status === null || previous === undefined || status === previous) return
+    void enterPage(status)
   },
 )
 
 onDeactivated(() => {
-  activePage = false
-  wasDeactivated = true
+  pageVisible = false
+  leavePage()
 })
 
 onUnmounted(() => {
   clearInterval(taskLogTimer)
-  stopWs()
+  leavePage()
 })
 </script>
 

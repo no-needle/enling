@@ -66,6 +66,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getConfig, logout, saveConfig } from './api'
 import { getUser, hasPerm, isLoggedIn } from './auth'
+import { resetConnection } from './stores/dispatchList'
 
 const route = useRoute()
 const router = useRouter()
@@ -107,6 +108,8 @@ const connectionVersion = ref(0)
 
 function save() {
   saveConfig({ baseURL: baseURL.value, token: token.value })
+  // 网关地址/Token 变更后重连任务列表 WebSocket，并刷新 KeepAlive 缓存页。
+  resetConnection()
   connectionVersion.value += 1
   ElMessage.success('已保存到 localStorage')
 }
