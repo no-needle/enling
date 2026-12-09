@@ -611,6 +611,8 @@ const pageSize = 50
 let loadSequence = 0
 let openedSocket = false
 let activePage = true
+let wasDeactivated = false
+let listLoaded = false
 const selected = ref([])
 const apps = ref([])
 const allApps = ref([])
@@ -1006,6 +1008,7 @@ async function loadPage(targetPage, query = { ...appliedFilter }) {
     page.value = targetPage
     rows.value = data.items || []
     hasMore.value = Boolean(data.has_more)
+    listLoaded = true
   } catch (e) {
     if (sequence !== loadSequence) return
     const detail = e?.response?.data?.detail
@@ -1274,7 +1277,8 @@ function startWs() {
     ws = connectTaskSocket((msg) => applyWsEvent(msg))
     ws.onopen = () => {
       wsOk.value = true
-      if (openedSocket) void loadPage(page.value)
+      // 重连补查不能覆盖正在执行的显式查询或翻页。
+      if (openedSocket && !loading.value) void loadPage(page.value)
       openedSocket = true
     }
     ws.onclose = () => {
@@ -1322,6 +1326,13 @@ onMounted(() => {
 
 onActivated(() => {
   activePage = true
+  // 空白首屏可能来自暂时不可用的网关。重新进入时只补查失败或无筛选的空列表。
+  if (wasDeactivated && !loading.value
+    && (!listLoaded || listError.value || (!rows.value.length && !Object.values(appliedFilter).some(Boolean)))) {
+    if (listLoaded) void loadPage(page.value)
+    else void load()
+  }
+  wasDeactivated = false
 })
 
 let lastRouteStatus = String(route.query.status || '').trim()
@@ -1341,6 +1352,7 @@ watch(
 
 onDeactivated(() => {
   activePage = false
+  wasDeactivated = true
 })
 
 onUnmounted(() => {
