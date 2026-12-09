@@ -95,7 +95,15 @@
           <div v-if="row.next_run_at" class="muted">{{ formatDateTime(row.next_run_at) }}</div>
         </template>
       </el-table-column>
-      <el-table-column prop="status" label="状态" width="90" />
+      <el-table-column prop="status" label="状态" width="90">
+        <template #default="{ row }">
+          <span v-if="row.status === '成功' || row.status === '失败'"
+            class="terminal-status"
+            :class="row.status === '成功' ? 'terminal-status--success' : 'terminal-status--failure'"
+          >{{ row.status }}</span>
+          <span v-else>{{ row.status }}</span>
+        </template>
+      </el-table-column>
       <el-table-column label="最近一次执行" min-width="215">
         <template #default="{ row }">
           <template v-if="row.started_at != null">
@@ -1269,6 +1277,21 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+/* 只给背景加透明度，状态文字保持清晰。 */
+.terminal-status {
+  display: inline-block;
+  padding: 0 8px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+.terminal-status--success {
+  background-color: rgb(34 197 94 / 16%);
+  color: #166534;
+}
+.terminal-status--failure {
+  background-color: rgb(239 68 68 / 16%);
+  color: #991b1b;
+}
 .dispatch-action-trigger {
   display: inline-flex;
 }

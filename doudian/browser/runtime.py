@@ -49,6 +49,7 @@ from urllib.parse import urlsplit
 # typing：摘要。
 from typing import Any
 
+from common.browser.cdp import default_chrome_user_data_dir
 from common.browser.launch import (
     ChromeLaunchError,
     chrome_profile_locked,
@@ -219,7 +220,11 @@ class DoudianPublishBrowser:
             log.info("步骤:复用已启动的抖店自动化 Chrome cdp=%s", cdp)
             return self._open_via_cdp(cdp)
 
-        if self.sync_from_daily:
+        daily = default_chrome_user_data_dir() if self.sync_from_daily else None
+        if self.sync_from_daily and (daily is None or not (daily / "Default").is_dir()):
+            # 新设备可能从未启动过日常 Chrome，直接使用自动化目录走正常登录。
+            log.info("步骤:本机没有日常 Chrome Default，跳过同步并启动自动化 Chrome")
+        elif self.sync_from_daily:
             try:
                 self._last_sync = sync_daily_default_profile(profile)
             except ProfileSyncError as exc:

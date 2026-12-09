@@ -511,7 +511,9 @@ def _verify_publish_shop(client, schema, expected_shop, *, browser_shop=''):
         names = {browser_shop}
     if len(names) != 1:
         raise AutoPublishError("发布表单和当前千牛工作台均未提供可核验的唯一店铺名称")
-    if expected_shop not in names:
+    # 管理端可在店铺登记名末尾追加渠道标记，千牛返回的是平台原名。
+    actual_shop = next(iter(names))
+    if expected_shop.removesuffix("_天猫") != actual_shop.removesuffix("_天猫"):
         raise AutoPublishError("当前天猫会话所属店铺与任务指定店铺不同")
 
 

@@ -530,12 +530,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 "channel": channel,
                 "shop": shop,
             }
-            matches = [
-                entry for entry in registered_shops
-                if entry["name"] == shop and entry["channel"] == channel
-            ]
-            # 同名同渠道必须唯一，找不到时保留旧任务店名，登录信息标记为未匹配。
-            registered = matches[0] if len(matches) == 1 else None
+            registered = store._match_channel_shop(registered_shops, shop, channel)
             accounts = registered["accounts"] if registered else []
             enabled_accounts = [
                 account for account in accounts if account["enabled"]
@@ -721,12 +716,7 @@ def admin_import_product(request: Request, body: AdminImportProduct):
                 "channel": item_channel,
                 "shop": item_shop,
             }
-            matches = [
-                entry
-                for entry in registered_shops
-                if entry["name"] == item_shop and entry["channel"] == item_channel
-            ]
-            registered = matches[0] if len(matches) == 1 else None
+            registered = store._match_channel_shop(registered_shops, item_shop, item_channel)
             accounts = registered["accounts"] if registered else []
             enabled_accounts = [
                 account for account in accounts if account["enabled"]

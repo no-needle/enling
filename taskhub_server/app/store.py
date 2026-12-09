@@ -372,6 +372,23 @@ def _account_credential_slice(account: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _match_channel_shop(shops, name, channel):
+    """优先匹配原名，兼容天猫店铺登记时追加的渠道后缀。"""
+    name = str(name or "").strip()
+    if not name:
+        return None
+    candidates = [shop for shop in shops if shop["channel"] == channel]
+    exact = [shop for shop in candidates if shop["name"] == name]
+    if exact or channel != "天猫":
+        return exact[0] if len(exact) == 1 else None
+    # 只接受同渠道唯一匹配，避免把其他店铺的凭据发给任务。
+    matches = [
+        shop for shop in candidates
+        if shop["name"].removesuffix("_天猫") == name.removesuffix("_天猫")
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _enrich_payload_shop_credentials(
     conn: sqlite3.Connection,
     body: dict[str, Any],
@@ -507,6 +524,16 @@ def create_dispatch_task(
         expire_preset=expire_preset,
     )
     body = dict(payload or {})
+    if not sk and job == "tmall_publish":
+        # 历史渠道任务可能只有店名。创建下游时补上正式路由键。
+        info = body.get("shop_info")
+        info = info if isinstance(info, dict) else {}
+        sk = str(body.get("shop_key") or info.get("shop_key") or "").strip()
+        if not sk:
+            name = info.get("name") or body.get("shop")
+            registered = _match_channel_shop(catalog.list_shops(conn), name, "天猫")
+            if registered and registered["enabled"]:
+                sk = registered["shop_key"]
     # 未指定时保存空数组，领取后由消费者信息补齐。
     body["run_device_id"] = candidates
     if sk:
