@@ -577,8 +577,11 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 ),
                 None,
             )
-            # 缺应用 / 未启用 / 无 record_id → 暂停副本；否则飞书准备 + 下游上架。
-            runnable = bool(app and app.get("enabled") and record_id)
+            # 抖店副本必须有关联账号，避免 Worker 用本机默认号码登录错误店铺。
+            missing_doudian_account = platform == "doudian" and not (
+                registered and registered["enabled"] and enabled_accounts
+            )
+            runnable = bool(app and app.get("enabled") and record_id and not missing_doudian_account)
             if runnable:
                 payload = _merge_publish_payload(
                     app,
@@ -614,9 +617,10 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                     "shop_info": shop_info,
                     "account_name": account_name or None,
                     "copy_note": (
-                        "缺少飞书记录 ID"
-                        if app and app.get("enabled")
-                        else f"请先在「应用」中启用 {job_name or channel}"
+                        f"请先在「应用」中启用 {job_name or channel}"
+                        if not app or not app.get("enabled")
+                        else "缺少飞书记录 ID" if not record_id
+                        else f"未找到与「{shop}」匹配的已启用抖店及登录账号，请核对店铺名称后重新复制"
                     ),
                 }
                 if isinstance(business, dict) and business:

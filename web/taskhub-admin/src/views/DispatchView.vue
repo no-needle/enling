@@ -97,11 +97,7 @@
       </el-table-column>
       <el-table-column prop="status" label="状态" width="90">
         <template #default="{ row }">
-          <span v-if="row.status === '成功' || row.status === '失败'"
-            class="terminal-status"
-            :class="row.status === '成功' ? 'terminal-status--success' : 'terminal-status--failure'"
-          >{{ row.status }}</span>
-          <span v-else>{{ row.status }}</span>
+          <span class="task-status" :data-status="row.status">{{ row.status }}</span>
         </template>
       </el-table-column>
       <el-table-column label="最近一次执行" min-width="215">
@@ -1125,9 +1121,12 @@ async function onCancel(row) {
 
 async function onRunNow(row) {
   try {
-    await runNowDispatch(row.task_id)
+    const task = await runNowDispatch(row.task_id)
+    // 设备可能已领取并推送了新状态。列表行若已被替换，就保留最新更新。
+    if (rows.value.find((item) => item.task_id === row.task_id) === row) {
+      applyWsEvent({ type: 'task_updated', task })
+    }
     ElMessage.success('已立即入队，等待设备领取')
-    await load()
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '立即执行失败')
   }
@@ -1181,7 +1180,8 @@ async function batch(action) {
 
 function rowMatchesFilter(row) {
   if (filter.job && row.job !== filter.job) return false
-  if (filter.device_id && !(row.device_ids || [row.device_id]).includes(filter.device_id)) return false
+  if (filter.device_id && row.device_id !== filter.device_id
+    && !row.device_ids?.includes(filter.device_id)) return false
   if (filter.status && row.status !== filter.status) return false
   if (filter.q) {
     const q = filter.q.toLowerCase()
@@ -1278,19 +1278,47 @@ onUnmounted(() => {
 
 <style scoped>
 /* 只给背景加透明度，状态文字保持清晰。 */
-.terminal-status {
+.task-status {
+  --status-background: rgb(100 116 139 / 16%);
+  --status-color: #334155;
   display: inline-block;
   padding: 0 8px;
   border-radius: 4px;
   font-weight: 600;
+  background-color: var(--status-background);
+  color: var(--status-color);
 }
-.terminal-status--success {
-  background-color: rgb(34 197 94 / 16%);
-  color: #166534;
+.task-status[data-status="计划中"] {
+  --status-background: rgb(99 102 241 / 16%);
+  --status-color: #3730a3;
 }
-.terminal-status--failure {
-  background-color: rgb(239 68 68 / 16%);
-  color: #991b1b;
+.task-status[data-status="等待上游"] {
+  --status-background: rgb(147 51 234 / 16%);
+  --status-color: #6b21a8;
+}
+.task-status[data-status="等待重试"] {
+  --status-background: rgb(249 115 22 / 18%);
+  --status-color: #9a3412;
+}
+.task-status[data-status="排队中"] {
+  --status-background: rgb(234 179 8 / 20%);
+  --status-color: #713f12;
+}
+.task-status[data-status="执行中"] {
+  --status-background: rgb(14 165 233 / 17%);
+  --status-color: #075985;
+}
+.task-status[data-status="成功"] {
+  --status-background: rgb(34 197 94 / 16%);
+  --status-color: #166534;
+}
+.task-status[data-status="已跳过"] {
+  --status-background: rgb(20 184 166 / 16%);
+  --status-color: #115e59;
+}
+.task-status[data-status="失败"] {
+  --status-background: rgb(239 68 68 / 16%);
+  --status-color: #991b1b;
 }
 .dispatch-action-trigger {
   display: inline-flex;

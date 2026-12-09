@@ -373,18 +373,19 @@ def _account_credential_slice(account: dict[str, Any]) -> dict[str, Any]:
 
 
 def _match_channel_shop(shops, name, channel):
-    """优先匹配原名，兼容天猫店铺登记时追加的渠道后缀。"""
+    """优先匹配原名，兼容店铺登记时追加的渠道后缀。"""
     name = str(name or "").strip()
     if not name:
         return None
     candidates = [shop for shop in shops if shop["channel"] == channel]
     exact = [shop for shop in candidates if shop["name"] == name]
-    if exact or channel != "天猫":
+    if exact or channel not in {"天猫", "抖音"}:
         return exact[0] if len(exact) == 1 else None
+    suffix = f"_{channel}"
     # 只接受同渠道唯一匹配，避免把其他店铺的凭据发给任务。
     matches = [
         shop for shop in candidates
-        if shop["name"].removesuffix("_天猫") == name.removesuffix("_天猫")
+        if shop["name"].removesuffix(suffix) == name.removesuffix(suffix)
     ]
     return matches[0] if len(matches) == 1 else None
 

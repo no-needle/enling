@@ -77,6 +77,9 @@ def _task_login_phone(data: dict[str, Any], shop_info: dict[str, Any]) -> str | 
         a for a in (shop_info.get("accounts") or []) if isinstance(a, dict)
     ]
     if not accounts:
+        # 渠道任务的手机号由店铺库提供，缺失时不能使用本机默认登录号。
+        if not requested and (data.get("source_task_id") or data.get("legacy_source_id") or data.get("channel_task")):
+            raise AutoPublishError("渠道任务未收到抖店登录账号，请核对店铺关联后重新复制")
         return requested or None
 
     device = data.get("_worker_device_id")
