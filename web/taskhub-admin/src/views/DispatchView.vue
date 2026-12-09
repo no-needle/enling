@@ -30,6 +30,7 @@
       </el-form-item>
       <el-form-item>
         <el-button type="primary" @click="load">查询</el-button>
+        <el-button @click="resetFilters">清空筛选</el-button>
         <el-button type="success" @click="openCreate">创建任务</el-button>
       </el-form-item>
     </el-form>
@@ -60,6 +61,7 @@
     <el-table
       :data="rows"
       v-loading="loading"
+      :empty-text="Object.values(appliedFilter).some(Boolean) ? '没有符合当前筛选条件的任务' : '暂无任务'"
       border
       stripe
       @selection-change="onSel"
@@ -444,7 +446,7 @@
 </template>
 
 <script setup>
-import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { hasPerm, isLoggedIn } from '../auth'
@@ -976,16 +978,27 @@ function load() {
   return loadPage(1, { ...filter })
 }
 
+function resetFilters() {
+  Object.assign(filter, { q: '', job: '', device_id: '', status: '' })
+  return load()
+}
+
 async function loadPage(targetPage, query = { ...appliedFilter }) {
   const sequence = ++loadSequence
   loading.value = true
   try {
     const data = await listDispatch({
-      ...query,
+      q: query.q || undefined,
+      job: query.job || undefined,
+      device_id: query.device_id || undefined,
+      status: query.status || undefined,
       limit: pageSize,
       offset: (targetPage - 1) * pageSize,
     })
     if (sequence !== loadSequence) return
+    if (targetPage > 1 && !data.items?.length) {
+      return await loadPage(1, query)
+    }
     Object.assign(appliedFilter, query)
     page.value = targetPage
     rows.value = data.items || []
@@ -1286,30 +1299,37 @@ function stopWs() {
   wsOk.value = false
 }
 
-onMounted(async () => {
+onMounted(() => {
   // 总览点状态跳转时带 ?status=，进入后按该状态查询。
   const status = String(route.query.status || '').trim()
   if (status) filter.status = status
   taskLogTimer = setInterval(() => {
     if (activePage) void readTaskLog({ quiet: true })
   }, 3000)
-  try {
-    allApps.value = await listApps()
-  } catch {
-    allApps.value = []
-  }
-  await load()
+  // 应用列表用于筛选选项，任务查询无需等待应用列表请求结束。
+  listApps().then((items) => { allApps.value = items }).catch(() => { allApps.value = [] })
+  void load()
   startWs()
 })
 
 onActivated(() => {
   activePage = true
-  const status = String(route.query.status || '').trim()
-  if (status && status !== filter.status) {
-    filter.status = status
-    void load()
-  }
 })
+
+let lastRouteStatus = String(route.query.status || '').trim()
+watch(
+  () => route.name === 'dispatch' ? String(route.query.status || '').trim() : null,
+  (status) => {
+    // 离开缓存页时保留查询，回到普通入口时清除上一次总览带来的筛选。
+    if (status === null) return
+    const routeStatus = status || lastRouteStatus
+    lastRouteStatus = status
+    if (routeStatus && (status !== filter.status || status !== appliedFilter.status)) {
+      filter.status = status
+      void load()
+    }
+  },
+)
 
 onDeactivated(() => {
   activePage = false

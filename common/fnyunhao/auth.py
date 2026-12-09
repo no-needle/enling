@@ -36,8 +36,8 @@ import time
 # typing：配置与返回。
 from typing import Any
 
-# urllib.parse：拼 getCode 查询串。
-from urllib.parse import urlencode
+# urllib.parse：拼 getCode 查询串，并识别登录响应路径。
+from urllib.parse import urlencode, urlsplit
 
 # requests：登录与发码 HTTP（验证码步骤除外）。
 import requests
@@ -741,11 +741,16 @@ def refresh_token_via_cdp(
             raise FnyunhaoError("未找到或无法填写「请输入验证码」输入框")
 
         login_holder: dict[str, Any] = {}
+        entry = urlsplit(page.url)
+        origin = f"{entry.scheme}://{entry.netloc}"
+        checked_tokens: set[str] = set()
 
         def _on_login(resp: Any) -> None:
             try:
                 u = getattr(resp, "url", "") or ""
-                if LOGIN_PATH not in u:
+                if not urlsplit(u).path.rstrip("/").endswith("/web/login"):
+                    return
+                if resp.request.method != "POST":
                     return
                 if "resp" in login_holder:
                     return
@@ -757,13 +762,42 @@ def refresh_token_via_cdp(
         try:
             if not _click_login_on_page(page):
                 raise FnyunhaoError("未点到「登录」按钮")
-            deadline = time.time() + 60.0
-            while "resp" not in login_holder and time.time() < deadline:
+            deadline = time.monotonic() + 60.0
+            tok = ""
+            while time.monotonic() < deadline:
+                if "resp" in login_holder:
+                    tok = _token_from_login_response(login_holder["resp"])
+                    break
                 # Playwright 同步 API 在等待期间派发网络事件，系统 sleep 会阻塞回调。
                 page.wait_for_timeout(250)
-            if "resp" not in login_holder:
-                raise FnyunhaoError("等待 /web/login 响应超时")
-            tok = _token_from_login_response(login_holder["resp"])
+                if "resp" in login_holder or urlsplit(page.url).path.rstrip("/") == LOGIN_PAGE_PATH:
+                    continue
+                # 页面已跳转时，从同源会话存储恢复漏采的令牌，必须先通过蜂鸟接口探活。
+                try:
+                    candidates = page.evaluate(
+                        """origin => {
+                            if (location.origin !== origin) return [];
+                            return [localStorage, sessionStorage].flatMap(storage =>
+                                ['token', 'access_token', 'accessToken', 'Admin-Token']
+                                    .map(key => storage.getItem(key)).filter(Boolean));
+                        }""",
+                        origin,
+                    )
+                except Exception:
+                    continue
+                for candidate in candidates:
+                    token = candidate.strip().strip('"').removeprefix("Bearer ").strip()
+                    if not token or token in checked_tokens:
+                        continue
+                    checked_tokens.add(token)
+                    if probe_token(token, mobile=phone):
+                        tok = token
+                        log.info("步骤:蜂鸟登录响应未捕获，已核验页面登录态")
+                        break
+                if tok:
+                    break
+            if not tok:
+                raise FnyunhaoError("未捕获 /web/login 成功响应，页面登录态也未取得可用令牌")
         finally:
             try:
                 page.remove_listener("response", _on_login)
