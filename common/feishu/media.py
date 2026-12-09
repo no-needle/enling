@@ -40,6 +40,8 @@ from typing import Any
 # requests：下载二进制；捕获 Timeout / ConnectionError。
 import requests
 
+from common.taskhub.lease import LeaseLost, ensure_lease
+
 from .auth import FeishuApiError, FeishuAuth
 
 
@@ -136,6 +138,7 @@ class FeishuMediaClient:
         media_url = (
             f"{self.base_url}/open-apis/drive/v1/medias/{token}/download"
         )
+        ensure_lease()
         headers = self._auth_headers()
         urls: list[str] = [media_url]
         if extra_url and str(extra_url).strip():
@@ -145,12 +148,17 @@ class FeishuMediaClient:
         attempts = self.max_retries + 1
         for attempt in range(1, attempts + 1):
             for url in urls:
+                # 取消后不再发起备用地址或下一次重试。
+                ensure_lease()
                 try:
                     # 每次尝试前清掉半截文件，避免坏 zip
                     if target.exists():
                         target.unlink(missing_ok=True)
                     self._stream_to_file(url, headers, target)
                     return target
+                except LeaseLost:
+                    target.unlink(missing_ok=True)
+                    raise
                 except FeishuApiError as exc:
                     last_err = exc
                     # 业务/HTTP 明确失败：换下一个 url；本轮 urls 用尽再决定是否重试
@@ -179,6 +187,13 @@ class FeishuMediaClient:
             timeout=self.timeout,
             stream=True,
         )
+        try:
+            self._write_response(resp, url, target)
+        finally:
+            # 包括业务错误和取消，均及时归还 HTTP 连接。
+            resp.close()
+
+    def _write_response(self, resp: requests.Response, url: str, target: Path) -> None:
         # 飞书失败时可能仍返回 JSON
         content_type = (resp.headers.get("Content-Type") or "").lower()
         if resp.status_code != 200:
@@ -207,10 +222,16 @@ class FeishuMediaClient:
             )
 
         try:
+            # 大文件按块写入。定期向网关校验本轮租约，避免每块都发请求。
+            next_check = time.monotonic() + 5
             with target.open("wb") as fh:
                 for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if time.monotonic() >= next_check:
+                        ensure_lease()
+                        next_check = time.monotonic() + 5
                     if chunk:
                         fh.write(chunk)
+            ensure_lease()
         except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
             # 半截文件删掉，交给上层重试
             try:

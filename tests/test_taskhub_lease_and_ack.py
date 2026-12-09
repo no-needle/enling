@@ -1,10 +1,15 @@
 """调度/商品队列：续租、回收与终态 ack 幂等。"""
 
 from datetime import datetime, timedelta, timezone
+# time：模拟卡在 I/O 的子进程。
+import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from common.taskhub.lease import LeaseLost
+from scheduler import worker
 from taskhub_server.app import schedule_util, store, task_logs
 from taskhub_server.app.db import STATUS_FAIL, STATUS_OK, STATUS_QUEUED, STATUS_RUNNING
 from taskhub_server.app.main import create_app
@@ -27,6 +32,44 @@ def hub(tmp_path, monkeypatch):
 
 def _take_dispatch(client, device="box-a"):
     return client.get("/dispatch/next", params={"device_id": device, "timeout": 0})
+
+
+def _blocked_job_child(*args):
+    time.sleep(60)
+
+
+def test_worker_stops_blocked_job_process_on_cancel(monkeypatch):
+    monkeypatch.setattr(worker, "_execute_job_child", _blocked_job_child)
+    checks = iter((None, LeaseLost("cancel")))
+
+    def renew():
+        error = next(checks)
+        if error:
+            raise error
+
+    hub = SimpleNamespace(base_url="http://127.0.0.1:8088", token="")
+    start = time.monotonic()
+    with pytest.raises(LeaseLost, match="cancel"):
+        worker._run_isolated_job(hub, "test", {}, "task", "run", None, renew)
+    assert time.monotonic() - start < 15
+
+
+def test_cancel_holds_task_until_worker_acknowledges_exit(hub):
+    client, _ = hub
+    created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"})
+    task_id = created.json()["task_id"]
+    claim = _take_dispatch(client).json()
+    endpoint = f"/api/admin/dispatch-tasks/{task_id}"
+    assert client.post(f"{endpoint}/cancel").json()["status"] == "取消中"
+    assert client.post(f"{endpoint}/run-now").status_code == 400
+    assert _take_dispatch(client, "box-b").status_code == 204
+
+    ack = client.post("/dispatch/ack", json={
+        "task_id": task_id, "run_id": claim["run_id"], "ok": True,
+    })
+    assert ack.json()["status"] == STATUS_FAIL
+    assert client.post(f"{endpoint}/run-now").json()["status"] == STATUS_QUEUED
+    assert _take_dispatch(client, "box-b").json()["run_id"] != claim["run_id"]
 
 
 def test_feishu_retry_can_run_alongside_another_device(hub):

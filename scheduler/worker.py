@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+# multiprocessing：用 Windows 支持的 spawn 隔离阻塞的任务调用。
+import multiprocessing
+
 # os：DEVICE_ID / SCHEDULER_WAIT_SECONDS。
 import os
 
@@ -14,6 +17,9 @@ import time
 
 # typing：摘要。
 from typing import Any
+
+# SimpleNamespace：子进程只需要日志暂存路径，不继承父进程的 SQLite 连接。
+from types import SimpleNamespace
 
 from common.envload import load_envs
 from common.runlog import ensure_run_log, get_logger
@@ -63,12 +69,75 @@ def _job_ok(result: Any) -> bool:
     return bool(result.get("ok", True))
 
 
+def _execute_job_child(pipe, job, payload, gateway, task_id, run_id, log_path):
+    """子进程运行应用，提交前仍直接向网关检查本轮租约。"""
+    hub = TaskHubClient(**gateway)
+
+    def check_lease():
+        result = hub.renew_dispatch_lease(task_id, run_id)
+        if not result or not result.get("renewed"):
+            raise LeaseLost("任务租约已撤销")
+
+    lease = activate_lease({"renew": check_lease})
+    handler = None
+    try:
+        if log_path:
+            try:
+                handler = TaskLogHandler(SimpleNamespace(path=log_path), run_id)
+                get_logger().addHandler(handler)
+            except sqlite3.Error:
+                get_logger("scheduler").warning("步骤:子进程任务日志暂存不可用")
+        ensure_builtin_jobs_loaded()
+        pipe.send((True, run_job(job, payload)))
+    except Exception as exc:
+        pipe.send((False, f"{type(exc).__name__}: {exc}"))
+    finally:
+        if handler:
+            get_logger().removeHandler(handler)
+            handler.close()
+        reset_lease(lease)
+        pipe.close()
+
+
+def _run_isolated_job(hub, job, payload, task_id, run_id, log_path, renew):
+    """主进程独立检查租约，失权后等待旧任务进程退出再继续领单。"""
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    process = context.Process(
+        target=_execute_job_child,
+        args=(sender, job, payload, {"base_url": hub.base_url, "token": hub.token},
+              task_id, run_id, log_path),
+    )
+    try:
+        renew()
+        process.start()
+        sender.close()
+        while not receiver.poll(2):
+            renew()
+            if not process.is_alive() and not receiver.poll():
+                raise RuntimeError("任务进程未返回结果")
+        ok, result = receiver.recv()
+        if not ok:
+            raise RuntimeError(result)
+        return result
+    finally:
+        sender.close()
+        receiver.close()
+        if process.pid is not None:
+            process.join(timeout=0.2)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+        process.close()
+
+
 def process_one_dispatch(
     hub: TaskHubClient,
     raw: dict[str, Any],
     *,
     log: Any = None,
     log_spool: TaskLogSpool | None = None,
+    isolate: bool = False,
 ) -> dict[str, Any]:
     """处理单条调度消息：规范化 → env → run_job → ack。返回执行摘要。"""
     logger = log or get_logger("scheduler")
@@ -152,11 +221,17 @@ def process_one_dispatch(
         logger.info("步骤:开始本次执行 task_id=%s", task_id)
         ensure_builtin_jobs_loaded()
         # 上架经常超过默认 600 秒租约；执行期间续租，避免被回收后双发。
-        with LeaseKeeper(_renew_lease, interval_sec=renew_interval_seconds()):
-            if job == "pdd_publish" and not run_id:
-                raise LeaseLost("拼多多调度任务缺少 run_id")
-            # 后台续租维持运行。写入前 ensure_lease 再同步确认，抖店/天猫/拼多多同一条规则。
-            result = run_job(job, payload)
+        if (isolate or job == "pdd_publish") and not run_id:
+            raise LeaseLost("调度任务缺少 run_id")
+        if isolate:
+            result = _run_isolated_job(
+                hub, job, payload, task_id, run_id,
+                log_spool.path if log_spool else None, lease_state["renew"],
+            )
+        else:
+            with LeaseKeeper(_renew_lease, interval_sec=renew_interval_seconds()):
+                # 非常驻调用保留原执行方式，业务写入前仍会同步核对租约。
+                result = run_job(job, payload)
         ok = _job_ok(result)
         err = ""
         if not ok and isinstance(result, dict):
@@ -323,7 +398,7 @@ def run_worker(
                 )
                 continue
 
-            summary = process_one_dispatch(client, raw, log=log, log_spool=log_spool)
+            summary = process_one_dispatch(client, raw, log=log, log_spool=log_spool, isolate=True)
             processed += 1
             if summary.get("ok"):
                 ok_count += 1

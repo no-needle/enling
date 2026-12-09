@@ -752,7 +752,7 @@ def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
         "leased_until": d.get("leased_until"),
         "shop_key": d.get("shop_key") or "",
         "account_name": d.get("account_name") or "",
-        "status": d["status"],
+        "status": "取消中" if d["status"] == STATUS_RUNNING and d.get("error") == "cancel_requested" else d["status"],
         "error": d.get("error") or "",
         "created_at": d.get("created_at"),
         "updated_at": d.get("updated_at"),
@@ -815,7 +815,9 @@ def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
     cur = conn.execute(
         """
         UPDATE dispatch_tasks
-        SET status = ?, consumer = '', leased_until = NULL, error = '',
+        SET status = CASE WHEN error = 'cancel_requested' THEN '失败' ELSE ? END,
+            consumer = '', leased_until = NULL,
+            error = CASE WHEN error = 'cancel_requested' THEN '取消未获设备确认，请核验执行结果' ELSE '' END,
             updated_at = ?
         WHERE status = ?
           AND leased_until IS NOT NULL
@@ -848,6 +850,7 @@ def renew_dispatch_lease(
         if (
             row is None
             or row["status"] != STATUS_RUNNING
+            or row["error"] == "cancel_requested"
             or not latest
             or latest["id"] != rid
             or not row["leased_until"]
@@ -1096,6 +1099,17 @@ def ack_dispatch_task(
             # 只接受当前未到期批次的回报。续租会改变到期时刻，因此不比旧快照。
             conn.commit()
             return get_dispatch_by_id(conn, tid)
+        if row["error"] == "cancel_requested":
+            # 旧进程退出后才释放领取凭证，且取消的准备任务不能生成下游。
+            conn.execute(
+                """UPDATE dispatch_tasks SET status = ?, error = 'cancelled',
+                   consumer = '', leased_until = NULL, updated_at = ? WHERE task_id = ?""",
+                (STATUS_FAIL, now, tid),
+            )
+            task_logs.finish_interrupted(conn, tid, "已取消")
+            out = get_dispatch_by_id(conn, tid)
+            conn.commit()
+            return out
         body = json.loads(row["payload_json"] or "{}")
         config = body.get("_downstream_config") if isinstance(body, dict) else None
         is_preparation = row["job"] == "feishu_prepare_product"
@@ -1267,7 +1281,7 @@ def list_dispatch_tasks(
         clauses.append("(device_id = ? OR ? IN (SELECT value FROM json_each(device_ids_json)))")
         args.extend([device_id.strip(), device_id.strip()])
     if status:
-        clauses.append("status = ?")
+        clauses.append("(CASE WHEN status = '执行中' AND error = 'cancel_requested' THEN '取消中' ELSE status END) = ?")
         args.append(status.strip())
     if job:
         clauses.append("job = ?")
@@ -1299,6 +1313,7 @@ def requeue_dispatch_by_id(
             consumer = '', leased_until = NULL, updated_at = ?,
             payload_json = json_remove(payload_json, '$.downstream_task_id')
         WHERE task_id = ? AND status IN (?, ?, ?, ?, ?)
+          AND error != 'cancel_requested'
           AND NOT EXISTS (
               SELECT 1 FROM dispatch_tasks AS downstream
               WHERE downstream.task_id = json_extract(dispatch_tasks.payload_json, '$.downstream_task_id')
@@ -1386,9 +1401,15 @@ def delete_dispatch(conn: sqlite3.Connection, task_id: str) -> bool:
 
 
 def cancel_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
-    """取消：计划中/排队中/执行中/已暂停 → 失败；清租约。"""
+    """待执行任务直接取消，运行中的任务等 Worker 确认退出。"""
     previous = get_dispatch_by_id(conn, task_id)
     now = _now()
+    if previous and previous["status"] in (STATUS_RUNNING, "取消中"):
+        conn.execute(
+            "UPDATE dispatch_tasks SET error = 'cancel_requested', updated_at = ? WHERE task_id = ?",
+            (now, task_id),
+        )
+        return get_dispatch_by_id(conn, task_id)
     changed = conn.execute(
         """
         UPDATE dispatch_tasks

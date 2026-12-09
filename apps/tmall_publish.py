@@ -58,6 +58,11 @@ class AutoPublishError(RuntimeError):
     """天猫任务参数有误或发布步骤失败。"""
 
 
+def _platform_shop_name(value) -> str:
+    """去掉管理端追加的渠道后缀，保留平台店铺原名。"""
+    return str(value or "").strip().removesuffix("_天猫").rstrip()
+
+
 def _account_login_phone(account) -> str:
     """短信回退手机号：phone > login_id > account_name。"""
     if not isinstance(account, dict):
@@ -245,7 +250,7 @@ def _run_skeleton(payload: dict[str, Any]) -> dict[str, Any]:
     load_envs("tmall")
     raw_shop = payload.get("shop_info")
     shop_info = raw_shop if isinstance(raw_shop, dict) else {}
-    shop = shop_info.get("name") or payload.get("shop") or ""
+    shop = _platform_shop_name(shop_info.get("name") or payload.get("shop"))
 
     do_login = _flag(payload, "ensure_login", True)
     do_export = _flag(payload, "export_session", True)
@@ -513,7 +518,7 @@ def _verify_publish_shop(client, schema, expected_shop, *, browser_shop=''):
         raise AutoPublishError("发布表单和当前千牛工作台均未提供可核验的唯一店铺名称")
     # 管理端可在店铺登记名末尾追加渠道标记，千牛返回的是平台原名。
     actual_shop = next(iter(names))
-    if expected_shop.removesuffix("_天猫") != actual_shop.removesuffix("_天猫"):
+    if _platform_shop_name(expected_shop) != _platform_shop_name(actual_shop):
         raise AutoPublishError("当前天猫会话所属店铺与任务指定店铺不同")
 
 
@@ -1167,14 +1172,13 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
 
     raw_shop = payload.get("shop_info")
     shop_info = raw_shop if isinstance(raw_shop, dict) else {}
-    shop = shop_info.get("name") or payload.get("shop") or ""
+    shop = _platform_shop_name(shop_info.get("name") or payload.get("shop"))
     submit_mode = str(payload.get("submit_mode") or "warehouse_draft").strip()
     if submit_mode not in {"warehouse_draft", "formal"}:
         raise AutoPublishError(
             f"未知 submit_mode={submit_mode!r}，仅支持 warehouse_draft|formal"
         )
     is_formal = submit_mode == "formal"
-    shop = str(shop).strip()
     if not shop:
         raise AutoPublishError("天猫上架任务需要提供目标店铺名称")
 

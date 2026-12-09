@@ -577,11 +577,11 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 ),
                 None,
             )
-            # 抖店副本必须有关联账号，避免 Worker 用本机默认号码登录错误店铺。
-            missing_doudian_account = platform == "doudian" and not (
+            # 抖店和天猫副本必须有关联账号，避免准备成功后才在 Worker 登录时报错。
+            missing_login_account = platform in {"doudian", "tmall"} and not (
                 registered and registered["enabled"] and enabled_accounts
             )
-            runnable = bool(app and app.get("enabled") and record_id and not missing_doudian_account)
+            runnable = bool(app and app.get("enabled") and record_id and not missing_login_account)
             if runnable:
                 payload = _merge_publish_payload(
                     app,
@@ -620,7 +620,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                         f"请先在「应用」中启用 {job_name or channel}"
                         if not app or not app.get("enabled")
                         else "缺少飞书记录 ID" if not record_id
-                        else f"未找到与「{shop}」匹配的已启用抖店及登录账号，请核对店铺名称后重新复制"
+                        else f"未找到与「{shop}」匹配的已启用{channel}店铺及登录账号，请核对店铺名称后重新复制"
                     ),
                 }
                 if isinstance(business, dict) and business:

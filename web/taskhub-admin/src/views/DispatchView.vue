@@ -136,7 +136,7 @@
               <el-button
                 size="small"
                 type="primary"
-                :disabled="row.status === '执行中' || (row.status === '成功' && (row.job === 'feishu_prepare_product' || row.job === 'doudian_prepare_feishu' || row.payload?.downstream_task_id))"
+                :disabled="['执行中', '取消中'].includes(row.status) || (row.status === '成功' && (row.job === 'feishu_prepare_product' || row.job === 'doudian_prepare_feishu' || row.payload?.downstream_task_id))"
                 @click.stop="onRunNow(row)"
               >立即执行</el-button>
             </span>
@@ -144,9 +144,9 @@
               <el-dropdown-menu>
                 <el-dropdown-item @click="openTaskRuns(row)">执行记录</el-dropdown-item>
                 <el-dropdown-item :disabled="!['计划中', '排队中'].includes(row.status)" @click="onPause(row)">暂停</el-dropdown-item>
-                <el-dropdown-item @click="onRequeue(row)">重启</el-dropdown-item>
-                <el-dropdown-item :disabled="['成功', '失败'].includes(row.status)" @click="onCancel(row)">取消</el-dropdown-item>
-                <el-dropdown-item divided class="dispatch-action-delete" @click="onDelete(row)">删除</el-dropdown-item>
+                <el-dropdown-item :disabled="row.status === '取消中'" @click="onRequeue(row)">重启</el-dropdown-item>
+                <el-dropdown-item :disabled="['成功', '失败', '取消中'].includes(row.status)" @click="onCancel(row)">取消</el-dropdown-item>
+                <el-dropdown-item divided class="dispatch-action-delete" :disabled="row.status === '取消中'" @click="onDelete(row)">删除</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
@@ -463,7 +463,7 @@ import {
   updateDispatchPayload,
 } from '../api'
 
-const statuses = ['计划中', '等待上游', '等待重试', '排队中', '已暂停', '执行中', '成功', '已跳过', '失败']
+const statuses = ['计划中', '等待上游', '等待重试', '排队中', '已暂停', '执行中', '取消中', '成功', '已跳过', '失败']
 const loading = ref(false)
 const creating = ref(false)
 const showCreate = ref(false)
@@ -805,6 +805,7 @@ async function savePayload() {
   }
   savingPayload.value = true
   const task = detailTask.value
+  const previousRow = rows.value.find((row) => row.task_id === task.task_id)
   try {
     const updated = await updateDispatchPayload(task.task_id, {
       payload,
@@ -815,7 +816,7 @@ async function savePayload() {
       editingPayload.value = false
     }
     ElMessage.success('任务参数已保存')
-    await load()
+    applyTaskResponse(previousRow, updated)
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '保存参数失败')
   } finally {
@@ -1101,9 +1102,8 @@ async function onCreate() {
 
 async function onPause(row) {
   try {
-    await pauseDispatch(row.task_id)
+    applyTaskResponse(row, await pauseDispatch(row.task_id))
     ElMessage.success('已暂停')
-    await load()
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '暂停失败')
   }
@@ -1111,9 +1111,9 @@ async function onPause(row) {
 
 async function onCancel(row) {
   try {
-    await cancelDispatch(row.task_id)
-    ElMessage.success('已取消')
-    await load()
+    const task = await cancelDispatch(row.task_id)
+    applyTaskResponse(row, task)
+    ElMessage.success(task.status === '取消中' ? '已请求取消，等待设备停止' : '已取消')
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '取消失败')
   }
@@ -1121,11 +1121,7 @@ async function onCancel(row) {
 
 async function onRunNow(row) {
   try {
-    const task = await runNowDispatch(row.task_id)
-    // 设备可能已领取并推送了新状态。列表行若已被替换，就保留最新更新。
-    if (rows.value.find((item) => item.task_id === row.task_id) === row) {
-      applyWsEvent({ type: 'task_updated', task })
-    }
+    applyTaskResponse(row, await runNowDispatch(row.task_id))
     ElMessage.success('已立即入队，等待设备领取')
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '立即执行失败')
@@ -1134,9 +1130,8 @@ async function onRunNow(row) {
 
 async function onRequeue(row) {
   try {
-    await requeueDispatch(row.task_id)
+    applyTaskResponse(row, await requeueDispatch(row.task_id))
     ElMessage.success('已重启入队')
-    await load()
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '重启失败')
   }
@@ -1146,8 +1141,8 @@ async function onDelete(row) {
   try {
     await ElMessageBox.confirm(`删除任务 ${row.task_id}？`, '确认', { type: 'warning' })
     await deleteDispatch(row.task_id)
+    applyWsEvent({ type: 'task_deleted', task_id: row.task_id })
     ElMessage.success('已删除')
-    await load()
   } catch (e) {
     if (e === 'cancel' || e === 'close') return
     ElMessage.error(e?.response?.data?.detail || e.message || '删除失败')
@@ -1189,6 +1184,13 @@ function rowMatchesFilter(row) {
     if (!blob.includes(q)) return false
   }
   return true
+}
+
+function applyTaskResponse(previousRow, task) {
+  // 请求期间可能已收到实时推送。仅在原行仍在时合并响应，避免覆盖后续状态。
+  if (previousRow && rows.value.find((row) => row.task_id === previousRow.task_id) === previousRow) {
+    applyWsEvent({ type: 'task_updated', task })
+  }
 }
 
 function applyWsEvent(msg) {
@@ -1311,6 +1313,10 @@ onUnmounted(() => {
 .task-status[data-status="成功"] {
   --status-background: rgb(34 197 94 / 16%);
   --status-color: #166534;
+}
+.task-status[data-status="取消中"] {
+  --status-background: rgb(219 39 119 / 16%);
+  --status-color: #9d174d;
 }
 .task-status[data-status="已跳过"] {
   --status-background: rgb(20 184 166 / 16%);
