@@ -7,8 +7,9 @@ from urllib.parse import urlsplit
 # Playwright 通过调试端口获取现有页签句柄。
 from playwright.sync_api import Error, sync_playwright
 
-# 公共启动器先探测统一 CDP，不可用时才启动同一自动化 profile。
-from common.browser import ChromeLaunchError, ensure_automation_chrome_cdp
+# 复用抖店使用的 CDP 探测、目录锁检查和常驻 Chrome 启动器。
+from common.browser.launch import ChromeLaunchError, chrome_profile_locked, ensure_chrome_cdp, probe_cdp
+from common.browser.profile_sync import automation_user_data_dir
 from common.defaults import resolve_cdp_url
 
 from .phone_login import BrowserLoginError
@@ -46,14 +47,27 @@ def _select_tmall_page(context):
     return context.new_page()
 
 
+def _ensure_tmall_browser(url):
+    # 与抖店一致，先附着同一调试端口，避免已开浏览器时再次启动进程。
+    if probe_cdp(url):
+        return
+    profile = automation_user_data_dir().resolve()
+    if chrome_profile_locked(profile):
+        if probe_cdp(url):
+            return
+        raise BrowserLoginError(f"自动化 Chrome 目录已被占用，无法连接统一 CDP：{url}，目录：{profile}")
+    try:
+        # 首次启动只使用仓库的共享自动化目录，无需同步日常 Chrome 的登录态。
+        ensure_chrome_cdp(url, user_data_dir=profile, prefer_default_profile=False)
+    except (ChromeLaunchError, OSError) as exc:
+        raise BrowserLoginError(f"天猫自动化 Chrome 启动失败，目录：{profile}。{exc}") from exc
+
+
 @contextmanager
 def launch_tmall_page(*, cdp_url=None, keep_open: bool = False):
     """附着已有 Chrome 并复用一个天猫标签。keep_open 保留以兼容旧 CLI 调用。"""
     url = resolve_cdp_url(cdp_url)
-    try:
-        ensure_automation_chrome_cdp(url)
-    except ChromeLaunchError:
-        raise BrowserLoginError("无法启动或连接自动化 Chrome，请检查 CDP 配置") from None
+    _ensure_tmall_browser(url)
     with sync_playwright() as playwright:
         try:
             browser = playwright.chromium.connect_over_cdp(url)

@@ -64,7 +64,7 @@ from common.runlog import ensure_run_log, get_logger
 
 from pdd.client import PddClient
 from pdd.login import PddLoginError, ensure_login
-from pdd.publish.auto_run import AutoRunOptions, auto_run
+from pdd.publish.auto_run import AutoRunOptions, _resolve_account_alias, auto_run
 from pdd.publish.feishu import PddFeishuError, write_publish_result
 from pdd.publish.pipeline import PublishError, publish_from_task_params
 
@@ -83,6 +83,25 @@ def _submit_flag(value):
     if isinstance(value, str) and value.strip().lower() in {"true", "false"}:
         return value.strip().lower() == "true"
     raise PublishError("do_submit 必须是布尔值 true 或 false")
+
+
+def _task_session_account(data, shop_info):
+    """将任务账号映射到本机 Session 别名，保留手工指定别名的优先级。"""
+    explicit = str(data.get("account") or data.get("session_account") or "").strip()
+    requested = str(data.get("account_name") or data.get("子账号") or "").strip()
+    catalog_accounts = shop_info.get("accounts") or []
+    device = data.get("_worker_device_id")
+    eligible = [
+        item for item in catalog_accounts
+        if isinstance(item, dict) and item.get("enabled") and item.get("account_name")
+        and (not item.get("login_device_ids") or device in item["login_device_ids"])
+    ]
+    if requested and catalog_accounts and not any(item["account_name"] == requested for item in eligible):
+        raise PublishError("任务指定的拼多多账号未启用或未绑定本机")
+    account = explicit or requested or (eligible[0]["account_name"] if len(eligible) == 1 else "")
+    if not account and any(data.get(key) for key in ("channel_task", "legacy_source_id", "source_task_id")):
+        raise PublishError("渠道任务未收到本机可用的唯一拼多多登录账号，请核对店铺关联和设备绑定后重新复制")
+    return _resolve_account_alias(account) or None
 
 
 def run(payload: dict[str, Any]) -> dict[str, Any]:
@@ -116,7 +135,9 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     session_path = data.get("session_path")
     # 多账号：payload 里给 account 就走 pdd/.pdd_sessions/<别名>.json，
     # 并且本次运行里刷新的 Cookie 会实时回写该文件（PddClient 的内置能力）。
-    account = str(data.get("account") or data.get("session_account") or "").strip() or None
+    shop_info = data.get("shop_info")
+    shop_info = shop_info if isinstance(shop_info, dict) else {}
+    account = _task_session_account(data, shop_info)
     if account and not session_path:
         from pdd.session.store import AccountStore
 
@@ -270,9 +291,10 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     # 飞书商品里的店铺字段可能是旧值，不能让它覆盖任务指定的上架目标；
     # 这个覆盖还决定了下架时用哪个账号的 Session（上一轮「会话文件不存在」就是
     # shop 写成了别的店铺名导致的）。
-    shop_info = data.get("shop_info")
-    shop_info = shop_info if isinstance(shop_info, dict) else {}
-    task_shop = str(shop_info.get("name") or "").strip()
+    task_shop = str(
+        shop_info.get("name") or data.get("shop")
+        or (task_params.get("销售店铺") if isinstance(task_params, dict) else "") or ""
+    ).strip().removesuffix("_拼多多").rstrip()
     task_channel = str(shop_info.get("channel") or data.get("channel") or "").strip()
     if task_shop and isinstance(task_params, dict) and task_params:
         task_params = {**task_params, "shop": task_shop, "销售店铺": task_shop}
@@ -321,7 +343,12 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         do_submit=do_submit,
         verify=do_verify,
         dry_run=bool(data.get("dry_run")),
-        payload={"force_republish": True} if force_republish else None,
+        # 渠道引用不能当作完整业务参数，否则 auto_run 会跳过飞书取数。
+        payload={
+            **data, "shop_info": shop_info,
+            "task_param": task_params if isinstance(task_params, dict) else None,
+            "force_republish": force_republish,
+        },
         report_path=report_path,
         upload_interval_sec=(
             float(data.get("upload_interval_min") or 1.5),

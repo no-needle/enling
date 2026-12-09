@@ -6,10 +6,33 @@ from types import SimpleNamespace
 import pytest  # 使用参数化覆盖平台每一种核验状态。
 
 from apps.pdd_publish import _submit_flag
+from apps import pdd_publish
 from pdd import goods_admin, queue
 from pdd.publish import commit, pipeline
 from pdd.publish._lease import _LeaseLost, _guard_lease
 from pdd.publish.feishu import write_publish_result
+from taskhub_server.app.routers.admin import _merge_publish_payload
+
+
+def test_channel_pdd_account_routes_to_worker_session(monkeypatch):
+    monkeypatch.setattr(pdd_publish, "_resolve_account_alias", lambda value: f"pdd_{value}")
+    shop_info = {
+        "name": "测试店", "shop_key": "pdd-test",
+        "accounts": [{"account_name": "本店别名", "enabled": True, "login_device_ids": ["box-a"]}],
+    }
+    payload = _merge_publish_payload(
+        {"default_payload": {"account": "其他店", "session_path": "other.json"}},
+        shop="测试店", record_id="record", channel="拼多多", source={"task_id": "source"},
+        shop_info=shop_info, account_name="本店别名", legacy_source_id="source",
+    )
+    assert payload["shop_info"] == shop_info
+    assert payload["account"] == payload["account_name"] == "本店别名"
+    assert "session_path" not in payload
+    assert pdd_publish._task_session_account({**payload, "_worker_device_id": "box-a"}, shop_info) == "pdd_本店别名"
+    with pytest.raises(pdd_publish.PublishError, match="未绑定本机"):
+        pdd_publish._task_session_account({**payload, "_worker_device_id": "box-b"}, shop_info)
+    with pytest.raises(pdd_publish.PublishError, match="未收到本机可用"):
+        pdd_publish._task_session_account({"source_task_id": "source"}, {})
 
 
 @pytest.mark.parametrize(("state", "valid", "expected"), [

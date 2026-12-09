@@ -398,6 +398,11 @@ def _merge_publish_payload(
     if legacy_source_id:
         payload["legacy_source_id"] = legacy_source_id
         payload["source_task_id"] = legacy_source_id
+    if channel == "拼多多":
+        # 渠道任务的账号来自对应店铺，本机再将它解析为已有 Session 别名。
+        payload.pop("session_account", None)
+        payload.pop("session_path", None)
+        payload["account"] = account_name or None
     if isinstance(business, dict) and business:
         # 旧队列偶发自带业务对象；完整参数仍以飞书准备结果为准。
         payload["task_param"] = business
@@ -545,7 +550,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
             )
             login_devices = account["login_device_ids"] if account else []
             account_name = (
-                account["account_name"] if account and login_devices else ""
+                account["account_name"] if account and (login_devices or platform == "pdd") else ""
             )
             run_device = login_devices[0] if len(login_devices) == 1 else ""
             shop_info = {
@@ -577,8 +582,8 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 ),
                 None,
             )
-            # 抖店和天猫副本必须有关联账号，避免准备成功后才在 Worker 登录时报错。
-            missing_login_account = platform in {"doudian", "tmall"} and not (
+            # 副本必须有关联账号，避免准备成功后才在 Worker 登录时报错。
+            missing_login_account = platform in {"doudian", "tmall", "pdd"} and not (
                 registered and registered["enabled"] and enabled_accounts
             )
             runnable = bool(app and app.get("enabled") and record_id and not missing_login_account)
@@ -725,6 +730,10 @@ def admin_import_product(request: Request, body: AdminImportProduct):
             enabled_accounts = [
                 account for account in accounts if account["enabled"]
             ]
+            if platform == "pdd" and not (registered and registered["enabled"] and enabled_accounts):
+                # 保留原队列记录，待补齐账号再导入。
+                skipped += 1
+                continue
             account = (
                 enabled_accounts[0]
                 if registered
@@ -734,7 +743,7 @@ def admin_import_product(request: Request, body: AdminImportProduct):
             )
             login_devices = account["login_device_ids"] if account else []
             account_name = (
-                account["account_name"] if account and login_devices else ""
+                account["account_name"] if account and (login_devices or platform == "pdd") else ""
             )
             run_device = login_devices[0] if len(login_devices) == 1 else ""
             shop_info = {

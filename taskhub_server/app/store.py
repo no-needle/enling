@@ -380,7 +380,7 @@ def _match_channel_shop(shops, name, channel):
         return None
     candidates = [shop for shop in shops if shop["channel"] == channel]
     exact = [shop for shop in candidates if shop["name"] == name]
-    if exact or channel not in {"天猫", "抖音"}:
+    if exact or channel not in {"天猫", "抖音", "拼多多"}:
         return exact[0] if len(exact) == 1 else None
     suffix = f"_{channel}"
     # 只接受同渠道唯一匹配，避免把其他店铺的凭据发给任务。
