@@ -1274,6 +1274,7 @@ def list_dispatch_tasks(
     job: str | None = None,
     q: str | None = None,
     limit: int = 200,
+    offset: int = 0,
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
     args: list[Any] = []
@@ -1294,8 +1295,8 @@ def list_dispatch_tasks(
         args.extend([like, like, like, like])
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     rows = conn.execute(
-        f"SELECT * FROM ({_DISPATCH_WITH_TIMING}){where} ORDER BY id DESC LIMIT ?",
-        (*args, int(limit)),
+        f"SELECT * FROM ({_DISPATCH_WITH_TIMING}){where} ORDER BY id DESC LIMIT ? OFFSET ?",
+        (*args, int(limit), int(offset)),
     ).fetchall()
     return [x for x in (_dispatch_public(_row_to_dict(r)) for r in rows) if x]
 

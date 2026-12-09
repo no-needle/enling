@@ -49,7 +49,12 @@
         </div>
       </el-header>
       <el-main>
-        <router-view />
+        <router-view v-slot="{ Component }">
+          <!-- 保留任务页实例和实时连接，返回该页直接使用已有列表。 -->
+          <KeepAlive :key="connectionVersion" include="DispatchView">
+            <component :is="Component" />
+          </KeepAlive>
+        </router-view>
       </el-main>
     </el-container>
   </el-container>
@@ -98,8 +103,11 @@ const pageTitle = computed(() => {
   return '总览'
 })
 
+const connectionVersion = ref(0)
+
 function save() {
   saveConfig({ baseURL: baseURL.value, token: token.value })
+  connectionVersion.value += 1
   ElMessage.success('已保存到 localStorage')
 }
 

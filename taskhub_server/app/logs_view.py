@@ -19,6 +19,8 @@ from pathlib import Path
 # typing：
 from typing import Any
 
+from .server_log import _redact_log_text
+
 _SAFE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 
 
@@ -94,7 +96,7 @@ def read_log_file(
         truncated = size > max_bytes
         stream.seek(max(0, size - max_bytes))
         data = stream.read(max_bytes)
-    text = data.decode("utf-8", errors="replace")
+    text = _redact_log_text(data.decode("utf-8", errors="replace"))
     if truncated and "\n" in text:
         text = text.split("\n", 1)[-1]
     lines = text.splitlines()

@@ -759,7 +759,8 @@ def refresh_token_via_cdp(
                 raise FnyunhaoError("未点到「登录」按钮")
             deadline = time.time() + 60.0
             while "resp" not in login_holder and time.time() < deadline:
-                time.sleep(0.25)
+                # Playwright 同步 API 在等待期间派发网络事件，系统 sleep 会阻塞回调。
+                page.wait_for_timeout(250)
             if "resp" not in login_holder:
                 raise FnyunhaoError("等待 /web/login 响应超时")
             tok = _token_from_login_response(login_holder["resp"])

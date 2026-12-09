@@ -831,6 +831,7 @@ def admin_list_dispatch(
     job: str | None = None,
     q: str | None = None,
     limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
 ):
     items = store.list_dispatch_tasks(
         _db(request).conn,
@@ -838,9 +839,10 @@ def admin_list_dispatch(
         status=status,
         job=job,
         q=q,
-        limit=limit,
+        limit=limit + 1,
+        offset=offset,
     )
-    return {"items": items}
+    return {"items": items[:limit], "has_more": len(items) > limit}
 
 
 @router.post("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:write"))])

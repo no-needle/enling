@@ -153,6 +153,11 @@
         </template>
       </el-table-column>
     </el-table>
+    <div class="task-pagination">
+      <el-button :disabled="loading || page === 1" @click="loadPage(page - 1)">上一页</el-button>
+      <span>第 {{ page }} 页</span>
+      <el-button :disabled="loading || !hasMore" @click="loadPage(page + 1)">下一页</el-button>
+    </div>
 
     <el-dialog v-model="showPayload" title="任务参数 JSON" width="min(760px, 92vw)" destroy-on-close>
       <el-input
@@ -439,7 +444,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { hasPerm, isLoggedIn } from '../auth'
@@ -596,6 +601,12 @@ const detailShops = ref([])
 const detailLoading = ref(false)
 let detailRequest = 0
 const rows = ref([])
+const page = ref(1)
+const hasMore = ref(false)
+const pageSize = 50
+let loadSequence = 0
+let openedSocket = false
+let activePage = true
 const selected = ref([])
 const apps = ref([])
 const allApps = ref([])
@@ -606,6 +617,7 @@ let ws = null
 let wsRetryTimer = null
 const route = useRoute()
 const filter = reactive({ q: '', job: '', device_id: '', status: '' })
+const appliedFilter = reactive({ ...filter })
 const form = reactive({
   job: '',
   env_packages_text: '',
@@ -960,19 +972,28 @@ async function openCreate() {
   }
 }
 
-async function load() {
+function load() {
+  return loadPage(1, { ...filter })
+}
+
+async function loadPage(targetPage, query = { ...appliedFilter }) {
+  const sequence = ++loadSequence
   loading.value = true
   try {
-    rows.value = await listDispatch({
-      q: filter.q || undefined,
-      job: filter.job || undefined,
-      device_id: filter.device_id || undefined,
-      status: filter.status || undefined,
+    const data = await listDispatch({
+      ...query,
+      limit: pageSize,
+      offset: (targetPage - 1) * pageSize,
     })
+    if (sequence !== loadSequence) return
+    Object.assign(appliedFilter, query)
+    page.value = targetPage
+    rows.value = data.items || []
+    hasMore.value = Boolean(data.has_more)
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '加载失败')
   } finally {
-    loading.value = false
+    if (sequence === loadSequence) loading.value = false
   }
 }
 
@@ -1174,6 +1195,7 @@ async function batch(action) {
 }
 
 function rowMatchesFilter(row) {
+  const filter = appliedFilter
   if (filter.job && row.job !== filter.job) return false
   if (filter.device_id && row.device_id !== filter.device_id
     && !row.device_ids?.includes(filter.device_id)) return false
@@ -1215,8 +1237,12 @@ function applyWsEvent(msg) {
     }
     if (idx >= 0) {
       rows.value[idx] = { ...rows.value[idx], ...task }
-    } else {
+    } else if (page.value === 1 && msg.type === 'task_created') {
       rows.value.unshift(task)
+      if (rows.value.length > pageSize) {
+        rows.value.pop()
+        hasMore.value = true
+      }
     }
   }
 }
@@ -1227,6 +1253,8 @@ function startWs() {
     ws = connectTaskSocket((msg) => applyWsEvent(msg))
     ws.onopen = () => {
       wsOk.value = true
+      if (openedSocket) void loadPage(page.value)
+      openedSocket = true
     }
     ws.onclose = () => {
       wsOk.value = false
@@ -1262,7 +1290,9 @@ onMounted(async () => {
   // 总览点状态跳转时带 ?status=，进入后按该状态查询。
   const status = String(route.query.status || '').trim()
   if (status) filter.status = status
-  taskLogTimer = setInterval(() => readTaskLog({ quiet: true }), 3000)
+  taskLogTimer = setInterval(() => {
+    if (activePage) void readTaskLog({ quiet: true })
+  }, 3000)
   try {
     allApps.value = await listApps()
   } catch {
@@ -1272,6 +1302,19 @@ onMounted(async () => {
   startWs()
 })
 
+onActivated(() => {
+  activePage = true
+  const status = String(route.query.status || '').trim()
+  if (status && status !== filter.status) {
+    filter.status = status
+    void load()
+  }
+})
+
+onDeactivated(() => {
+  activePage = false
+})
+
 onUnmounted(() => {
   clearInterval(taskLogTimer)
   stopWs()
@@ -1279,6 +1322,13 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.task-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 12px;
+}
 /* 只给背景加透明度，状态文字保持清晰。 */
 .task-status {
   --status-background: rgb(100 116 139 / 16%);

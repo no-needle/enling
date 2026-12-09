@@ -170,7 +170,7 @@ export async function deleteApp(jobName) {
 
 export async function listDispatch(params = {}) {
   const { data } = await client().get('/api/admin/dispatch-tasks', { params })
-  return data.items || []
+  return data
 }
 
 export async function createDispatch(body) {
