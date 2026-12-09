@@ -216,22 +216,64 @@ def probe_cdp(cdp_url: str, *, timeout_sec: float = 2.0) -> bool:
         return False
 
 
+def _chrome_paths_from_windows_registry() -> list[Path]:
+    """从注册表 App Paths 读 Chrome（服务/计划任务进程常缺 PROGRAMFILES 扫描结果）。
+
+    与 Playwright ``channel=chrome`` 同源思路：优先机器安装登记路径，
+    避免调度器环境下只靠环境变量拼目录却找不到 chrome.exe。
+    """
+    if sys.platform != "win32":
+        return []
+    try:
+        import winreg
+    except ImportError:  # pragma: no cover
+        return []
+
+    found: list[Path] = []
+    key_paths = (
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+    )
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for sub in key_paths:
+            try:
+                with winreg.OpenKey(hive, sub) as key:
+                    value, _ = winreg.QueryValueEx(key, None)
+            except OSError:
+                continue
+            text = str(value or "").strip().strip('"')
+            if text:
+                found.append(Path(text))
+    return found
+
+
 def find_chrome_executable(explicit: str | Path | None = None) -> Path | None:
     """解析 Chrome 可执行文件路径。
 
-    顺序：参数 → ``CHROME_PATH`` / ``DOUDIAN_CHROME_PATH`` → ``PATH`` which
-    → 各平台常见安装目录。
+    顺序：参数 → 各业务 ``*_CHROME_PATH`` / ``CHROME_PATH`` → ``PATH`` which
+    → Windows 注册表 App Paths → 各平台常见安装目录。
     """
     candidates: list[Path] = []
     if explicit is not None and str(explicit).strip():
         candidates.append(Path(str(explicit).strip()))
-    for key in ("CHROME_PATH", "DOUDIAN_CHROME_PATH"):
+    # 天猫/拼多多与抖店共用同一启动器；业务 .env 里常只写各自前缀。
+    for key in (
+        "CHROME_PATH",
+        "DOUDIAN_CHROME_PATH",
+        "TMALL_CHROME_PATH",
+        "PDD_CHROME_PATH",
+    ):
         raw = (os.getenv(key) or "").strip()
         if raw:
             candidates.append(Path(raw))
-    which = shutil.which("chrome") or shutil.which("google-chrome")
+    which = (
+        shutil.which("chrome")
+        or shutil.which("chrome.exe")
+        or shutil.which("google-chrome")
+    )
     if which:
         candidates.append(Path(which))
+    candidates.extend(_chrome_paths_from_windows_registry())
     if sys.platform == "win32":
         local = os.environ.get("LOCALAPPDATA", "")
         pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
@@ -241,6 +283,10 @@ def find_chrome_executable(explicit: str | Path | None = None) -> Path | None:
                 continue
             candidates.append(
                 Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe"
+            )
+            # 部分机器只装了 Chrome Beta / Dev，Playwright channel 也能用到。
+            candidates.append(
+                Path(root) / "Google" / "Chrome Beta" / "Application" / "chrome.exe"
             )
     elif sys.platform == "darwin":
         candidates.append(
@@ -259,12 +305,18 @@ def find_chrome_executable(explicit: str | Path | None = None) -> Path | None:
 
     seen: set[str] = set()
     for path in candidates:
-        key = str(path.resolve()) if path.exists() else str(path)
+        try:
+            key = str(path.resolve()) if path.exists() else str(path)
+        except OSError:
+            key = str(path)
         if key in seen:
             continue
         seen.add(key)
-        if path.is_file():
-            return path
+        try:
+            if path.is_file():
+                return path
+        except OSError:
+            continue
     return None
 
 
@@ -357,7 +409,8 @@ def launch_chrome_with_cdp(
     if exe is None:
         raise ChromeLaunchError(
             "找不到本机 Google Chrome。请安装 Chrome，或设置 CHROME_PATH / "
-            "DOUDIAN_CHROME_PATH 指向 chrome.exe。"
+            "DOUDIAN_CHROME_PATH / TMALL_CHROME_PATH / PDD_CHROME_PATH "
+            "指向 chrome.exe。"
         )
     profile = resolve_user_data_dir(
         user_data_dir, prefer_default_profile=prefer_default_profile

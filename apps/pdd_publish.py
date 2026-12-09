@@ -85,8 +85,25 @@ def _submit_flag(value):
     raise PublishError("do_submit 必须是布尔值 true 或 false")
 
 
+def _session_alias_exists(alias: str) -> bool:
+    """本机是否已有该 Session 别名（文件或 accounts 登记）。"""
+    text = str(alias or "").strip()
+    if not text:
+        return False
+    try:
+        from pdd.session.store import AccountStore
+
+        return AccountStore().exists(text)
+    except Exception:  # noqa: BLE001 — 探测失败当作不存在，继续走店铺名兜底
+        return False
+
+
 def _task_session_account(data, shop_info):
-    """将任务账号映射到本机 Session 别名，保留手工指定别名的优先级。"""
+    """将任务账号映射到本机 Session 别名，保留手工指定别名的优先级。
+
+    TaskHub 店铺账号常是 ``店铺:角色``，拼多多 Session 按店铺登记；
+    子账号名解析不到文件时，再用 ``shop_info.name`` / 顶层 ``shop`` 反查。
+    """
     explicit = str(data.get("account") or data.get("session_account") or "").strip()
     requested = str(data.get("account_name") or data.get("子账号") or "").strip()
     catalog_accounts = shop_info.get("accounts") or []
@@ -101,7 +118,26 @@ def _task_session_account(data, shop_info):
     account = explicit or requested or (eligible[0]["account_name"] if len(eligible) == 1 else "")
     if not account and any(data.get(key) for key in ("channel_task", "legacy_source_id", "source_task_id")):
         raise PublishError("渠道任务未收到本机可用的唯一拼多多登录账号，请核对店铺关联和设备绑定后重新复制")
-    return _resolve_account_alias(account) or None
+    resolved = _resolve_account_alias(account) if account else None
+    if resolved and _session_alias_exists(resolved):
+        return resolved
+    # 子账号 / 未登记别名：回退到店铺展示名（剥渠道后缀后反查 Session）。
+    shop_candidates = [
+        shop_info.get("name"),
+        data.get("shop"),
+        (data.get("task_param") or {}).get("销售店铺") if isinstance(data.get("task_param"), dict) else None,
+        (data.get("task_param") or {}).get("shop") if isinstance(data.get("task_param"), dict) else None,
+    ]
+    for shop in shop_candidates:
+        shop_text = str(shop or "").strip()
+        if not shop_text:
+            continue
+        shop_alias = _resolve_account_alias(shop_text)
+        if shop_alias and _session_alias_exists(shop_alias):
+            return shop_alias
+    if not resolved and any(data.get(key) for key in ("channel_task", "legacy_source_id", "source_task_id")):
+        raise PublishError("渠道任务未收到本机可用的唯一拼多多登录账号，请核对店铺关联和设备绑定后重新复制")
+    return resolved or None
 
 
 def run(payload: dict[str, Any]) -> dict[str, Any]:

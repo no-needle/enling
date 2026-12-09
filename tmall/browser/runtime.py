@@ -7,8 +7,13 @@ from urllib.parse import urlsplit
 # Playwright 通过调试端口获取现有页签句柄。
 from playwright.sync_api import Error, sync_playwright
 
-# 复用抖店使用的 CDP 探测、目录锁检查和常驻 Chrome 启动器。
-from common.browser.launch import ChromeLaunchError, chrome_profile_locked, ensure_chrome_cdp, probe_cdp
+# 与抖店/蜂鸟同一入口：探测统一 CDP，必要时拉起共享自动化 profile。
+from common.browser.launch import (
+    ChromeLaunchError,
+    chrome_profile_locked,
+    ensure_automation_chrome_cdp,
+    probe_cdp,
+)
 from common.browser.profile_sync import automation_user_data_dir
 from common.defaults import resolve_cdp_url
 
@@ -48,19 +53,23 @@ def _select_tmall_page(context):
 
 
 def _ensure_tmall_browser(url):
-    # 与抖店一致，先附着同一调试端口，避免已开浏览器时再次启动进程。
+    """对齐抖店：已有 CDP 直接复用；否则启动 ``.chrome_automation_profile``。"""
     if probe_cdp(url):
         return
     profile = automation_user_data_dir().resolve()
     if chrome_profile_locked(profile):
         if probe_cdp(url):
             return
-        raise BrowserLoginError(f"自动化 Chrome 目录已被占用，无法连接统一 CDP：{url}，目录：{profile}")
+        raise BrowserLoginError(
+            f"自动化 Chrome 目录已被占用，无法连接统一 CDP：{url}，目录：{profile}"
+        )
     try:
-        # 首次启动只使用仓库的共享自动化目录，无需同步日常 Chrome 的登录态。
-        ensure_chrome_cdp(url, user_data_dir=profile, prefer_default_profile=False)
+        # 与 DoudianPublishBrowser / 蜂鸟换票同一启动链，共享 Chrome 查找与注册表兜底。
+        ensure_automation_chrome_cdp(url)
     except (ChromeLaunchError, OSError) as exc:
-        raise BrowserLoginError(f"天猫自动化 Chrome 启动失败，目录：{profile}。{exc}") from exc
+        raise BrowserLoginError(
+            f"天猫自动化 Chrome 启动失败，目录：{profile}。{exc}"
+        ) from exc
 
 
 @contextmanager

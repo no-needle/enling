@@ -16,6 +16,7 @@ from taskhub_server.app.routers.admin import _merge_publish_payload
 
 def test_channel_pdd_account_routes_to_worker_session(monkeypatch):
     monkeypatch.setattr(pdd_publish, "_resolve_account_alias", lambda value: f"pdd_{value}")
+    monkeypatch.setattr(pdd_publish, "_session_alias_exists", lambda alias: alias.startswith("pdd_"))
     shop_info = {
         "name": "测试店", "shop_key": "pdd-test",
         "accounts": [{"account_name": "本店别名", "enabled": True, "login_device_ids": ["box-a"]}],
@@ -33,6 +34,52 @@ def test_channel_pdd_account_routes_to_worker_session(monkeypatch):
         pdd_publish._task_session_account({**payload, "_worker_device_id": "box-b"}, shop_info)
     with pytest.raises(pdd_publish.PublishError, match="未收到本机可用"):
         pdd_publish._task_session_account({"source_task_id": "source"}, {})
+
+
+def test_taskhub_subaccount_falls_back_to_shop_session(monkeypatch):
+    """TaskHub「店铺:角色」应对到店铺级 Session，而不是 pdd_店铺_角色.json。"""
+    from pdd.publish import auto_run
+
+    class Meta:
+        def __init__(self, alias, shop_name, display_alias=None):
+            self.alias = alias
+            self.shop_name = shop_name
+            self.display_alias = display_alias or alias
+
+    class Store:
+        def exists(self, alias):
+            return alias in {"哇爱旗舰店", "pdd_哇爱旗舰店"}
+
+        def list_accounts(self):
+            return [Meta("pdd_哇爱旗舰店", "哇爱旗舰店")]
+
+    monkeypatch.setattr("pdd.session.store.AccountStore", Store)
+    monkeypatch.setattr(auto_run, "AccountStore", Store, raising=False)
+    # _resolve_account_alias 内部 from ..session.store import AccountStore
+    import pdd.session.store as session_store
+
+    monkeypatch.setattr(session_store, "AccountStore", Store)
+    assert auto_run._resolve_account_alias("哇爱旗舰店:数据员") == "pdd_哇爱旗舰店"
+    assert auto_run._resolve_account_alias("哇爱旗舰店_拼多多") == "pdd_哇爱旗舰店"
+
+    shop_info = {
+        "name": "哇爱旗舰店_拼多多",
+        "accounts": [{
+            "account_name": "哇爱旗舰店:数据员", "enabled": True, "login_device_ids": ["waai017"],
+        }],
+    }
+    monkeypatch.setattr(pdd_publish, "_session_alias_exists", lambda alias: alias == "pdd_哇爱旗舰店")
+    # 使用真实解析（不要整函数 mock），验证子账号 → 店铺 Session。
+    alias = pdd_publish._task_session_account(
+        {
+            "account": "哇爱旗舰店:数据员",
+            "account_name": "哇爱旗舰店:数据员",
+            "_worker_device_id": "waai017",
+            "source_task_id": "source",
+        },
+        shop_info,
+    )
+    assert alias == "pdd_哇爱旗舰店"
 
 
 @pytest.mark.parametrize(("state", "valid", "expected"), [

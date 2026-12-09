@@ -337,8 +337,39 @@ def _strip_channel_suffix(text: str) -> str:
     return value
 
 
+def _login_account_shop_stem(text: str) -> str:
+    """TaskHub 子账号常写成 ``店铺:角色``（如 ``哇爱旗舰店:数据员``）。
+
+    Session 文件按店铺登记，冒号后的角色名不能进文件名；取出冒号前的店铺干名。
+    """
+    value = str(text or "").strip()
+    if not value:
+        return ""
+    for sep in (":", "："):
+        if sep in value:
+            stem = value.split(sep, 1)[0].strip()
+            if stem and stem != value:
+                return stem
+    return ""
+
+
+def _account_alias_probes(text: str) -> list[str]:
+    """生成别名查找候选：原串 → 去渠道后缀 → 子账号店铺干名 → 干名再去渠道。"""
+    probes: list[str] = []
+    for probe in (
+        text,
+        _strip_channel_suffix(text),
+        _login_account_shop_stem(text),
+        _strip_channel_suffix(_login_account_shop_stem(text)),
+    ):
+        value = str(probe or "").strip()
+        if value and value not in probes:
+            probes.append(value)
+    return probes
+
+
 def _resolve_account_alias(query: str) -> str:
-    """把「店铺名 / 别名 / 显示名」解析成 ``AccountStore`` 认可的那个别名。
+    """把「店铺名 / 别名 / 显示名 / 店铺:角色」解析成 ``AccountStore`` 认可的那个别名。
 
     为什么需要这一步
     ----------------
@@ -357,6 +388,9 @@ def _resolve_account_alias(query: str) -> str:
     找 ``哇爱旗舰店.json`` —— 而真实文件叫 ``哇爱-旗舰店.json``，于是报
     ``session file not found``（2026-12-07 踩到）。
 
+    调度店铺账号还有 ``哇爱旗舰店:数据员`` 这种登录名；冒号后是角色，
+    Session 仍按店铺登记。需先取冒号前干名再反查（2026-12-09）。
+
     解析顺序：**别名精确命中 → shop_name 命中 → display_alias 命中 → 原样返回**。
     原样返回是为了不改变「用户明确给了一个没登记过的别名」时的旧行为，
     让上层报出原本的错误信息。
@@ -368,26 +402,26 @@ def _resolve_account_alias(query: str) -> str:
         from ..session.store import AccountStore, normalize_alias
 
         store = AccountStore()
+        probes = _account_alias_probes(text)
         # ① 别名精确命中：直接用（返回**归一化后**的写法，保证日志里看到的是
         #    磁盘上真名，而不是用户随手写的简写）。
         #
-        #    先试原串，再试「剥掉渠道后缀」的串。顺序很重要：
+        #    先试原串，再试「剥掉渠道后缀 / 子账号干名」。顺序很重要：
         #    ``哇爱旗舰店_拼多多`` 归一化后是 ``pdd_哇爱旗舰店_拼多多``（不存在），
         #    剥掉 ``_拼多多`` 得 ``哇爱旗舰店`` → ``pdd_哇爱旗舰店``（存在）。
         #    2026-12-08 漏了这一步，直接报 session file not found。
-        for probe in (text, _strip_channel_suffix(text)):
-            if probe and store.exists(probe):
+        for probe in probes:
+            if store.exists(probe):
+                if probe != text:
+                    logger.info("步骤:账号解析 %r -> 别名 %r（精确命中候选 %r）", text, normalize_alias(probe), probe)
                 return normalize_alias(probe)
         # ② 按店铺名 / 显示名反查别名（大小写与空格差异也容忍）。
         #    注意 ``shop_name`` 存的是后台店铺名（``哇爱旗舰店``，没有横杠），
         #    和别名（``pdd_哇爱-旗舰店``）本来就不是一个东西，所以必须反查。
         #
-        #    **还要再试一次「剥掉渠道后缀」的写法**：飞书「销售店铺」常写成
-        #    ``哇爱旗舰店_拼多多``，而登记的 shop_name 是 ``哇爱旗舰店``。
-        #    2026-12-08 就是因为没剥后缀，报 session file not found。
-        for probe in (text, _strip_channel_suffix(text)):
-            if not probe:
-                continue
+        #    **还要再试一次「剥掉渠道后缀 / 子账号干名」**：飞书「销售店铺」常写成
+        #    ``哇爱旗舰店_拼多多``；TaskHub 账号常写成 ``哇爱旗舰店:数据员``。
+        for probe in probes:
             target = probe.replace(" ", "").lower()
             for meta in store.list_accounts():
                 for candidate in (meta.alias, meta.display_alias, meta.shop_name):
