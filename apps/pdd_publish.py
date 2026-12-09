@@ -178,8 +178,26 @@ def _login_credentials_from_shop(data, shop_info):
         chosen = eligible[0]
     if not isinstance(chosen, dict):
         return None, None, None
-    login_id = str(chosen.get("login_id") or chosen.get("phone") or "").strip() or None
+    # 登录账号的取值（2026-12-09 杰哥定：**用账号名登录**）。
+    #
+    # TaskHub 的 ``accounts[]`` 里三套东西：
+    #   ``account_name`` —— 账号名，子账号写成 ``哇爱旗舰店:数据员``
+    #   ``login_id``     —— 登录 ID，登记成手机号
+    #   ``phone``        —— 收短信的手机号
+    #
+    # **登录框填 ``account_name``**，不是手机号。拼多多子账号要用
+    # ``店铺名:子账号名`` 这种账号名登录；填手机号只在主账号场景成立。
+    #
+    # 判定带冒号（半角/全角）才用账号名：主账号的 ``account_name`` 常常只是
+    # 店铺名，而店铺名不是可登录的账号，那种情况仍回落到 ``login_id``。
+    account_name = str(chosen.get("account_name") or "").strip()
+    is_sub_account = bool(account_name) and (":" in account_name or "：" in account_name)
+    if is_sub_account:
+        login_id = account_name
+    else:
+        login_id = str(chosen.get("login_id") or chosen.get("phone") or "").strip() or None
     password = str(chosen.get("password") or "").strip() or None
+    # 手机号始终取 ``phone``/``login_id``：短信二次验证要用它，与登录账号无关。
     phone = str(chosen.get("phone") or chosen.get("login_id") or "").strip() or None
     return login_id, password, phone
 
