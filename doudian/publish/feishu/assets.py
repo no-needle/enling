@@ -274,20 +274,37 @@ def _fill_first_pic_paths(
     - ``详情页首图`` → ``{根}/详情页切片-其他素材/00_详情首图.jpg`` → ``详情首图_路径``
       （若无详情页首图附件，路径回退电脑首图）
     """
-    pc_first = root / DEFAULT_FOLDERS["pc"] / "01.jpg"
-    phone_first = root / DEFAULT_FOLDERS["phone"] / "01.jpg"
-    detail_first = root / DEFAULT_FOLDERS["detail"] / "00_详情首图.jpg"
+    pc_dir = root / DEFAULT_FOLDERS["pc"]
+    phone_dir = root / DEFAULT_FOLDERS["phone"]
+    detail_dir = root / DEFAULT_FOLDERS["detail"]
+    pc_first = pc_dir / "01.jpg"
+    phone_first = phone_dir / "01.jpg"
+    detail_first = detail_dir / "00_详情首图.jpg"
+
+    def _has_stem(folder: Path, stem: str) -> bool:
+        # zip 里常见 01.jpeg；只认 01.jpg 会再补一张首图，手机目录变成 6 张超限。
+        return any(
+            (folder / f"{stem}{ext}").is_file()
+            for ext in (".jpg", ".jpeg", ".png", ".webp")
+        )
+
+    def _existing_stem(folder: Path, stem: str) -> Path | None:
+        for ext in (".jpg", ".jpeg", ".png", ".webp"):
+            path = folder / f"{stem}{ext}"
+            if path.is_file():
+                return path
+        return None
 
     # zip 往往不含首图；有 media 时按字段分别落盘
     if media is not None:
-        if not pc_first.is_file():
+        if not _has_stem(pc_dir, "01"):
             try:
                 _download_attachment_as(
                     media, product.get("主图首图-电脑"), pc_first
                 )
             except FeishuApiError as exc:
                 raise AssetError(f"下载主图首图-电脑失败: {exc}") from exc
-        if not phone_first.is_file():
+        if not _has_stem(phone_dir, "01"):
             try:
                 _download_attachment_as(
                     media, product.get("主图首图-手机"), phone_first
@@ -305,10 +322,10 @@ def _fill_first_pic_paths(
                 raise AssetError(f"下载详情页首图失败: {exc}") from exc
 
     product["资料文件夹地址"] = str(root)
-    product["主图首图_电脑_路径"] = str(pc_first) if pc_first.is_file() else ""
-    product["主图首图_手机_路径"] = (
-        str(phone_first) if phone_first.is_file() else ""
-    )
+    pc_path = _existing_stem(pc_dir, "01")
+    phone_path = _existing_stem(phone_dir, "01")
+    product["主图首图_电脑_路径"] = str(pc_path) if pc_path else ""
+    product["主图首图_手机_路径"] = str(phone_path) if phone_path else ""
     if detail_first.is_file():
         product["详情首图_路径"] = str(detail_first)
     else:

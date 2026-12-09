@@ -931,9 +931,29 @@ def _resolve_mobile_image_slot(schema, payload):
     return field, shape, template
 
 
+# 天猫电脑主图 / 手机 3:4（threeToFourImages）站点常见上限；对齐影刀 process55[:5]。
+MAX_TMALL_MAIN_IMAGES = 5
+
+
+def _limit_publish_images(paths, *, limit: int = MAX_TMALL_MAIN_IMAGES, label: str = "主图"):
+    """截断到类目允许张数；超限只保留排序后的前 N 张并打日志。"""
+    items = list(paths or [])
+    if len(items) <= limit:
+        return items
+    logger.warning(
+        "步骤:%s超过上限 %s 张，截断为前 %s 张（原 %s 张，对齐影刀 process55）",
+        label,
+        limit,
+        limit,
+        len(items),
+    )
+    return items[:limit]
+
+
 def _apply_mobile_images(form_values, *, field: str, shape: str, template: Any, images):
     """按探测到的形态写入手机 3:4 图，兼容 list / dict.images。"""
-    refs = _upload_image_refs(images)
+    # 写入前再截一次，防止上游漏截导致 CHK_IMAGE_MAX_ITEMS。
+    refs = _upload_image_refs(_limit_publish_images(images, label="手机主图"))
     if shape == "list":
         form_values[field] = refs
         return
@@ -1431,9 +1451,11 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             session_info = {**session_info, "path": str(session_path)}
         publish_url = schema.get("publish_url")
         asset_paths = _publish_asset_paths(payload, task_params, workdir)
-        main_paths = asset_paths["main"][:5]
+        # 电脑 / 手机主图均截到 5：产妇卫生巾等类目 threeToFourImages 上限 5，
+        # 影刀 process55 对两边都是 [:5]；此前只截电脑会导致 CHK_IMAGE_MAX_ITEMS。
+        main_paths = _limit_publish_images(asset_paths["main"], label="电脑主图")
         detail_paths = asset_paths["detail"]
-        mobile_paths = asset_paths["mobile"]
+        mobile_paths = _limit_publish_images(asset_paths["mobile"], label="手机主图")
         if _flag(payload, "require_mobile_images", False) and not mobile_paths:
             raise AutoPublishError("当前任务要求手机主图，请提供 3:4 手机素材")
         _validate_publish_image_ratio(main_paths, width_ratio=1, height_ratio=1, label="电脑主图")

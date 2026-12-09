@@ -295,6 +295,7 @@ def test_mobile_slot_auto_detects_three_to_four_list():
     """抓包类目常见 threeToFourImages 顶层 list，不绑死某一商品。"""
     from apps.tmall_publish import (
         _apply_mobile_images,
+        _limit_publish_images,
         _resolve_mobile_image_slot,
     )
 
@@ -324,6 +325,16 @@ def test_mobile_slot_auto_detects_three_to_four_list():
     # 电脑主图 / 白底不得被改写。
     assert form["mainImagesGroup"] == {"images": []}
     assert form["guideImageGroup"] == {"images": []}
+
+    # 手机主图超过 5 张时截断，避免 CHK_IMAGE_MAX_ITEMS。
+    six = [f"m{i}.jpg" for i in range(6)]
+    assert _limit_publish_images(six, label="手机主图") == six[:5]
+    form2 = {"threeToFourImages": []}
+    uploads = [{"url": f"u{i}", "pix": "750x1000", "name": f"{i}.jpg"} for i in range(6)]
+    _apply_mobile_images(
+        form2, field="threeToFourImages", shape="list", template=[], images=uploads,
+    )
+    assert len(form2["threeToFourImages"]) == 5
 
 
 def test_mobile_slot_reads_fields_when_absent_from_form_values():

@@ -112,7 +112,7 @@ python -m apps run tmall_publish --payload "{\"record_id\":\"reczz28hfCwYuSDp\",
 ## 素材与表单预检
 
 - 飞书素材压缩包沿用影刀的电脑端、手机端、详情切片及白底图目录约定。任务可用 `main_image_paths`、`mobile_image_paths`、`detail_image_paths` 和 `white_image_paths` 指定本地素材。
-- 电脑主图按文件名排序取前五张，上传前校验 1:1。手机主图校验 3:4；写入字段从发布 schema **自动探测**：扫 `formValues` ∪ `__fields__` ∪ `components`（常见如 `threeToFourImages`；该类目字段常只在字段清单里、初值 `formValues` 无键）。写入支持顶层 list 或含 `images` 的对象；也可显式 `mobile_image_field`。无手机图位时默认跳过；`require_mobile_images: true` 可在缺图时拦截。
+- 电脑主图、手机 3:4 主图（`threeToFourImages`）均按文件名排序后取前五张（对齐影刀 process55；类目上限常见为 5，超限会触发 `CHK_IMAGE_MAX_ITEMS`）。电脑图上传前校验 1:1，手机图校验 3:4；写入字段从发布 schema **自动探测**：扫 `formValues` ∪ `__fields__` ∪ `components`（该类目字段常只在字段清单里、初值 `formValues` 无键）。写入支持顶层 list 或含 `images` 的对象；也可显式 `mobile_image_field`。无手机图位时默认跳过；`require_mobile_images: true` 可在缺图时拦截。
 - 非默认品牌可显式提供平台确认的数字 `brand_id` 用于 AI 选类。提交预检会列出发布 schema 明确标为必填且未填的属性。
 
 仓库草稿和正式上架均会比对当前会话返回的 `shopName` 与任务中的 `shop_info.name`（或 `shop`）。发布表单未返回店名时，使用同一自动化浏览器上下文中千牛工作台返回的店名。若使用仅加载 Session 文件的模式，或工作台也无法提供店名，可在天猫环境变量中设置已确认的 `TMALL_SHOP_INFO_PATH` 发布站相对路径，使用同一 Session 查询。正式提交返回 success 但解析不到商品 ID 时按失败处理：飞书写「数据异常」，备注带上 `successUrl` 等响应摘要，任务 `ok=false`。
