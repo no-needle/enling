@@ -252,6 +252,83 @@ def test_dispatch_rejects_missing_ack_and_expired_owner(hub):
     assert client.post("/dispatch/ack", json=ack).json()["status"] != STATUS_OK
 
 
+def test_dispatch_reclaims_running_with_empty_leased_until(hub):
+    """无租约的幽灵「执行中」须能按 updated_at 兜底回收，否则设备看似永久占用。"""
+    client, clock = hub
+    created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"}).json()
+    claim = _take_dispatch(client).json()
+    task_id = claim["task_id"]
+    db = client.app.state.db
+    with db.lock:
+        db.conn.execute(
+            "UPDATE dispatch_tasks SET leased_until = NULL, updated_at = ? WHERE task_id = ?",
+            (store._now(), task_id),
+        )
+        db.conn.commit()
+
+    clock[0] += timedelta(seconds=61)
+    again = _take_dispatch(client, "box-b")
+    assert again.status_code == 200
+    body = again.json()
+    assert body["task_id"] == created["task_id"]
+    assert body["status"] == STATUS_RUNNING
+    assert body["run_id"] != claim["run_id"]
+    assert body["consumer"] == "box-b"
+
+
+def test_dispatch_max_run_refuses_renew_and_force_reclaims(hub, monkeypatch):
+    """超最长执行时长后：拒续租；租约仍有效时也必须立刻回收，任务与执行记录一致收尾。"""
+    monkeypatch.setenv("TASKHUB_MAX_RUN_SECONDS", "120")
+    client, clock = hub
+    created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"}).json()
+    claim = _take_dispatch(client).json()
+    assert claim["task_id"] == created["task_id"]
+
+    # 第 90 秒续租到第 150 秒，确保越过执行上限时普通租约仍有效。
+    for _ in range(3):
+        clock[0] += timedelta(seconds=30)
+        still = client.post(
+            "/dispatch/renew",
+            json={"task_id": claim["task_id"], "run_id": claim["run_id"]},
+        ).json()
+        assert still.get("renewed") is True
+
+    clock[0] += timedelta(seconds=31)
+    assert still["leased_until"] > store._now()
+    refused = client.post(
+        "/dispatch/renew",
+        json={"task_id": claim["task_id"], "run_id": claim["run_id"]},
+    ).json()
+    assert refused.get("renewed") is False
+
+    # 验收关键路径：租约未到期时 reclaim 必须 >0，且状态与日志一起收尾。
+    db = client.app.state.db
+    with db.lock:
+        before = store.get_dispatch_by_id(db.conn, claim["task_id"])
+        assert before["status"] == STATUS_RUNNING
+        assert before["leased_until"] > store._now()
+        reclaimed = store.reclaim_expired_leases(db.conn)
+        db.conn.commit()
+        after = store.get_dispatch_by_id(db.conn, claim["task_id"])
+        old_run = db.conn.execute(
+            "SELECT status, finished_at FROM dispatch_log_runs WHERE id=?",
+            (claim["run_id"],),
+        ).fetchone()
+    assert reclaimed == 1
+    assert after["status"] == STATUS_QUEUED
+    assert not after.get("leased_until")
+    assert after.get("consumer") in ("", None)
+    assert old_run["status"] == "超时"
+    assert old_run["finished_at"] is not None
+
+    again = _take_dispatch(client, "box-b")
+    assert again.status_code == 200
+    body = again.json()
+    assert body["task_id"] == created["task_id"]
+    assert body["run_id"] != claim["run_id"]
+    assert body["consumer"] == "box-b"
+
+
 def test_product_worker_cannot_ack_without_its_run_id(hub):
     client, _ = hub
     store.create_product_task(client.app.state.db.conn, channel="拼多多", shop="测试店", record_id="rec-test")

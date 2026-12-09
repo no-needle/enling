@@ -8,8 +8,9 @@ from common.runlog import cleanup_expired_logs, log_root
 RETENTION_SECONDS = 72 * 3600
 
 
-def start(conn, task_id, run_id, device_id):
-    now = time.time()
+def start(conn, task_id, run_id, device_id, started_at=None):
+    # started_at 与网关业务时钟对齐（单测可 mock utc_now）；缺省退回本机 time.time()。
+    now = float(started_at if started_at is not None else time.time())
     # 由领取事务统一提交，避免任务已被占用却没有对应日志批次。
     conn.execute(
         "INSERT INTO dispatch_log_runs(id, task_id, started_at, device_id, status) "
@@ -64,24 +65,34 @@ def finish_interrupted(conn, task_id, status):
         finish(conn, run["id"], {"task_id": task_id, "status": status})
 
 
-def mark_timeouts(conn, status, now):
-    # 与租约回收放在同一事务，超时只写入该任务最近一次领取的批次。
-    expired = """
-        SELECT (SELECT id FROM dispatch_log_runs WHERE task_id=t.task_id
-                ORDER BY started_at DESC LIMIT 1)
-        FROM dispatch_tasks t WHERE t.status=? AND t.leased_until<?
+def mark_timeouts_for_tasks(conn, task_ids):
+    """把已决定回收的任务之最新执行批次标为超时。
+
+    必须在 ``dispatch_tasks`` 状态更新之后调用：先关日志再按
+    ``finished_at IS NULL`` 筛选任务，会把「最长执行时长」分支误踢掉。
     """
-    conn.execute(
-        f"UPDATE dispatch_log_runs SET status='超时', finished_at=? "
-        f"WHERE finished_at IS NULL AND id IN ({expired})", (time.time(), status, now),
-    )
-    conn.execute(
-        "INSERT OR IGNORE INTO dispatch_log_entries(run_id, seq, created_at, content) "
-        "SELECT (SELECT id FROM dispatch_log_runs WHERE task_id=t.task_id "
-        "ORDER BY started_at DESC LIMIT 1), 0, ?, '网关：执行租约超时，任务已重新入队' "
-        "FROM dispatch_tasks t WHERE t.status=? AND t.leased_until<?",
-        (time.time(), status, now),
-    )
+    ids = [str(tid).strip() for tid in (task_ids or []) if str(tid).strip()]
+    if not ids:
+        return
+    finished_at = time.time()
+    for tid in ids:
+        run = conn.execute(
+            "SELECT id FROM dispatch_log_runs WHERE task_id=? "
+            "ORDER BY started_at DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        if not run:
+            continue
+        conn.execute(
+            "UPDATE dispatch_log_runs SET status='超时', finished_at=? "
+            "WHERE id=? AND finished_at IS NULL",
+            (finished_at, run["id"]),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO dispatch_log_entries(run_id, seq, created_at, content) "
+            "VALUES (?, 0, ?, '网关：执行超时或租约失效，任务已重新入队')",
+            (run["id"], finished_at),
+        )
 
 
 def cleanup_local():

@@ -62,6 +62,8 @@
 </template>
 
 <script setup>
+defineOptions({ name: 'UsersView' })
+
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {

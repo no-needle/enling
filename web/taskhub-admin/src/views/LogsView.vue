@@ -62,6 +62,8 @@
 </template>
 
 <script setup>
+defineOptions({ name: 'LogsView' })
+
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { fetchLogApps, fetchLogContent, fetchLogFiles } from '../api'

@@ -100,7 +100,7 @@ def _execute_job_child(pipe, job, payload, gateway, task_id, run_id, log_path):
 
 
 def _run_isolated_job(hub, job, payload, task_id, run_id, log_path, renew):
-    """主进程独立检查租约，失权后等待旧任务进程退出再继续领单。"""
+    """主进程独立检查租约，失权后结束子进程再继续领单，避免设备被挂死任务占住。"""
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(
@@ -113,6 +113,7 @@ def _run_isolated_job(hub, job, payload, task_id, run_id, log_path, renew):
         process.start()
         sender.close()
         while not receiver.poll(2):
+            # 网关拒绝续租（取消 / 超最长执行时长 / 租约失效）时立刻失权并杀掉子进程。
             renew()
             if not process.is_alive() and not receiver.poll():
                 raise RuntimeError("任务进程未返回结果")
@@ -121,6 +122,7 @@ def _run_isolated_job(hub, job, payload, task_id, run_id, log_path, renew):
             raise RuntimeError(result)
         return result
     finally:
+        # 无论正常返回还是 LeaseLost，都确保子进程退出，父进程才能再 /dispatch/next。
         sender.close()
         receiver.close()
         if process.pid is not None:

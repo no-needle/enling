@@ -60,6 +60,8 @@ ALL_STATUSES = (
 
 # 领取租约默认秒数；超时未 ack 则回收为「排队中」。
 DEFAULT_LEASE_SECONDS = 600
+# 单次执行最大占用秒数；超过后拒绝续租并可强制回收，避免挂死任务永久占设备。
+DEFAULT_MAX_RUN_SECONDS = 7200
 
 
 def lease_seconds() -> int:
@@ -70,6 +72,22 @@ def lease_seconds() -> int:
         return max(30, int(float(raw)))
     except ValueError:
         return DEFAULT_LEASE_SECONDS
+
+
+def max_run_seconds() -> int:
+    """单轮「执行中」允许的最长墙钟时间（含续租）。
+
+    上架会多次续租，但若业务子进程死锁仍持续 renew，设备会永远领不到新单。
+    可用 ``TASKHUB_MAX_RUN_SECONDS`` 覆盖；下限不低于一个租约窗口。
+    """
+    raw = (os.getenv("TASKHUB_MAX_RUN_SECONDS") or "").strip()
+    floor = lease_seconds()
+    if not raw:
+        return max(DEFAULT_MAX_RUN_SECONDS, floor * 6)
+    try:
+        return max(floor, int(float(raw)))
+    except ValueError:
+        return max(DEFAULT_MAX_RUN_SECONDS, floor * 6)
 
 
 def resolve_db_path(explicit: str | Path | None = None) -> Path:

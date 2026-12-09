@@ -35,6 +35,7 @@ from .db import (
     STATUS_SKIPPED,
     STATUS_WAIT_UPSTREAM,
     lease_seconds,
+    max_run_seconds,
 )
 from .schedule_util import (
     format_iso,
@@ -809,22 +810,62 @@ def expire_due_dispatch(conn: sqlite3.Connection) -> int:
 
 
 def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
-    """租约过期的「执行中」回收为「排队中」，供其它消费者领取。"""
+    """回收卡死的「执行中」为「排队中」（或取消未确认 → 失败）。
+
+    与商品队列对齐：无 ``leased_until`` 时用 ``updated_at`` 超过一个租约窗口兜底。
+    另：最新执行批次已超过 ``max_run_seconds`` 时强制回收，避免无限续租占死设备。
+
+    顺序必须是：先按任务行选出并改状态，再关执行日志。
+    若先 ``mark_timeouts`` 再要求 ``finished_at IS NULL``，最长时长分支会在
+    「租约仍有效」时把任务漏掉，出现日志已超时、任务仍执行中。
+    """
     now = _now()
-    task_logs.mark_timeouts(conn, STATUS_RUNNING, now)
+    stale_updated_before = format_iso(utc_now() - timedelta(seconds=lease_seconds()))
+    started_before = utc_now().timestamp() - max_run_seconds()
+    # 最长时长只看 started_at，不看 finished_at：日志是否已关闭不影响任务回收。
+    stale_where = """
+        status = ?
+          AND (
+            (leased_until IS NOT NULL AND leased_until != '' AND leased_until < ?)
+            OR ((leased_until IS NULL OR leased_until = '') AND updated_at < ?)
+            OR EXISTS (
+              SELECT 1 FROM dispatch_log_runs r
+              WHERE r.task_id = dispatch_tasks.task_id
+                AND r.id = (
+                  SELECT id FROM dispatch_log_runs
+                  WHERE task_id = dispatch_tasks.task_id
+                  ORDER BY started_at DESC LIMIT 1
+                )
+                AND r.started_at < ?
+            )
+          )
+    """
+    stale_params = (STATUS_RUNNING, now, stale_updated_before, started_before)
+    task_ids = [
+        str(row["task_id"])
+        for row in conn.execute(
+            f"SELECT task_id FROM dispatch_tasks WHERE {stale_where}",
+            stale_params,
+        ).fetchall()
+    ]
+    if not task_ids:
+        return 0
+
+    placeholders = ",".join("?" * len(task_ids))
     cur = conn.execute(
-        """
+        f"""
         UPDATE dispatch_tasks
         SET status = CASE WHEN error = 'cancel_requested' THEN '失败' ELSE ? END,
             consumer = '', leased_until = NULL,
             error = CASE WHEN error = 'cancel_requested' THEN '取消未获设备确认，请核验执行结果' ELSE '' END,
             updated_at = ?
-        WHERE status = ?
-          AND leased_until IS NOT NULL
-          AND leased_until < ?
+        WHERE task_id IN ({placeholders})
+          AND status = ?
         """,
-        (STATUS_QUEUED, now, STATUS_RUNNING, now),
+        (STATUS_QUEUED, now, *task_ids, STATUS_RUNNING),
     )
+    # 任务已改完再关日志，避免筛选条件与日志收尾互相踩踏。
+    task_logs.mark_timeouts_for_tasks(conn, task_ids)
     return int(cur.rowcount or 0)
 
 
@@ -833,7 +874,7 @@ def renew_dispatch_lease(
     task_id: str,
     run_id: str,
 ) -> dict[str, Any] | None:
-    """延长当前领取批次的租约。run_id 不符或已不在执行中则不改。"""
+    """延长当前领取批次的租约。run_id 不符、超最长执行时长或已不在执行中则不改。"""
     tid = (task_id or "").strip()
     rid = (run_id or "").strip()
     if not tid or not rid:
@@ -844,9 +885,19 @@ def renew_dispatch_lease(
             "SELECT * FROM dispatch_tasks WHERE task_id = ?", (tid,)
         ).fetchone()
         latest = conn.execute(
-            "SELECT id FROM dispatch_log_runs WHERE task_id=? ORDER BY started_at DESC LIMIT 1",
+            "SELECT id, started_at FROM dispatch_log_runs "
+            "WHERE task_id=? ORDER BY started_at DESC LIMIT 1",
             (tid,),
         ).fetchone()
+        now_dt = utc_now()
+        run_too_long = False
+        if latest is not None and latest["started_at"] is not None:
+            try:
+                run_too_long = float(latest["started_at"]) < (
+                    now_dt.timestamp() - max_run_seconds()
+                )
+            except (TypeError, ValueError):
+                run_too_long = False
         if (
             row is None
             or row["status"] != STATUS_RUNNING
@@ -856,10 +907,10 @@ def renew_dispatch_lease(
             or not row["leased_until"]
             or row["leased_until"] <= _now()
             or (row["expires_at"] and row["expires_at"] <= _now())
+            or run_too_long
         ):
             conn.commit()
             return None
-        now_dt = utc_now()
         until = format_iso(now_dt + timedelta(seconds=lease_seconds()))
         conn.execute(
             """
@@ -1026,7 +1077,10 @@ def take_dispatch_task(
             )
             if int(cur.rowcount or 0) == 1:
                 run_id = uuid.uuid4().hex
-                task_logs.start(conn, tid, run_id, did)
+                # 与网关 utc_now 对齐，便于单测与「最长执行时长」用同一时钟判定。
+                task_logs.start(
+                    conn, tid, run_id, did, started_at=utc_now().timestamp()
+                )
                 # 领取瞬间按店铺库补齐空密码，避免旧 shop_info 快照导致误走短信。
                 try:
                     body = json.loads(row["payload_json"] or "{}")

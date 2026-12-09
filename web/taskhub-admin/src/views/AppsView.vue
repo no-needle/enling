@@ -73,6 +73,8 @@
 </template>
 
 <script setup>
+defineOptions({ name: 'AppsView' })
+
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { createApp, deleteApp, listApps, updateApp } from '../api'

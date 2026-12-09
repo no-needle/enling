@@ -158,6 +158,8 @@
 </template>
 
 <script setup>
+defineOptions({ name: 'ShopsView' })
+
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {

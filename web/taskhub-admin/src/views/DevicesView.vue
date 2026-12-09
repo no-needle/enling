@@ -78,7 +78,9 @@
 </template>
 
 <script setup>
-import { onMounted, onUnmounted, reactive, ref } from 'vue'
+defineOptions({ name: 'DevicesView' })
+
+import { onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { createDevice, deleteDevice, listDevices, updateDevice } from '../api'
 import { formatDateTime } from '../utils/datetime'
@@ -174,14 +176,35 @@ async function onDelete(row) {
   }
 }
 
-onMounted(() => {
-  load()
+function startPoll() {
+  stopPoll()
   // 与 Worker 心跳间隔对齐，静默刷新在线状态
   pollTimer = setInterval(() => load({ silent: true }), 30000)
+}
+
+function stopPoll() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+onMounted(() => {
+  // 首次进入才拉全量；KeepAlive 回页走 onActivated，有数据则不重拉。
+  void load()
+  startPoll()
+})
+
+onActivated(() => {
+  startPoll()
+})
+
+onDeactivated(() => {
+  stopPoll()
 })
 
 onUnmounted(() => {
-  if (pollTimer) clearInterval(pollTimer)
+  stopPoll()
 })
 </script>
 

@@ -39,6 +39,7 @@ python -m taskhub_server
 | `TASKHUB_SEED` | 默认 `1`：空库写入示例任务；`0` 关闭 |
 | `TASKHUB_HOST` / `TASKHUB_PORT` | 监听地址 |
 | `TASKHUB_LEASE_SECONDS` | 领取租约秒数（默认 600）；超时未 ack 回收为「排队中」 |
+| `TASKHUB_MAX_RUN_SECONDS` | 单次执行最长占用（默认至少 7200，且 ≥ 6×租约）；超时拒绝续租并强制回收，避免挂死占设备 |
 | `TASKHUB_HEARTBEAT_TIMEOUT_SEC` | 设备/RPA 心跳超时（默认 90）视为离线 |
 | `SCHEDULER_HEARTBEAT_SECONDS` | Worker 上报间隔（默认 30） |
 

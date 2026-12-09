@@ -50,8 +50,21 @@
       </el-header>
       <el-main>
         <router-view v-slot="{ Component }">
-          <!-- 保留任务页实例和实时连接，返回该页直接使用已有列表。 -->
-          <KeepAlive :key="connectionVersion" include="DispatchView">
+          <!-- 侧栏业务页缓存实例；切回菜单复用已有数据，避免每次 onMounted 重拉。 -->
+          <KeepAlive
+            :key="connectionVersion"
+            :include="[
+              'Overview',
+              'AppsView',
+              'DevicesView',
+              'ShopsView',
+              'DispatchView',
+              'ProductView',
+              'LogsView',
+              'UsersView',
+              'RolesView',
+            ]"
+          >
             <component :is="Component" />
           </KeepAlive>
         </router-view>

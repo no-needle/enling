@@ -30,6 +30,8 @@
 </template>
 
 <script setup>
+defineOptions({ name: 'RolesView' })
+
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { listIamPermissions, listIamRoles, updateIamRole } from '../api'

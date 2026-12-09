@@ -104,6 +104,8 @@
 </template>
 
 <script setup>
+defineOptions({ name: 'Overview' })
+
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'

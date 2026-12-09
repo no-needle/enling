@@ -97,7 +97,9 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+defineOptions({ name: 'ProductView' })
+
+import { computed, onActivated, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -221,12 +223,31 @@ async function onRequeue(row) {
   }
 }
 
+function applyRouteStatus(status) {
+  const next = String(status || '').trim()
+  // 仅在有 ?status= 时对齐筛选；无 query 不强制清空用户自己的筛选。
+  if (!next || next === filter.status) return false
+  filter.status = next
+  return true
+}
+
 onMounted(() => {
-  // 总览点状态跳转时带 ?status=，进入后按该状态查询。
-  const status = String(route.query.status || '').trim()
-  if (status) filter.status = status
-  load()
+  applyRouteStatus(route.query.status)
+  void load()
 })
+
+onActivated(() => {
+  if (applyRouteStatus(route.query.status)) void load()
+})
+
+watch(
+  () => (route.name === 'product' ? String(route.query.status || '').trim() : null),
+  (status, previous) => {
+    // 首次回调交给 onMounted/onActivated；这里只处理同页 query.status 变化。
+    if (status === null || previous === undefined || status === previous) return
+    if (applyRouteStatus(status)) void load()
+  },
+)
 </script>
 
 <style scoped>
