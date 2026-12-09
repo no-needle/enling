@@ -102,7 +102,9 @@ def _task_session_account(data, shop_info):
     """将任务账号映射到本机 Session 别名，保留手工指定别名的优先级。
 
     TaskHub 店铺账号常是 ``店铺:角色``，拼多多 Session 按店铺登记；
-    子账号名解析不到文件时，再用 ``shop_info.name`` / 顶层 ``shop`` 反查。
+    子账号名解析不到文件时，再用 ``shop_info.name`` / ``shop_key`` / 顶层 ``shop`` 反查。
+    即使本机还没有 Session 文件，也返回归一化后的店铺干名（``pdd_哇爱旗舰店``），
+    供后续 auto_login 写到正确路径——绝不能带着冒号角色去拼文件名。
     """
     explicit = str(data.get("account") or data.get("session_account") or "").strip()
     requested = str(data.get("account_name") or data.get("子账号") or "").strip()
@@ -121,8 +123,9 @@ def _task_session_account(data, shop_info):
     resolved = _resolve_account_alias(account) if account else None
     if resolved and _session_alias_exists(resolved):
         return resolved
-    # 子账号 / 未登记别名：回退到店铺展示名（剥渠道后缀后反查 Session）。
+    # 子账号 / 未登记别名：回退到店铺展示名 / shop_key（剥渠道后缀后反查 Session）。
     shop_candidates = [
+        shop_info.get("shop_key"),
         shop_info.get("name"),
         data.get("shop"),
         (data.get("task_param") or {}).get("销售店铺") if isinstance(data.get("task_param"), dict) else None,
@@ -135,9 +138,50 @@ def _task_session_account(data, shop_info):
         shop_alias = _resolve_account_alias(shop_text)
         if shop_alias and _session_alias_exists(shop_alias):
             return shop_alias
+        # 磁盘还没有文件时，也接受店铺干名别名（交给 auto_login 落盘）。
+        if shop_alias and not resolved:
+            resolved = shop_alias
     if not resolved and any(data.get(key) for key in ("channel_task", "legacy_source_id", "source_task_id")):
         raise PublishError("渠道任务未收到本机可用的唯一拼多多登录账号，请核对店铺关联和设备绑定后重新复制")
     return resolved or None
+
+
+def _login_credentials_from_shop(data, shop_info):
+    """从 TaskHub ``shop_info.accounts`` 取出本机要用的登录账号/密码/手机号。
+
+    Session 文件按店铺登记；登录表单填的是 ``login_id``（手机号），不是
+    ``哇爱旗舰店:数据员`` 这种展示名。payload 已带齐凭据时优先用，避免
+    Worker 只依赖环境变量 ``PDD_LOGIN_*``（多店同机会串号）。
+    """
+    catalog = shop_info.get("accounts") if isinstance(shop_info, dict) else None
+    catalog = catalog if isinstance(catalog, list) else []
+    device = data.get("_worker_device_id")
+    wanted = str(
+        data.get("account_name") or data.get("account") or data.get("子账号") or ""
+    ).strip()
+    eligible = []
+    for item in catalog:
+        if not isinstance(item, dict) or not item.get("enabled"):
+            continue
+        devices = item.get("login_device_ids") or []
+        if devices and device and device not in devices:
+            continue
+        eligible.append(item)
+    chosen = None
+    if wanted:
+        for item in eligible:
+            name = str(item.get("account_name") or "").strip()
+            if name == wanted:
+                chosen = item
+                break
+    if chosen is None and len(eligible) == 1:
+        chosen = eligible[0]
+    if not isinstance(chosen, dict):
+        return None, None, None
+    login_id = str(chosen.get("login_id") or chosen.get("phone") or "").strip() or None
+    password = str(chosen.get("password") or "").strip() or None
+    phone = str(chosen.get("phone") or chosen.get("login_id") or "").strip() or None
+    return login_id, password, phone
 
 
 def run(payload: dict[str, Any]) -> dict[str, Any]:
@@ -178,6 +222,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         from pdd.session.store import AccountStore
 
         session_path = str(AccountStore().path_for(account))
+    login_account, login_password, login_phone = _login_credentials_from_shop(data, shop_info)
     app_token = data.get("app_token")
     table_id = data.get("table_id")
     update_feishu = data.get("update_feishu")
@@ -367,6 +412,12 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         account=account,
         cdp_url=cdp_url,
         session_path=session_path,
+        auto_login=auto_login,
+        # 登录表单账号：来自 shop_info.accounts 的 login_id/password/phone，
+        # 不是 Session 别名。缺 Session 时 ensure_login 用它们自动登。
+        login_account=login_account or data.get("login_account"),
+        login_password=login_password or data.get("login_password"),
+        login_phone=login_phone or data.get("login_phone"),
         # 草稿复用：payload 给了 goods_id + commit_id 就编辑，不新建壳
         # （新建壳会在后台堆空商品，2026-12-05 连堆了两个）
         goods_id=int(data.get("goods_id") or 0) or None,

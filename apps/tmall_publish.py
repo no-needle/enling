@@ -293,7 +293,7 @@ def _run_skeleton(payload: dict[str, Any]) -> dict[str, Any]:
     category_page = {"skipped": True}
 
     try:
-        with launch_tmall_page(cdp_url=payload.get("cdp_url")) as page:
+    with launch_tmall_page(cdp_url=payload.get("cdp_url")) as page:
             if do_login:
                 login = do_ensure_login(
                     page,

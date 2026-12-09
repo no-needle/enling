@@ -457,6 +457,7 @@ import JsonNode from '../components/JsonNode.vue'
 import {
   allApps,
   applyTaskResponse,
+  applyWsEvent,
   appliedFilter,
   enterPage,
   filter,
@@ -835,7 +836,7 @@ async function savePayload() {
       editingPayload.value = false
     }
     ElMessage.success('任务参数已保存')
-    applyTaskResponse(previousRow, updated)
+    syncTaskFromResponse(previousRow, updated)
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '保存参数失败')
   } finally {
@@ -1107,9 +1108,17 @@ async function onCreate() {
   }
 }
 
+/** 写接口成功后同步列表；详情抽屉若开着同一条任务也一起刷新。 */
+function syncTaskFromResponse(row, task) {
+  applyTaskResponse(row, task)
+  if (task?.task_id && detailTask.value?.task_id === task.task_id) {
+    detailTask.value = { ...detailTask.value, ...task }
+  }
+}
+
 async function onPause(row) {
   try {
-    applyTaskResponse(row, await pauseDispatch(row.task_id))
+    syncTaskFromResponse(row, await pauseDispatch(row.task_id))
     ElMessage.success('已暂停')
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '暂停失败')
@@ -1119,7 +1128,7 @@ async function onPause(row) {
 async function onCancel(row) {
   try {
     const task = await cancelDispatch(row.task_id)
-    applyTaskResponse(row, task)
+    syncTaskFromResponse(row, task)
     ElMessage.success(task.status === '取消中' ? '已请求取消，等待设备停止' : '已取消')
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '取消失败')
@@ -1128,7 +1137,7 @@ async function onCancel(row) {
 
 async function onRunNow(row) {
   try {
-    applyTaskResponse(row, await runNowDispatch(row.task_id))
+    syncTaskFromResponse(row, await runNowDispatch(row.task_id))
     ElMessage.success('已立即入队，等待设备领取')
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '立即执行失败')
@@ -1137,7 +1146,7 @@ async function onRunNow(row) {
 
 async function onRequeue(row) {
   try {
-    applyTaskResponse(row, await requeueDispatch(row.task_id))
+    syncTaskFromResponse(row, await requeueDispatch(row.task_id))
     ElMessage.success('已重启入队')
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '重启失败')

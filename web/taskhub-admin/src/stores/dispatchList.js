@@ -115,7 +115,23 @@ function rowMatchesFilter(row, query = appliedFilter) {
   return true
 }
 
-function applyWsEvent(msg) {
+/**
+ * 列表请求可能比「立即执行」等写操作更早发出；若返回时本地已有更新的
+ * updated_at，保留本地字段，避免把「排队中/执行中」又盖回「失败」。
+ */
+function mergeIncomingRows(incoming) {
+  const localById = new Map(rows.value.map((row) => [row.task_id, row]))
+  return (incoming || []).map((item) => {
+    const local = localById.get(item.task_id)
+    if (!local) return item
+    const localTs = Number(local.updated_at) || 0
+    const remoteTs = Number(item.updated_at) || 0
+    if (localTs > remoteTs) return { ...item, ...local }
+    return item
+  })
+}
+
+export function applyWsEvent(msg) {
   if (!msg || !msg.type) return
   if (msg.type === 'hello') {
     wsOk.value = true
@@ -241,7 +257,7 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
       status: query.status || '',
     })
     page.value = targetPage
-    rows.value = data.items || []
+    rows.value = mergeIncomingRows(data.items || [])
     hasMore.value = Boolean(data.has_more)
     listLoaded.value = true
     listError.value = ''
@@ -271,10 +287,14 @@ export function resetFilters() {
   return load(emptyFilter())
 }
 
-export function applyTaskResponse(previousRow, task) {
-  if (previousRow && rows.value.find((row) => row.task_id === previousRow.task_id) === previousRow) {
-    applyWsEvent({ type: 'task_updated', task })
-  }
+/**
+ * 把写接口返回的任务写回列表。
+ * 必须按 task_id 合并，不能要求「点击时的 row 对象」仍是 rows 里的同一引用：
+ * server 重启后 WS 重连会 quiet 刷新列表，旧引用失效会导致状态停在「失败」。
+ */
+export function applyTaskResponse(_previousRow, task) {
+  if (!task?.task_id) return
+  applyWsEvent({ type: 'task_updated', task })
 }
 
 /**

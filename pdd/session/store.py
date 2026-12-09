@@ -166,15 +166,19 @@ def normalize_alias(raw: str) -> str:
     处理顺序：
 
     1. 去首尾空白与结尾的点（Windows 不允许文件名以 ``.`` 或空格结尾）；
-    2. **去掉装饰分隔符** ``-`` ``－`` ``·`` 和空白 —— ``哇爱-旗舰店`` 和
+    2. **剥 TaskHub「店铺:角色」**（半角/全角冒号）——``哇爱旗舰店:数据员`` 的
+       Session 按店铺登记，冒号后角色不能进文件名；否则 ``:`` 被下一步换成
+       ``_`` 会落到错误的 ``pdd_哇爱旗舰店_数据员.json``（2026-12-09）；
+    3. **去掉装饰分隔符** ``-`` ``－`` ``·`` 和空白 —— ``哇爱-旗舰店`` 和
        ``哇爱旗舰店`` 是同一个店，不该落成两个文件；
-    3. 剔除 ``<>:"/\\|?*`` 与控制字符（换成 ``_``）；
-    4. **补渠道前缀**（已带 ``pdd_`` 就不重复加，避免 ``pdd_pdd_xxx``）。
+    4. 剔除 ``<>:"/\\|?*`` 与控制字符（换成 ``_``）；
+    5. **补渠道前缀**（已带 ``pdd_`` 就不重复加，避免 ``pdd_pdd_xxx``）。
 
     空值直接报错——别名是主键，不能靠猜。
 
-    兼容性：``哇爱-旗舰店`` / ``哇爱旗舰店`` / ``pdd_哇爱-旗舰店`` / ``pdd_哇爱旗舰店``
-    四种写法都得到 ``pdd_哇爱旗舰店``，磁盘上只会有一个文件。
+    兼容性：``哇爱-旗舰店`` / ``哇爱旗舰店`` / ``哇爱旗舰店:数据员`` /
+    ``pdd_哇爱-旗舰店`` / ``pdd_哇爱旗舰店`` 都得到 ``pdd_哇爱旗舰店``，
+    磁盘上只会有一个文件。
 
     历史文件由 :meth:`AccountStore.migrate_legacy_files` 一次性改名迁过来。
     """
@@ -186,6 +190,13 @@ def normalize_alias(raw: str) -> str:
     had_prefix = text.startswith(prefix)
     if had_prefix:
         text = text[len(prefix):]
+    # TaskHub 子账号常写成「店铺:角色」；Session 文件只认店铺干名。
+    for sep in (":", "："):
+        if sep in text:
+            stem = text.split(sep, 1)[0].strip()
+            if stem:
+                text = stem
+            break
     text = _ALIAS_DECOR.sub("", text)          # 去装饰分隔符
     text = _UNSAFE_FILENAME.sub("_", text).strip(" .")
     if not text:

@@ -36,6 +36,15 @@ def test_channel_pdd_account_routes_to_worker_session(monkeypatch):
         pdd_publish._task_session_account({"source_task_id": "source"}, {})
 
 
+def test_normalize_alias_strips_taskhub_role():
+    """TaskHub「店铺:角色」必须归一成店铺干名，不能变成 pdd_店铺_角色。"""
+    from pdd.session.store import normalize_alias
+
+    assert normalize_alias("哇爱旗舰店:数据员") == "pdd_哇爱旗舰店"
+    assert normalize_alias("哇爱旗舰店：运营") == "pdd_哇爱旗舰店"
+    assert normalize_alias("pdd_哇爱-旗舰店:数据员") == "pdd_哇爱旗舰店"
+
+
 def test_taskhub_subaccount_falls_back_to_shop_session(monkeypatch):
     """TaskHub「店铺:角色」应对到店铺级 Session，而不是 pdd_店铺_角色.json。"""
     from pdd.publish import auto_run
@@ -48,7 +57,9 @@ def test_taskhub_subaccount_falls_back_to_shop_session(monkeypatch):
 
     class Store:
         def exists(self, alias):
-            return alias in {"哇爱旗舰店", "pdd_哇爱旗舰店"}
+            from pdd.session.store import normalize_alias
+
+            return normalize_alias(alias) == "pdd_哇爱旗舰店"
 
         def list_accounts(self):
             return [Meta("pdd_哇爱旗舰店", "哇爱旗舰店")]
@@ -64,8 +75,14 @@ def test_taskhub_subaccount_falls_back_to_shop_session(monkeypatch):
 
     shop_info = {
         "name": "哇爱旗舰店_拼多多",
+        "shop_key": "哇爱旗舰店",
         "accounts": [{
-            "account_name": "哇爱旗舰店:数据员", "enabled": True, "login_device_ids": ["waai017"],
+            "account_name": "哇爱旗舰店:数据员",
+            "login_id": "19179655345",
+            "phone": "19179655345",
+            "password": "secret",
+            "enabled": True,
+            "login_device_ids": ["waai017"],
         }],
     }
     monkeypatch.setattr(pdd_publish, "_session_alias_exists", lambda alias: alias == "pdd_哇爱旗舰店")
@@ -78,6 +95,49 @@ def test_taskhub_subaccount_falls_back_to_shop_session(monkeypatch):
             "source_task_id": "source",
         },
         shop_info,
+    )
+    assert alias == "pdd_哇爱旗舰店"
+    login_id, password, phone = pdd_publish._login_credentials_from_shop(
+        {"account_name": "哇爱旗舰店:数据员", "_worker_device_id": "waai017"},
+        shop_info,
+    )
+    assert login_id == phone == "19179655345"
+    assert password == "secret"
+
+
+def test_missing_session_still_resolves_shop_alias(monkeypatch):
+    """本机还没有 Session 文件时，别名仍应是店铺干名，方便 auto_login 落盘。"""
+    from pdd.publish import auto_run
+
+    class Store:
+        def exists(self, alias):
+            return False
+
+        def list_accounts(self):
+            return []
+
+    import pdd.session.store as session_store
+
+    monkeypatch.setattr(session_store, "AccountStore", Store)
+    assert auto_run._resolve_account_alias("哇爱旗舰店:数据员") == "pdd_哇爱旗舰店"
+    monkeypatch.setattr(pdd_publish, "_session_alias_exists", lambda _alias: False)
+    alias = pdd_publish._task_session_account(
+        {
+            "account": "哇爱旗舰店:数据员",
+            "account_name": "哇爱旗舰店:数据员",
+            "_worker_device_id": "waai017",
+            "source_task_id": "source",
+            "shop": "哇爱旗舰店_拼多多",
+        },
+        {
+            "shop_key": "哇爱旗舰店",
+            "name": "哇爱旗舰店_拼多多",
+            "accounts": [{
+                "account_name": "哇爱旗舰店:数据员",
+                "enabled": True,
+                "login_device_ids": ["waai017"],
+            }],
+        },
     )
     assert alias == "pdd_哇爱旗舰店"
 

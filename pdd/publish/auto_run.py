@@ -391,9 +391,9 @@ def _resolve_account_alias(query: str) -> str:
     调度店铺账号还有 ``哇爱旗舰店:数据员`` 这种登录名；冒号后是角色，
     Session 仍按店铺登记。需先取冒号前干名再反查（2026-12-09）。
 
-    解析顺序：**别名精确命中 → shop_name 命中 → display_alias 命中 → 原样返回**。
-    原样返回是为了不改变「用户明确给了一个没登记过的别名」时的旧行为，
-    让上层报出原本的错误信息。
+    解析顺序：**别名精确命中 → shop_name / display_alias 反查 → 店铺干名归一化**。
+    未登记时也返回 ``normalize_alias(干名)``（例如 ``pdd_哇爱旗舰店``），
+    绝不能把 ``店铺:角色`` 原样交给下游拼文件名。
     """
     text = str(query or "").strip()
     if not text:
@@ -433,9 +433,33 @@ def _resolve_account_alias(query: str) -> str:
                             candidate,
                         )
                         return meta.alias
+        # ③ 索引里没登记、磁盘也还没有文件：仍返回**归一化店铺干名**。
+        #    绝不能把 ``哇爱旗舰店:数据员`` 原样交给 PddClient——旧版
+        #    ``normalize_alias`` 会把冒号换成下划线，去找不存在的
+        #    ``pdd_哇爱旗舰店_数据员.json``；现在 normalize 已剥角色，这里
+        #    再明确用最佳 probe，方便缺文件时走 auto_login 写到正确路径。
+        preferred = next(
+            (p for p in (
+                _strip_channel_suffix(_login_account_shop_stem(text)),
+                _login_account_shop_stem(text),
+                _strip_channel_suffix(text),
+                text,
+            ) if str(p or "").strip()),
+            text,
+        )
+        normalized = normalize_alias(preferred)
+        if normalized != text:
+            logger.info("步骤:账号解析 %r -> 别名 %r（未登记，按店铺干名归一化）", text, normalized)
+        return normalized
     except Exception as exc:  # noqa: BLE001 — 解析失败就退回原值，让上层报原始错误
         logger.warning("步骤:账号解析失败（沿用原值 %r）%s: %s", text, type(exc).__name__, exc)
-    return text
+    # 异常路径也尽量剥角色，避免落到错误文件名。
+    try:
+        from ..session.store import normalize_alias as _norm
+
+        return _norm(text)
+    except Exception:  # noqa: BLE001
+        return text
 
 
 def _make_sms_code_provider(phone: str | None):
@@ -504,34 +528,44 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
     try:
         cli.load_session()
     except (FileNotFoundError, OSError, ValueError) as exc:
-        # 把「文件不存在」翻译成「该用哪个别名」——原始报错只给路径，
-        # 用户看不出「店铺名 ≠ 账号别名」这层（2026-12-07 就是这样卡住的）。
-        available: list[str] = []
-        try:
-            from ..session.store import AccountStore
-
-            for meta in AccountStore().list_accounts():
-                label = meta.alias
-                if meta.shop_name and meta.shop_name != meta.alias:
-                    label += "（店铺名 %s）" % meta.shop_name
-                available.append(label)
-        except Exception:  # noqa: BLE001 — 列不出来就只报路径
-            pass
-        hint = "；已登记的账号：" + "、".join(available) if available else ""
-        raise PublishError(
-            "店铺「%s」解析出的账号别名是 %r，但读不到它的 Session 文件（%s）。%s\n"
-            "修法二选一：\n"
-            "  ① 同步浏览器 Cookie：python -m pdd session sync-browser --account \"%s=9222\"\n"
-            "  ② 直接用已登记的别名：--account %s"
-            % (
-                shop,
+        # Session 还没有：默认开启 auto_login 时不在这里硬拦——后面
+        # ensure_login 会用 shop_info / 环境变量凭据开浏览器登录，并把
+        # Cookie 写到**店铺干名**对应的路径（2026-12-09：以前在这里抛错，
+        # 导致「哇爱旗舰店:数据员」永远走不到自动登录）。
+        if opts.auto_login:
+            logger.warning(
+                "步骤:Session 文件尚不存在 alias=%s path=%s（将走自动登录）%s",
                 alias,
+                cli.session_path,
                 exc,
-                hint,
-                shop,
-                available[0].split("（")[0] if available else alias,
             )
-        ) from exc
+        else:
+            available: list[str] = []
+            try:
+                from ..session.store import AccountStore
+
+                for meta in AccountStore().list_accounts():
+                    label = meta.alias
+                    if meta.shop_name and meta.shop_name != meta.alias:
+                        label += "（店铺名 %s）" % meta.shop_name
+                    available.append(label)
+            except Exception:  # noqa: BLE001 — 列不出来就只报路径
+                pass
+            hint = "；已登记的账号：" + "、".join(available) if available else ""
+            raise PublishError(
+                "店铺「%s」解析出的账号别名是 %r，但读不到它的 Session 文件（%s）。%s\n"
+                "修法二选一：\n"
+                "  ① 同步浏览器 Cookie：python -m pdd session sync-browser --account \"%s=9222\"\n"
+                "  ② 直接用已登记的别名：--account %s"
+                % (
+                    shop,
+                    alias,
+                    exc,
+                    hint,
+                    shop,
+                    available[0].split("（")[0] if available else alias,
+                )
+            ) from exc
     cookies = len(list(cli.session.cookies))
     logger.info("步骤:会话就绪 shop=%s alias=%s Cookie=%d", shop, alias, cookies)
 
@@ -644,9 +678,10 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
 
     if not cookies:
         raise PublishError(
-            "店铺「%s」的 Session 文件在，但里面没有 Cookie（alias=%r）。"
-            "重新同步一次：python -m pdd session sync-browser --account \"%s=9222\""
-            % (shop, alias, shop)
+            "店铺「%s」没有可用 Cookie（alias=%r，path=%s）。"
+            "可自动登录（payload.shop_info.accounts 需有 login_id/password），"
+            "或手工同步：python -m pdd session sync-browser --account \"%s=9222\""
+            % (shop, alias, cli.session_path, shop)
         )
     return cli
 
