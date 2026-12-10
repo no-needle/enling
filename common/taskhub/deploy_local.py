@@ -40,8 +40,6 @@ def _approved_target(config):
     if os.name != "nt" or root != approved or not service or config["service"] != service:
         raise RuntimeError("代码目录或重启计划任务未获本机配置授权")
     _restart(service, query=True)
-    if _git(root, "status", "--porcelain"):
-        raise RuntimeError("工作区存在本地改动或未跟踪文件")
     remote = _git(root, "remote", "get-url", "origin")
     if not (remote.startswith("ssh://") or re.fullmatch(r"[^\s/@]+@[^\s:]+:[^\s]+", remote)):
         raise RuntimeError("origin 必须使用本机配置的 SSH 远端")
@@ -81,7 +79,9 @@ def apply(config, target):
         raise RuntimeError("目标提交格式无效")
     branch = os.getenv("TASKHUB_UPDATE_BRANCH", "main").strip()
     _git(root, "merge-base", "--is-ancestor", target, f"refs/remotes/origin/{branch}")
-    _git(root, "merge", "--ff-only", target)
+    # 本地改动可以保留。Git 会拒绝覆盖冲突的修改及未跟踪文件；
+    # 显式禁止覆盖被忽略的文件，防止更新影响本机配置。
+    _git(root, "merge", "--ff-only", "--no-overwrite-ignore", target)
     if _git(root, "rev-parse", "HEAD") != target:
         raise RuntimeError("本机代码版本与目标提交不一致")
 

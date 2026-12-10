@@ -25,6 +25,9 @@ BASE_URL 不能带路径（写成 ``.../tasks`` 会导致后续 404）。
 
 from __future__ import annotations
 
+# http.client：识别 HTTP 响应尚未读完时连接就关闭的情况。
+from http.client import IncompleteRead
+
 # json：请求/响应体。
 import json
 
@@ -133,6 +136,10 @@ class TaskHubClient:
             raise TaskHubError(
                 f"连不上网关 {self.base_url}：{exc.reason}"
             ) from exc
+        except (OSError, IncompleteRead) as exc:
+            # Server 重启可能在读取响应时直接抛出 WinError 10054 等异常。
+            # 统一交给调度器已有的退避重试，并让续租按网络故障判断。
+            raise TaskHubError(f"连不上网关 {self.base_url}：{exc}") from exc
 
     def _call_with_retry(
         self,
