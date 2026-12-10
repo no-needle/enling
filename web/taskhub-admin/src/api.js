@@ -251,6 +251,12 @@ export async function fetchLogContent(app, file, tail_lines = 500) {
   return data
 }
 
+export async function openDeviceDesktop(deviceId, { preview = false } = {}) {
+  const { data } = await client().post(`/api/admin/devices/${encodeURIComponent(deviceId)}/remote-desktop`,
+    undefined, { params: preview ? { preview: true } : undefined })
+  return data.url
+}
+
 export async function listDevices(params = {}) {
   const { data } = await client().get('/api/admin/devices', { params })
   return data.items || []

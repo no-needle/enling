@@ -84,6 +84,7 @@ def _device_public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "id": d["id"],
         "device_id": d["device_id"],
         "ip_address": d.get("ip_address") or "",
+        "mesh_node_id": d.get("mesh_node_id") or "",
         "display_name": d.get("display_name") or d["device_id"],
         "note": d.get("note") or "",
         "enabled": bool(d.get("enabled", 1)),
@@ -128,6 +129,7 @@ def create_device(
     device_id: str,
     display_name: str = "",
     ip_address: str = "",
+    mesh_node_id: str = "",
     note: str = "",
     enabled: bool = True,
 ) -> dict[str, Any]:
@@ -139,13 +141,14 @@ def create_device(
     now = _now()
     conn.execute(
         """
-        INSERT INTO devices(device_id, display_name, ip_address, note, enabled, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO devices(device_id, display_name, ip_address, mesh_node_id, note, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             did,
             (display_name or "").strip() or did,
             ip_address,
+            mesh_node_id.strip(),
             (note or "").strip(),
             1 if enabled else 0,
             now,
@@ -161,6 +164,7 @@ def update_device(
     *,
     display_name: str | None = None,
     ip_address: str | None = None,
+    mesh_node_id: str | None = None,
     note: str | None = None,
     enabled: bool | None = None,
 ) -> dict[str, Any] | None:
@@ -170,12 +174,13 @@ def update_device(
     now = _now()
     conn.execute(
         """
-        UPDATE devices SET display_name = ?, ip_address = ?, note = ?, enabled = ?, updated_at = ?
+        UPDATE devices SET display_name = ?, ip_address = ?, mesh_node_id = ?, note = ?, enabled = ?, updated_at = ?
         WHERE device_id = ?
         """,
         (
             (display_name if display_name is not None else cur["display_name"]),
             ip_address if ip_address is not None else cur["ip_address"],
+            mesh_node_id.strip() if mesh_node_id is not None else cur["mesh_node_id"],
             (note if note is not None else cur["note"]),
             (
                 (1 if enabled else 0)

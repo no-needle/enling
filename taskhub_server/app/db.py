@@ -200,6 +200,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             device_id TEXT NOT NULL UNIQUE,
             ip_address TEXT NOT NULL DEFAULT '',
+            mesh_node_id TEXT NOT NULL DEFAULT '',
             display_name TEXT NOT NULL DEFAULT '',
             note TEXT NOT NULL DEFAULT '',
             enabled INTEGER NOT NULL DEFAULT 1,
@@ -359,6 +360,7 @@ def _migrate_device_columns(conn: sqlite3.Connection) -> None:
         return
     alters: list[tuple[str, str]] = [
         ("ip_address", "TEXT NOT NULL DEFAULT ''"),
+        ("mesh_node_id", "TEXT NOT NULL DEFAULT ''"),
         ("device_heartbeat_at", "TEXT"),
         ("rpa_heartbeat_at", "TEXT"),
         ("rpa_service", "TEXT NOT NULL DEFAULT ''"),

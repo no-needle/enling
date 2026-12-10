@@ -73,6 +73,19 @@ npm run dev
 
 ## Worker 联调
 
+管理端「设备管理」可填写 MeshCentral 节点 ID。Server 进程设置
+`TASKHUB_MESH_URL` 为浏览器可以访问的 HTTPS 地址后，拥有设备读取和管理权限的
+登录用户可在设备管理内打开远程桌面。Server 用 MeshCentral 官方 CLI 签发仅限目标设备
+桌面的 5 分钟分享链接，操作员无需单独登录 MeshCentral。
+Server 需设置 `TASKHUB_MESHCTRL_PATH`，并通过 `MESHCTRL_TOKEN` 或
+`MESHCTRL_LOGINUSER` 与 `MESHCTRL_LOGINPASS` 配置有设备分享权限的账号。
+测试证书可通过 `NODE_EXTRA_CA_CERTS` 为 Node 指定已核验的 CA。
+将 `taskhub_server/meshcentral/taskhub-desktop.js` 放在 MeshCentral 域的
+`webPublicPath/scripts/custom.js`。如已有自定义脚本，将逻辑合并进去。
+在 MeshCentral 中配置 `allowedFramingOrigins`，仅允许 TaskHub 前端的完整源地址嵌入。
+跨站部署还要检查会话 Cookie 的 SameSite 设置和浏览器的第三方 Cookie 策略。
+TaskHub 心跳与 Mesh Agent 连通性分别由各自服务维护。
+
 ```bash
 # 根 .env
 # TASKHUB_BASE_URL=http://127.0.0.1:8088

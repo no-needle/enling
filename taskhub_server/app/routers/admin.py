@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+# urllib.parse：检查 MeshCentral 入口的 HTTPS 地址。
+from urllib.parse import urlsplit
 
 # python-dotenv 读取本地配置，避免把旧队列凭据混入网关自身的环境变量。
 from dotenv import dotenv_values
@@ -19,6 +21,7 @@ from common.taskhub import TaskHubClient, TaskHubError
 from ..auth import require_admin, require_perm
 from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_IMPORTED, STATUS_PAUSED, STATUS_QUEUED, STATUS_SCHEDULED, session
 from ..events import publish_task_event
+from ..mesh_desktop import desktop_url
 from apps.feishu.prepare_product import JOB_NAME as PREPARE_PRODUCT_JOB
 
 from ..store import create_feishu_preparation
@@ -132,6 +135,40 @@ def admin_list_devices(request: Request, enabled_only: bool = Query(False)):
     }
 
 
+@router.post("/devices/{device_id}/remote-desktop")
+def admin_remote_desktop(
+    request: Request,
+    response: Response,
+    device_id: str,
+    principal: dict = Depends(require_perm("device:read", "device:write")),
+    preview: bool = False,
+):
+    """生成指定设备的桌面入口，实际会话由 MeshCentral 校验。"""
+    if principal.get("auth_type") != "jwt":
+        raise HTTPException(403, "远程连接需要登录 TaskHub 管理后台")
+    db = _db(request)
+    with db.lock:
+        device = catalog.get_device(db.conn, device_id)
+    if not device or not device["enabled"]:
+        raise HTTPException(404, "设备不存在或未启用")
+    node = device["mesh_node_id"]
+    if not node:
+        raise HTTPException(409, "设备尚未绑定 MeshCentral 节点")
+    base = os.getenv("TASKHUB_MESH_URL", "").strip()
+    try:
+        parts = urlsplit(base)
+    except ValueError:
+        raise HTTPException(503, "TASKHUB_MESH_URL 配置无效") from None
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+        raise HTTPException(503, "请在 Server 配置有效的 TASKHUB_MESH_URL（HTTPS）")
+    try:
+        url = desktop_url(base, node, preview=preview)
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(503, str(exc)) from None
+    response.headers["Cache-Control"] = "no-store"
+    return {"url": url}
+
+
 @router.post("/devices", dependencies=[Depends(require_perm("device:write"))])
 def admin_create_device(request: Request, body: AdminCreateDevice):
     db = _db(request)
@@ -142,6 +179,7 @@ def admin_create_device(request: Request, body: AdminCreateDevice):
                 device_id=body.device_id,
                 display_name=body.display_name,
                 ip_address=body.ip_address or "",
+                mesh_node_id=body.mesh_node_id or "",
                 note=body.note,
                 enabled=body.enabled,
             )
@@ -162,6 +200,7 @@ def admin_update_device(
             device_id,
             display_name=body.display_name,
             ip_address=body.ip_address,
+            mesh_node_id=body.mesh_node_id,
             note=body.note,
             enabled=body.enabled,
         )

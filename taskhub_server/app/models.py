@@ -172,6 +172,7 @@ class _DeviceAddressBody(BaseModel):
     """统一校验新增和编辑设备时提交的地址。"""
 
     ip_address: str | None = None
+    mesh_node_id: str | None = Field(default=None, max_length=256)
 
     @field_validator("ip_address")
     @classmethod

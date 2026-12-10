@@ -7,7 +7,23 @@
       <ManagedUpdateDialog v-if="hasPerm('user:admin') && hasPerm('role:admin')" :devices="rows" />
     </div>
 
-    <el-table :data="rows" v-loading="loading" border stripe>
+    <el-radio-group v-model="deviceView" @change="refreshSnapshots">
+      <el-radio-button value="list">列表</el-radio-button>
+      <el-radio-button value="cards">卡片</el-radio-button>
+    </el-radio-group>
+    <div v-if="deviceView === 'cards'" class="device-cards">
+      <el-card v-for="row in rows" :key="row.device_id">
+        <button class="device-snapshot" type="button" :disabled="!canPreview(row)" @click="openDesktop(row)">
+          <img v-if="snapshots[row.device_id]" :src="snapshots[row.device_id]" alt="远程桌面快照">
+          <span v-else>{{ canPreview(row) ? '等待桌面快照' : '远程桌面不可用' }}</span>
+        </button>
+        <p>{{ row.display_name || row.device_id }} · {{ row.device_online ? '在线' : '离线' }}</p>
+        <el-button size="small" @click="openEdit(row)">编辑</el-button>
+      </el-card>
+    </div>
+    <iframe v-if="snapshotUrl" ref="snapshotFrame" :src="snapshotUrl" class="snapshot-capture"
+      title="获取设备快照" tabindex="-1" aria-hidden="true" referrerpolicy="no-referrer" @load="requestSnapshot" />
+    <el-table v-if="deviceView === 'list'" :data="rows" v-loading="loading" border stripe>
       <el-table-column prop="device_id" label="device_id" min-width="120" />
       <el-table-column prop="display_name" label="显示名" width="140" />
       <el-table-column label="设备 IP" min-width="150" show-overflow-tooltip>
@@ -44,13 +60,37 @@
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="160" fixed="right">
+      <el-table-column label="操作" width="245" fixed="right">
         <template #default="{ row }">
+          <el-button v-if="hasPerm('device:write')" size="small"
+            :disabled="!row.enabled || !row.mesh_node_id" @click="openDesktop(row)">远程连接</el-button>
           <el-button size="small" @click="openEdit(row)">编辑</el-button>
           <el-button size="small" type="danger" @click="onDelete(row)">删除</el-button>
         </template>
       </el-table-column>
     </el-table>
+
+    <el-dialog v-model="desktopVisible" :title="desktopTitle" :width="desktopLayout.width" top="3vh" destroy-on-close
+      @close="closeDesktop">
+      <div ref="desktopPanel" v-loading="desktopLoading || (desktopUrl && !desktopSize && !desktopHelp)" class="desktop-frame-wrap">
+        <div v-if="desktopSize && !desktopHelp" class="desktop-actions">
+          <el-button size="small" @click="toggleDesktopFullscreen">
+            {{ desktopFullscreen ? '退出全屏' : '全屏' }}
+          </el-button>
+        </div>
+        <el-alert v-if="desktopError" :title="desktopError" type="error" :closable="false" />
+        <div v-if="desktopHelp" class="desktop-help">
+          <p>远程桌面未加载。首次连接测试站点时，Edge 可能要求确认站点证书。</p>
+          <p>点击「打开连接」，核对测试站点地址。如果出现证书警告，在「高级」中选择继续访问，再回来点「重新连接」。</p>
+          <el-button tag="a" :href="desktopSite" target="_blank" rel="noopener noreferrer">打开连接</el-button>
+          <el-button type="primary" @click="openDesktop(desktopDevice)">重新连接</el-button>
+        </div>
+        <iframe v-if="desktopVisible && desktopUrl && !desktopHelp" ref="desktopFrame" :src="desktopUrl" :title="desktopTitle"
+          class="desktop-frame" :style="{ height: desktopLayout.height }" @load="requestDesktopSize"
+          :class="{ 'desktop-frame-pending': !desktopSize }"
+          allow="fullscreen" referrerpolicy="no-referrer" />
+      </div>
+    </el-dialog>
 
     <el-dialog v-model="show" :title="editing ? '编辑设备' : '添加设备'" width="480px" destroy-on-close>
       <el-form label-width="100px">
@@ -67,6 +107,9 @@
         <el-form-item label="备注">
           <el-input v-model="form.note" type="textarea" :rows="2" />
         </el-form-item>
+        <el-form-item label="远程节点">
+          <el-input v-model.trim="form.mesh_node_id" placeholder="MeshCentral 节点 ID" />
+        </el-form-item>
         <el-form-item label="启用">
           <el-switch v-model="form.enabled" />
         </el-form-item>
@@ -82,9 +125,9 @@
 <script setup>
 defineOptions({ name: 'DevicesView' })
 
-import { onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { createDevice, deleteDevice, listDevices, updateDevice } from '../api'
+import { createDevice, deleteDevice, listDevices, openDeviceDesktop, updateDevice } from '../api'
 import { formatDateTime } from '../utils/datetime'
 import { hasPerm } from '../auth'
 import ManagedUpdateDialog from './ManagedUpdateDialog.vue'
@@ -94,12 +137,99 @@ const saving = ref(false)
 const show = ref(false)
 const editing = ref(false)
 const rows = ref([])
+const deviceView = ref('list')
+const snapshots = reactive(Object.create(null))
+const snapshotUrl = ref('')
+const snapshotFrame = ref(null)
+let snapshotActive = false
+let snapshotRunning = false
+let finishSnapshot
+
+function canPreview(row) {
+  return hasPerm('device:write') && row.enabled && Boolean(row.mesh_node_id)
+}
+
+function requestSnapshot() {
+  snapshotFrame.value?.contentWindow?.postMessage('taskhub:snapshot-request', new URL(snapshotUrl.value).origin)
+}
+
+function receiveSnapshot(event) {
+  if (!snapshotUrl.value || event.source !== snapshotFrame.value?.contentWindow
+    || event.origin !== new URL(snapshotUrl.value).origin || event.data?.type !== 'taskhub:snapshot') return
+  const image = event.data.image
+  if (typeof image === 'string' && image.startsWith('data:image/jpeg;base64,') && image.length < 500000) {
+    finishSnapshot?.(image)
+  }
+}
+
+function shouldCapture() {
+  return snapshotActive && deviceView.value === 'cards' && !desktopVisible.value && !document.hidden
+}
+
+async function refreshSnapshots() {
+  if (!shouldCapture()) {
+    finishSnapshot?.()
+    return
+  }
+  if (snapshotRunning) return
+  snapshotRunning = true
+  try {
+    for (const row of rows.value.filter(canPreview)) {
+      if (!shouldCapture()) break
+      try {
+        const url = await openDeviceDesktop(row.device_id, { preview: true })
+        if (!shouldCapture()) break
+        const image = await new Promise((resolve) => {
+          const timer = setTimeout(() => finishSnapshot?.(), 10000)
+          finishSnapshot = (value) => {
+            clearTimeout(timer)
+            finishSnapshot = undefined
+            snapshotUrl.value = ''
+            resolve(value)
+          }
+          snapshotUrl.value = url
+        })
+        if (image) snapshots[row.device_id] = image
+      } catch {
+        // 单个节点签发失败不影响其他卡片。
+      }
+    }
+  } finally {
+    snapshotRunning = false
+  }
+}
+const desktopVisible = ref(false)
+const desktopLoading = ref(false)
+const desktopTitle = ref('')
+const desktopUrl = ref('')
+const desktopError = ref('')
+const desktopFrame = ref(null)
+const desktopPanel = ref(null)
+const desktopFullscreen = ref(false)
+const desktopSize = ref(null)
+const desktopHelp = ref(false)
+const desktopDevice = ref(null)
+const desktopSite = computed(() => desktopUrl.value ? new URL(desktopUrl.value).origin : '')
+let desktopReadyTimer
+const viewport = ref({ width: window.innerWidth, height: window.innerHeight })
+const desktopLayout = computed(() => {
+  if (!desktopSize.value) return { width: 'min(900px, 96vw)', height: 'min(74vh, 900px)' }
+  const { width, height, chromeHeight } = desktopSize.value
+  const scale = Math.min(1, (viewport.value.width * 0.96 - 32) / width,
+    (viewport.value.height * 0.88 - 80 - chromeHeight) / height)
+  return {
+    width: `${Math.floor(width * scale) + 32}px`,
+    height: `${Math.ceil(height * scale) + chromeHeight}px`,
+  }
+})
+let desktopRequest = 0
 /** 心跳状态定时刷新句柄 */
 let pollTimer = null
 const form = reactive({
   device_id: '',
   display_name: '',
   ip_address: '',
+  mesh_node_id: '',
   note: '',
   enabled: true,
 })
@@ -109,6 +239,7 @@ function openCreate() {
   form.device_id = ''
   form.display_name = ''
   form.ip_address = ''
+  form.mesh_node_id = ''
   form.note = ''
   form.enabled = true
   show.value = true
@@ -119,6 +250,7 @@ function openEdit(row) {
   form.device_id = row.device_id
   form.display_name = row.display_name || ''
   form.ip_address = row.ip_address || ''
+  form.mesh_node_id = row.mesh_node_id || ''
   form.note = row.note || ''
   form.enabled = !!row.enabled
   show.value = true
@@ -137,6 +269,76 @@ async function load({ silent = false } = {}) {
   }
 }
 
+async function openDesktop(row) {
+  finishSnapshot?.()
+  const request = ++desktopRequest
+  clearTimeout(desktopReadyTimer)
+  desktopDevice.value = row
+  desktopHelp.value = false
+  desktopTitle.value = `远程桌面 · ${row.display_name || row.device_id}`
+  desktopUrl.value = ''
+  desktopSize.value = null
+  desktopError.value = ''
+  desktopLoading.value = true
+  desktopVisible.value = true
+  try {
+    const url = await openDeviceDesktop(row.device_id)
+    if (request === desktopRequest) {
+      desktopUrl.value = url
+      // 浏览器内部的证书错误页无法跨域读取，以桌面尺寸回报确认嵌入成功。
+      desktopReadyTimer = setTimeout(() => {
+        if (request === desktopRequest && !desktopSize.value) desktopHelp.value = true
+      }, 8000)
+    }
+  } catch (e) {
+    if (request === desktopRequest) desktopError.value = e?.response?.data?.detail || '无法打开远程桌面'
+  } finally {
+    if (request === desktopRequest) desktopLoading.value = false
+  }
+}
+
+function closeDesktop() {
+  if (desktopFullscreen.value) void document.exitFullscreen().catch(() => {})
+  clearTimeout(desktopReadyTimer)
+  // 摘除 iframe，避免离开设备页后缓存的组件继续占用远程会话。
+  desktopRequest += 1
+  desktopUrl.value = ''
+  desktopVisible.value = false
+}
+
+async function toggleDesktopFullscreen() {
+  try {
+    if (desktopFullscreen.value) await document.exitFullscreen()
+    else await desktopPanel.value.requestFullscreen()
+  } catch {
+    ElMessage.warning('当前浏览器未能切换全屏')
+  }
+}
+
+function syncDesktopFullscreen() {
+  desktopFullscreen.value = document.fullscreenElement === desktopPanel.value && Boolean(desktopPanel.value)
+}
+
+function requestDesktopSize() {
+  if (desktopUrl.value) {
+    desktopFrame.value?.contentWindow?.postMessage('taskhub:desktop-size-request', new URL(desktopUrl.value).origin)
+  }
+}
+
+function receiveDesktopSize(event) {
+  if (!desktopVisible.value || !desktopUrl.value || event.source !== desktopFrame.value?.contentWindow
+    || event.origin !== new URL(desktopUrl.value).origin || event.data?.type !== 'taskhub:desktop-size') return
+  const { width, height, chromeHeight } = event.data
+  if (![width, height, chromeHeight].every(Number.isFinite) || width < 160 || height < 120
+    || width > 16384 || height > 16384 || chromeHeight < 0 || chromeHeight > 120) return
+  desktopSize.value = { width, height, chromeHeight }
+  clearTimeout(desktopReadyTimer)
+}
+
+function updateViewport() {
+  viewport.value = { width: window.innerWidth, height: window.innerHeight }
+}
+
 async function onSave() {
   if (!form.device_id.trim()) {
     ElMessage.error('请填写 device_id')
@@ -148,6 +350,7 @@ async function onSave() {
       await updateDevice(form.device_id, {
         display_name: form.display_name,
         ip_address: form.ip_address,
+        mesh_node_id: form.mesh_node_id,
         note: form.note,
         enabled: form.enabled,
       })
@@ -183,7 +386,10 @@ async function onDelete(row) {
 function startPoll() {
   stopPoll()
   // 与 Worker 心跳间隔对齐，静默刷新在线状态
-  pollTimer = setInterval(() => load({ silent: true }), 30000)
+  pollTimer = setInterval(async () => {
+    await load({ silent: true })
+    void refreshSnapshots()
+  }, 30000)
 }
 
 function stopPoll() {
@@ -194,25 +400,97 @@ function stopPoll() {
 }
 
 onMounted(() => {
+  snapshotActive = true
+  window.addEventListener('message', receiveSnapshot)
+  document.addEventListener('fullscreenchange', syncDesktopFullscreen)
+  window.addEventListener('message', receiveDesktopSize)
+  window.addEventListener('resize', updateViewport)
   // 首次进入才拉全量；KeepAlive 回页走 onActivated，有数据则不重拉。
   void load()
   startPoll()
 })
 
 onActivated(() => {
+  snapshotActive = true
+  void refreshSnapshots()
   startPoll()
 })
 
 onDeactivated(() => {
+  snapshotActive = false
+  finishSnapshot?.()
+  closeDesktop()
   stopPoll()
 })
 
 onUnmounted(() => {
+  snapshotActive = false
+  finishSnapshot?.()
+  window.removeEventListener('message', receiveSnapshot)
+  document.removeEventListener('fullscreenchange', syncDesktopFullscreen)
+  clearTimeout(desktopReadyTimer)
+  window.removeEventListener('message', receiveDesktopSize)
+  window.removeEventListener('resize', updateViewport)
   stopPoll()
 })
 </script>
 
 <style scoped>
+.device-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.device-snapshot {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #111827;
+  color: #fff;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.device-snapshot img { width: 100%; height: 100%; object-fit: contain; }
+.snapshot-capture {
+  position: fixed;
+  left: -10000px;
+  width: 480px;
+  height: 320px;
+  border: 0;
+}
+.desktop-frame-wrap {
+  min-height: 48px;
+}
+.desktop-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 8px;
+  background: #f3f4f6;
+}
+.desktop-frame-wrap:fullscreen {
+  display: flex;
+  flex-direction: column;
+  background: #111827;
+}
+.desktop-frame-wrap:fullscreen .desktop-frame {
+  flex: 1;
+  min-height: 0;
+  height: auto !important;
+}
+.desktop-frame-pending {
+  visibility: hidden;
+}
+.desktop-help {
+  padding: 8px 0 16px;
+}
+.desktop-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+}
 .toolbar {
   display: flex;
   flex-wrap: wrap;
