@@ -9,7 +9,7 @@
 - ``prepared_upstream_task_id``：网关准备下游标记；有则强制吃 ``task_param``
   （对齐 ``doudian_publish`` / ``pdd_publish``）
 - ``record_id``：缺商品参数时走 ``feishu_prepare_product`` 拉单
-- ``submit_mode``：``warehouse_draft``（默认）| ``formal``（立即上架）
+- ``submit_mode``：``formal``（默认，立即上架）| ``warehouse_draft``（仅存草稿）
 - ``update_feishu``：有 record_id 时默认回写上架状态/商品ID
 - ``ensure_login`` / ``export_session``：默认开；浏览器只为拿 Cookie
 - ``cat_id``：可跳过类目递归；也可写在飞书字段 ``天猫类目ID`` 等
@@ -699,14 +699,18 @@ def _publish_detail_paths(payload, task_params, workdir, *, download_media):
     if not isinstance(paths, list) or any(not isinstance(path, str) or not path.strip() for path in paths):
         raise AutoPublishError("detail_image_paths 必须为列表，且每个路径均为非空字符串")
     attachments = task_params.get("详情图") or task_params.get("素材详情图") or []
-    if paths or not attachments:
+    first = task_params.get("详情页首图") or []
+    if paths or not (first or attachments):
         return paths
-    if not download_media or not isinstance(attachments, list):
+    if not download_media or not isinstance(first, list) or not isinstance(attachments, list):
         raise AutoPublishError("详情图需要有效附件或 detail_image_paths")
+    # 影刀把独立详情首图排在切片之前，同一附件只保留一次。
+    ordered_attachments = list(first[:1])
+    ordered_attachments.extend(attachment for attachment in attachments if attachment not in ordered_attachments)
     # 每张附件用独立目录，避免同名图片覆盖后导致素材错配。
     return [
         str(download_main_image({"素材主图": [attachment]}, workdir=workdir / f"detail-{index}"))
-        for index, attachment in enumerate(attachments)
+        for index, attachment in enumerate(ordered_attachments)
     ]
 
 
@@ -1021,7 +1025,12 @@ def _publish_asset_paths(payload, task_params, workdir):
             raise AutoPublishError("关闭素材下载时需要提供 main_image_paths")
         first = source.get("主图首图-电脑")
         paths["main"] = [str(download_main_image(
-            {**source, "素材主图": first or source.get("素材主图")}, workdir=workdir / "main",
+            {"素材主图": first or source.get("素材主图")}, workdir=workdir / "main",
+        ))]
+    # 无压缩包时，飞书的独立手机首图仍应进入 3:4 图位，不从电脑主图补位。
+    if download_media and not paths["mobile"] and source.get("主图首图-手机"):
+        paths["mobile"] = [str(download_main_image(
+            {"素材主图": source["主图首图-手机"]}, workdir=workdir / "mobile",
         ))]
     if not paths["detail"]:
         paths["detail"] = _publish_detail_paths(payload, task_params, workdir, download_media=download_media)
@@ -1169,6 +1178,28 @@ def _try_cached_publish_client(session_path):
     return client
 
 
+def _write_warehouse_draft_note(record_id, item_id):
+    """草稿没有公开商品链接，只更新飞书备注，保留原有上架字段。"""
+    from common.taskhub.lease import ensure_lease
+    from tmall.publish.feishu_writeback import build_tmall_feishu_loader
+
+    remark = "天猫仓库草稿已保存，未正式上架"
+    if item_id:
+        remark += f"（草稿 ID：{item_id}）"
+    for _ in range(3):
+        # 每次写入前确认任务仍有效，取消后的任务不能继续覆盖备注。
+        ensure_lease()
+        try:
+            loader = build_tmall_feishu_loader()
+            loader.client.update_record(
+                loader.app_token, loader.product_table, record_id, {"备注": remark},
+            )
+            return {"ok": True, "status": "仓库草稿", "fields": ["备注"], "record_id": record_id}
+        except Exception as exc:
+            warning = str(exc)
+    return {"ok": False, "warning": f"草稿备注回写失败: {warning}"}
+
+
 def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
     """纯接口主链：映射 → Session → 类目 → schema → 传图 → 组表 → 草稿/正式。"""
     load_envs("tmall")
@@ -1193,7 +1224,8 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
     raw_shop = payload.get("shop_info")
     shop_info = raw_shop if isinstance(raw_shop, dict) else {}
     shop = _platform_shop_name(shop_info.get("name") or payload.get("shop"))
-    submit_mode = str(payload.get("submit_mode") or "warehouse_draft").strip()
+    # 缺省模式与 TaskHub 的天猫应用配置一致。显式指定草稿时仍保留草稿行为。
+    submit_mode = str(payload.get("submit_mode") or "formal").strip()
     if submit_mode not in {"warehouse_draft", "formal"}:
         raise AutoPublishError(
             f"未知 submit_mode={submit_mode!r}，仅支持 warehouse_draft|formal"
@@ -1475,8 +1507,8 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
                 mobile_slot[1],
             )
             mobile_slot = None
-        if is_formal and not detail_paths:
-            raise AutoPublishError("正式上架需要独立详情图，请提供飞书详情图或 detail_image_paths")
+        if not detail_paths:
+            raise AutoPublishError("天猫发布表单需要独立详情图，请提供飞书详情图或 detail_image_paths")
         sku_paths = _resolve_sku_image_paths(
             payload, task_params, mapped.get("skus") or [], asset_paths["spec"], workdir,
         )
@@ -1719,23 +1751,26 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             publish_result["formError"] = missing_msg
             logger.error("步骤:%s", missing_msg)
         if do_feishu and record_id:
-            feishu_out = write_publish_result(
-                record_id,
-                ok=bool(result["ok"]),
-                item_id=item_id,
-                submit_mode=submit_mode,
-                error=None
-                if result["ok"]
-                else json.dumps(
-                    {
-                        "formError": publish_result.get("formError"),
-                        "preview": (publish_result.get("submit") or {}).get(
-                            "error_preview"
-                        ),
-                    },
-                    ensure_ascii=False,
-                )[:300],
-            )
+            if result["ok"] and not is_formal:
+                feishu_out = _write_warehouse_draft_note(record_id, item_id)
+            else:
+                feishu_out = write_publish_result(
+                    record_id,
+                    ok=bool(result["ok"]),
+                    item_id=item_id,
+                    submit_mode=submit_mode,
+                    error=None
+                    if result["ok"]
+                    else json.dumps(
+                        {
+                            "formError": publish_result.get("formError"),
+                            "preview": (publish_result.get("submit") or {}).get(
+                                "error_preview"
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )[:300],
+                )
             result["feishu"] = feishu_out
             logger.info(
                 "步骤:回写飞书 record_id=%s ok=%s status=%s",
