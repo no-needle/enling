@@ -4,6 +4,8 @@ services:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
       target: server
+      args:
+        TASKHUB_BUILD_REVISION: ${TASKHUB_BUILD_REVISION:-}
     restart: unless-stopped
     environment:
       TASKHUB_DB_PATH: /var/lib/taskhub/hub.db
@@ -13,6 +15,9 @@ services:
       TASKHUB_JWT_SECRET: ${TASKHUB_JWT_SECRET:?请设置 JWT 密钥}
       TASKHUB_ADMIN_USER: ${TASKHUB_ADMIN_USER:-admin}
       TASKHUB_ADMIN_PASSWORD: ${TASKHUB_ADMIN_PASSWORD:?请设置管理员初始密码}
+      # 独立更新身份只传给 Server。为空时保留原部署行为。
+      TASKHUB_UPDATE_DOCKER_KEY: ${TASKHUB_UPDATE_DOCKER_KEY:-}
+      TASKHUB_UPDATE_WORKER_KEYS: ${TASKHUB_UPDATE_WORKER_KEYS:-}
       # 兼容旧渠道队列的可选地址和令牌。
       TASKHUB_LEGACY_BASE_URL: ${TASKHUB_LEGACY_BASE_URL:-}
       TASKHUB_LEGACY_TOKEN: ${TASKHUB_LEGACY_TOKEN:-}
@@ -31,12 +36,21 @@ services:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
       target: web
+      args:
+        TASKHUB_BUILD_REVISION: ${TASKHUB_BUILD_REVISION:-}
     restart: unless-stopped
     depends_on:
       server:
         condition: service_healthy
     ports:
       - "${TASKHUB_HTTP_BIND:-127.0.0.1}:${TASKHUB_HTTP_PORT:-18088}:80"
+    healthcheck:
+      # nginx 的静态入口和转发到 Server 的接口都要能响应。
+      test: ["CMD-SHELL", "wget -q -T 3 -O /dev/null http://127.0.0.1/ && wget -q -T 3 -O /dev/null http://127.0.0.1/health"]
+      interval: 5s
+      timeout: 8s
+      retries: 15
+      start_period: 20s
 
 volumes:
   taskhub_data:

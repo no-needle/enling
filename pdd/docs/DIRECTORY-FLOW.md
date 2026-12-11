@@ -2,6 +2,8 @@
 
 本文按 2026-12-07 工作区源码整理。生产入口按当前单店通过设备调度器派发 `once` 的口径绘制。文件清单包含源码、配置示例、映射数据和说明文档。实际 Session、凭据、缓存和运行产物不在清单内。
 
+生产环境在 Docker Compose 内运行 TaskHub 服务和管理前端，Windows Worker 在本机运行调度器、浏览器和平台应用。安装与接入见 [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)。
+
 ## 生产入口与旧队列
 
 | 路径 | 领取入口 | 任务内容 | 完成回报 |
@@ -43,8 +45,9 @@ flowchart TD
     E --> G["解析属性、规格、运费并组装商品表单"]
     F --> G
     G --> H["edit 保存草稿"]
+    H --> U["满足条件时保存详情装修楼层"]
     B -->|是| M["复制已有商品提交单并局部更新"]
-    H --> I{"do_submit？"}
+    U --> I{"do_submit？"}
     M --> I
     I -->|否| J["返回草稿报告"]
     I -->|是| K["submit 正式提交"]
@@ -54,8 +57,8 @@ flowchart TD
     L --> R
 ```
 
-- 常规路径用 `gallery` 区分轮播图和详情图，在能取得原图尺寸时组装 `decorationDetail`。独立的详情装修接口由 `decorate.py` 封装。
-- 预览分支跳过商品草稿保存和正式提交。组装时仍会使用客户端查类目相关数据，并可能登记规格值，因此有平台副作用。
+- 常规路径用 `gallery` 的 `type=1` 和 `type=2` 分别写轮播图和详情图。素材目录分流后，详情第一张取电脑主图首张。能取得实际尺寸的图片会组装进 `decorationDetail`，`edit` 成功后按 `PDD_DETAIL_VIA_DECORATION`（默认开启）调用独立装修保存。装修结果见报告的 `decoration_save`。
+- 图中的预览来自应用入口或 `auto_run` 的 `dry_run`。它使用占位图 URL，跳过上传、保存草稿和正式提交，但组装时仍可能查询平台或登记规格值。手工入口 `python -m pdd publish run --dry-run` 实际会保存草稿，命令对照见 [预览请求和保存草稿](README.md#预览请求和保存草稿)。
 - 当前常规和克隆路径都把校验结果放进 `report.verify`，随后仍将 `report.ok` 设为成功。排查时分别看 `submitted`、`verify.state`、`verify.ok` 和飞书回写结果。
 
 ## 旧商品队列 loop

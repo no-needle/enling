@@ -7,6 +7,7 @@ import json
 import os
 # time：标记设备最近一次控制轮询。
 import time
+# typing：约束控制接口允许的反馈类型。
 from typing import Literal
 
 # FastAPI 和 Pydantic：校验更新配置并限制接口权限。
@@ -33,7 +34,7 @@ class LocalTarget(BaseModel):
 
 
 class UpdateRequest(BaseModel):
-    server: LocalTarget
+    server: LocalTarget | None = None
     workers: dict[str, LocalTarget] = Field(max_length=100)
 
 
@@ -43,6 +44,14 @@ class WorkerPoll(BaseModel):
     version: str = Field(max_length=64)
     batch: str = Field(default="", max_length=64)
     report: str = Field(default="", max_length=32)
+    error: str = Field(default="", max_length=512)
+
+
+class DockerPoll(BaseModel):
+    batch: str = Field(default="", max_length=64)
+    command_id: str = Field(default="", max_length=64)
+    report: Literal["", "prepared", "deployed"] = ""
+    target: str = Field(default="", max_length=40)
     error: str = Field(default="", max_length=512)
 
 
@@ -60,6 +69,12 @@ def _keys():
     return keys if isinstance(keys, dict) else {}
 
 
+def _docker_agent_online(app):
+    # 在线状态是本进程接到轮询的时间。容器重建后要重新看到宿主机轮询。
+    seen = getattr(app.state, "docker_update_last_seen", None)
+    return seen is not None and time.monotonic() - seen < 30
+
+
 @admin.get("")
 def status(request: Request):
     db = request.app.state.db
@@ -71,16 +86,29 @@ def status(request: Request):
             for key, item in state["workers"].items():
                 item["online"] = devices.get(key, {}).get("rpa_online", False)
                 item["agent_online"] = time.time() - item.get("last_seen", 0) < 60
+        state["deployment_mode"] = update.deployment_mode()
+        if state["deployment_mode"] == "docker":
+            state["server_revision"] = update.docker_revision()
+            state["docker_agent_online"] = _docker_agent_online(request.app)
     return state
 
 
 @admin.post("")
 def start(request: Request, body: UpdateRequest):
-    service = os.getenv("TASKHUB_UPDATE_RESTART_TASK", "").strip()
-    if not service:
-        raise HTTPException(400, "Server 未配置本机更新重启计划任务")
-    if body.server.service != service:
-        raise HTTPException(400, "Server 重启计划任务与本机配置不一致")
+    mode = update.deployment_mode()
+    if mode == "disabled":
+        raise HTTPException(400, "Server 未启用托管更新")
+    if mode == "docker":
+        if body.server is not None:
+            raise HTTPException(400, "Docker Server 的代码目录和 Compose 由宿主机配置")
+        if not update.docker_revision():
+            raise HTTPException(409, "当前镜像没有 Git 版本标识，请先部署带版本的镜像")
+        if not _docker_agent_online(request.app):
+            raise HTTPException(409, "Docker 宿主机更新代理未在线")
+    else:
+        service = os.getenv("TASKHUB_UPDATE_RESTART_TASK", "").strip()
+        if body.server is None or body.server.service != service:
+            raise HTTPException(400, "Server 重启计划任务与本机配置不一致")
     unregistered = set(body.workers) - {key for key, value in _keys().items() if isinstance(value, str) and len(value) >= 24}
     if unregistered:
         raise HTTPException(400, f"设备未配置独立更新密钥：{'、'.join(sorted(unregistered))}")
@@ -90,7 +118,12 @@ def start(request: Request, body: UpdateRequest):
         if set(body.workers) - devices:
             raise HTTPException(400, "更新批次只能包含已启用的 Worker 设备")
         try:
-            return update.start(db.conn, body.server.model_dump(), {k: v.model_dump() for k, v in body.workers.items()})
+            return update.start(
+                db.conn,
+                body.server.model_dump() if body.server else None,
+                {key: value.model_dump() for key, value in body.workers.items()},
+                mode=mode,
+            )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -136,8 +169,10 @@ def abort(request: Request):
     db = request.app.state.db
     with db.lock:
         state = update.read(db.conn)
-        if state.get("phase") not in {"drain", "prepare"} and not (
-            state.get("phase") == "blocked" and state.get("resume_phase") in {"drain", "prepare"}
+        # Docker 预检阶段宿主机尚未收到重建命令，可结束维护。
+        cancellable = {"drain", "prepare", "server_check"} if state.get("server_mode") == "docker" else {"drain", "prepare"}
+        if state.get("phase") not in cancellable and not (
+            state.get("phase") == "blocked" and state.get("resume_phase") in cancellable
         ):
             raise HTTPException(409, "设备可能已更新，须完成版本核验后才能恢复领单")
         update.phase(state, "aborted")
@@ -153,3 +188,19 @@ def poll(request: Request, body: WorkerPoll, x_update_key: str = Header(default=
     db = request.app.state.db
     with db.lock:
         return update.worker_poll(db.conn, body.device, body)
+
+
+@worker.post("/docker/poll")
+def poll_docker(request: Request, body: DockerPoll, x_update_key: str = Header(default="")):
+    # 独立于网页管理员和每台 Worker 的密钥。宿主机只领取固定动作。
+    expected = os.getenv("TASKHUB_UPDATE_DOCKER_KEY", "").strip()
+    if len(expected) < 24 or not compare_digest(expected.encode(), x_update_key.encode()):
+        raise HTTPException(403, "Docker 宿主机更新身份校验失败")
+    db = request.app.state.db
+    with db.lock:
+        try:
+            response = update.docker_poll(db.conn, body)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        request.app.state.docker_update_last_seen = time.monotonic()
+        return response

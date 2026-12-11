@@ -3,6 +3,8 @@
 更新方式：浏览器登录 → 打开发布页 → DevTools Network 过滤 XHR/Fetch → 填表。  
 **勿把完整 Cookie 贴进仓库或聊天。**
 
+以下保留发布页抓包和探活记录。当前任务的正式提交、仓库草稿和 Worker 接入见 [天猫上架文档](PUBLISH.md)。
+
 一期 CLI：
 
 ```bash
@@ -22,7 +24,7 @@ python -m tmall probe publish --url "https://sell.publish.tmall.com/router/async
 | Session | `tmall/.tmall_session.json` | `TMALL_SESSION_FILE` |
 
 发布页入口示例：`https://sell.publish.tmall.com/tmall/ai/category.htm`  
-任务编排（登录 + Session + 只开类目页）：见 `PUBLISH.md`。
+登录、会话和发布任务的运行方式见 [天猫上架文档](PUBLISH.md)。
 
 ## 候选接口
 

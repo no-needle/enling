@@ -3,31 +3,27 @@
 > 这份文档是**索引和避坑**，不是 API 手册。
 > 代码里已有详细注释，**改代码前先读对应模块的 docstring**，这里只讲跨模块的事和踩过的坑。
 >
-> **完整接口手册见 [`README.md`](./README.md)**（1184 行）：157 字段分组、抓包对照、全链路实测记录、模块职责表。本文件是它的浓缩版，10 分钟能看完。
+> 完整接口、运行命令和历史记录见 [拼多多接口手册](README.md)，生产入口及模块调用顺序见 [拼多多目录与流程](DIRECTORY-FLOW.md)。
 >
 > **类目与属性的线上实时解析见 [`CATALOG-ATTR-ONLINE.md`](./CATALOG-ATTR-ONLINE.md)**：`cat1List` / `categories?parentId=` / `template/mall` 三个接口的实测结构、字段映射、限流处置。
->
-> ⚠️ **本文档部分内容已过时**（2026-12-05 更新）：
-> - §5「属性：中文名 → pid/vid」已改为线上实时接口 `draco-ms/mms/template/mall`，不再手工维护
-> - §8「当前未走完的流程」里类目、属性两条已完成：`pdd/category_online.py` + `pdd/attr.py`
 
 ## 0. 三十秒定位
 
 ```
-飞书记录 → to_pdd_task_params → PublishPipeline.run → GoodsDraft → commit()
-          pdd/publish/feishu.py    pdd/publish/pipeline.py   commit.GoodsDraft   pdd/publish/commit.py
+scheduler → apps.pdd_publish → auto_run → publish_from_task_params → GoodsDraft
 ```
 
-细分三步：
+常规新建或复用草稿时的保存顺序如下。
 
 ```
-① create_new  → 拿 goods_commit_id / goods_id
-② 传图        → gallery[] 主图；sku 的 thumb_url 规格图
+① 传图        → gallery[] 主图和详情图；sku 的 thumb_url 规格图
+② create_new  → 拿 goods_commit_id / goods_id，或复用已有草稿 ID
 ③ goodsCommit/action/edit  → 保存草稿（宽松校验）
-④ submit      → 正式提交（严格校验，要求先 save 过）
+④ decoration/commit/save  → 默认保存详情楼层（有楼层时）
+⑤ submit      → 按 do_submit 正式提交（严格校验，要求先 save 过）
 ```
 
-**详情图不在上面这条链路里。** 见第 6 节。
+应用入口 `--dry-run` 生成请求体预览，`--no-submit` 会保存草稿。包内 `pdd publish run --dry-run` 会保存草稿。详见 [预览请求和保存草稿](README.md#预览请求和保存草稿)。
 
 ## 1. 模块地图
 
@@ -35,16 +31,15 @@
 |---|---|
 | 加接口 / 改请求头 / 节流 | `pdd/client.py` |
 | 加 CLI 子命令 | `pdd/cli.py`（注意末尾的 `ERROR_HINTS`） |
-| 类目名 → cat_id | `pdd/category.py` + `pdd/data/category_map.json` |
-| 类目在线查（会 54001） | `pdd/category_online.py` |
+| 类目名 → cat_id | `pdd/category_online.py` 优先，`pdd/category.py` 和本地映射兜底 |
 | 规格名 / 多 SKU 组合 | `pdd/spec.py` |
 | 保存/提交/错误码 | `pdd/publish/commit.py`（`ERROR_HINTS` 在这里） |
 | 载荷模板 | `pdd/publish/_template.py`（`BASE_BODY`） |
-| 完整编排 | `pdd/publish/pipeline.py` |
+| 单笔编排和发布流水线 | `pdd/publish/auto_run.py`、`pdd/publish/pipeline.py` |
 | 飞书取数 | `pdd/publish/feishu.py` + `doudian/publish/feishu/` |
-| 属性中文名 → pid/vid | `pdd/data/property_map.json` |
+| 属性中文名 → pid/vid | `pdd/attr.py`，本地映射兜底 |
 | 素材/短标题 | `pdd/material.py` |
-| 详情图楼层（**未接线**） | `pdd/decorate.py` |
+| 详情图楼层 | `pdd/decorate.py` |
 | 商品列表/改价/上下架 | `pdd/goods_admin.py` |
 | 登录态 | `pdd/login.py`、`pdd/session/` |
 
@@ -57,7 +52,7 @@
 | `POST /glide/mms/goodsCommit/action/edit` | **保存草稿**（宽松） | `commit.COMMIT_PATH` |
 | `POST /glide/v2/mms/edit/commit/submit` | **正式提交**（严格，需先 save） | `commit.SUBMIT_PATH` |
 | `POST /glide/mms/goodsCommit/action/update_goods_commit_info` | 只改标题/短标题，比整包 edit 轻 | `commit.UPDATE_INFO_PATH` |
-| `POST /glide/forward/gorse/mms/goods/decoration/commit/save` | **详情图楼层**（已实现未接线） | `decorate.DECORATION_SAVE_PATH` |
+| `POST /glide/forward/gorse/mms/goods/decoration/commit/save` | 保存详情图楼层，常规流水线在 `edit` 后调用 | `decorate.DECORATION_SAVE_PATH` |
 | `POST /glide/v2/mms/query/spec/name/list` | 类目可用规格名 | `spec.SPEC_NAME_PATH` |
 | `POST /glide/v2/mms/query/spec/by/name` | 登记规格组 | `spec.SPEC_BY_NAME_PATH` |
 | `POST /giraffe/mms/material/goodsMaterialInfo` | 查素材 | `material.GOODS_MATERIAL_PATH` |
@@ -101,7 +96,7 @@
 | 商品级 | `market_price_in_yuan` | **元** | **str** |
 | SKU 级 | `spec` 单 SKU | **空字符串 `""`** | str |
 | SKU 级 | `spec` 多 SKU | **对象数组** | list[dict] |
-| `gallery[].type` | — | 1=主图 / 2=白底 | int，**必须 ≥1** |
+| `gallery[].type` | — | 1=主图 / 2=详情图 | int，**必须 ≥1** |
 
 **每条价格都有「分」和「元」两份，必须同时填**：
 - 只填分 → 显示成「1 分钱」
@@ -138,26 +133,18 @@ template_pid        按类目 + 属性变
 pid / vid / ref_pid 跨类目稳定（品牌 pid 恒为 5，哇爱 vid 恒为 14557）
 ```
 
-`_build_properties()` 三级兜底：
+`_build_properties()` 按以下顺序取值。
+
 1. `goods_properties` 显式透传
-2. `上架属性` + `property_map.json`
-3. 品牌单条兜底
+2. 用 `draco-ms/mms/template/mall` 返回的实时类目模板映射 `上架属性`
+3. 用 `property_map.json` 映射 `上架属性`
+4. 品牌单条兜底
 
-**映射表当前是手工维护的**，只覆盖两个类目。拼多多的类目属性查询接口**还没找到**（探了 10 个候选路径，都被会话过期挡住）。
+## 6. 详情图与独立装修
 
-## 6. 详情图：两条路，当前走克隆
+素材包先取电脑主图首张作为详情第一张，再接详情切片。保存商品时，`gallery[]` 的 `type=2` 元素用于正式提交的详情图数量校验。流水线从能读取实际尺寸的图片组装 `decorationDetail`，保存草稿后默认调用 `pdd.decorate.save_image_floors` 写详情页楼层。`PDD_DETAIL_VIA_DECORATION=0` 可关闭独立接口。装修结果写入报告的 `decoration_save`。
 
-**问题**：157 个字段里**没有可用的详情图字段**。
-
-已实测排除：
-- `goods_desc`（含完整 `<p style>` 格式与 CDN 地址）❌
-- `detail_gallery`（URL 数组/对象数组）❌
-- `gallery` ❌
-- `POST /glide/mms/goodsCommit/action/detail_gallery/update` → **纯 HTTP 404** ❌
-
-**前端行为**：详情图设为必填，编辑页点保存被校验拦住，根本不发请求。
-
-**当前方案**：`PublishOptions.clone_from` 走克隆
+同款铺货可用 `PublishOptions.clone_from` 继承源商品的详情图和素材，再局部更新。
 
 ```python
 # 给源商品 goods_id 就走「克隆 → 部分更新 → 提交」
@@ -166,7 +153,7 @@ clone_from=源商品 goods_id
 clone_commit_id=源提交单号    # 不带偶尔回 HTTP 500
 ```
 
-**另一条路：`pdd/decorate.py`（已实现，未接线）**
+装修保存接口的请求形态如下。
 
 ```python
 # POST /glide/forward/gorse/mms/goods/decoration/commit/save
@@ -175,30 +162,22 @@ clone_commit_id=源提交单号    # 不带偶尔回 HTTP 500
 
 实测样本：19 个楼层，全 `type=image`，一层一张。
 
-**但全仓库没有任何地方调用它**。如果想摆脱克隆依赖，下一步就是把它接进 pipeline。
-
 ## 7. 已证伪的假设（别重复踩）
 
 | 假设 | 结论 | 证据 |
 |---|---|---|
 | `anti-content` 必须带 | **不需要**。商品保存/提交实测不校验 | `commit.py:98` `48143` 那条 |
-| 详情图能塞进 `edit` 的某个字段 | **不行**，157 字段全排除 | 见第 6 节 |
+| `goods_desc` 能以 HTML 写入详情图 | `goods_desc` 是文字描述；详情图用 `gallery` 的 `type=2`，详情页楼层走装修 | 见第 6 节 |
 | `detail_gallery/update` 接口能写详情图 | **404**，不存在 | — |
 | 短标题改 `tiny_name` 就行 | **不行**，读的是素材中心 `type=4` 记录 | `commit.py:90` |
 | 类目属性报错就是属性填错 | **多半是商品状态异常**（被驳回的空壳） | `commit.py:83` `600123` |
-| 类目名 → cat_id 可以现查 | 会 `54001` 冷却，**固化成 JSON 更稳** | `category.py:9` |
 | 多 SKU 库存按总数均分 | 飞书每行有独立库存，**必须逐行取** | `pipeline._spec_row_index` |
 | 聚水潭编码 = 主编码 + 后缀 | **每个 SKU 独立编码**，不能拼 | 用户确认 |
 | 参考价 201 是 ×8 算的 | 那是**手填个例**，规则仍 ×8 | 用户确认 |
 
-## 8. 当前未接线的能力
+## 8. 属性联动
 
-| 能力 | 位置 | 状态 |
-|---|---|---|
-| 详情图楼层写入 | `pdd/decorate.py` | ✅ 实现完整，❌ 无调用 |
-| 类目属性匿名查询 | — | ❌ 接口未知，10 个候选路径全试过 |
-| 属性映射自动填充 | `pdd/data/property_map.json` | ⚠️ 手工维护，只覆盖 2 个类目 |
-| `property_map.json` 里的 `55533` | — | ⚠️ key 是 `template_module_id`，**真实 cat_id 待确认** |
+部分属性值依赖上一级选项。联动接口的抓包和接入状态见 [线上类目与属性说明](CATALOG-ATTR-ONLINE.md#35-属性联动接口已知但未接线)。
 
 ## 9. 调试手法
 
@@ -244,7 +223,7 @@ python -m pdd session launch-chrome -A 哇爱-旗舰店 --port 9223 # 拉起带�
 
 ## 10. 相关文档
 
-- `pdd/docs/README.md` —— 包内完整说明（1570 行）
-- `pdd/README.md` —— 快速上手
+- [拼多多接口手册](README.md)
+- [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)
 - 抓包样本：`_template.py` 的 `BASE_BODY`（157 字段完整结构）
 - 属性样本：`property_map.json` 的 `_meta.evidence`

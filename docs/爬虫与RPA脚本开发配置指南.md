@@ -1,6 +1,6 @@
 # 爬虫与 RPA 脚本开发配置指南
 
-适用于当前 `codex/taskhub-managed-update` 分支。读完可以在本机做一个最小浏览器任务，用 JSON 跑通，再把同一份参数交给 TaskHub Worker。公共接口的参数和调用示例见 [公共模块使用手册](公共模块使用手册.md)。
+先在本机用 JSON 跑通一个浏览器任务，再把同一份参数交给测试 Worker 验证调度。生产由 Docker Compose 运行 TaskHub Server 和 Web，独立 Windows Worker 执行业务。 [公共模块使用手册](公共模块使用手册.md) · [Docker 生产部署](TaskHub-Docker部署.md)
 
 ## 1. 先把业务步骤走一遍
 
@@ -132,7 +132,9 @@ register(JOB_NAME, run)
 
 ### 本机与 Worker 配置
 
-根 `.env` 存 `TASKHUB_BASE_URL`、`TASKHUB_TOKEN`、`DEVICE_ID` 和公共飞书、MySQL、接码等配置，平台目录 `.env` 存业务专用键。用对应的 `.env.example` 作模板。Server 和 Worker 分开时，使用 Worker 能访问的 Server 域名或内网地址。Server 的部署配置通常需要进启动进程环境，Windows Worker 会加载根 `.env`。
+Windows Worker 仓库根 `.env` 存 `TASKHUB_BASE_URL`、`TASKHUB_TOKEN`、`DEVICE_ID` 和公共飞书、MySQL、接码等配置，平台目录 `.env` 存业务专用键。用对应的 `.env.example` 作模板。`TASKHUB_BASE_URL` 填 Worker 能访问的生产 HTTPS 入口，`MYSQL_HOST` 填 Worker 能访问的业务 MySQL 内网地址。
+
+Server 和 Web 的环境变量由独立的 Compose 环境文件提供。Server 的任务、租约和运行批次持久化到 `taskhub_data` 卷中的 SQLite。MySQL 用于业务接码和商品结果写入，Redis 作为基础设施部署，TaskHub 当前尚未接入 Redis。
 
 同一台电脑的实例使用登记一致的 `DEVICE_ID`。在 TaskHub 的设备和店铺管理页配置匹配的设备、平台、子账号和允许登录设备。任务指定的设备只有符合这些约束才会领单。对需要 Chrome 界面的任务，Worker 应运行在目标账户的交互式 Windows 会话，Chrome 与 profile 对该账户可访问。
 
@@ -156,9 +158,9 @@ register(JOB_NAME, run)
 
 ### 三个平台的试跑区别
 
-- **抖店**在实际发布任务的 `payload` 顶层设 `"do_submit": false` 可跳过最终提交，仍可能登录、下载与上传。采用提供商品参数的入口时，可另外显式设 `"update_feishu": false`。旧记录 ID 路径有自己的回写行为，经飞书准备自动生成下游时也要核对最终参数。
-- **天猫**当前默认 `formal`。只核对登录、会话导出和类目页可设 `"skeleton_only": true`。设 `"submit_mode": "warehouse_draft"` 会真实保存仓库草稿。
-- **拼多多**任务级 `"dry_run": true` 配合 `"do_submit": false` 和 `"update_feishu": false` 用于看请求体，仍可能联网查类目和登记规格值。`"do_submit": false` 单独使用会创建草稿。兼容 CLI 的 `publish run --dry-run` 也可能落草稿。
+- **抖店**用提供商品参数的入口，在 `payload` 顶层同时设 `"do_submit": false` 和 `"update_feishu": false`。这会跳过最终提交和飞书回写，仍可能登录、下载与上传。仅凭记录 ID 的兼容入口仍有回写行为，飞书准备自动创建的抖店下游会移除 `do_submit`，恢复正式提交默认值。
+- **天猫**核对登录、会话导出和类目页时设 `"skeleton_only": true`。测试仓库草稿时设 `"submit_mode": "warehouse_draft"` 和 `"update_feishu": false`。仓库草稿会真实写入平台。示例和缺省模式均为 `formal`。
+- **拼多多**用商品参数路径，在任务 `payload` 顶层设置 `"mode": "once"`、`"dry_run": true`、`"do_submit": false` 和 `"update_feishu": false` 查看请求体，仍可能联网查类目和登记规格值。单独使用 `"do_submit": false` 或使用兼容 CLI 的 `publish run --dry-run` 可能保存草稿。
 
 ### 排查时先看哪一步
 

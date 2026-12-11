@@ -1,5 +1,7 @@
 # 应用运行日志（common.runlog）
 
+生产时先区分 Docker Server 日志和执行设备上的应用日志。Docker Server 默认将文件保存于容器 `/var/log/taskhub` 的 `taskhub_logs` 卷。可通过对应项目的 `docker compose logs server` 查看控制台日志，保留现有 Compose 项目名、环境文件和编排参数。Worker 的原始任务日志在执行机器本地，通过后台「任务管理 → 执行记录」可看已按批次回传的日志。 [日志卷与生产运维](../../docs/TaskHub-Docker部署.md)
+
 ## 行为
 
 - 每次 `apps.run_job` / 应用 `ensure_run_log(JOB_NAME)`：写一个新文件

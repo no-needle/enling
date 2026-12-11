@@ -1,21 +1,38 @@
 # TaskHub 批次更新
 
-本页的 SSH 用于目标机器拉取 Git `origin`。中枢远程登录 Windows 设备的配置另见 [虚拟内网与 Windows SSH 接入手册](虚拟内网与Windows-SSH接入.md)。
+生产环境由 Docker Compose 运行 Server 和管理前端，由宿主机代理重建镜像，独立的 Windows Worker 通过本机计划任务重启。首次部署、代理配置和镜像恢复按 [TaskHub 生产部署与运维](TaskHub-Docker部署.md#5-用更新并重启升级-docker-server) 执行。
 
-管理员从「设备管理 → 更新并重启」选择 Worker，并填写 Server 和各 Worker 的本机代码目录、重启计划任务名称。上一次批次的配置可在窗口中重新使用。
+更新时，Docker 宿主机代理和参与更新的 Worker 分别使用其运行账号通过 SSH 拉取各自的 Git `origin`。远程登录 Worker 使用入站 SSH，对应公钥单独配置。 [虚拟内网与 Windows SSH 接入手册](虚拟内网与Windows-SSH接入.md)
 
-## 本机设置
+## 接入 Windows Worker
 
-- 首次部署需要手动更新 Server、Worker 和管理前端。
-- 每台 Windows 主机预先注册可按需运行的重启计划任务，用独立进程重启本机托管的服务。例如，已使用 NSSM 托管时，可让计划任务运行固定脚本重启对应 Windows 服务。首次接入应使用实际服务账号验收启动和重启权限。
-- 使用服务运行账号验证 SSH 免密访问。origin 使用 SSH。网页填写的目录须与当前服务代码目录一致。工作区有本地改动仍可预检，快进会覆盖本地文件时停止更新。
-- Server 和 Worker 的进程环境各自设置 TASKHUB_UPDATE_RESTART_TASK，值为本机重启计划任务名称。网页需填写同一个名称。TASKHUB_UPDATE_BRANCH 指定允许更新的远端分支，默认 main。
-- 参与更新的 Worker 分别设置 TASKHUB_UPDATE_WORKER_KEY。Server 设置 TASKHUB_UPDATE_WORKER_KEYS，值为设备 ID 到设备专用密钥的 JSON 对象。每个密钥至少 24 字符，应使用随机值，经 HTTPS 传输。私钥和这些配置均留在本机。
-- Server 重启后须打开同一个 SQLite 数据库。若部署使用预构建的前端或新版本需要安装依赖，由对应机器的受控重启计划任务执行这些步骤。
+1. 在 Worker 上用运行 Scheduler 的账号验收 Git SSH。`origin` 使用 SSH 地址，该账号的私钥和已核验的 `known_hosts` 保存在本机。检查配置的发布分支可免交互访问。
+2. 在 Windows 任务计划程序中注册可按需运行的重启任务，给实际运行 Scheduler 的账号查询和运行权限。计划任务启动独立进程，用固定脚本重启本机 Worker。需要操作 Chrome 时，在实际操作桌面的 Windows 用户会话中启动 Worker。现有 NSSM 托管可以沿用重启服务的脚本。
+3. 在 Worker 进程环境中设置 `TASKHUB_UPDATE_RESTART_TASK`，填写注册的任务名及其路径（如 `\TaskHub\RestartWorker`）。`TASKHUB_UPDATE_BRANCH` 与宿主机代理一致，默认 `main`。设置 `TASKHUB_UPDATE_WORKER_KEY` 为该设备专用的随机密钥，至少 24 字符。
+4. 在 Server 的 Compose 环境文件中设置 `TASKHUB_UPDATE_WORKER_KEYS`，内容为设备 ID 到对应更新密钥的 JSON 对象。按总手册重新加载 Server 容器配置，再重启已运行的 Worker 以读取配置。Worker 经 TaskHub HTTPS 入口访问更新接口，真实密钥只保存在部署机器。
+
+可在 Worker 代码目录中使用实际运行账号检查分支和计划任务，将示例分支与任务名替换为本机配置。
+
+```powershell
+git -c 'core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=10' ls-remote --exit-code origin refs/heads/main
+schtasks.exe /Query /TN '\TaskHub\RestartWorker'
+```
+
+在测试窗口执行一次计划任务，确认它能重启 Worker。新版本运行需要安装依赖时，把相应步骤放到本机受控重启脚本中。
+
+## 发起批次
+
+使用具有 `user:admin` 和 `role:admin` 权限的管理端账号登录，在「设备管理 → 更新并重启」确认 Docker 宿主机代理在线且显示当前镜像的 Git 版本。选择 Worker 后，为每台设备填写 Scheduler 实际使用的仓库根目录和计划任务名称。弹窗可复用上一批配置，也可仅更新 Docker Server。Docker 宿主机工作区须干净，Worker 本地无冲突的改动可保留。Git 快进会覆盖 Worker 本地文件时，更新停止并报告该设备。
+
+Server 暂停两个本地队列的新领取，等待在跑任务结束。选中的 Worker 先更新和重启，随后宿主机重建 Server 与 Web。Server 从原 `taskhub_data` 卷的 SQLite 库恢复批次，在核验镜像及 Worker 运行版本后开放领单。MySQL 业务库和 Redis 数据服务独立运行。
+
+## 原生 Windows Server 兼容
+
+已有原生 Windows Server 可沿用本地更新方式。为 Server 进程配置它自己的 `TASKHUB_UPDATE_RESTART_TASK`、SSH `origin`、发布分支和 Worker 密钥表，在弹窗额外填写 Server 仓库根目录与重启任务。Server 重启后应继续打开原 `TASKHUB_DB_PATH`。原生部署如有前端构建或依赖安装，由本机受控重启脚本处理。
 
 ## 测试要点
 
 1. 让两台测试 Worker 各领一条任务，同时保留排队和计划任务。启动更新，确认两个队列停止分发，旧任务能续租、回报并自然结束。
-2. 分别模拟设备离线、本地文件冲突、分支无法快进、SSH 失败和重启权限不足。确认页面能看到故障及相关设备。另验证无冲突的本地改动和未跟踪文件会保留。预检阶段可以结束维护，开始更新后须完成版本核验才能恢复领单。
-3. 准备一个测试提交，确认全部选中的 Worker 先重启并上报相同版本，Server 最后重启。Server 恢复后，批次状态仍可见，Worker 再次报告版本后才能恢复取单。
+2. 分别模拟宿主机代理离线、Docker 工作区有改动、Worker 离线、本地文件冲突、分支无法快进、SSH 失败和重启权限不足。确认页面能看到故障阶段及相关设备。验证 Worker 上无冲突的本地改动和未跟踪文件会保留。预检阶段可以结束维护，开始更新后须完成版本核验才能恢复领单。
+3. 准备一个测试提交，确认全部选中的 Worker 先重启并报告目标版本，再重建 Server 和 Web。经 Web 访问 `/health` 应返回目标 `revision`。Server 恢复后批次状态仍可见，选中的 Worker 再次报告版本后即可恢复领单。
 4. 使用网关口令尝试启动更新，应该返回拒绝。用其他设备的更新密钥轮询也应失败。修改网页目录或任务名称时，应被本机校验拒绝。

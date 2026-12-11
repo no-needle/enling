@@ -1,12 +1,18 @@
-# taskhub_server — 双队列调度网关（MVP）
+# TaskHub 双队列调度网关
 
-本仓 **FastAPI + SQLite** 实现：
+Docker Compose 运行 FastAPI Server 和 Nginx 管理前端。Server 将任务、租约、权限和更新批次保存到 `taskhub_data` 卷中的 SQLite `hub.db`。MySQL 供 Worker 业务访问，Redis 作为独立数据服务运行，当前 Server 和 Worker 均未接入。生产安装、HTTPS 入口、数据服务、外置 Windows Worker 和批次更新见 [TaskHub 生产部署与运维](../docs/TaskHub-Docker部署.md)。
+
+本地测试用隔离的 SQLite 和本地网关。各环境的配置与存储边界见 [开发与生产环境边界](../docs/开发与生产环境边界.md)。
+
+队列和管理接口如下。
 
 | 队列 | 路径 | 谁用 |
 |------|------|------|
 | 渠道队列（兼容） | `/tasks/*`、`/task-statuses`、`/task-status` | 旧 channel+shop 商品单；`take_task` / `mode=loop` |
 | 任务队列（多脚本） | `/dispatch/next`、`/dispatch/ack` | `python -m scheduler` |
 
+| 功能 | 路径 | 谁用 |
+|------|------|------|
 | 管理 | `/api/admin/*` | Vue 管理页（JWT 或网关 Token） |
 | 登录 / IAM | `/api/auth/*`、`/api/admin/iam/*` | JWT 登录、用户/角色权限配置 |
 | 实时推送 | `WS /api/ws?token=` | 任务状态变更 |
@@ -16,9 +22,11 @@
 先在管理页 **应用** 登记可调度脚本（`job_name` / 默认参数 / env_packages），创建任务时**必须选择已启用应用**。  
 还可指定：定时计划（立即 / 定点一次 / cron）、优先级、是否指定设备、payload 任务参数。
 
-与现有 [`common/taskhub`](../common/taskhub/client.py) 客户端路径、字段对齐；**不替代**现网远程网关，本地把 `TASKHUB_BASE_URL` 指过来即可联调。
+`common.taskhub` 客户端通过 `TASKHUB_BASE_URL` 选择目标网关。本地联调指向本机，生产 Worker 指向 Compose 对外的 HTTPS 入口。渠道任务导入仍需访问独立旧网关时，部署配置中填写 `TASKHUB_LEGACY_BASE_URL` 和 `TASKHUB_LEGACY_TOKEN`。 [TaskHub 客户端](../common/taskhub/client.py)
 
-## 启动后端
+## 本地运行后端
+
+以下命令在仓库根目录执行，也可用于已有的原生 Windows 兼容环境。已有环境沿用它的监听地址和 `TASKHUB_DB_PATH`。
 
 ```bash
 pip install -r requirements.txt
@@ -27,7 +35,7 @@ python -m taskhub_server
 # 可选：--port 8088 --reload
 ```
 
-环境变量：
+后端进程读取以下环境变量。生产编排传入的配置以总手册为准。
 
 | 变量 | 说明 |
 |------|------|
@@ -35,8 +43,9 @@ python -m taskhub_server
 | `TASKHUB_JWT_SECRET` | 管理端 JWT 密钥（生产必改） |
 | `TASKHUB_JWT_EXPIRE_SEC` | JWT 有效期秒，默认 7 天 |
 | `TASKHUB_ADMIN_USER` / `TASKHUB_ADMIN_PASSWORD` | 首次空库默认管理员，默认 `admin` / `admin123` |
-| `TASKHUB_DB_PATH` | SQLite 路径，默认 `taskhub_server/data/hub.db` |
+| `TASKHUB_DB_PATH` | SQLite 路径，本地默认 `taskhub_server/data/hub.db`，Compose 中为 `/var/lib/taskhub/hub.db` |
 | `TASKHUB_SEED` | 默认 `1`：空库写入示例任务；`0` 关闭 |
+| `TASKHUB_LEGACY_BASE_URL` / `TASKHUB_LEGACY_TOKEN` | 管理端从独立旧渠道队列导入商品时使用 |
 | `TASKHUB_HOST` / `TASKHUB_PORT` | 监听地址 |
 | `TASKHUB_LEASE_SECONDS` | 领取租约秒数（默认 600）；超时未 ack 回收为「排队中」 |
 | `TASKHUB_MAX_RUN_SECONDS` | 单次执行最长占用（默认至少 7200，且 ≥ 6×租约）；超时拒绝续租并强制回收，避免挂死占设备 |
@@ -58,11 +67,11 @@ python -m taskhub_server
 
 心跳：`POST /api/heartbeat/device`（设备在线）+ `POST /api/heartbeat/rpa`（RPA 服务）；`python -m scheduler` 会双报。管理端「设备」页展示在线状态。
 
-## 启动前端
+## 本地运行前端
 
 ```bash
 cd web/taskhub-admin
-npm install
+npm ci
 npm run dev
 # http://127.0.0.1:5173 ，Vite 代理到 8088
 ```
@@ -71,7 +80,9 @@ npm run dev
 
 总览页填写渠道和店铺，点击「取任务」即可批量导入该店铺的排队商品。导入接口 `POST /api/admin/product-tasks/import` 需要渠道队列和任务队列的写权限。缺少飞书记录 ID 的商品留在原队列。导入后由 Worker 从 `/dispatch/next` 领取，执行状态在「任务管理」查看。
 
-## Worker 联调
+## 可选的 MeshCentral 远程桌面
+
+单独部署 MeshCentral，在 Windows Worker 上接入 Mesh Agent。生产 Docker Server 启用此功能时，需要构建带 Node.js、可信 CA 和 `meshctrl.js` 的镜像，并为容器配置 MeshCentral 环境。 [TaskHub 生产部署与运维](../docs/TaskHub-Docker部署.md) · [MeshCentral 与 Agent 接入](../README.md)
 
 管理端「设备管理」可填写 MeshCentral 节点 ID。Server 进程设置
 `TASKHUB_MESH_URL` 为浏览器可以访问的 HTTPS 地址后，拥有设备读取和管理权限的
@@ -86,6 +97,10 @@ Server 需设置 `TASKHUB_MESHCTRL_PATH`，并通过 `MESHCTRL_TOKEN` 或
 跨站部署还要检查会话 Cookie 的 SameSite 设置和浏览器的第三方 Cookie 策略。
 TaskHub 心跳与 Mesh Agent 连通性分别由各自服务维护。
 
+## Worker 本地联调
+
+在 Worker 仓库根目录运行以下命令。生产环境把示例 URL 换成部署入口的 HTTPS 地址，网关令牌与服务端一致。
+
 ```bash
 # 根 .env
 # TASKHUB_BASE_URL=http://127.0.0.1:8088
@@ -98,5 +113,5 @@ python -m scheduler --max-tasks 1 --once-empty-exit
 ## 单测
 
 ```bash
-python -m pytest tests/test_taskhub_server_api.py tests/test_taskhub_auth_rbac_ws.py tests/test_taskhub_queue_mode.py -q
+python -m pytest tests/test_taskhub_lease_and_ack.py tests/test_managed_update.py -q
 ```

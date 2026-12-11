@@ -1,6 +1,6 @@
 # common — 公共能力
 
-与业务库（`doudian/` 等）、任务入口（`apps/`）分离。
+公共模块供业务库（如 `doudian/`）及任务入口（`apps/`）复用。生产由独立 Windows Worker 执行业务，通过 Web 的 HTTPS 入口访问 Docker 中的 TaskHub Server，并在需要时连接 MySQL 业务库。TaskHub 的调度状态仍在 Server 的 SQLite 卷中，Redis 基础设施当前尚未接入 TaskHub。 [Docker 生产部署](../docs/TaskHub-Docker部署.md)
 
 开发时可按业务场景查阅 [公共模块使用手册](../docs/公共模块使用手册.md)，其中包括主要接口、配置及用法。
 
@@ -10,14 +10,14 @@
 | 浏览器 | `from common.browser import …` | `python -m common.browser …` |
 | MySQL | `from common.db import …` | — |
 | 云码打码 | `from common.jfbym import JfbymClient` | — |
-| 任务队列 | `from common.taskhub import TaskHubClient`；临时过渡见 `查看队列`/`取任务` | — |
+| 任务队列 | `from common.taskhub import TaskHubClient`；影刀兼容入口包括 `查看队列` 和 `取任务` | — |
 | 环境变量 | `from common.envload import load_envs` | — |
 | 运行日志 | `from common.runlog import ensure_run_log, get_logger` | — |
 
-## 分层 `.env`
+## Worker 分层 `.env`
 
 ```text
-仓库根 .env          # 仅公共：FEISHU_* / MYSQL_* / JFBYM_* / TASKHUB_*
+仓库根 .env          # 公共配置，如 FEISHU_* / MYSQL_* / JFBYM_* / FNYUNHAO_* / TASKHUB_* / DEVICE_ID
 doudian/.env         # DOUDIAN_*
 bianjie/.env         # BIANJIE_*
 ```

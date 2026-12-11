@@ -6,7 +6,7 @@ from types import SimpleNamespace
 # FastAPI TestClient：通过正常 HTTP 入口验证领取和续租。
 from fastapi.testclient import TestClient
 
-from taskhub_server.app import managed_update as update, store
+from taskhub_server.app import main as server_main, managed_update as update, store
 from taskhub_server.app.main import create_app
 from taskhub_server.app.routers.managed_update import retry
 
@@ -14,6 +14,7 @@ from taskhub_server.app.routers.managed_update import retry
 def test_update_drains_and_verifies_worker_after_server_restart(tmp_path, monkeypatch):
     monkeypatch.setenv("TASKHUB_SEED", "0")
     monkeypatch.delenv("TASKHUB_UPDATE_RESTART_TASK", raising=False)
+    monkeypatch.delenv("TASKHUB_UPDATE_DOCKER_KEY", raising=False)
     monkeypatch.setenv("TASKHUB_TOKEN", "test-gateway")
     monkeypatch.setenv("TASKHUB_UPDATE_WORKER_KEYS", '{"worker-a":"test-worker-key-longer-than-24"}')
     headers = {"X-Auth-Token": "test-gateway"}
@@ -92,3 +93,111 @@ def test_update_drains_and_verifies_worker_after_server_restart(tmp_path, monkey
         coordinator.tick(db)
         assert update.read(db.conn)["phase"] == "complete"
         assert client.get(address, headers=headers).json()["task_id"] == second["task_id"]
+
+
+def test_docker_update_waits_for_host_deploy_and_fresh_worker_report(tmp_path, monkeypatch):
+    """网关重启后仍关闭领单，直到宿主机和选中 Worker 均确认目标版本。"""
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    monkeypatch.setenv("TASKHUB_TOKEN", "test-gateway")
+    monkeypatch.setenv("TASKHUB_ADMIN_USER", "docker-test-admin")
+    monkeypatch.setenv("TASKHUB_ADMIN_PASSWORD", "test-password-for-docker")
+    monkeypatch.setenv("TASKHUB_UPDATE_DOCKER_KEY", "test-docker-key-longer-than-24")
+    monkeypatch.setenv("TASKHUB_UPDATE_WORKER_KEYS", '{"waai004":"test-worker-key-longer-than-24"}')
+    # 通过真实接口维护状态，手动推进 tick，避免后台循环影响断言顺序。
+    monkeypatch.setattr(server_main, "deployment_mode", lambda: "disabled")
+    previous = "b" * 40
+    target = "a" * 40
+    monkeypatch.setattr(update, "docker_revision", lambda: previous)
+    host = {"X-Auth-Token": "test-gateway", "X-Update-Key": "test-docker-key-longer-than-24"}
+    worker = {**host, "X-Update-Key": "test-worker-key-longer-than-24"}
+    host_url = "/api/managed-update/docker/poll"
+    worker_url = "/api/managed-update/poll"
+    admin_url = "/api/admin/managed-update"
+    address = "/dispatch/next?device_id=waai004&timeout=0"
+    path = tmp_path / "docker.db"
+
+    with TestClient(create_app(db_path=path)) as client:
+        db = client.app.state.db
+        login = client.post("/api/auth/login", json={
+            "username": "docker-test-admin", "password": "test-password-for-docker",
+        }).json()
+        admin = {"Authorization": f"Bearer {login['access_token']}"}
+        config = {"server": None, "workers": {"waai004": {"path": "repo", "service": "restart"}}}
+        assert client.get(admin_url, headers=admin).json()["deployment_mode"] == "docker"
+        assert client.post(admin_url, headers=admin, json=config).status_code == 409
+        assert client.post(host_url, headers=worker, json={}).status_code == 403
+        assert client.post(host_url, headers=host, json={}).json() == {}
+        batch = client.post(admin_url, headers=admin, json=config).json()["batch"]
+        with db.lock:
+            queued = store.create_dispatch_task(db.conn, job="doudian_publish")
+            db.conn.commit()
+
+        coordinator = update.Coordinator()
+        coordinator.tick(db)
+        command = client.post(host_url, headers=host, json={}).json()
+        assert command["batch"] == batch and command["action"] == "prepare"
+        assert command["version"] == previous
+        prepare = {"batch": batch, "command_id": command["command_id"], "report": "prepared", "target": target}
+        stale = {**prepare, "command_id": "expired"}
+        assert client.post(host_url, headers=host, json=stale).json() == command
+        assert client.post(host_url, headers=host, json=prepare).json() == {}
+        assert client.post(host_url, headers=host, json={}).json() == {}
+        worker_config = {"device": "waai004", "boot": "old", "version": previous}
+        assert client.post(worker_url, headers=worker, json=worker_config).json()["action"] == "prepare"
+        client.post(worker_url, headers=worker, json={**worker_config, "batch": batch, "report": "prepared"}).raise_for_status()
+        coordinator.tick(db)
+        assert client.post(host_url, headers=host, json={}).json() == {}
+        worker_restarted = {"device": "waai004", "boot": "new", "version": target}
+        client.post(worker_url, headers=worker, json=worker_restarted).raise_for_status()
+        coordinator.tick(db)
+        command = client.post(host_url, headers=host, json={}).json()
+        assert command["action"] == "apply" and command["target"] == target
+        assert client.get(address, headers=host).status_code == 204
+        deployed = {"batch": batch, "command_id": command["command_id"], "report": "deployed", "target": target}
+
+    monkeypatch.setattr(update, "docker_revision", lambda: target)
+    monkeypatch.setattr(server_main, "docker_revision", lambda: target)
+    with TestClient(create_app(db_path=path)) as client:
+        db = client.app.state.db
+        coordinator = update.Coordinator()
+        assert client.get("/health").json()["revision"] == target
+        coordinator.tick(db)
+        assert update.read(db.conn)["phase"] == "server_restart"
+        assert client.get(address, headers=host).status_code == 204
+        assert client.post(host_url, headers=host, json={**deployed, "target": previous}).status_code == 409
+        assert client.post(host_url, headers=host, json=deployed).json() == {}
+        coordinator.tick(db)
+        assert update.read(db.conn)["phase"] == "verify"
+        assert client.get(address, headers=host).status_code == 204
+        client.post(worker_url, headers=worker, json=worker_restarted).raise_for_status()
+        coordinator.tick(db)
+        assert update.read(db.conn)["phase"] == "complete"
+        assert client.get(address, headers=host).json()["task_id"] == queued["task_id"]
+
+
+def test_docker_preflight_failure_pauses_and_retries_with_a_new_command(tmp_path, monkeypatch):
+    """预检失败保持暂停，重试后旧回报不能改变新命令。"""
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    monkeypatch.setenv("TASKHUB_TOKEN", "test-gateway")
+    monkeypatch.setenv("TASKHUB_UPDATE_DOCKER_KEY", "test-docker-key-longer-than-24")
+    monkeypatch.setattr(server_main, "deployment_mode", lambda: "disabled")
+    monkeypatch.setattr(update, "docker_revision", lambda: "a" * 40)
+    host = {"X-Auth-Token": "test-gateway", "X-Update-Key": "test-docker-key-longer-than-24"}
+    url = "/api/managed-update/docker/poll"
+    with TestClient(create_app(db_path=tmp_path / "docker-failure.db")) as client:
+        db = client.app.state.db
+        batch = update.start(db.conn, None, {}, mode="docker")["batch"]
+        coordinator = update.Coordinator()
+        coordinator.tick(db)
+        first = client.post(url, headers=host, json={}).json()
+        feedback = {"batch": batch, "command_id": first["command_id"], "error": "Git fetch 失败"}
+        assert client.post(url, headers=host, json=feedback).json() == {}
+        assert update.read(db.conn)["phase"] == "blocked"
+        assert update.read(db.conn)["error"] == "Git fetch 失败"
+        assert update.paused(db.conn)
+        assert retry(SimpleNamespace(app=client.app))["phase"] == "drain"
+        coordinator.tick(db)
+        second = client.post(url, headers=host, json=feedback).json()
+        assert second["command_id"] != first["command_id"]
+        assert second["action"] == "prepare"
+        assert update.read(db.conn)["phase"] == "server_check"

@@ -2,18 +2,20 @@
 
 在飞书工作流中添加「发送 HTTP 请求」节点，可以用多维表格的商品记录创建 TaskHub 任务。Worker 先执行飞书数据准备，成功后再执行对应平台的上架任务。
 
+上线前确认飞书工作流能访问生产环境的 HTTPS 入口，已登记并启用对应应用，Worker 已在线且配置了读取多维表所需的飞书权限。 [TaskHub 生产部署与运维](TaskHub-Docker部署.md)
+
 ## 1. 配置 HTTP 请求节点
 
 | 配置项 | 填写方式 |
 | --- | --- |
 | 请求方法 | POST |
-| 请求地址 | `https://taskhub.waai.space/api/admin/dispatch-tasks` |
+| 请求地址 | 生产 HTTPS 入口加 `/api/admin/dispatch-tasks`，例如 `https://taskhub.waai.space/api/admin/dispatch-tasks` |
 | 请求参数（Params） | 留空 |
 | 请求头 | `Content-Type: application/json` |
 | 鉴权请求头 | `X-Auth-Token` 填 TaskHub Server 的网关口令。也支持 `Authorization: Bearer <JWT>`，登录账号需具备 `dispatch:write` 权限。选择一种即可。 |
 | 请求体（Body） | 选择 JSON，按以下示例填写 |
 
-截图中的 `https://hub.waai.space/tasks` 是旧渠道队列入口。要直接在新 TaskHub 的「任务管理」里创建任务，请使用上表的地址。网关口令放在请求头，避免出现在 URL、请求体和日志中。
+将示例中的域名换成实际部署域名。请求经过 Docker Web 的同源 API 代理，创建结果在「任务管理」中查看。`https://hub.waai.space/tasks` 是旧渠道队列，请按原有渠道流程使用。网关口令保存在请求头配置中，避免写入 URL、请求体或日志。
 
 ## 2. 填写 JSON 请求体
 
@@ -78,8 +80,9 @@
 | 现象 | 排查 |
 | --- | --- |
 | HTTP 400 | 查看响应 `detail`，检查应用是否启用、飞书记录 ID 是否有效、店铺和账号是否匹配、设备是否允许登录 |
-| HTTP 401 或 403 | 核对新 TaskHub 的鉴权配置和创建任务权限 |
+| HTTP 401 或 403 | 核对生产入口的网关令牌，或核对 JWT 有效期和 `dispatch:write` 权限 |
 | HTTP 422 | 检查请求体是否是 JSON，布尔值和数组是否按对应类型传入 |
+| 飞书无法连接生产入口 | 从飞书工作流运行侧核对域名可达性、HTTPS 证书和 `/api/` 转发 |
 | 创建成功后一直排队 | 检查设备是否在线，账号是否允许该 Worker 登录 |
 | 创建请求超时 | 先去任务管理确认同一记录是否已经入队，再决定是否重发，避免重复创建 |
 

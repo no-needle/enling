@@ -1,3 +1,4 @@
+<!-- 设备页的托管更新弹窗。按网关部署方式填写目标，通过轮询读取持久化批次进度。 -->
 <template>
   <el-button @click="open">更新并重启</el-button>
   <el-dialog
@@ -10,16 +11,49 @@
     @closed="stopRefresh"
   >
     <div class="update-body">
-      <!-- 配置：未在跑维护时展示 -->
-      <el-form v-if="!busy" label-position="top" class="update-form" @submit.prevent>
+      <el-alert
+        v-if="deployment.mode === 'disabled'"
+        type="warning"
+        :closable="false"
+        show-icon
+        title="Server 未启用托管更新"
+        description="Docker 部署需配置 TASKHUB_UPDATE_DOCKER_KEY 并启动宿主机更新代理；Windows 部署需配置 TASKHUB_UPDATE_RESTART_TASK。"
+      />
+      <section v-else-if="isDocker" class="update-section">
+        <header class="section-head">
+          <span class="section-title">Server</span>
+          <el-tag size="small" type="info">Docker</el-tag>
+          <el-tag size="small" :type="deployment.agentOnline ? 'success' : 'warning'">
+            {{ deployment.agentOnline ? '宿主机代理在线' : hostUpdateRunning ? '等待宿主机回报' : '宿主机代理离线' }}
+          </el-tag>
+          <code v-if="deployment.revision" class="target-code" :title="deployment.revision">
+            运行版本 {{ deployment.revision.slice(0, 12) }}
+          </code>
+        </header>
+        <p class="empty-hint">宿主机更新代理使用本机配置的仓库和 Compose 构建镜像，重建网关和管理端。</p>
         <el-alert
+          v-if="!busy && !deployment.revision"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="progress-alert"
+          title="请先部署带 Git 版本标识的 Server 镜像。"
+        />
+      </section>
+      <p v-if="restoreConfigOnRefresh && !refreshError" class="empty-hint">正在读取 Server 更新配置…</p>
+
+      <!-- 配置：未在跑维护时展示 -->
+      <el-form v-if="!busy && !restoreConfigOnRefresh && (isWindows || isDocker)"
+        label-position="top" class="update-form" @submit.prevent>
+        <el-alert
+          v-if="isWindows"
           type="info"
           :closable="false"
           show-icon
           class="field-tip"
-          title="「重启计划任务」是 Windows 任务计划程序里预先登记的任务名（须与本机 TASKHUB_UPDATE_RESTART_TASK 一致），用来在拉完代码后安全重启本机 Server/Worker 进程；不是业务 RPA 任务，也不是 TaskHub 里的「计划中」任务。"
+          title="请填写 Windows 任务计划程序里用于重启 Server 或 Worker 的任务名，并与各机器的 TASKHUB_UPDATE_RESTART_TASK 保持一致。"
         />
-        <section class="update-section">
+        <section v-if="isWindows" class="update-section">
           <header class="section-head">
             <span class="section-title">Server</span>
             <span class="section-hint">网关本机代码目录与 Windows 重启任务名</span>
@@ -99,7 +133,8 @@
               </el-row>
             </div>
           </div>
-          <p v-else class="empty-hint">未选 Worker 时只更新并重启 Server。</p>
+          <p v-if="!selected.length" class="empty-hint">未选 Worker 时只更新并重启 Server。</p>
+          <p v-else-if="isDocker" class="empty-hint">先更新所选 Worker，再重建 Server。版本核验通过后恢复领单。</p>
         </section>
       </el-form>
 
@@ -119,6 +154,9 @@
           show-icon
           class="progress-alert"
         />
+        <p v-if="state.server_mode === 'docker' && state.phase === 'server_restart'" class="empty-hint">
+          构建镜像和重建服务可能需要几分钟，连接恢复后本页会自动读取进度。
+        </p>
 
         <div v-if="state.running_tasks?.length" class="status-block">
           <div class="status-label">等待结束的任务</div>
@@ -170,16 +208,21 @@
       <div class="dialog-footer">
         <el-button v-if="canAbort" :disabled="saving" @click="submit('abort')">结束维护</el-button>
         <el-button v-if="state.phase === 'blocked'" :loading="saving" @click="submit('retry')">重试</el-button>
-        <el-button v-if="!busy" type="primary" :loading="saving" @click="start">暂停领单并更新</el-button>
+        <el-button v-if="!busy" type="primary" :loading="saving" :disabled="!canStart" @click="start">
+          暂停领单并更新
+        </el-button>
       </div>
     </template>
   </el-dialog>
 </template>
 
 <script setup>
+// Vue 的响应式状态驱动部署方式与进度展示，卸载钩子负责停止轮询。
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+// Element Plus 提供配置提示图标、提交错误消息和维护操作确认框。
 import { QuestionFilled } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+// 管理端 API 封装已有的登录认证和托管更新请求。
 import { managedUpdate } from '../api'
 
 defineProps({ devices: { type: Array, required: true } })
@@ -188,24 +231,37 @@ defineProps({ devices: { type: Array, required: true } })
 const DEFAULT_CODE_PATH = String.raw`D:\waai_automation`
 
 /** 表单项旁问号与顶部说明共用，避免和业务「计划任务」混淆。 */
-const restartTaskTip = 'Windows「任务计划程序」里用于重启本机服务的任务名，须与环境变量 TASKHUB_UPDATE_RESTART_TASK 一致；拉代码后由系统执行 schtasks /Run，不是 RPA/业务任务。'
+const restartTaskTip = '填写 Windows 任务计划程序里的任务名，并与本机 TASKHUB_UPDATE_RESTART_TASK 保持一致。更新代码后，系统通过 schtasks /Run 执行该任务。'
 const visible = ref(false)
 const saving = ref(false)
 const state = ref({})
+const deployment = ref({ mode: '', agentOnline: false, revision: '' })
 const refreshError = ref('')
 const server = reactive({ path: DEFAULT_CODE_PATH, service: '' })
 const selected = ref([])
 const configs = reactive(Object.create(null))
+const restoreConfigOnRefresh = ref(false)
 let timer
-let refreshing = false
+let statusRequest
 const labels = {
   drain: '等待任务结束', server_check: '检查 Server 仓库', prepare: '检查 Worker 仓库',
-  workers: '更新并重启 Worker', server_restart: '更新并重启 Server', verify: '核验 Worker 运行版本',
+  workers: '更新并重启 Worker', server_restart: '更新并重启 Server', verify: '核验运行版本',
   complete: '更新完成，已恢复领单', blocked: '更新暂停，领单仍关闭', aborted: '维护已结束',
 }
 const busy = computed(() => Boolean(state.value.phase && !['complete', 'aborted'].includes(state.value.phase)))
-const canAbort = computed(() => ['drain', 'prepare'].includes(state.value.phase)
-  || state.value.phase === 'blocked' && ['drain', 'prepare'].includes(state.value.resume_phase))
+const isDocker = computed(() => deployment.value.mode === 'docker')
+const isWindows = computed(() => deployment.value.mode === 'windows')
+// 代理执行 Git 或 Docker 时暂停轮询，用阶段提示替代普通的离线状态。
+const hostUpdateRunning = computed(() => isDocker.value && ['server_check', 'server_restart'].includes(state.value.phase))
+// 与发起更新接口的前置检查一致，避免用过期的状态发起维护。
+const canStart = computed(() => !busy.value && !restoreConfigOnRefresh.value && !refreshError.value && (
+  isWindows.value || isDocker.value && deployment.value.agentOnline && Boolean(deployment.value.revision)
+))
+const canAbort = computed(() => {
+  // Docker 预检只检查并拉取仓库引用，宿主机尚未收到重建命令，可以结束维护。
+  const stage = state.value.phase === 'blocked' ? state.value.resume_phase : state.value.phase
+  return ['drain', 'prepare'].includes(stage) || (state.value.server_mode === 'docker' && stage === 'server_check')
+})
 const phaseTagType = computed(() => {
   const phase = state.value.phase
   if (phase === 'complete') return 'success'
@@ -234,28 +290,43 @@ watch(selected, (ids) => {
 })
 
 async function refresh() {
-  if (refreshing || saving.value) return
-  refreshing = true
+  if (statusRequest || saving.value) return
+  const request = managedUpdate('status')
+  statusRequest = request
   try {
-    state.value = await managedUpdate('status')
+    const result = await request
+    if (statusRequest !== request) return
+    if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('更新状态接口响应无效')
+    // 只有状态接口提供部署健康信息。旧版 Windows 服务没有部署方式字段，仍可沿用原表单。
+    deployment.value = {
+      mode: result.deployment_mode ?? 'windows',
+      agentOnline: result.docker_agent_online,
+      revision: result.server_revision,
+    }
+    state.value = result
     refreshError.value = ''
+    // 初次成功读到批次时恢复上次填写的配置，之后轮询保留当前编辑内容。
+    if (restoreConfigOnRefresh.value) {
+      restoreConfigOnRefresh.value = false
+      if (isWindows.value) Object.assign(server, withDefaultPath(result.server || server))
+      selected.value = Object.keys(result.workers || {})
+      for (const id of selected.value) {
+        Object.assign(configFor(id), withDefaultPath(result.workers[id]?.config || configs[id]))
+      }
+    }
   } catch {
-    refreshError.value = '暂时无法读取更新进度，后台将继续重试。'
+    if (statusRequest === request) refreshError.value = '暂时无法读取更新进度，页面会自动重试。'
   } finally {
-    refreshing = false
+    if (statusRequest === request) statusRequest = null
   }
 }
 
-async function open() {
-  visible.value = true
-  await refresh()
-  Object.assign(server, withDefaultPath(state.value.server || server))
-  selected.value = Object.keys(state.value.workers || {})
-  for (const id of selected.value) {
-    Object.assign(configFor(id), withDefaultPath(state.value.workers[id]?.config || configs[id]))
-  }
+function open() {
   stopRefresh()
-  if (visible.value) timer = setInterval(refresh, 3000)
+  restoreConfigOnRefresh.value = true
+  visible.value = true
+  void refresh()
+  timer = setInterval(refresh, 3000)
 }
 
 function stopRefresh() {
@@ -263,6 +334,8 @@ function stopRefresh() {
 }
 
 async function submit(action, body) {
+  // 提交前发出的状态请求可能晚到，丢弃旧快照以保留最新的批次阶段。
+  statusRequest = null
   saving.value = true
   try {
     state.value = await managedUpdate(action, body)
@@ -270,6 +343,7 @@ async function submit(action, body) {
     ElMessage.error(error.response?.data?.detail || '更新操作失败')
   } finally {
     saving.value = false
+    if (visible.value) void refresh()
   }
 }
 
@@ -287,8 +361,14 @@ async function confirmStopped(task) {
 }
 
 async function start() {
-  const workers = Object.fromEntries(selected.value.map((id) => [id, configFor(id)]))
-  if ([server, ...Object.values(workers)].some(({ path, service }) => !path || !service)) {
+  if (!canStart.value) return
+  const mode = deployment.value.mode
+  const workers = Object.fromEntries(selected.value.map((id) => [id, { ...configFor(id) }]))
+  // Docker Server 的仓库与 Compose 参数由宿主机管理，接口约定此处传 null。
+  const serverTarget = isWindows.value ? { ...server } : null
+  const windowsTargets = Object.values(workers)
+  if (serverTarget) windowsTargets.push(serverTarget)
+  if (windowsTargets.some(({ path, service }) => !path || !service)) {
     ElMessage.warning('请填写所有选中机器的代码目录和重启计划任务')
     return
   }
@@ -297,7 +377,11 @@ async function start() {
   } catch {
     return
   }
-  await submit('start', { server, workers })
+  if (!canStart.value || deployment.value.mode !== mode) {
+    ElMessage.warning('更新条件已变化，请查看当前状态')
+    return
+  }
+  await submit('start', { server: serverTarget, workers })
 }
 
 onUnmounted(stopRefresh)

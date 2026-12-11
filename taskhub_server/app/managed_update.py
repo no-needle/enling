@@ -2,6 +2,12 @@
 
 # json：单批次进度与设备反馈在 SQLite 原子提交。
 import json
+# os：读取管理员在本机设置的更新入口。
+import os
+# pathlib：读取构建镜像时落盘的提交标识。
+from pathlib import Path
+# re：只接受完整的 Git 提交标识。
+import re
 # time：阶段超时。
 import time
 # uuid：进程和批次标识。
@@ -9,6 +15,24 @@ from uuid import uuid4
 
 from common.taskhub import deploy_local
 from . import store, task_logs
+
+
+def deployment_mode():
+    """Docker 交给宿主机执行，Windows 交给本机计划任务。"""
+    if len(os.getenv("TASKHUB_UPDATE_DOCKER_KEY", "").strip()) >= 24:
+        return "docker"
+    if os.getenv("TASKHUB_UPDATE_RESTART_TASK", "").strip():
+        return "windows"
+    return "disabled"
+
+
+def docker_revision():
+    """读取在镜像构建时写入的 Git 提交，进程环境不能替换此标识。"""
+    try:
+        revision = (Path(__file__).resolve().parents[2] / ".build-revision").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return ""
+    return revision if re.fullmatch(r"[0-9a-f]{40}", revision) else ""
 
 
 def read(conn):
@@ -69,11 +93,11 @@ def phase(state, name):
     state.update(phase=name, since=time.time(), error="")
 
 
-def start(conn, server, workers):
+def start(conn, server, workers, *, mode="windows"):
     if paused(conn):
         raise ValueError("已有更新批次处于维护状态")
     state = {
-        "batch": uuid4().hex, "server": server,
+        "batch": uuid4().hex, "server": server, "server_mode": mode,
         "workers": {key: {"config": config, "status": "等待"} for key, config in workers.items()},
     }
     phase(state, "drain")
@@ -111,22 +135,66 @@ def worker_poll(conn, device, body):
     return {}
 
 
+def docker_poll(conn, body):
+    """向宿主机发出固定动作，只接受当前批次和当前动作的反馈。"""
+    state = read(conn)
+    command_id = state.get("docker_command_id")
+    stage = state.get("phase")
+    action = {"server_check": "prepare", "server_restart": "apply"}.get(stage)
+    if state.get("server_mode") != "docker" or not command_id or not action:
+        return {}
+    if stage == "server_restart" and state.get("docker_deployed"):
+        return {}
+
+    matches = body.batch == state["batch"] and body.command_id == command_id
+    if matches and body.error:
+        state["resume_phase"] = "drain" if stage == "server_check" else "workers"
+        phase(state, "blocked")
+        state["error"] = body.error
+        save(conn, state)
+        return {}
+    if matches and stage == "server_check" and body.report == "prepared":
+        if not re.fullmatch(r"[0-9a-f]{40}", body.target) or state.get("target", body.target) != body.target:
+            raise ValueError("Docker 宿主机预检返回的提交无效或与批次目标不一致")
+        state["target"] = body.target
+        phase(state, "prepare")
+        save(conn, state)
+        return {}
+    if matches and stage == "server_restart" and body.report == "deployed":
+        if body.target != state["target"]:
+            raise ValueError("Docker 宿主机部署回报与批次目标不一致")
+        state["docker_deployed"] = True
+        save(conn, state)
+        return {}
+    return {
+        "batch": state["batch"],
+        "command_id": command_id,
+        "action": action,
+        "target": state.get("target", ""),
+        "version": docker_revision(),
+    }
+
+
 class Coordinator:
-    """Server 仅在后台线程执行 Git，数据库锁只保护状态读写。"""
+    """维护批次，在后台执行 Windows 操作或等待 Docker 宿主机反馈。"""
 
     def __init__(self):
         self.boot = uuid4().hex
-        self.version = deploy_local.running_commit()
+        self.version = docker_revision() if deployment_mode() == "docker" else deploy_local.running_commit()
 
     def tick(self, db):
         action = None
         with db.lock:
             state = read(db.conn)
             current = state.get("phase")
+            docker = state.get("server_mode") == "docker"
             if current == "drain" and not running(db.conn):
                 phase(state, "server_check")
-                action = "prepare"
-            elif current == "server_check" and state.get("server_boot") != self.boot:
+                if docker:
+                    state["docker_command_id"] = uuid4().hex
+                else:
+                    action = "prepare"
+            elif current == "server_check" and not docker and state.get("server_boot") != self.boot:
                 action = "prepare"
             elif current == "prepare" and all(w["status"] == "已检查" for w in state["workers"].values()):
                 phase(state, "workers")
@@ -138,9 +206,15 @@ class Coordinator:
                     phase(state, "verify")
                 else:
                     phase(state, "server_restart")
-                    action = "restart"
-            elif current == "server_restart" and state.get("server_boot") != self.boot:
-                if self.version == state["target"]:
+                    if docker:
+                        state.update(docker_command_id=uuid4().hex, docker_deployed=False, server_boot=self.boot)
+                    else:
+                        action = "restart"
+            elif current == "server_restart" and (
+                state.get("docker_deployed") if docker else state.get("server_boot") != self.boot
+            ):
+                # 由宿主机确认两个服务就绪，再由新进程核验自己的镜像版本。
+                if self.version == state["target"] and state.get("server_boot") != self.boot:
                     phase(state, "verify")
                     state.update(server_restarted=True, server_boot=self.boot)
                     for item in state["workers"].values():
@@ -154,11 +228,14 @@ class Coordinator:
                 for w in state["workers"].values()
             ):
                 phase(state, "complete")
-            elif current in {"drain", "prepare", "workers", "server_restart", "verify"}:
+            elif current in {"drain", "prepare", "workers", "server_restart", "verify"} or (
+                docker and current == "server_check"
+            ):
                 failures = [key for key, w in state["workers"].items() if w["status"] == "失败"]
-                if not failures and time.time() - state["since"] < 600:
+                timeout = 1800 if docker and current in {"server_check", "server_restart"} else 600
+                if not failures and time.time() - state["since"] < timeout:
                     return
-                state["resume_phase"] = current
+                state["resume_phase"] = "drain" if current == "server_check" else current
                 phase(state, "blocked")
                 state["error"] = ("设备更新失败：" + "、".join(failures)) if failures else "阶段等待超时，请查看在跑任务和设备状态"
             else:

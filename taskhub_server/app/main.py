@@ -12,9 +12,6 @@ from contextlib import asynccontextmanager
 # logging：tick 异常。
 import logging
 
-# os：仅在本机注册重启任务后启用更新协调器。
-import os
-
 # pathlib：临时测试库。
 from pathlib import Path
 
@@ -28,7 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import store, task_logs
 from .db import Database
 from .events import get_event_hub
-from .managed_update import Coordinator, paused as update_paused
+from .managed_update import Coordinator, deployment_mode, docker_revision, paused as update_paused
 from .seed import maybe_seed
 from .server_log import capture_server_log
 from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, settings_api, tasks, ws
@@ -87,7 +84,7 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
 
         update_tick = (
             asyncio.create_task(update_loop())
-            if os.getenv("TASKHUB_UPDATE_RESTART_TASK", "").strip() else None
+            if deployment_mode() != "disabled" else None
         )
         try:
             yield
@@ -137,7 +134,8 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
 
     @app.get("/health")
     def health():
-        return {"ok": True}
+        revision = docker_revision()
+        return {"ok": True, "revision": revision} if revision else {"ok": True}
 
     @app.middleware("http")
     async def log_dispatch_list(request: Request, call_next):

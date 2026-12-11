@@ -2,6 +2,12 @@
 
 面向 `syt.kwaixiaodian.com`（协作详情等）。**不做账密登录**：浏览器登录后导入 Cookie → Session 落盘，再调业务接口（对齐 `bianjie` / `doudian`）。
 
+## 生产运行
+
+在独立 Windows Worker 的仓库根目录安装依赖，将业务配置写入 `kwaixiaodian/.env`。在 Worker 本机登录生意通并导入 Cookie，协作视频列表使用该 Worker 的 Session 文件直接请求平台。
+
+TaskHub 服务、管理前端、MySQL 和 Redis 由生产 Docker Compose 编排。生意通客户端的 Cookie 导入和协作查询使用本地会话与平台 HTTP 接口。部署与设备接入见 [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)。
+
 ## Session 文件
 
 | 项 | 说明 |

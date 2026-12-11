@@ -1,5 +1,11 @@
 # doudian — 抖店商家后台客户端
 
+## 生产运行
+
+在独立 Windows Worker 安装 Python 依赖和 Chrome，在仓库根 `.env` 配置 `TASKHUB_*`、`DEVICE_ID` 和业务共用凭据，在 `doudian/.env` 配置抖店业务参数。设备调度由 Worker 上的 `python -m scheduler` 领取 `doudian_publish` 任务。本机自动化 Chrome、会话文件和素材都由 Worker 使用。
+
+TaskHub 服务与管理前端由 Docker Compose 部署。Worker 可访问生产 MySQL 读取短信，并在正式上架成功后写入商品及规格结果。生产编排包含 Redis，当前抖店上架链路未直接连接 Redis。安装和设备接入见 [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)。
+
 ## 包内结构
 
 | 路径 | 范围 |
@@ -8,14 +14,12 @@
 | `publish/` | **仅上架**：流水线、采签/现签、飞书商品与素材 |
 | 后期其它能力 | 与 `publish/` 并列新建子包，勿混入 |
 
-## 分工（影刀 + 本包）
+## 无影刀入口与影刀兼容
 
-| 谁 | 做什么 |
-|----|--------|
-| **影刀** | 真实浏览器登录（短信/滑块/选店）；导出 Cookie；采集当次 `msToken` / `a_bogus` /（可选）`x-secsdk-csrf-token`、`__token` |
-| **本包** | CDP 判定登录态并同步 Session；自动拼 `appid/_bid/_lid/verifyFp`；编排上架步骤 |
-
-本包**不生成** `a_bogus` / `msToken`，也不做账密登录；短信/滑块/选店仍走影刀。
+| 入口 | 登录与签名来源 |
+|------|--------------|
+| **`doudian_publish` 任务** | 使用 Worker 本机自动化 Chrome 做登录与选店、同步 Session，并在同一发布页采签或页内现签。 |
+| **影刀兼容入口** | 可从影刀真实浏览器导入 Cookie，或注入临近调用采集的 `msToken` / `a_bogus` 等值。 |
 
 真实浏览器登录对照（影刀 process8）：[`LOGIN_YINGDAO.md`](./LOGIN_YINGDAO.md)。  
 无影刀完整上架设计：[`../../docs/superpowers/specs/2026-11-24-doudian-auto-publish-design.md`](../../docs/superpowers/specs/2026-11-24-doudian-auto-publish-design.md)。  
@@ -42,11 +46,11 @@
 
 ### 滑块 / 图形验证码
 
-检测到验证码时**阻塞等待人工**在已附着的 Chrome 完成验证（不自动过码）：
+自动化 Chrome 需要人工验证时，任务会在当前页面阻塞等待操作人处理。
 
 - 触发点：打开创建页、采签后、页内现签 / 接口返回文案含「滑块」「验证码」等
 - 等待中 stderr 提示；可选飞书 `FEISHU_WEBHOOK_ALERT` 通知
-- `DOUDIAN_CAPTCHA_WAIT=0` 关闭等待（检测到直接失败）；超时见 `DOUDIAN_CAPTCHA_WAIT_SECONDS`（默认 600）
+- `DOUDIAN_CAPTCHA_WAIT=0` 关闭人工等待；等待时限见 `DOUDIAN_CAPTCHA_WAIT_SECONDS`（默认 600）
 
 前置：
 - 根 `.env`：`FEISHU_APP_ID` / `FEISHU_APP_SECRET`（及可选 `MYSQL_*` / `TASKHUB_*` / Webhook）
@@ -56,18 +60,21 @@
 ```bash
 # 推荐 once：本地 JSON 或调度下发的 payload.task_params（默认会开浏览器并等待登录）
 python -m apps apps/jobs/doudian_publish.local.json
-python -m apps.doudian_publish --task-params-file path/to/task_params.json
-python -m apps.doudian_publish --record-id recXXXX
+python -m apps run doudian_publish --record-id recXXXX
 
 # 设备常驻（任意 job，含本任务 once）：根 .env 写 DEVICE_ID + TASKHUB_*
 python -m scheduler
 
-# 已登录调试 Chrome 时可跳过等待
-python -m apps.doudian_publish --skip-login --task-params-file ...
-
 # 兼容旧 CLI（内部转调 apps）；mode=loop 仅兼容商品队列自循环
 python -m doudian publish-auto --record-id recXXXX
 ```
+
+自动化 Chrome 已登录时，可在本地任务 JSON 的 `payload` 中设置 `ensure_login=false`，应用仍会核对店铺。
+
+### 上架试跑
+
+设备任务或本地任务 JSON 在 `payload` 顶层设置 `"do_submit": false`。按飞书记录试跑时也可运行 `python -m apps run doudian_publish --record-id recXXXX --dry-run`。试跑仍做浏览器和店铺校验、素材准备、真实传图及 `getSchema`，表单模型写在报告的 `model_path`，最终跳过 `addWithSchema`。无阻塞且未产生商品 ID 的试跑在 TaskHub 显示为「已跳过」。联调需避免飞书异常回写时，使用任务 JSON 并设置 `payload.update_feishu=false`。
+
 ## Session
 
 ```bash
@@ -88,7 +95,7 @@ CDP：未传时走全局默认（`CHROME_CDP` → `DOUDIAN_CHROME_CDP` → `http
 
 主入参 `task_params`（队列字段即可，对照 process47 用时补数）：
 
-- 素材：带「选择素材」关联 → 下载解压后读目录，**不**预写 `主图首图_*_路径`
+- 素材：带「选择素材」关联，下载解压后按文件名里的数字顺序取电脑和手机主图首张。详情以电脑主图首张开头，后面接「详情页切片-其他素材」目录中的图片。上游无需预写首图路径。
 - 规格：带「规格模版名称」→ 现查飞书规格表，**不**预写 `规格模板_list`
 - 属性：无「上架属性」时按「属性模版表」链接现查
 
@@ -191,11 +198,11 @@ python -m doudian product freight --with-name
 
 | 字段 | 来源 |
 |------|------|
-| Cookie | 影刀导入 |
+| Cookie | 自动化 Chrome 同步，或从影刀导入 |
 | `appid` / `_bid=ffa_goods` / `_lid` | 本包自动 |
 | `__token` | `/common/index/index` 或影刀 |
 | `verifyFp` / `fp` | Cookie `s_v_web_id` 或影刀 |
-| `msToken` / `a_bogus` | **仅影刀** |
+| `msToken` / `a_bogus` | 同一 Chrome 发布页采集或现签，也可由影刀注入 |
 | `X-TT-From-*` | 本包自动 |
 
 ## 环境变量

@@ -4,6 +4,12 @@
 
 仓库根目录安装依赖并配置 `.env`（见根目录 `.env.example`）。更完整的项目说明见根 [`README.md`](../../README.md)；风控见 [`docs/风控说明.md`](../../docs/风控说明.md)。
 
+## 生产运行
+
+在独立 Windows Worker 的仓库根目录安装依赖，将边界 BI 配置写入 `bianjie/.env`。需要从 Chrome 采集设备或导入会话时，在 Worker 本机操作。Session、设备库和浏览器数据均保存在该 Worker。
+
+TaskHub 服务和管理前端由 Docker Compose 部署。生产编排也包含 MySQL 和 Redis，边界 BI 客户端直接调用平台 HTTP 接口，登录和词根查询使用平台会话。部署与设备接入见 [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)。
+
 ## 环境变量（常用）
 
 | 变量 | 作用 |

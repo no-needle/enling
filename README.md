@@ -1,129 +1,44 @@
-# spider/p1 — 多业务库 + 公共能力 + 任务入口
+# TaskHub 多平台自动化
 
-从一条上架任务了解项目结构、各模块用法和技术栈，参见 [多平台自动化项目模块功能与使用手册](docs/模块功能与使用手册.md)。
+TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链。生产使用 **Docker Compose 部署 Server、管理端、MySQL 和 Redis**，独立 Windows Worker 在有授权的商家会话中执行浏览器任务。
 
-开发新任务时，可以从 [爬虫与 RPA 脚本开发配置指南](docs/爬虫与RPA脚本开发配置指南.md) 跑通本机练习，再用 [公共模块使用手册](docs/公共模块使用手册.md) 查已有接口。
+当前代码由 MySQL 承担 Worker 业务读写。TaskHub 的任务、租约、配置与执行批次仍写容器持久卷中的 SQLite。Redis 随生产数据服务部署，当前应用尚未接入 Redis。部署或备份时需要按各自的数据边界操作。
 
-容器启动、外置 Windows Worker、MySQL 和 Redis 数据服务及生产存储迁移，参见 [TaskHub Docker 部署与生产数据方案](docs/TaskHub-Docker部署.md)。
+## 从哪里开始
 
-异地 Windows Worker 加入虚拟内网、配置 SSH 公钥及验证中枢连接，参见 [虚拟内网与 Windows SSH 接入手册](docs/虚拟内网与Windows-SSH接入.md)。
-
-| 层 | 包 | 文档 |
-|----|------|------|
-| 业务库 | [`bianjie/`](bianjie/)、[`doudian/`](doudian/)、[`kwaixiaodian/`](kwaixiaodian/)、[`tmall/`](tmall/) | 各包 [`docs/`](doudian/docs/) |
-| 任务 | [`apps/`](apps/) | [apps/README.md](apps/README.md) |
-| 公共 | [`common/`](common/)（feishu / browser / db / jfbym / taskhub） | [common/README.md](common/README.md) |
-
-约定见 [`AGENTS.md`](AGENTS.md)。风控见 [`docs/风控说明.md`](docs/风控说明.md)。
+- **生产上线、数据服务、备份和恢复**见 [TaskHub 生产部署与运维](docs/TaskHub-Docker部署.md)。这是 Docker、MySQL 和 Redis 的统一部署入口。
+- **开发与生产的区别**见 [开发与生产环境边界](docs/开发与生产环境边界.md)，其中列明本地 SQLite 的用途和生产调度存储的切换条件。
+- **版本发布和设备维护**见 [批次更新](docs/TaskHub批次更新.md)。Docker Server 用宿主机代理重建镜像，Windows Worker 使用自己的计划任务。
+- **设备接入**见 [虚拟内网与 Windows SSH 接入手册](docs/虚拟内网与Windows-SSH接入.md)。从管理台直接看桌面时，继续看本页 MeshCentral 章节。
+- **运营建任务**见 [飞书工作流创建 TaskHub 任务](docs/飞书工作流创建TaskHub任务.md) 和 [任务节点与上下游协议](docs/任务节点与上下游协议.md)。
+- **开发新任务**见 [RPA 脚本开发配置指南](docs/爬虫与RPA脚本开发配置指南.md) 和 [公共模块使用手册](docs/公共模块使用手册.md)。想先了解各模块职责，可读 [项目模块总览](docs/模块功能与使用手册.md)。
+- **平台入口**可查 [抖店](doudian/docs/README.md)、[天猫](tmall/docs/PUBLISH.md)、[拼多多](pdd/docs/README.md)、[边界 BI](bianjie/docs/README.md) 和 [快手小店](kwaixiaodian/docs/README.md)。
 
 ## 仓库结构
 
-```text
-bianjie/ doudian/ kwaixiaodian/ tmall/   # 业务库
-apps/                                    # 可调度任务入口
-common/                                  # 公共能力
-  feishu/ browser/ db/ taskhub/
-scheduler/                               # 设备 Worker（拉任务执行）
-taskhub_server/                          # 双队列网关 + 管理 API
-web/taskhub-admin/                       # 调度管理前端（Vue3）
-tests/ docs/
-.env.example
-```
+- `deploy/docker/` 定义 Server、Web 镜像、MySQL/Redis 数据服务与宿主机更新代理。
+- `taskhub_server/` 提供队列、任务管理、设备、店铺、日志、权限和更新控制 API。
+- `web/taskhub-admin/` 提供 Vue 管理页面，容器生产环境通过 Nginx 同源访问 API。
+- `scheduler/` 是 Windows Worker 的常驻入口，负责设备心跳、领取、续租和回报。
+- `apps/` 封装可调度的飞书准备与上架任务。各平台目录保存登录、素材和业务接口实现。
+- `common/` 提供飞书、MySQL、浏览器、接码、日志和 TaskHub 客户端等公共能力。
 
-## 安装
+## 开发机本地联调
 
-```bash
-python -m pip install -r requirements.txt
-copy .env.example .env
-copy bianjie\.env.example bianjie\.env
-copy doudian\.env.example doudian\.env
-```
+本节用于开发和调试。生产启动及 MySQL、Redis 配置按[生产部署手册](docs/TaskHub-Docker部署.md)。
 
-- **根 `.env`**：只放公共（`FEISHU_*` / `MYSQL_*` / `JFBYM_*` / `TASKHUB_*` / `DEVICE_ID`）
-- **业务 `.env`**：如 `bianjie/.env`、`doudian/.env`（见各包 `.env.example`）
-- 加载：`common.envload.load_envs("doudian")`（先根后包）
+1. 在仓库根目录准备 Python 虚拟环境，用 `python -m pip install -r requirements.txt` 安装依赖。按[根配置模板](.env.example)填写本机 `.env`，再填实际使用平台的配置模板。真实的账号、Cookie、密钥和数据库文件留在运行设备。
+2. 在启动进程配置管理端和网关凭据，再用 `python -m taskhub_server --host 127.0.0.1 --port 8088` 启动本机网关。
+3. 在 `web/taskhub-admin/` 运行 `npm ci` 和 `npm run dev`。开发页面默认在 5173，代理到本地 8088。
+4. 本机 Worker 的 `TASKHUB_BASE_URL` 指向 `http://127.0.0.1:8088`，配置唯一的 `DEVICE_ID` 和匹配令牌，再运行 `python -m scheduler`。
 
-## TaskHub Server、Worker 与 MeshCentral 部署手册
+`python -m apps list` 可以查看已注册的任务。测试上架前按平台指南设置试跑模式，确认相应执行节点的实际参数。仓库的抖店和天猫上架示例可触发正式提交。
 
-适用环境为 Windows。示例 Server 为 10.1.0.4，Worker 为 10.1.0.25。替换文中的主机、目录和占位凭据。每套环境部署一套 TaskHub Server 和 MeshCentral，每台执行机器各运行一个 Worker 和 Mesh Agent。MeshCentral、Agent、数据库、证书与凭据在本机安装或保存。
+## MeshCentral 远程桌面
 
-### 1. 网络和运行环境
+需要在设备管理页查看桌面和快照时，在可达的主机部署 MeshCentral，每台 Windows Worker 安装对应的 Mesh Agent。生产 TaskHub Server 镜像需要另外提供 Node.js、受信任的 CA 和与 MeshCentral 版本匹配的 CLI。
 
-| 组件 | 测试端口与可达范围 |
-| --- | --- |
-| TaskHub Server | 18088，Worker 和前端代理可达 |
-| TaskHub 管理前端 | 5197，操作员浏览器可达 |
-| MeshCentral | 18443，操作员浏览器和 Worker 的 Agent 都须可达 |
-| Chrome CDP | 9222，仅 Worker 本机访问 |
-
-Server 安装 Git、Python 和 Node.js。Worker 安装 Git、Python 和业务需要的 Chrome。正式环境使用 HTTPS，反代需要支持 TaskHub /api/ws 和 MeshCentral 的 WebSocket。Agent 主动连接 MeshCentral，Worker 侧无需向操作员开放远程桌面端口。
-
-### 2. 部署 Server 和前端
-
-在 Server 仓库根运行：
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-New-Item -ItemType Directory -Force D:\TaskHubData | Out-Null
-```
-
-将以下配置放入 Server 服务启动脚本的进程环境：
-
-```powershell
-$env:TASKHUB_TOKEN = '<与 Worker 一致的网关口令>'
-$env:TASKHUB_JWT_SECRET = '<独立的随机签名密钥>'
-$env:TASKHUB_ADMIN_USER = 'admin'
-$env:TASKHUB_ADMIN_PASSWORD = '<首次部署的管理员密码>'
-$env:TASKHUB_DB_PATH = 'D:\TaskHubData\hub.db'
-$env:TASKHUB_SEED = '0'
-$env:TASKHUB_LEASE_SECONDS = '600'
-$env:TASKHUB_MAX_RUN_SECONDS = '7200'
-$env:TASKHUB_HEARTBEAT_TIMEOUT_SEC = '90'
-.\.venv\Scripts\python.exe -m taskhub_server --host 0.0.0.0 --port 18088
-```
-
-| 配置 | 说明 |
-| --- | --- |
-| TASKHUB_ADMIN_USER / TASKHUB_ADMIN_PASSWORD | 初始化空库时生效，已有账号从后台维护 |
-| TASKHUB_JWT_SECRET | 重启时保留原值，避免原有登录会话失效 |
-| TASKHUB_DB_PATH | 生产和测试分库，重启、升级后使用原数据库 |
-| TASKHUB_SEED | 0 关闭示例任务 |
-| TASKHUB_LEASE_SECONDS / TASKHUB_MAX_RUN_SECONDS | 租约秒数、单轮执行总上限 |
-| TASKHUB_LEGACY_BASE_URL / TASKHUB_LEGACY_TOKEN | 使用旧渠道队列时在 Server 配置 |
-
-先请求 http://127.0.0.1:18088/health，核对启动日志里的数据库路径和队列数量。登录后启用所需应用，配置店铺、登录账号及允许使用的设备。
-
-```powershell
-Set-Location D:\spider\p1\web\taskhub-admin
-npm ci
-npm run build
-```
-
-正式环境托管 dist，让 /api/ 同源转发至 Server，其中 /api/ws 开启 WebSocket 升级。浏览器页面路由回退到 index.html，API 路由优先匹配代理。测试可用 npm run dev。仓库 Vite 默认代理 8088，本示例用 18088 时需要同步修改测试代理目标，否则登录会报 HTTP 500。
-
-### 3. 部署 Worker
-
-每台 Worker 检出部署分支，按 Server 的方式安装 Python 依赖。在 **Worker 仓库根 .env** 或 Worker 服务进程环境写入：
-
-```dotenv
-DEVICE_ID=waai031
-TASKHUB_BASE_URL=https://<TaskHub服务地址>
-TASKHUB_TOKEN=<与Server一致的网关口令>
-SCHEDULER_HEARTBEAT_SECONDS=30
-CHROME_CDP=http://127.0.0.1:9222
-```
-
-内网联调可用 TASKHUB_BASE_URL=http://10.1.0.4:18088。每台 Worker 使用唯一设备 ID。飞书、MySQL、短信等共用凭据按根 .env.example 配置，平台专用项按对应业务包的示例配置。真实配置留在设备本机。抖店和天猫使用同一个自动化 Chrome profile；首次运行要验证服务账号能启动 Chrome 并登录。
-
-```powershell
-Set-Location D:\waai_automation
-.\.venv\Scripts\python.exe -m scheduler
-```
-
-日志显示「心跳已上报」后，在设备管理确认设备在线，再创建一条绑定设备的测试任务验证领取和回报。需要浏览器界面的 Worker 在实际操作桌面的 Windows 用户会话里托管。
-
-### 4. 部署 MeshCentral
+### 部署 MeshCentral
 
 先在受控的测试网络部署。联调版本是 MeshCentral 1.3.2。创建独立安装目录和持久化数据目录：
 
@@ -144,7 +59,7 @@ node .\node_modules\meshcentral\meshcentral.js --datapath D:\MeshCentral\meshcen
     "redirPort": 0,
     "mpsPort": 0,
     "wanOnly": true,
-    "allowedFramingOrigins": ["http://127.0.0.1:5197"],
+    "allowedFramingOrigins": ["https://taskhub.example.internal"],
     "sessionSameSite": "none"
   },
   "domains": {
@@ -174,20 +89,21 @@ Get-Service -Name 'Mesh Agent'
 
 3. 在 MeshCentral 中核对在线节点的主机和 IP，复制节点 ID。进入 TaskHub「设备管理 → 编辑」，把该 ID 填到「远程节点」。TaskHub 心跳与 Mesh Agent 在线是两项独立检查。
 
-### 5. 启用 TaskHub 内嵌远程桌面
+### 启用 TaskHub 内嵌远程桌面
 
-给 **TaskHub Server 进程**配置：
+生产用本机 Compose 扩展提供包含 Node.js 和 MeshCentral CLI 的 Server 镜像。下面的键必须实际进入 `server` 容器的环境，单独写在 Compose 插值文件里不会自动注入。示例容器路径按实际镜像或只读挂载配置。
 
-```powershell
-$env:TASKHUB_MESH_URL = 'https://10.1.0.4:18443'
-$env:TASKHUB_MESHCTRL_PATH = 'D:\MeshCentral\node_modules\meshcentral\meshctrl.js'
-$env:MESHCTRL_LOGINUSER = '<有设备分享权限的专用账号>'
-$env:MESHCTRL_LOGINPASS = '<专用账号密码>'
-# 测试实例使用自签证书时，指定已核验的 CA。
-$env:NODE_EXTRA_CA_CERTS = 'D:\MeshCentral\meshcentral-data\root-cert-public.crt'
+```dotenv
+TASKHUB_MESH_URL=https://mesh.example.internal
+TASKHUB_MESHCTRL_PATH=/opt/meshcentral/meshctrl.js
+MESHCTRL_LOGINUSER=<有目标设备组分享权限的专用账号>
+MESHCTRL_LOGINPASS=<专用账号密码>
+# 也可使用官方 CLI 所支持的令牌 MESHCTRL_TOKEN。
+# 使用私有 CA 时填写容器内的实际证书路径。
+NODE_EXTRA_CA_CERTS=/run/taskhub/mesh-ca.crt
 ```
 
-也可按所部署版本的 MeshCentral CLI 支持配置 MESHCTRL_TOKEN。凭据只配置在 Server，避免出现在浏览器和日志中。
+Windows Worker 的 Mesh Agent 连接配置随安装包带入，远程桌面凭据保存在 Server 环境中。主机运行 Docker 或独立 MeshCentral 时分别用本机服务管理方式维护。需要 Chrome 界面的 Worker 仍以目标用户交互会话托管；Mesh Agent 作为 Windows 服务运行。已有检查脚本可分别核对 Scheduler、Agent 和 MeshCentral。
 
 将仓库里的 taskhub_server/meshcentral/taskhub-desktop.js 放到 MeshCentral 域的 webPublicPath/scripts/custom.js；已有自定义脚本时合并内容。重启相关服务后，用拥有设备读取和管理权限的 TaskHub 账号验证：
 
@@ -195,109 +111,8 @@ $env:NODE_EXTRA_CA_CERTS = 'D:\MeshCentral\meshcentral-data\root-cert-public.crt
 - 切换「卡片」，确认已绑定设备能取得快照，每 30 秒发起新一轮；点击快照可进入操作会话。
 - Edge 提示页面不可用时，先直接访问 MeshCentral 根地址确认测试证书，再核对 TaskHub 来源白名单。重新连接会签发新的短时会话。
 
-### 6. 常驻、守护和批次更新
+## 测试与历史资料
 
-长期运行交给 Windows 服务管理器或计划任务托管。需要 Chrome 界面的 Worker 要运行在目标用户的交互会话。启动脚本固定仓库目录、解释器路径和进程环境。
+本地常用测试入口为 `python -m pytest -q`。数据库、设备和平台的正式验收分别按生产部署和业务指南执行，已有平台命令应先核对是否会写飞书、上传素材或保存商品。
 
-- **Server 守护**：每分钟检查 TaskHub 健康接口。TaskHub 在线而 MeshCentral 未监听时，按原数据目录和端口启动 MeshCentral。
-- **Worker 守护**：确认对应 Scheduler 进程运行后，如果 Mesh Agent 服务停止就启动。Server 和 Worker 启动时也可以各触发一次守护检查。
-- **无窗口运行**：计划任务可通过 wscript.exe 包装 PowerShell，用 WScript.Shell.Run(command, 0, True) 隐藏控制台。守护与重启任务各自调用固定脚本。
-
-批次更新的计划任务和 SSH 预检详见 [TaskHub 批次更新](docs/TaskHub批次更新.md)。启用时填写：
-
-| 变量 | Server | Worker |
-| --- | --- | --- |
-| TASKHUB_UPDATE_BRANCH | 目标远端分支，默认 main | 相同分支 |
-| TASKHUB_UPDATE_RESTART_TASK | Server 重启计划任务名称 | 本机 Worker 重启计划任务名称 |
-| TASKHUB_UPDATE_WORKER_KEYS | 设备 ID 到独立密钥的 JSON，每个密钥至少 24 字符 | 留空 |
-| TASKHUB_UPDATE_WORKER_KEY | 留空 | Server 为该设备配置的密钥 |
-
-以服务运行账号验证 origin 的 SSH 免密访问。后台路径填实际启动目录，重启任务名称与环境变量一致。联调要覆盖全局排空、Worker 先重启、Server 后重启、断线自动恢复和最终版本核验。
-
-### 7. 验收速查
-
-| 症状 | 检查 |
-| --- | --- |
-| 登录报 500 | 前端代理目标、Server /health |
-| 设备不在线 | Worker 网关地址、令牌、设备 ID 与心跳 |
-| 任务一直排队 | 账号登录设备限制、任务绑定、维护暂停状态 |
-| 未签发桌面会话 | MeshCentral 监听、CLI 路径、TLS 信任、设备绑定和服务账号权限 |
-| 浏览器不能内嵌 | 测试 CA 信任、allowedFramingOrigins、访问入口是否一致 |
-| 更新停在预检 | SSH 主机密钥和私钥、目标分支、是否能快进、计划任务权限 |
-| 守护没有恢复 | 当前主服务是否运行、计划任务最近退出码与本机日志 |
-
-## 三个服务怎么跑
-
-本机联调调度链路需要开 **3 个进程**（网关 → 管理页 → Worker）。细节见 [`taskhub_server/README.md`](taskhub_server/README.md)。
-
-根 `.env` 最少配置示例：
-
-```env
-TASKHUB_BASE_URL=http://127.0.0.1:8088
-TASKHUB_TOKEN=local-dev-hb
-DEVICE_ID=waai004
-# 可选：TASKHUB_JWT_SECRET=请改成足够长的密钥
-# 首次空库管理员默认 admin / admin123（TASKHUB_ADMIN_USER / TASKHUB_ADMIN_PASSWORD）
-```
-
-### 1）任务网关 `taskhub_server`
-
-```bash
-python -m taskhub_server --host 0.0.0.0 --port 8088
-# 健康检查：http://127.0.0.1:8088/health
-```
-
-- 提供 `/dispatch/*`、`/tasks/*`、管理 API、JWT 登录、任务状态 WebSocket
-- Worker 与管理端都连这里；`TASKHUB_TOKEN` 非空时管理接口需登录或带网关 Token
-
-### 2）管理前端 `web/taskhub-admin`
-
-```bash
-cd web/taskhub-admin
-npm install
-npm run dev
-# 浏览器打开 http://127.0.0.1:5173 （Vite 已代理 /api → 8088）
-```
-
-- 登录后可管应用 / 设备 / 店铺 / 任务 / 用户与角色权限
-- 账号由管理员在「用户管理」添加（无自助注册）；首次可用默认管理员登录
-- 在总览页填写渠道、店铺并点击「取任务」，将该店铺排队中的渠道商品批量加入任务队列。
-
-### 3）设备 Worker `scheduler`
-
-```bash
-# 与网关同一台机时，TASKHUB_BASE_URL 指向 127.0.0.1:8088，DEVICE_ID 与管理页设备一致
-python -m scheduler
-# 试跑一条后退出：python -m scheduler --max-tasks 1 --once-empty-exit
-```
-
-- 默认按 `DEVICE_ID` 拉取 `/dispatch/next` → `apps.run_job` → ack，并上报设备/RPA 心跳
-- Worker 只从任务队列领单。渠道商品转入后，在「任务管理」中查看执行状态。
-- 在任务操作菜单打开「执行记录」，可按批次查看运行日志。日志保留 72 小时。上手说明和当日功能见 [2026-12-04 开发更新](docs/2026-12-04-开发更新.md)。
-- 需先在管理页登记应用、创建任务，且任务指定设备或允许任意设备领取
-
-建议启动顺序：先 **1 网关**，再 **2 前端**，最后 **3 Worker**。
-
-## 快速入口
-
-```bash
-python -m bianjie login
-python -m doudian session show
-python -m apps.doudian_publish --record-id recXXX
-python -m apps apps/jobs/doudian_publish.example.json
-python -m common.feishu list-records --app-token <app_token> --table-id <table_id> --max-pages 1
-python -m common.browser import-cookie --cookie "..."
-python -m pytest -v
-```
-
-## 依赖总览
-
-| 库 | 用途 |
-|----|------|
-| `requests` | HTTP；Session / 飞书 |
-| `cryptography` | 边界 BI 加解密 |
-| `python-dotenv` | 加载 `.env` |
-| `playwright` | Chrome CDP |
-| `pymysql` | `common.db` |
-| `fastapi` / `uvicorn` / `PyJWT` | `taskhub_server` 网关 + 管理端登录 |
-| `pytest` / `responses` | 单测 |
+仓库的 [开发约定](AGENTS.md) 涵盖公共模块修改、凭据和 Git 工作流；[风控说明](docs/风控说明.md) 用于理解现有业务调用的限制。`docs/superpowers/` 中的设计和实施计划，以及按日期保存的开发记录，按历史背景查阅。生产运行参数以[当前生产手册](docs/TaskHub-Docker部署.md)和仓库实际配置为准。

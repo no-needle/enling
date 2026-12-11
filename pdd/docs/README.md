@@ -4,6 +4,12 @@
 
 新建商品与克隆商品已有真实提交成功记录。历史成功报告缺少最终在线回查，上架验收还需核对同一商品的 `verify.state`。
 
+## 生产运行
+
+生产上架和会话刷新由独立 Windows Worker 执行。Worker 根 `.env` 配置 `TASKHUB_*`、`DEVICE_ID` 和按需使用的 `MYSQL_*`，`pdd/.env` 配置店铺目录和会话相关参数。各账号 Chrome、CDP 端口、会话文件和素材保留在 Worker 本机。
+
+TaskHub 服务与管理前端由 Docker Compose 部署。配置 MySQL 接码的 Worker 从业务短信表读取验证码。生产编排包含 Redis，当前拼多多上架链路未直接连接 Redis。部署与设备接入见 [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)。生产单笔入口的代码顺序见 [拼多多目录与流程](DIRECTORY-FLOW.md)。
+
 ## 按飞书店铺名称刷新会话
 
 两个入口共用同一段实现（`pdd/session/refresh.py`）：**手动** CLI 立刻刷一次，
@@ -153,7 +159,7 @@ python -m pdd login
 # 2) 上架（登录 → 传图 → create_new → save → submit → 校验 → 报告）
 python -m pdd publish run --task-params-file task.json
 
-# 3) 只存草稿（人工复核后再提交）
+# 3) 包内 CLI 的 --dry-run 会上传素材和保存草稿，留待人工复核
 python -m pdd publish run --task-params-file task.json --dry-run
 
 # 4) 上架后单独校验
@@ -167,6 +173,12 @@ python -m apps.pdd_publish --task-params-file task.json
 python -m apps.pdd_publish --record-id recXXXX --table-id tblXXXX --app-token basXXXX
 ```
 
+### 预览请求和保存草稿
+
+- `python -m apps.pdd_publish --record-id recXXXX --shop "店铺名称" --dry-run` 生成请求体预览。生产 `once` JSON 使用 `payload.dry_run=true`。预览用占位 URL 表示本地图片，跳过上传、保存草稿和正式提交。准备过程仍可能查询平台并登记规格值。
+- `python -m apps.pdd_publish --record-id recXXXX --shop "店铺名称" --no-submit` 会实际传图并保存草稿。生产 `once` JSON 设置 `payload.do_submit=false` 即可走草稿分支。
+- 包内 `python -m pdd publish run --task-params-file task.json --dry-run` 也会实际传图并保存草稿。用此入口验证后台草稿时，以返回的商品和提交单 ID 定位。
+
 ### 五步链路（与影刀流程一一对应）
 
 | 步 | 影刀动作 | 接口版实现 | 模块 |
@@ -179,21 +191,21 @@ python -m apps.pdd_publish --record-id recXXXX --table-id tblXXXX --app-token ba
 
 编排层负责把这些串起来并容错（重试 / 建壳幂等 / 报告落盘 / 飞书回写）：`pdd/publish/pipeline.py`。
 
-### 队列消费（和抖店**同一套**任务网关）
+### 设备调度 `once` 与旧商品队列 `loop`
 
-队列能力全部复用 `common.taskhub`（`TaskHubClient`），流程顺序照 `doudian/publish/auto.py`：
+生产由 `python -m scheduler` 按 `DEVICE_ID` 请求 `/dispatch/next`，接收 `job=pdd_publish` 和该商品的 `payload`。任务指定 `mode=once`，提供店铺和 `task_params`，或提供 `record_id` 在执行时读取飞书。设备回报本次执行结果。旧商品队列 `loop` 继续按渠道和店铺领取引用：
 
 ```
 取任务(take_task) → record_id → 飞书取数(复用抖店 loader) → 纯接口上架 → 飞书回写 → ack
 ```
 
-单次发布由 `pdd/publish/auto_run.py` 编排（旧模块 `pdd/publish/auto.py` 已于 2026-12-07 删除，不再保留平行实现）。先校验目标店铺会话，再按 `task_params` / `record_id` 取数。飞书素材保存在 `pdd/.tmp/assets`，也可用 `--asset-dir` 指定目录。发布报告记录拼多多返回的图片 URL、商品 ID 和提交结果。队列确认结果在命令输出的 `acknowledged` 字段中。
+单次发布由 `pdd/publish/auto_run.py` 编排。先校验目标店铺会话，再按 `task_params` / `record_id` 取数。飞书素材保存在 `pdd/.tmp/assets`，也可用 `--asset-dir` 指定目录。发布报告记录拼多多返回的图片 URL、商品 ID 和提交结果。旧商品队列确认结果在命令输出的 `acknowledged` 字段中。
 
 ```powershell
-python -m apps.pdd_publish --once --shop "店铺名称"
+python -m apps.pdd_publish --record-id recXXXX --shop "店铺名称" --no-submit
 ```
 
-调度任务可传 `{"job":"pdd_publish","payload":{"mode":"once","shop":"店铺名称"}}`。上架商品表需提供拼多多类目 ID、运费模板 ID 和商品素材；类目层级可在「类目ID」填写逗号分隔的数字。要仅保存草稿，可配合 `--record-id` 和 `--dry-run` 直接测试指定飞书记录。
+上架数据需能解析到拼多多叶子类目、运费模板和商品素材。类目可传完整名称，由线上类目树解析，也可在「类目ID」提供逗号分隔的数字层级。素材目录分流后，详情第一张复用电脑主图首张，随后接详情切片。显式图片字段在没有素材目录时可直接使用。
 
 ### 单次发布（`pdd/publish/auto_run.py`）到底做了什么
 
@@ -201,7 +213,7 @@ python -m apps.pdd_publish --once --shop "店铺名称"
 > 现行入口 `auto_run.py` 在此基础上多了 anti-content 临时注入、类目四级在线下钻、
 > 规格值登记、素材按目录四类分流，实际步骤以 `auto_run.py` 的模块 docstring 为准。
 
-一条 `mode=once` 的 payload 依次走这八步，任何一步失败都带着原因返回并（有任务时）ack 掉：
+旧链路的步骤及失败结果记录如下：
 
 | 步 | 动作 | 失败时 |
 |----|------|--------|
@@ -270,6 +282,8 @@ python -m apps.pdd_publish --once --shop "店铺名称"
 | `file_id` | 传 `null`（前台新建楼层就是这个值） |
 | referer | 同源即可；抓包里带 `id=<commit_id>&goods_id=<goods_id>`，非必需 |
 | 与 `gallery type=2` 的区别 | `gallery` 决定 **submit 的「详情图 1~100 张」校验**；商详装修只影响详情页展示，两者互不代偿 |
+
+现行新建流水线先用 `edit` 保存草稿及 `gallery`，有楼层和客户端时默认在提交前调用独立装修保存。`PDD_DETAIL_VIA_DECORATION=0` 只关闭独立调用，`gallery` 中仍含 `type=2`。装修保存和预览结果见报告的 `decoration_save` 步骤，装修保存失败时仍继续处理该商品。
 
 ```python
 from pdd.decorate import save_image_floors, query_decoration, summarize_floors
@@ -1054,21 +1068,19 @@ submit         success: true        ← 之前必挂的「详情图 1-100 张」
    `pid` / `vid` / `content`），只拼一条品牌会报 `600123 属性[品牌]校验错误`。
    同店同类目的完整数组可以从在售商品 `on_shop/detail` 取，改 `content` 复用。
 
-### 现在怎么选
+### 现行路径选择
 
 | | 建壳（默认，推荐） | 克隆（同款铺货用） |
 |---|---|---|
 | 适用 | **不同类目 / 不同图 / 不同属性**的真实商品 | 与源商品同款，只改名改价 |
-| 详情图 | 自己传，进 gallery 的 type=2 | 继承源商品 |
+| 详情图 | `gallery` 的 `type=2` 用于提交校验，详情页楼层按开关调用装修接口保存 | 继承源商品 |
 | 类目属性 | 给完整 `goods_properties` | 继承 |
 | 真机 | ✅ goods=1037188596330 | ✅ goods=1037177572723 |
 
 
 ## 备选路径：克隆 → 局部更新 → 提交（同款铺货用）
 
-纯接口「建壳 → 整包 edit → submit」会卡在「商品详情图数量必须在1-100张之间」——
-157 字段骨架里没有可用的详情图字段，而 `edit` 是整包覆盖，会把克隆体自带的详情图冲掉。
-换成三步就绕开了：
+以下是 2026-12-02 对同款铺货的实测。克隆路径用局部更新保留源商品的详情图，整包 `edit` 可能覆盖继承的数据。新建商品现可直接使用上文的 `gallery` 和详情装修路径。
 
 ```text
 ① copyGoodsCommit          从在售商品克隆 → 详情图/素材中心短标题/图片全部继承
@@ -1305,7 +1317,7 @@ python -m apps.pdd_publish --multi
 1. **后台补一次短标题**：商品管理 → 商品素材 → 给测试商品加短标题（8~20 字符，即 4~10 汉字），
    然后 `python -m pdd publish run --task-params-file ... --skip-login` 直接提交；同时对比该次
    请求，即可确定短标题到底是哪个字段。
-2. **抓一次 UI 提交包**：用 `--dry-run` 生成草稿后，在后台编辑页点提交，抓 `commit/submit` 的 body
+2. **抓一次 UI 提交包**：用包内 `pdd publish run --dry-run` 或应用入口 `--no-submit` 保存测试草稿后，在后台提交时抓 `commit/submit` 的 body
    与我们的做 diff，差异字段就是短标题来源。
 3. **收编素材中心写接口**：把 `giraffe/mms/material/create` 的前置（暂定为 anti-content / 页面上下文）
    补齐，实现「API 自己写短标题」。

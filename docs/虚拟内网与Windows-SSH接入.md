@@ -1,15 +1,17 @@
 # 虚拟内网与 Windows SSH 接入手册
 
-本文适用于中枢、Docker 管理节点和 Windows Worker 通过虚拟内网通信的部署。示例拓扑为中枢 `10.1.0.4`、Worker `10.1.0.25`。先把两端加入同一个虚拟网络，再按需开启 Worker 的 SSH，最后从实际调用机器验收。
+本文说明 Docker 宿主机、运维节点和 Windows Worker 的虚拟内网接入。示例中 Docker 宿主机兼任中枢（`10.1.0.4`），Worker 地址为 `10.1.0.25`。先加入虚拟网络，再从实际发起连接的机器验收。需要远程命令行管理时，可按本文开启 Worker 入站 SSH。生产服务启动和端口配置见 [TaskHub 生产部署与运维](TaskHub-Docker部署.md)。
 
 ## 1. 看清连接方向
 
 - **组网客户端 → 中继端。** 按组网工具的配置连接中继，同一虚拟网络内的设备通过各自的虚拟 IP 通信。截图中的中继采用 QUIC，外层需能访问该中继的 UDP `6660`。
-- **中枢或 Docker 管理节点 → Worker。** 管理员或已有运维工具需要命令行访问时，连接 Worker 的**虚拟 IP 和 TCP `22`**。本手册写入的是这条链路的入站授权公钥。
-- **Worker → TaskHub。** Worker 用 `TASKHUB_BASE_URL` 和网关令牌访问 TaskHub 的 HTTP(S) 接口，负责心跳、领取和回报任务。普通调度不依赖 Worker 的入站 SSH。
-- **Server 或 Worker → Git 远端。** Windows 托管更新由各目标机器的本机服务账号通过 SSH 拉取 `origin`。该账号的 Git 私钥留在本机，对应公钥登记到 Git 服务。远程登录 Worker 成功后，仍要单独核对本机服务账号能否拉取仓库。 [批次更新部署](TaskHub批次更新.md)
+- **运维节点 → Worker SSH。** 管理员或已有运维工具需要命令行访问时，连接 Worker 的虚拟 IP 和 TCP `22`。本手册写入的是这条链路的入站授权公钥。
+- **Worker → TaskHub HTTPS。** Worker 用 `TASKHUB_BASE_URL` 和网关令牌访问 TaskHub 入口，上报心跳、领取和回报任务。启用批次更新的 Worker 也通过此入口轮询更新指令。
+- **Worker → MySQL。** 短信接码、商品和规格写入等业务访问生产 MySQL。使用同机数据服务编排时，按需把 `MYSQL_BIND` 绑定到宿主机内网 IP，仅向授权 Worker 开放 TCP `3306`。Worker 的 `MYSQL_HOST` 填实际服务地址。Redis 默认仅在 Compose 网络内开放，当前任务调度和 Worker 不依赖 Redis 连接。
+- **Docker 宿主机代理和 Worker → Git 远端。** 各自用本机运行账号通过 SSH 拉取 `origin`，私钥留在本机，公钥登记在 Git 服务。分别验收 Docker 宿主机代理和 Scheduler 账号的 Git SSH。Worker 更新由本机计划任务重启。 [批次更新配置](TaskHub批次更新.md)
+- **Mesh Agent → MeshCentral。** 使用远程桌面时，Worker 上的 Agent 主动连接单独部署的 MeshCentral。 [MeshCentral 部署说明](../README.md)
 
-例如中枢通过虚拟网段连接 `10.1.0.25:22`，同一台 Worker 用 `http://10.1.0.4:18088` 访问 Compose 部署的 TaskHub。两条连接方向相反，端口也不同。SSH 的 `22` 端口不需要从公网做端口映射。
+例如中枢通过虚拟网段连接 `10.1.0.25:22`，Worker 访问实际的 TaskHub HTTPS 域名。虚拟网联调时，如果 Compose 已绑定中枢虚拟 IP，可以用 `http://10.1.0.4:18088/health` 检查 Web 入口。生产 SSH 只开放给需要登录的虚拟内网地址。
 
 ## 2. 配置 NAT 穿透和虚拟网卡
 
@@ -23,7 +25,7 @@
 
 两端完成配置并连接后，检查节点列表里的虚拟地址。可在 Worker 上跑 `Get-NetIPAddress -AddressFamily IPv4` 核对网卡地址。若同地址出现在两台机器上，先纠正 IP 分配，再测试服务。
 
-如果 TaskHub 入口用 Docker Compose，示例默认监听宿主机回环地址。要让外部 Worker 从虚拟内网访问，可把发布地址绑定中枢虚拟 IP（如 `TASKHUB_HTTP_BIND=10.1.0.4`），或由可从虚拟内网访问的反向代理转发。先启动组网使宿主机获得该地址，再启动绑定它的服务。Worker 配置使用实际端口或 HTTPS 域名。 [Docker 部署](TaskHub-Docker部署.md)
+Compose 的 Web 发布地址默认是宿主机回环 `127.0.0.1:18088`，同机 HTTPS 反代可直接转发到该地址。反代在另一台机器或需要内网直连时，改为绑定实际虚拟 IP（如 `TASKHUB_HTTP_BIND=10.1.0.4`），并限制允许来源。先启动组网使宿主机获得该地址，再启动绑定它的服务。Worker 使用生产 HTTPS 域名，Web 容器的 Nginx 会将 `/api/ws` 和 Worker 长轮询转发给 Server。 [TaskHub 生产部署与运维](TaskHub-Docker部署.md)
 
 ## 3. 在 Windows Worker 安装 OpenSSH Server
 
@@ -169,13 +171,13 @@ Test-NetConnection 10.1.0.25 -Port 22
 ssh -o BatchMode=yes -o IdentitiesOnly=yes -i $privateKey $workerLogin hostname
 ```
 
-若 Docker 管理节点也负责 SSH，需在该节点的真实 SSH 客户端环境用第二把私钥分别验证。TaskHub 应用容器默认没有配置管理私钥或 SSH 客户端；纯网络排查可在已运行的应用容器里检查 TCP 是否可达。将 `<配置路径>` 换成实际 Compose 环境文件路径。
+若 Docker 宿主机或独立运维节点也负责远程登录，用其 SSH 客户端和对应私钥分别验证。需要诊断容器出站路由时，可在已运行的 Server 容器中单独检查 TCP 通路。复用生产部署已填写的 PowerShell `$taskhubStack` 参数，项目名、环境文件和 Compose 列表须与当前部署一致。
 
 ```powershell
-docker compose -f deploy/docker/compose.yaml --env-file "<配置路径>" exec -T server python -c "import socket; socket.create_connection(('10.1.0.25', 22), 5).close(); print('Worker SSH TCP reachable')"
+docker compose @taskhubStack exec -T server python -c "import socket; socket.create_connection(('10.1.0.25', 22), 5).close(); print('Worker SSH TCP reachable')"
 ```
 
-Worker 到 Server 的方向也单独检查。如果使用内网 Compose 示例地址，可从 Worker 请求 `http://10.1.0.4:18088/health`，再启动 `python -m scheduler` 查看管理台心跳。SSH 登录失败与任务领取失败分别按各自的目标端口、网络和身份排查。
+**最后从 Worker 检查 TaskHub 和 MySQL。** 请求实际 HTTPS 入口的 `/health`，再启动 `python -m scheduler`，在管理台确认心跳。MySQL 也在中枢部署时，用 `Test-NetConnection 10.1.0.4 -Port 3306` 检查连通性。MySQL 单独托管时，改用实际数据库地址。端口连通后，用业务账号验证读取所需表。
 
 ## 7. 常见故障定位
 
@@ -183,4 +185,4 @@ Worker 到 Server 的方向也单独检查。如果使用内网 Compose 示例�
 - **22 端口拒绝连接。** 先确认测试目标是 Worker 的虚拟地址。到 Worker 检查 `sshd` 是否在运行，`22` 是否监听，以及是否有防火墙、服务绑定限制。
 - **出现 `Permission denied (publickey)`。** 说明已连接 SSH 服务。核对登录账号、配套私钥、公钥文件位置及 ACL 是否符合要求，再查看 `OpenSSH/Operational`。用 `ssh -v` 定位客户端选择了哪把密钥，分享诊断前去掉用户和本机路径等敏感信息。
 - **宿主机能连，Docker 中连不上。** 用容器内 TCP 检查定位。确认容器出站能经宿主机进入虚拟网，以及映射后实际来源是否在 Worker 防火墙的允许范围内。
-- **SSH 登录正常，更新仍显示 Git fetch 失败。** 换到本机实际运行 Server 或 Worker 的服务账号，检查其 `origin`、私钥、`known_hosts`、远端分支与重启计划任务。 [批次更新排障](TaskHub批次更新.md)
+- **SSH 登录正常，更新仍显示 Git fetch 失败。** 用发生故障一侧的 Docker 宿主机代理或 Scheduler 运行账号，检查其 `origin`、私钥、`known_hosts` 和发布分支。Worker 拉取成功但重启失败时，检查本机计划任务的名称和运行权限。 [批次更新部署](TaskHub批次更新.md)

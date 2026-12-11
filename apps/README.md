@@ -1,20 +1,27 @@
 # apps — 具体任务入口
 
-新任务的开发、配置和单 Worker 联调步骤见 [爬虫与 RPA 脚本开发配置指南](../docs/爬虫与RPA脚本开发配置指南.md)。
+本目录是本地 CLI 和 Windows Worker 共用的业务入口。新任务的开发、配置和单 Worker 联调见 [爬虫与 RPA 脚本开发配置指南](../docs/爬虫与RPA脚本开发配置指南.md)。
 
-## 一键运行（推荐）
+## 本机联调
 
-**唯一入参：一个 JSON 文件**（含 job + 全部参数）：
+从仓库根目录运行 `python -m apps list` 查看已注册的应用。给本机 CLI 传入一个包含 `job` 和 `payload` 的 JSON 文件。首轮联调可创建 `apps/jobs/feishu_prepare.local.json`，用已有测试表配置和测试记录验证只读的飞书准备任务。
 
-```bash
-copy apps\jobs\doudian_publish.example.json apps\jobs\doudian_publish.local.json
-# 把完整「当前商品」放进 payload.task_params；cdp_url 可省略（默认 127.0.0.1:9222）
-python -m apps apps/jobs/doudian_publish.local.json
+```json
+{
+  "job": "feishu_prepare_product",
+  "env_packages": ["doudian"],
+  "payload": {
+    "platform": "doudian",
+    "source": { "record_id": "rec测试记录" }
+  }
+}
 ```
 
-抖店上架：`payload.task_params` = 队列下发的商品字段（类目/标题/`选择素材`/`规格模版名称` 等）。  
-不必预写本地素材路径或 `规格模板_list`：上传时下载压缩包；规格按模版名查飞书关联表。  
-`cdp_url` 可省略：`CHROME_CDP` → 各业务 `*_CHROME_CDP` → `http://127.0.0.1:9222`。
+```powershell
+python -m apps apps/jobs/feishu_prepare.local.json
+```
+
+抖店上架的 `payload.task_params` 接收完整商品字段，例如类目、标题、`选择素材` 和 `规格模版名称`。发布时可下载压缩包并按模板名查飞书关联表补全规格。省略 `cdp_url` 时按 `CHROME_CDP`、业务 `*_CHROME_CDP`、`http://127.0.0.1:9222` 依次取值。用发布 JSON 联调前，按平台核对提交和回写开关。 [任务 JSON 与试跑参数](jobs/README.md)
 
 与调度器一致：队列消息同形（`job` + `payload`），调度信封另含 `task_id` / `device_id`（见 `apps/jobs/dispatch.example.json`）。
 
@@ -23,7 +30,7 @@ python -m apps apps/jobs/doudian_publish.local.json
 | 层 | 入口 | 做什么 |
 |----|------|--------|
 | 设备调度 | `python -m scheduler` | 按 `DEVICE_ID` 拉任意 job → `run_job` → ack |
-| 业务任务 | `doudian_publish` 等 | 默认 `mode=once` 执行单条；`loop` 仅兼容旧商品队列 |
+| 业务任务 | `doudian_publish` 等 | 单条发布显式用 `mode=once`；`loop` 用于兼容旧商品队列 |
 
 ## 约定
 
@@ -40,31 +47,37 @@ python -m apps apps/jobs/doudian_publish.local.json
 
 | 名 | 模块 | 示例 JSON |
 |----|------|-----------|
-| `doudian_publish` | `apps.doudian_publish` | `apps/jobs/doudian_publish.example.json` |
+| `feishu_prepare_product` | `apps.feishu.prepare_product` | 本页的只读准备 JSON |
+| `doudian_publish` | `apps.doudian_publish` | [抖店发布参数](jobs/doudian_publish.example.json) |
+| `tmall_publish` | `apps.tmall_publish` | [天猫发布参数](jobs/tmall_publish.example.json) |
+| `pdd_publish` | `apps.pdd_publish` | [拼多多试跑参数](jobs/README.md) |
 
 ## 其它入口（兼容）
 
-```bash
-python -m apps list
-python -m apps run apps/jobs/xxx.local.json
-python -m apps.doudian_publish --record-id recXXX --dry-run
+```powershell
+python -m apps run apps/jobs/feishu_prepare.local.json
+python -m apps run --help
 ```
 
 ## 调度器
 
-设备常驻（多脚本 / 多平台）：
+生产在独立 Windows Worker 上配置根目录 `.env` 中的 `DEVICE_ID`、`TASKHUB_BASE_URL` 和 `TASKHUB_TOKEN`，按实际业务补充 MySQL、飞书和平台设置。Docker Server 和 Web 负责调度与管理，Server 调度状态保存在 SQLite 卷。MySQL 用于业务，Redis 基础设施当前尚未接入 TaskHub。 [Docker 生产部署](../docs/TaskHub-Docker部署.md)
 
-```bash
-# 根 .env：TASKHUB_* + DEVICE_ID=waai004
+Windows Worker 常驻入口为 `python -m scheduler`。只在连到隔离测试网关和测试设备后，才用单任务参数验证领取及回传。
+
+```powershell
+# 从已配置的 Windows Worker 仓库根目录执行
 python -m scheduler
-python -m scheduler --device-id waai004 --max-tasks 1 --once-empty-exit
+
+# 在隔离的测试 Worker 上使用
+python -m scheduler --max-tasks 1 --once-empty-exit
 ```
 
-本地单次跑业务（与调度下发同形）：
+也可在 Python 中加载同一份测试 JSON 并调用已注册的应用。
 
 ```python
 from apps import run_job
 from apps.jobfile import load_job_file
-spec = load_job_file("apps/jobs/xxx.local.json")
+spec = load_job_file("apps/jobs/feishu_prepare.local.json")
 run_job(spec["job"], spec["payload"])
 ```
