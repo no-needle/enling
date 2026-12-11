@@ -801,12 +801,15 @@ def _prepare_assets(
 
     task["图片目录"] = str(work)
     task["主图"] = [str(p) for p in image_set.mains]
-    task["详情图"] = [str(p) for p in image_set.details]
+    # 详情首图复用电脑主图，后面接素材包的切片。
+    cover = image_set.mains[:1]
+    detail_paths = cover + [path for path in image_set.details if path not in cover]
+    task["详情图"] = [str(path) for path in detail_paths]
     task["规格图"] = [str(p) for p in image_set.specs]
     if image_set.white is not None:
         task["白底图"] = str(image_set.white)
     # 详情图本地路径留着：写 decorationDetail 楼层要量真实宽高
-    task["_详情图本地"] = [str(p) for p in image_set.details]
+    task["_详情图本地"] = list(task["详情图"])
     logger.info("步骤:素材分流 %s", image_set.summary())
 
 

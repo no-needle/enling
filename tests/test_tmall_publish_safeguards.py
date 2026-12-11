@@ -420,7 +420,7 @@ def test_mobile_slot_rejects_ambiguous_candidates():
         _resolve_mobile_image_slot(schema, {})
 
 
-def test_standalone_assets_preserve_image_roles_and_detail_order(monkeypatch):
+def test_standalone_assets_ignore_old_cover_fields_and_preserve_detail_order(monkeypatch):
     # Path 只用于断言素材目录分流，测试无需写入磁盘。
     from pathlib import Path
 
@@ -436,11 +436,12 @@ def test_standalone_assets_preserve_image_roles_and_detail_order(monkeypatch):
     paths = _publish_asset_paths({}, {
         "主图首图-电脑": [{"name": "pc.jpg"}],
         "主图首图-手机": [{"name": "mobile.jpg"}],
+        "素材主图": [{"name": "main.jpg"}],
         "详情页首图": [detail_cover],
         "详情图": [detail_cover, {"name": "slice.jpg"}],
     }, tmp_path)
-    assert paths["main"] == [str(tmp_path / "main" / "pc.jpg")]
-    assert paths["mobile"] == [str(tmp_path / "mobile" / "mobile.jpg")]
+    assert paths["main"] == [str(tmp_path / "main" / "main.jpg")]
+    assert paths["mobile"] == []
     assert paths["detail"] == [
         str(tmp_path / "detail-0" / "cover.jpg"),
         str(tmp_path / "detail-1" / "slice.jpg"),

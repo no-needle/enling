@@ -324,13 +324,11 @@ def to_pdd_task_params(
         "记录id": str(product.get("记录id") or raw.get("记录id") or ""),
     }
 
-    # 素材：解压后的首图路径优先，其次飞书附件 URL（pipeline 会下载）
+    # 素材：使用解压后的首图路径
     pc_first = str(product.get("主图首图_电脑_路径") or "").strip()
     detail_first = str(product.get("详情首图_路径") or "").strip()
     if pc_first:
         task["主图"] = [pc_first]
-    elif product.get("主图首图-电脑"):
-        task["主图附件"] = product.get("主图首图-电脑")
     if detail_first and detail_first != pc_first:
         task["详情图"] = [detail_first]
 

@@ -699,18 +699,14 @@ def _publish_detail_paths(payload, task_params, workdir, *, download_media):
     if not isinstance(paths, list) or any(not isinstance(path, str) or not path.strip() for path in paths):
         raise AutoPublishError("detail_image_paths 必须为列表，且每个路径均为非空字符串")
     attachments = task_params.get("详情图") or task_params.get("素材详情图") or []
-    first = task_params.get("详情页首图") or []
-    if paths or not (first or attachments):
+    if paths or not attachments:
         return paths
-    if not download_media or not isinstance(first, list) or not isinstance(attachments, list):
+    if not download_media or not isinstance(attachments, list):
         raise AutoPublishError("详情图需要有效附件或 detail_image_paths")
-    # 影刀把独立详情首图排在切片之前，同一附件只保留一次。
-    ordered_attachments = list(first[:1])
-    ordered_attachments.extend(attachment for attachment in attachments if attachment not in ordered_attachments)
     # 每张附件用独立目录，避免同名图片覆盖后导致素材错配。
     return [
         str(download_main_image({"素材主图": [attachment]}, workdir=workdir / f"detail-{index}"))
-        for index, attachment in enumerate(ordered_attachments)
+        for index, attachment in enumerate(attachments)
     ]
 
 
@@ -998,9 +994,7 @@ def _publish_asset_paths(payload, task_params, workdir):
         try:
             attachment, _ = resolve_material_zip_attachment(source)
             # 下载到任务独有目录，并固定归档名，防止附件文件名越出该目录。
-            archive_source = {
-                key: source.get(key) for key in ("主图首图-电脑", "主图首图-手机", "详情页首图")
-            }
+            archive_source = {}
             archive_source["素材附件"] = [{**attachment, "name": "material.zip"}]
             root = prepare_product_assets(archive_source, work_dir=workdir / "archive")
         except (AssetError, OSError) as exc:
@@ -1023,17 +1017,17 @@ def _publish_asset_paths(payload, task_params, workdir):
     if not paths["main"]:
         if not download_media:
             raise AutoPublishError("关闭素材下载时需要提供 main_image_paths")
-        first = source.get("主图首图-电脑")
+        if any(source.get(key) for key in ("选择素材", "其他图片", "素材附件")):
+            raise AutoPublishError("素材包电脑主图目录缺少图片")
         paths["main"] = [str(download_main_image(
-            {"素材主图": first or source.get("素材主图")}, workdir=workdir / "main",
-        ))]
-    # 无压缩包时，飞书的独立手机首图仍应进入 3:4 图位，不从电脑主图补位。
-    if download_media and not paths["mobile"] and source.get("主图首图-手机"):
-        paths["mobile"] = [str(download_main_image(
-            {"素材主图": source["主图首图-手机"]}, workdir=workdir / "mobile",
+            {"素材主图": source.get("素材主图")}, workdir=workdir / "main",
         ))]
     if not paths["detail"]:
         paths["detail"] = _publish_detail_paths(payload, task_params, workdir, download_media=download_media)
+    if download_media and any(source.get(key) for key in ("选择素材", "其他图片", "素材附件")):
+        # 详情使用独立图位上传，第一张取本次实际采用的电脑主图。
+        cover = paths["main"][0]
+        paths["detail"] = [cover, *(path for path in paths["detail"] if path != cover)]
     return paths
 
 
