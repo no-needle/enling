@@ -115,6 +115,7 @@ def test_task_and_run_return_actual_execution_timing(hub):
     response = client.post(ENDPOINT, json={"job": "doudian_publish"})
     assert response.status_code == 200, response.text
     task = response.json()
+    assert client.get(f"{ENDPOINT}/{task['task_id']}").json() == task
     assert all(task[key] is None for key in ("started_at", "finished_at", "duration_sec"))
 
     claim = _take(client, "box-a").json()

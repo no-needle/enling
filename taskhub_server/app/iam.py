@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""用户 / 角色 / 权限持久化（SQLite）。"""
+"""用户、角色与权限管理。SQLite 和 MySQL 各自初始化表结构，共用角色数据。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import json
 # os：默认管理员口令。
 import os
 
-# sqlite3：
+# sqlite3：原有 SQLite 连接与行对象的类型标注。
 import sqlite3
 
 # typing：
@@ -69,7 +69,9 @@ def ensure_iam_schema(conn: sqlite3.Connection) -> None:
 
 def ensure_default_iam(conn: sqlite3.Connection) -> None:
     """预置角色与默认管理员（仅当用户表为空）。"""
-    ensure_iam_schema(conn)
+    if getattr(conn, "dialect", "sqlite") == "sqlite":
+        # MySQL 在打开 Database 时创建权限表，避免再执行 SQLite 的 DDL。
+        ensure_iam_schema(conn)
     now = _now()
 
     def _ensure_role(key: str, name: str, desc: str, perms: tuple[str, ...]) -> None:

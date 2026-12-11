@@ -1,4 +1,4 @@
-"""保存跨设备任务日志；SQLite 唯一键让断线补传保持幂等。"""
+"""保存跨设备任务日志。SQLite 和 MySQL 都用唯一键保证补传幂等。"""
 
 # time 提供 Unix 时间用于 72 小时保留窗口，避免设备时区影响。
 import time
@@ -6,6 +6,8 @@ import time
 from common.runlog import cleanup_expired_logs, log_root
 
 RETENTION_SECONDS = 72 * 3600
+# 同一任务迅速重跑时，时间戳可能相同。此时未结束的批次是当前批次。
+LATEST_RUN_ORDER = "started_at DESC, (finished_at IS NULL) DESC, finished_at DESC, id DESC"
 
 
 def start(conn, task_id, run_id, device_id, started_at=None):
@@ -36,8 +38,9 @@ def append(conn, run_id, entries):
         )
 
 
-def finish(conn, run_id, row, *, message=None, status=None):
-    now = time.time()
+def finish(conn, run_id, row, *, message=None, status=None, finished_at=None):
+    # 与领取一样由调度事务传入时间，让任务和其日志批次共享一次 UTC 取时。
+    now = float(finished_at if finished_at is not None else time.time())
     conn.execute(
         "UPDATE dispatch_log_runs SET status=?, finished_at=? "
         "WHERE id=? AND task_id=? AND finished_at IS NULL",
@@ -78,7 +81,7 @@ def mark_timeouts_for_tasks(conn, task_ids):
     for tid in ids:
         run = conn.execute(
             "SELECT id FROM dispatch_log_runs WHERE task_id=? "
-            "ORDER BY started_at DESC LIMIT 1",
+            f"ORDER BY {LATEST_RUN_ORDER} LIMIT 1",
             (tid,),
         ).fetchone()
         if not run:
@@ -107,7 +110,7 @@ def list_runs(conn, task_id, limit, offset):
         "SELECT id, started_at, finished_at, status, device_id, "
         "MAX(0, finished_at - started_at) AS duration_sec, "
         "EXISTS (SELECT 1 FROM dispatch_log_entries WHERE run_id=r.id AND created_at>=?) AS has_logs "
-        "FROM dispatch_log_runs r WHERE task_id=? ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?",
+        f"FROM dispatch_log_runs r WHERE task_id=? ORDER BY {LATEST_RUN_ORDER} LIMIT ? OFFSET ?",
         (cutoff, task_id, limit, offset),
     )
     return {"items": [dict(row) for row in rows], "total": total}
@@ -117,7 +120,7 @@ def read(conn, task_id, run_id, after, before):
     cutoff = time.time() - RETENTION_SECONDS
     run = conn.execute(
         "SELECT id, started_at FROM dispatch_log_runs WHERE task_id=? AND (? IS NULL OR id=?) "
-        "ORDER BY started_at DESC, id DESC LIMIT 1", (task_id, run_id, run_id),
+        f"ORDER BY {LATEST_RUN_ORDER} LIMIT 1", (task_id, run_id, run_id),
     ).fetchone()
     if run is None:
         return {"runs": [], "run_id": None, "cursor": 0, "content": "", "available": False}

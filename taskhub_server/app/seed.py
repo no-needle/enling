@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """首次启动写入示例应用与任务，方便打开管理页立刻有数据。
 
-可用 ``TASKHUB_SEED=0`` 关闭示例任务；默认应用仍会 ``ensure_default_apps``。
+SQLite 默认生成示例任务，MySQL 默认只登记内置应用和权限。
 """
 
 from __future__ import annotations
@@ -9,14 +9,14 @@ from __future__ import annotations
 # os：TASKHUB_SEED。
 import os
 
-# sqlite3：
+# sqlite3：标注原有 SQLite 入口；MySQL 实现相同的连接接口。
 import sqlite3
 
 from . import store
 from apps.feishu.prepare_product import JOB_NAME as PREPARE_PRODUCT_JOB
 
 
-def maybe_seed(conn: sqlite3.Connection) -> None:
+def maybe_seed(conn: sqlite3.Connection, *, enable_examples: bool = True) -> None:
     from . import catalog
 
     # 应用 / 设备 / 店铺目录始终保证示例底数（与是否 seed 任务无关）
@@ -67,7 +67,7 @@ def maybe_seed(conn: sqlite3.Connection) -> None:
     ensure_default_iam(conn)
     conn.commit()
 
-    flag = (os.getenv("TASKHUB_SEED") or "1").strip().lower()
+    flag = (os.getenv("TASKHUB_SEED") or ("1" if enable_examples else "0")).strip().lower()
     if flag in ("0", "false", "no", "off"):
         return
     n_prod = conn.execute("SELECT COUNT(*) AS n FROM product_tasks").fetchone()["n"]

@@ -189,6 +189,12 @@ export async function createDispatch(body) {
   return data
 }
 
+// 实时通知只带列表字段，打开详情时用同一权限按任务 ID 读取。
+export async function fetchDispatch(taskId) {
+  const { data } = await client().get(`/api/admin/dispatch-tasks/${encodeURIComponent(taskId)}`)
+  return data
+}
+
 export async function fetchDispatchRuns(taskId, params) {
   const { data } = await client().get(`/api/admin/dispatch-tasks/${encodeURIComponent(taskId)}/runs`, { params })
   return data

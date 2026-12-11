@@ -185,7 +185,7 @@
           <el-button v-if="canEditPayload" :disabled="detailLoading" @click="editPayload">编辑参数</el-button>
           <el-button :disabled="detailLoading" @click="setJsonExpanded(true)">全部展开</el-button>
           <el-button :disabled="detailLoading" @click="setJsonExpanded(false)">全部收起</el-button>
-          <el-button type="primary" :disabled="detailLoading" @click="copyPayload">复制 JSON</el-button>
+          <el-button type="primary" :disabled="detailLoading || !detailTask" @click="copyPayload">复制 JSON</el-button>
         </template>
       </template>
     </el-dialog>
@@ -478,6 +478,7 @@ import {
   cancelDispatch,
   createDispatch,
   deleteDispatch,
+  fetchDispatch,
   fetchDispatchLog,
   fetchDispatchRuns,
   listApps,
@@ -853,18 +854,27 @@ function setJsonExpanded(expanded) {
 async function viewPayload(row) {
   setJsonExpanded(null)
   editingPayload.value = false
-  detailTask.value = row
+  detailTask.value = null
   detailShops.value = []
   showPayload.value = true
   const request = ++detailRequest
-  detailLoading.value = Boolean(row.payload?.legacy_source_id && !row.payload?.shop_info)
-  if (!detailLoading.value) return
+  detailLoading.value = true
   try {
-    const items = await listShops()
-    if (request === detailRequest) detailShops.value = items
+    // 会话缓存与实时通知可能只有列表字段。查看和编辑都使用该任务的完整参数。
+    const task = await fetchDispatch(row.task_id)
+    if (request !== detailRequest) return
+    detailTask.value = task
+    if (task.payload?.legacy_source_id && !task.payload?.shop_info) {
+      const items = await listShops()
+      if (request === detailRequest) detailShops.value = items
+    }
   } catch (error) {
     if (request === detailRequest) {
-      ElMessage.warning(error?.response?.status === 403 ? '当前账号无权查看店铺登录信息' : '读取店铺账号失败')
+      if (!detailTask.value) {
+        ElMessage.error(error?.response?.status === 404 ? '任务已删除' : '读取任务参数失败')
+      } else {
+        ElMessage.warning(error?.response?.status === 403 ? '当前账号无权查看店铺登录信息' : '读取店铺账号失败')
+      }
     }
   } finally {
     if (request === detailRequest) detailLoading.value = false

@@ -2,12 +2,12 @@
 
 TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链。生产使用 **Docker Compose 部署 Server、管理端、MySQL 和 Redis**，独立 Windows Worker 在有授权的商家会话中执行浏览器任务。
 
-当前代码由 MySQL 承担 Worker 业务读写。TaskHub 的任务、租约、配置与执行批次仍写容器持久卷中的 SQLite。Redis 随生产数据服务部署，当前应用尚未接入 Redis。部署或备份时需要按各自的数据边界操作。
+开发 Server 复用根 `.env` 的 MySQL 和旧队列的 Redis 服务，自动化测试使用独立 SQLite。生产调度状态保存到 MySQL 专用库，Redis 负责实时通知和唤醒领单，Windows Worker 仍经 HTTP 访问 Server。
 
 ## 从哪里开始
 
 - **生产上线、数据服务、备份和恢复**见 [TaskHub 生产部署与运维](docs/TaskHub-Docker部署.md)。这是 Docker、MySQL 和 Redis 的统一部署入口。
-- **开发与生产的区别**见 [开发与生产环境边界](docs/开发与生产环境边界.md)，其中列明本地 SQLite 的用途和生产调度存储的切换条件。
+- **测试、开发和生产的配置**见 [开发与生产环境边界](docs/开发与生产环境边界.md)。
 - **版本发布和设备维护**见 [批次更新](docs/TaskHub批次更新.md)。Docker Server 用宿主机代理重建镜像，Windows Worker 使用自己的计划任务。
 - **设备接入**见 [虚拟内网与 Windows SSH 接入手册](docs/虚拟内网与Windows-SSH接入.md)。从管理台直接看桌面时，继续看本页 MeshCentral 章节。
 - **运营建任务**见 [飞书工作流创建 TaskHub 任务](docs/飞书工作流创建TaskHub任务.md) 和 [任务节点与上下游协议](docs/任务节点与上下游协议.md)。
@@ -28,11 +28,13 @@ TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链
 本节用于开发和调试。生产启动及 MySQL、Redis 配置按[生产部署手册](docs/TaskHub-Docker部署.md)。
 
 1. 在仓库根目录准备 Python 虚拟环境，用 `python -m pip install -r requirements.txt` 安装依赖。按[根配置模板](.env.example)填写本机 `.env`，再填实际使用平台的配置模板。真实的账号、Cookie、密钥和数据库文件留在运行设备。
-2. 在启动进程配置管理端和网关凭据，再用 `python -m taskhub_server --host 127.0.0.1 --port 8088` 启动本机网关。
+2. 开发 Server 默认复用根 `.env` 的 `MYSQL_*`。旧队列 Redis 的地址填到 `REDIS_URL`，或沿用已设置的同名变量。配好管理端和网关凭据后运行 `python -m taskhub_server --host 127.0.0.1 --port 8088`。
 3. 在 `web/taskhub-admin/` 运行 `npm ci` 和 `npm run dev`。开发页面默认在 5173，代理到本地 8088。
 4. 本机 Worker 的 `TASKHUB_BASE_URL` 指向 `http://127.0.0.1:8088`，配置唯一的 `DEVICE_ID` 和匹配令牌，再运行 `python -m scheduler`。
 
 `python -m apps list` 可以查看已注册的任务。测试上架前按平台指南设置试跑模式，确认相应执行节点的实际参数。仓库的抖店和天猫上架示例可触发正式提交。
+
+后端用 PyMySQL 读写调度库和 Worker 业务库，使用 redis-py 的异步 Pub/Sub 转发任务事件。运行单元测试时使用 `python -m pytest`，网关测试通过临时 SQLite 文件隔离数据。
 
 ## MeshCentral 远程桌面
 

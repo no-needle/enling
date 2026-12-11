@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-# asyncio：读队列。
+# asyncio：等待订阅事件，必要时把 MySQL 鉴权查询放到线程。
 import asyncio
 
 # json：
@@ -58,7 +58,7 @@ def _auth_ws(token: str, db) -> dict | None:
 @router.websocket("/api/ws")
 async def websocket_endpoint(websocket: WebSocket, token: str = ""):
     db = websocket.app.state.db
-    principal = _auth_ws(token, db)
+    principal = await asyncio.to_thread(_auth_ws, token, db) if db.backend == "mysql" else _auth_ws(token, db)
     if principal is None:
         await websocket.close(code=4401)
         return

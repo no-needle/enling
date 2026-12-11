@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-# asyncio：长轮询。
+# asyncio：把 MySQL 的阻塞查询移到线程，事件循环仍能转发 Redis 通知。
 import asyncio
 
 # time：deadline。
@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from ..auth import require_token
-from ..events import publish_task_event
+from ..events import get_event_hub, publish_task_event
 from ..models import AckBody
 from .. import managed_update, store, task_logs
 
@@ -39,10 +39,16 @@ async def dispatch_next(
     每组按任务优先级和入队顺序领取。租约保证同一任务只会被一个消费者占坑。
     """
     db = _db(request)
+    hub = get_event_hub()
     deadline = time.monotonic() + float(timeout)
-    while True:
+
+    def claim():
         with db.lock:
-            task = None if managed_update.paused(db.conn) else store.take_dispatch_task(db.conn, device_id=device_id)
+            return None if managed_update.paused(db.conn) else store.take_dispatch_task(db.conn, device_id=device_id)
+
+    while True:
+        generation = hub.queue_generation()
+        task = await asyncio.to_thread(claim) if db.backend == "mysql" else claim()
         if task:
             publish_task_event(kind="task_updated", task=task)
             # 信封 device_id：指定设备用路由键；任意设备填领取方便于 Worker 侧日志
@@ -67,9 +73,11 @@ async def dispatch_next(
                 "has_downstream": has_downstream,
                 "report_result": report_result,
             }
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return Response(status_code=204)
-        await asyncio.sleep(0.4)
+        # Redis 通知可能丢失，保留定期回查用于断线和外部导入。
+        await hub.wait_for_queue_change(generation, min(remaining, 0.4))
 
 
 class LogEntry(BaseModel):

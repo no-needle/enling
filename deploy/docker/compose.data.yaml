@@ -1,4 +1,4 @@
-# 配合应用编排启动 MySQL 业务库及 Redis 基础设施。当前 Server 仍使用自己的 SQLite 卷。
+# 可选的同项目数据服务。业务库随首次启动初始化，独立调度库由管理员创建。
 services:
   mysql:
     image: mysql:8.4
@@ -13,10 +13,18 @@ services:
       - "${MYSQL_BIND:-127.0.0.1}:3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
+    healthcheck:
+      # 走 TCP 跳过镜像初始化期间仅开放 Unix 套接字的临时进程。
+      test: ["CMD", "mysqladmin", "ping", "--protocol=TCP", "--host=127.0.0.1", "--silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
 
   redis:
     image: redis:7.4-alpine
     restart: unless-stopped
+    # Redis 仅在 Compose 网络监听，Server 按配置认证后发布和订阅任务通知。
     command: ["redis-server", "/run/secrets/redis_config"]
     secrets:
       - redis_config

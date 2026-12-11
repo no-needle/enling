@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-# asyncio：长轮询 sleep。
+# asyncio：把 MySQL 的阻塞领取操作移出事件循环。
 import asyncio
 
 # time：deadline。
@@ -13,6 +13,8 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from ..auth import require_token
+from ..db import STATUS_QUEUED
+from ..events import get_event_hub
 from ..models import AckBody, ProductRequeueBody, ProductStatusBody
 from .. import managed_update, store
 
@@ -33,8 +35,10 @@ async def tasks_next(
 ):
     """取一条排队中商品任务；空队列长轮询，仍空则 204。"""
     db = _db(request)
+    hub = get_event_hub()
     deadline = time.monotonic() + float(timeout)
-    while True:
+
+    def claim():
         # 与管理端导入共用写锁，避免兼容客户端同时领走正在导入的商品。
         with db.lock:
             task = None
@@ -43,11 +47,17 @@ async def tasks_next(
                     db.conn, channel=channel, shop=shop, consumer=consumer
                 )
             db.conn.commit()
+            return task
+
+    while True:
+        generation = hub.queue_generation()
+        task = await asyncio.to_thread(claim) if db.backend == "mysql" else claim()
         if task:
             return task
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return Response(status_code=204)
-        await asyncio.sleep(0.4)
+        await hub.wait_for_queue_change(generation, min(remaining, 0.4))
 
 
 @router.post("/tasks/ack")
@@ -88,24 +98,28 @@ def task_statuses(
     limit: int = Query(200, ge=1, le=1000),
 ):
     db = _db(request)
-    items = store.list_product_tasks(
-        db.conn, channel=channel, shop=shop, status=status, limit=limit
-    )
+    with db.lock:
+        items = store.list_product_tasks(
+            db.conn, channel=channel, shop=shop, status=status, limit=limit
+        )
     return {"items": items}
 
 
 @router.post("/task-status")
 def task_status(request: Request, body: ProductStatusBody):
     db = _db(request)
-    row = store.set_product_status(
-        db.conn,
-        channel=body.channel,
-        shop=body.shop,
-        link_no=body.link_no,
-        status=body.status,
-        note=body.note,
-    )
-    db.conn.commit()
+    with db.lock:
+        row = store.set_product_status(
+            db.conn,
+            channel=body.channel,
+            shop=body.shop,
+            link_no=body.link_no,
+            status=body.status,
+            note=body.note,
+        )
+        db.conn.commit()
+    if row and row.get("status") == STATUS_QUEUED:
+        get_event_hub().publish({"type": "queue_changed"})
     return row or {"ok": True}
 
 
@@ -119,4 +133,6 @@ def tasks_requeue(request: Request, body: ProductRequeueBody):
             db.conn, channel=body.channel, shop=body.shop, link_no=body.link_no
         )
         db.conn.commit()
+    if row and row.get("status") == STATUS_QUEUED:
+        get_event_hub().publish({"type": "queue_changed"})
     return row or {"ok": True}

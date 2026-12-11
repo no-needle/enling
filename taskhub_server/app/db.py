@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""SQLite 连接与建表。
+"""TaskHub 存储入口与本地 SQLite 建表。
 
 知识点
 ------
 - 标准库 ``sqlite3``：零依赖本地库，适合 MVP；WAL 提升并发读。
 - 路径默认 ``taskhub_server/data/hub.db``，可用环境变量 ``TASKHUB_DB_PATH`` 覆盖。
+- 生产 MySQL 使用独立数据库。同一个数据库由一个 Server 进程负责调度和更新协调。
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from dotenv import dotenv_values
 # 包根：taskhub_server/
 _PKG_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_DB = _PKG_ROOT / "data" / "hub.db"
+_ROOT_ENV = _PKG_ROOT.parent / ".env"
 
 STATUS_QUEUED = "排队中"
 STATUS_RUNNING = "执行中"
@@ -101,6 +103,11 @@ def resolve_db_path(explicit: str | Path | None = None) -> Path:
         # 服务管理器可能使用不同工作目录。相对配置统一以仓库根为准。
         return (_PKG_ROOT.parent / Path(configured.strip()).expanduser()).resolve()
     return _DEFAULT_DB
+
+
+def server_config() -> dict[str, str | None]:
+    """合并开发仓库配置和进程环境。Compose 直接提供进程配置，已有键优先。"""
+    return {**dotenv_values(_ROOT_ENV), **os.environ}
 
 
 def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
@@ -397,20 +404,88 @@ def session(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
 
 
 class Database:
-    """进程内共享的 SQLite 句柄（FastAPI 依赖注入用）。
+    """为 FastAPI 管理共享连接与短事务。
 
-    ``lock``：串行化领取/ack/晋级，配合 ``BEGIN IMMEDIATE`` 保证单消费者。
+    MySQL 用连接级命名锁约束活动 Server，进程内锁保护连接和更新协调器。
+    断线后只在新操作开始时重连，由调用方通过幂等接口决定是否重试该次业务。
     """
 
     def __init__(self, db_path: str | Path | None = None) -> None:
-        self.path = resolve_db_path(db_path)
-        self._conn = connect(self.path)
-        self.lock = threading.RLock()
-        init_schema(self._conn)
+        config = server_config() if db_path is None else {}
+        selected = (config.get("TASKHUB_DB_BACKEND") or "").strip().lower()
+        # 显式路径用于测试。普通开发启动可直接复用已配置的业务 MySQL 连接。
+        has_mysql = any((config.get(key) or "").strip() for key in ("TASKHUB_MYSQL_HOST", "MYSQL_HOST"))
+        self.backend = selected or ("mysql" if has_mysql else "sqlite")
+        self._lock = threading.RLock()
+        if self.backend == "sqlite":
+            self.path = resolve_db_path(db_path)
+            self._conn = connect(self.path)
+            init_schema(self._conn)
+        elif self.backend == "mysql":
+            from .mysql_schema import init_mysql_schema
+
+            self.path = None
+            self._conn = self._connect_mysql()
+            try:
+                init_mysql_schema(self._conn)
+            except BaseException:
+                self._conn.close()
+                raise
+        else:
+            raise ValueError("TASKHUB_DB_BACKEND 仅支持 sqlite 或 mysql")
+
+    @staticmethod
+    def _connect_mysql():
+        from .mysql_db import connect_mysql
+        from .mysql_schema import MYSQL_SERVER_LOCK_SQL
+
+        conn = connect_mysql(fallback_config=dotenv_values(_ROOT_ENV))
+        try:
+            # 持有此锁的连接同时执行写事务。旧连接掉线后，其他进程才能接管。
+            acquired = conn.execute(MYSQL_SERVER_LOCK_SQL).fetchone()
+            if not acquired or acquired[0] != 1:
+                raise RuntimeError("此 MySQL 调度库已由另一个 TaskHub Server 使用")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     @property
-    def conn(self) -> sqlite3.Connection:
+    def lock(self):
+        return self._lock if self.backend == "sqlite" else self._mysql_access()
+
+    @contextmanager
+    def _mysql_access(self):
+        """归还连接前清除未提交事务，防止后一个请求误提交前一个请求的写入。"""
+        with self._lock:
+            if not self._conn.open:
+                self._conn = self._connect_mysql()
+            try:
+                yield
+            finally:
+                if self._conn.open and self._conn.in_transaction:
+                    self._conn.rollback()
+
+    @property
+    def conn(self):
         return self._conn
 
+    @contextmanager
+    def session(self):
+        """在调用方已持有 ``db.lock`` 时使用，保持批量导入等操作的事务边界。"""
+        if self.backend == "sqlite":
+            with session(self.path) as conn:
+                yield conn
+        else:
+            yield self._conn
+            self._conn.commit()
+
+    def check(self) -> None:
+        """用实际数据库响应判断就绪，Redis 降级时任务仍可正常处理。"""
+        with self.lock:
+            self._conn.execute("SELECT 1").fetchone()
+
     def close(self) -> None:
-        self._conn.close()
+        # 停止接收请求后，仍有可能存在即将退出的数据库线程。
+        with self._lock:
+            self._conn.close()

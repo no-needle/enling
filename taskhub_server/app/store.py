@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""双队列业务逻辑（SQLite）。
+"""双队列业务逻辑，复用 SQLite 和 MySQL 的事务连接。
 
 商品队列按 channel+shop 排队；设备调度按 device_id 排队。
 取任务用「最早一条排队中 → 执行中」；空队列由路由层长轮询。
@@ -679,14 +679,14 @@ def create_feishu_preparation(
 
 
 # 任务保存调度状态，批次保存实际执行时间。用任务 ID 找最新一次领取，避免把等待时间算进耗时。
-_DISPATCH_WITH_TIMING = """
+_DISPATCH_WITH_TIMING = f"""
     SELECT t.*, run.started_at AS started_at, run.finished_at AS finished_at,
            MAX(0, run.finished_at - run.started_at) AS duration_sec
     FROM dispatch_tasks AS t
     LEFT JOIN dispatch_log_runs AS run ON run.id = (
         SELECT id FROM dispatch_log_runs
         WHERE task_id = t.task_id
-        ORDER BY started_at DESC, id DESC LIMIT 1
+        ORDER BY {task_logs.LATEST_RUN_ORDER} LIMIT 1
     )
 """
 
@@ -823,7 +823,7 @@ def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
     stale_updated_before = format_iso(utc_now() - timedelta(seconds=lease_seconds()))
     started_before = utc_now().timestamp() - max_run_seconds()
     # 最长时长只看 started_at，不看 finished_at：日志是否已关闭不影响任务回收。
-    stale_where = """
+    stale_where = f"""
         status = ?
           AND (
             (leased_until IS NOT NULL AND leased_until != '' AND leased_until < ?)
@@ -834,7 +834,7 @@ def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
                 AND r.id = (
                   SELECT id FROM dispatch_log_runs
                   WHERE task_id = dispatch_tasks.task_id
-                  ORDER BY started_at DESC LIMIT 1
+                  ORDER BY {task_logs.LATEST_RUN_ORDER} LIMIT 1
                 )
                 AND r.started_at < ?
             )
@@ -886,7 +886,7 @@ def renew_dispatch_lease(
         ).fetchone()
         latest = conn.execute(
             "SELECT id, started_at FROM dispatch_log_runs "
-            "WHERE task_id=? ORDER BY started_at DESC LIMIT 1",
+            f"WHERE task_id=? ORDER BY {task_logs.LATEST_RUN_ORDER} LIMIT 1",
             (tid,),
         ).fetchone()
         now_dt = utc_now()
@@ -1002,6 +1002,16 @@ def maintenance_dispatch(conn: sqlite3.Connection) -> dict[str, int]:
         raise
 
 
+def _json_has_device(conn, column: str, device_sql: str = "?") -> str:
+    """按字符串匹配设备数组。这里拼接的是本模块固定的 SQL 字段。
+
+    SQLite 通过 json_each 展开数组；MySQL 用 JSON_QUOTE 保证纯数字设备 ID 仍按字符串查询。
+    """
+    if getattr(conn, "dialect", "") == "mysql":
+        return f"JSON_CONTAINS({column}, JSON_QUOTE({device_sql}))"
+    return f"{device_sql} IN (SELECT value FROM json_each({column}))"
+
+
 def take_dispatch_task(
     conn: sqlite3.Connection,
     *,
@@ -1027,25 +1037,27 @@ def take_dispatch_task(
         # 领取时读取子账号的设备列表，修改绑定后对尚未领取的任务即时生效。
         # 写事务只保护单条任务的领取，任务实际执行在 Worker 上，不占用数据库锁。
         # 争用时换下一条，最多试若干次
+        route_allowed = _json_has_device(conn, "device_ids_json")
+        account_allowed = _json_has_device(conn, "account.login_device_ids_json", "device.device_id")
+        array_length = "JSON_LENGTH" if getattr(conn, "dialect", "") == "mysql" else "json_array_length"
         for _ in range(8):
             row = conn.execute(
-                """
+                f"""
                 SELECT * FROM dispatch_tasks
                 WHERE status = ?
                   AND job != 'doudian_prepare_feishu'
                   AND (device_id = '' OR device_id = ?)
-                  AND (device_ids_json = '[]' OR ? IN (SELECT value FROM json_each(device_ids_json)))
+                  AND (device_ids_json = '[]' OR {route_allowed})
                   AND (next_run_at IS NULL OR next_run_at <= ?)
                   AND NOT EXISTS (
                       SELECT 1 FROM shops AS shop
                       JOIN shop_accounts AS account ON account.shop_id = shop.id
                       WHERE shop.shop_key = dispatch_tasks.shop_key
                         AND account.account_name = dispatch_tasks.account_name
-                        AND json_array_length(account.login_device_ids_json) > 0
+                        AND {array_length}(account.login_device_ids_json) > 0
                         AND NOT EXISTS (
-                            SELECT 1 FROM json_each(account.login_device_ids_json) AS allowed
-                            JOIN devices AS device ON device.device_id = allowed.value
-                            WHERE device.device_id = ? AND device.enabled = 1
+                            SELECT 1 FROM devices AS device
+                            WHERE device.device_id = ? AND device.enabled = 1 AND {account_allowed}
                         )
                   )
                 ORDER BY (device_id = ? OR device_ids_json != '[]') DESC, priority DESC, id ASC
@@ -1142,9 +1154,11 @@ def ack_dispatch_task(
             conn.commit()
             return out
 
-        now = _now()
+        finished = utc_now()
+        now = format_iso(finished)
+        finished_at = finished.timestamp()
         latest = conn.execute(
-            "SELECT id FROM dispatch_log_runs WHERE task_id=? ORDER BY started_at DESC LIMIT 1", (tid,),
+            f"SELECT id FROM dispatch_log_runs WHERE task_id=? ORDER BY {task_logs.LATEST_RUN_ORDER} LIMIT 1", (tid,),
         ).fetchone()
         if latest and (
             not run_id or latest["id"] != run_id
@@ -1196,7 +1210,7 @@ def ack_dispatch_task(
                     )
                     out = get_dispatch_by_id(conn, tid)
                     if latest:
-                        task_logs.finish(conn, latest["id"], out, status="等待重试")
+                        task_logs.finish(conn, latest["id"], out, status="等待重试", finished_at=finished_at)
                         out = get_dispatch_by_id(conn, tid)
                     conn.commit()
                     return out
@@ -1288,7 +1302,10 @@ def ack_dispatch_task(
                 out = get_dispatch_by_id(conn, tid)
                 if latest:
                     message = "网关：本次执行失败，已安排下次运行" if not ok else "网关：本次执行完成，已安排下次运行"
-                    task_logs.finish(conn, latest["id"], out, message=message, status="成功" if ok else "失败")
+                    task_logs.finish(
+                        conn, latest["id"], out, message=message,
+                        status="成功" if ok else "失败", finished_at=finished_at,
+                    )
                     out = get_dispatch_by_id(conn, tid)
                 conn.commit()
                 return out
@@ -1311,7 +1328,7 @@ def ack_dispatch_task(
             return out
         out = get_dispatch_by_id(conn, tid)
         if latest:
-            task_logs.finish(conn, latest["id"], out)
+            task_logs.finish(conn, latest["id"], out, finished_at=finished_at)
             out = get_dispatch_by_id(conn, tid)
         conn.commit()
         return out
@@ -1333,7 +1350,7 @@ def list_dispatch_tasks(
     clauses: list[str] = []
     args: list[Any] = []
     if device_id:
-        clauses.append("(device_id = ? OR ? IN (SELECT value FROM json_each(device_ids_json)))")
+        clauses.append(f"(device_id = ? OR {_json_has_device(conn, 'device_ids_json')})")
         args.extend([device_id.strip(), device_id.strip()])
     if status:
         clauses.append("(CASE WHEN status = '执行中' AND error = 'cancel_requested' THEN '取消中' ELSE status END) = ?")
@@ -1344,12 +1361,13 @@ def list_dispatch_tasks(
     if q and q.strip():
         like = f"%{q.strip()}%"
         clauses.append(
-            "(task_id LIKE ? OR job LIKE ? OR device_id LIKE ? OR error LIKE ?)"
+            "(LOWER(task_id) LIKE LOWER(?) OR LOWER(job) LIKE LOWER(?) "
+            "OR LOWER(device_id) LIKE LOWER(?) OR LOWER(error) LIKE LOWER(?))"
         )
         args.extend([like, like, like, like])
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     rows = conn.execute(
-        f"SELECT * FROM ({_DISPATCH_WITH_TIMING}){where} ORDER BY id DESC LIMIT ? OFFSET ?",
+        f"SELECT * FROM ({_DISPATCH_WITH_TIMING}) AS task_rows{where} ORDER BY id DESC LIMIT ? OFFSET ?",
         (*args, int(limit), int(offset)),
     ).fetchall()
     return [x for x in (_dispatch_public(_row_to_dict(r)) for r in rows) if x]
@@ -1361,22 +1379,31 @@ def requeue_dispatch_by_id(
     """重启任务。已成功的上游只有在下游不存在时才能再次排队。"""
     previous = get_dispatch_by_id(conn, task_id)
     now = _now()
+    target = "dispatch_tasks AS task"
+    assignments = ""
+    downstream_absent = """NOT EXISTS (
+        SELECT 1 FROM dispatch_tasks AS downstream
+        WHERE downstream.task_id = json_extract(task.payload_json, '$.downstream_task_id')
+    )"""
+    if getattr(conn, "dialect", "") == "mysql":
+        # MySQL 不允许 UPDATE 直接从子查询读取目标表。自连接仍在同一条更新中核对下游。
+        target += """ LEFT JOIN dispatch_tasks AS downstream
+            ON downstream.task_id = json_extract(task.payload_json, '$.downstream_task_id')"""
+        assignments = "task."
+        downstream_absent = "downstream.task_id IS NULL"
     changed = conn.execute(
-        """
-        UPDATE dispatch_tasks
-        SET status = ?, error = '', next_run_at = ?,
-            consumer = '', leased_until = NULL, updated_at = ?,
-            payload_json = json_remove(payload_json, '$.downstream_task_id')
-        WHERE task_id = ? AND status IN (?, ?, ?, ?, ?)
-          AND error != 'cancel_requested'
-          AND NOT EXISTS (
-              SELECT 1 FROM dispatch_tasks AS downstream
-              WHERE downstream.task_id = json_extract(dispatch_tasks.payload_json, '$.downstream_task_id')
-          )
+        f"""
+        UPDATE {target}
+        SET {assignments}status = ?, {assignments}error = '', {assignments}next_run_at = ?,
+            {assignments}consumer = '', {assignments}leased_until = NULL, {assignments}updated_at = ?,
+            {assignments}payload_json = json_remove(task.payload_json, '$.downstream_task_id')
+        WHERE task.task_id = ? AND task.status IN (?, ?, ?, ?, ?)
+          AND task.error != 'cancel_requested'
+          AND {downstream_absent}
           AND (
-              job != 'doudian_prepare_feishu'
-              OR status != '成功'
-              OR json_type(payload_json, '$.downstream') = 'object'
+              task.job != 'doudian_prepare_feishu'
+              OR task.status != '成功'
+              OR json_type(task.payload_json, '$.downstream') = 'object'
           )
         """,
         (

@@ -1,8 +1,8 @@
 # TaskHub 双队列调度网关
 
-Docker Compose 运行 FastAPI Server 和 Nginx 管理前端。Server 将任务、租约、权限和更新批次保存到 `taskhub_data` 卷中的 SQLite `hub.db`。MySQL 供 Worker 业务访问，Redis 作为独立数据服务运行，当前 Server 和 Worker 均未接入。生产安装、HTTPS 入口、数据服务、外置 Windows Worker 和批次更新见 [TaskHub 生产部署与运维](../docs/TaskHub-Docker部署.md)。
+Docker Compose 运行 FastAPI Server 和 Nginx 管理前端。Server 将任务、租约、权限和更新批次保存到 MySQL 调度库，Redis 负责广播和唤醒领单。Redis 断开后仍可通过数据库领单，恢复时管理端补查当前页。 [TaskHub 生产部署与运维](../docs/TaskHub-Docker部署.md)
 
-本地测试用隔离的 SQLite 和本地网关。各环境的配置与存储边界见 [开发与生产环境边界](../docs/开发与生产环境边界.md)。
+本地测试用独立 SQLite，开发网关可复用根 `.env` 中的 MySQL 和旧队列 Redis。 [开发与生产环境边界](../docs/开发与生产环境边界.md)
 
 队列和管理接口如下。
 
@@ -26,7 +26,7 @@ Docker Compose 运行 FastAPI Server 和 Nginx 管理前端。Server 将任务�
 
 ## 本地运行后端
 
-以下命令在仓库根目录执行，也可用于已有的原生 Windows 兼容环境。已有环境沿用它的监听地址和 `TASKHUB_DB_PATH`。
+以下命令在仓库根目录执行。需要打开已有 SQLite 的原生环境可显式设置 `TASKHUB_DB_BACKEND=sqlite` 并沿用原来的 `TASKHUB_DB_PATH`。
 
 ```bash
 pip install -r requirements.txt
@@ -43,8 +43,12 @@ python -m taskhub_server
 | `TASKHUB_JWT_SECRET` | 管理端 JWT 密钥（生产必改） |
 | `TASKHUB_JWT_EXPIRE_SEC` | JWT 有效期秒，默认 7 天 |
 | `TASKHUB_ADMIN_USER` / `TASKHUB_ADMIN_PASSWORD` | 首次空库默认管理员，默认 `admin` / `admin123` |
+| `TASKHUB_DB_BACKEND` | `mysql` 或 `sqlite`。原生启动配置了 MySQL 地址时自动选择 MySQL，测试会显式注入 SQLite 路径 |
+| `TASKHUB_MYSQL_*` | 覆盖各项 `MYSQL_*` 连接配置，生产设置专用调度库和账号 |
 | `TASKHUB_DB_PATH` | SQLite 路径，本地默认 `taskhub_server/data/hub.db`，Compose 中为 `/var/lib/taskhub/hub.db` |
-| `TASKHUB_SEED` | 默认 `1`：空库写入示例任务；`0` 关闭 |
+| `TASKHUB_REDIS_URL` / `REDIS_URL` | 已有 Redis 的连接地址；都为空时也可用 `REDIS_HOST` 与端口、认证等拆分配置 |
+| `TASKHUB_REDIS_CHANNEL` | Pub/Sub 通道名，默认 `taskhub:events:v1`，共用 Redis 时为各部署设置不同值 |
+| `TASKHUB_SEED` | 空 SQLite 库默认生成示例任务，空 MySQL 库默认关闭；`0` 显式关闭 |
 | `TASKHUB_LEGACY_BASE_URL` / `TASKHUB_LEGACY_TOKEN` | 管理端从独立旧渠道队列导入商品时使用 |
 | `TASKHUB_HOST` / `TASKHUB_PORT` | 监听地址 |
 | `TASKHUB_LEASE_SECONDS` | 领取租约秒数（默认 600）；超时未 ack 回收为「排队中」 |
@@ -63,7 +67,7 @@ python -m taskhub_server
 
 任务页连接 `WS /api/ws?token=<jwt或网关token>`，服务端在创建/暂停/领取/ack 等变更时推送 `task_updated` / `task_deleted`。
 
-调度语义：`BEGIN IMMEDIATE` + `status=排队中` 条件更新保证单消费者；ack 对终态幂等；后台 tick 回收过期租约并晋级到期计划。
+SQLite 写事务使用 `BEGIN IMMEDIATE`，MySQL 写事务锁定调度库中的专用行。领取由事务和状态条件保证单消费者，ack 对终态幂等。每个 MySQL 调度库由一个活动 Server 管理，后台回收过期租约并晋级到期计划。
 
 心跳：`POST /api/heartbeat/device`（设备在线）+ `POST /api/heartbeat/rpa`（RPA 服务）；`python -m scheduler` 会双报。管理端「设备」页展示在线状态。
 

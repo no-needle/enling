@@ -5,7 +5,7 @@
  * 仅在筛选变化、空表、出错或断线重连时补查当前页。
  */
 import { computed, reactive, ref } from 'vue'
-import { connectTaskSocket, listApps, listDispatch } from '../api'
+import { connectTaskSocket, fetchDispatch, listApps, listDispatch } from '../api'
 
 const SNAPSHOT_KEY = 'taskhub_dispatch_list_snapshot'
 const PAGE_SIZE = 50
@@ -48,6 +48,8 @@ let manualLoadDepth = 0
 let openedSocket = false
 let ws = null
 let wsRetryTimer = null
+let wsRefreshTimer = null
+let wsRefreshPending = false
 let appsLoading = null
 let started = false
 
@@ -124,10 +126,35 @@ function mergeIncomingRows(incoming) {
   return (incoming || []).map((item) => {
     const local = localById.get(item.task_id)
     if (!local) return item
-    const localTs = Number(local.updated_at) || 0
-    const remoteTs = Number(item.updated_at) || 0
+    const localTs = Date.parse(local.updated_at) || 0
+    const remoteTs = Date.parse(item.updated_at) || 0
     if (localTs > remoteTs) return { ...item, ...local }
     return item
+  })
+}
+
+function scheduleSocketRefresh() {
+  if (!activePage.value && !listLoaded.value) return
+  wsRefreshPending = true
+  if (wsRefreshTimer || loading.value || manualLoadDepth) return
+  // 断线或筛选页可能产生空位时，合并补查当前页。
+  wsRefreshTimer = setTimeout(() => {
+    wsRefreshTimer = null
+    if (loading.value || manualLoadDepth) return
+    wsRefreshPending = false
+    void loadPage(page.value, { ...appliedFilter }, { quiet: true })
+  }, 250)
+}
+
+function refreshTaskError(task) {
+  // 失败通知只读这一行，避免普通状态变化拉取整页。
+  void fetchDispatch(task.task_id).then((detail) => {
+    const idx = rows.value.findIndex((row) => row.task_id === task.task_id)
+    if (idx < 0 || rows.value[idx].updated_at !== detail.updated_at) return
+    rows.value[idx] = { ...rows.value[idx], error: detail.error }
+    writeSnapshot()
+  }).catch(() => {
+    // 错误正文也可在重连补查时恢复。
   })
 }
 
@@ -135,6 +162,10 @@ export function applyWsEvent(msg) {
   if (!msg || !msg.type) return
   if (msg.type === 'hello') {
     wsOk.value = true
+    return
+  }
+  if (msg.type === 'task_resync' || msg.type === 'task_batch') {
+    scheduleSocketRefresh()
     return
   }
   if (msg.type === 'task_deleted') {
@@ -148,26 +179,36 @@ export function applyWsEvent(msg) {
   const task = msg.task
   if (!task?.task_id) return
   const idx = rows.value.findIndex((row) => row.task_id === task.task_id)
-  if (!rowMatchesFilter(task)) {
+  const previous = rows.value[idx]
+  const updated = { ...previous, ...task }
+  if (msg.partial) {
+    updated.payload = { ...previous?.payload, ...task.payload }
+    if (!task.has_error) updated.error = ''
+    if (appliedFilter.q && task.has_error) scheduleSocketRefresh()
+  }
+  if (!rowMatchesFilter(updated)) {
     if (idx >= 0) {
       rows.value.splice(idx, 1)
       writeSnapshot()
       // 当前页被筛出后补一格，避免留下空洞且不每条变化都狂刷。
-      if (activePage.value && !loading.value && !manualLoadDepth) {
-        void loadPage(page.value, { ...appliedFilter }, { quiet: true })
-      }
+      if (activePage.value) scheduleSocketRefresh()
     }
     return
   }
   if (idx >= 0) {
-    rows.value[idx] = { ...rows.value[idx], ...task }
+    rows.value[idx] = updated
   } else if (page.value === 1 && msg.type === 'task_created') {
-    rows.value.unshift(task)
+    rows.value.unshift(updated)
     if (rows.value.length > PAGE_SIZE) {
       rows.value.pop()
       hasMore.value = true
     }
+  } else if (msg.partial && appliedFilter.status) {
+    // 某个未显示的任务可能刚进入当前状态筛选。
+    scheduleSocketRefresh()
   }
+  if (msg.partial && task.has_error && (idx >= 0 || msg.type === 'task_created')
+    && (!previous?.error || task.updated_at !== previous.updated_at)) refreshTaskError(task)
   writeSnapshot()
 }
 
@@ -194,10 +235,8 @@ function startWs() {
     ws = connectTaskSocket((msg) => applyWsEvent(msg))
     ws.onopen = () => {
       wsOk.value = true
-      // 重连只补当前筛选页；手动查询进行中时不抢。
-      if (openedSocket && !loading.value && !manualLoadDepth) {
-        void loadPage(page.value, { ...appliedFilter }, { quiet: true })
-      }
+      // 重连只补当前筛选页，手动查询结束后再发请求。
+      if (openedSocket) scheduleSocketRefresh()
       openedSocket = true
     }
     ws.onclose = () => {
@@ -275,6 +314,7 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
   } finally {
     if (manual) manualLoadDepth = Math.max(0, manualLoadDepth - 1)
     if (sequence === loadSequence) loading.value = false
+    if (wsRefreshPending) scheduleSocketRefresh()
   }
 }
 

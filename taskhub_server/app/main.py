@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""FastAPI 应用工厂：CORS + 双队列路由 + 管理 API + 定时晋级。"""
+"""组装 FastAPI 双队列和后台维护。数据库保存任务，Redis 通知等待者回查。"""
 
 from __future__ import annotations
 
@@ -18,12 +18,15 @@ from pathlib import Path
 # typing：AsyncIterator。
 from typing import AsyncIterator
 
-# fastapi / cors：
-from fastapi import FastAPI, Request
+# urllib.parse：对 Redis URI 中的用户名和密码进行百分号编码。
+from urllib.parse import quote
+
+# FastAPI：应用工厂与健康探测；CORS 中间件处理浏览器跨域请求。
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import store, task_logs
-from .db import Database
+from .db import Database, server_config
 from .events import get_event_hub
 from .managed_update import Coordinator, deployment_mode, docker_revision, paused as update_paused
 from .seed import maybe_seed
@@ -34,38 +37,92 @@ from .routers import managed_update
 _log = logging.getLogger("taskhub_server")
 
 
+def _redis_url(config: dict[str, str | None]) -> str:
+    # 优先复用旧队列的完整 URI。拆开的配置也支持，便于沿用原环境变量。
+    url = config.get("TASKHUB_REDIS_URL") or config.get("REDIS_URL")
+    if url:
+        return url.strip()
+    host = (config.get("REDIS_HOST") or "").strip()
+    if not host:
+        return ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    username = quote(config.get("REDIS_USERNAME") or config.get("REDIS_USER") or "", safe="")
+    password = quote(config.get("REDIS_PASSWORD") or "", safe="")
+    auth = f"{username}:{password}@" if username or password else ""
+    port = config.get("REDIS_PORT") or "6379"
+    index = config.get("REDIS_DB") or "0"
+    return f"redis://{auth}{host}:{port}/{index}"
+
+
 def create_app(*, db_path: str | Path | None = None) -> FastAPI:
     """创建应用；可注入 db_path（单测用临时文件）。"""
 
     @asynccontextmanager
     async def runtime(app: FastAPI) -> AsyncIterator[None]:
         db = Database(db_path)
-        maybe_seed(db.conn)
         app.state.db = db
-        get_event_hub().bind_loop(asyncio.get_running_loop())
+        hub = get_event_hub()
+        hub.bind_loop(asyncio.get_running_loop())
+
+        def load_task(task_id: str):
+            with db.lock:
+                return store.get_dispatch_by_id(db.conn, task_id)
+
+        try:
+            with db.lock:
+                maybe_seed(db.conn, enable_examples=db.backend == "sqlite")
+            # 显式注入 SQLite 文件的测试与真实 Redis 服务隔离。
+            config = server_config() if db.backend == "mysql" else {}
+            url = _redis_url(config)
+            if url:
+                channel = (config.get("TASKHUB_REDIS_CHANNEL") or "").strip() or "taskhub:events:v1"
+                await hub.start_redis(url, channel, load_task=load_task)
+            elif db.backend == "mysql":
+                _log.info("Redis 未配置，队列继续通过数据库回查")
+        except BaseException:
+            await hub.stop_redis()
+            db.close()
+            raise
+
+        stop_maintenance = asyncio.Event()
 
         async def _promote_loop() -> None:
             next_log_cleanup = 0.0
-            while True:
+            loop = asyncio.get_running_loop()
+
+            def maintain(cleanup_due: bool):
+                with db.lock:
+                    if cleanup_due:
+                        task_logs.cleanup(db.conn)
+                        task_logs.cleanup_local()
+                    # 排空期间不把可能仍在运行的过期租约当成已结束。
+                    return {} if update_paused(db.conn) else store.maintenance_dispatch(db.conn)
+
+            while not stop_maintenance.is_set():
                 try:
-                    with db.lock:
-                        now = asyncio.get_running_loop().time()
-                        if now >= next_log_cleanup:
-                            # 启动即清理，之后每小时回收，SQLite 复用已释放的页。
-                            next_log_cleanup = now + 3600
-                            task_logs.cleanup(db.conn)
-                            task_logs.cleanup_local()
-                        # 排空期间不把仍可能在运行的过期租约当成已结束。
-                        stats = {} if update_paused(db.conn) else store.maintenance_dispatch(db.conn)
-                    if stats.get("reclaimed") or stats.get("promoted"):
+                    now = loop.time()
+                    cleanup_due = now >= next_log_cleanup
+                    if cleanup_due:
+                        next_log_cleanup = now + 3600
+                    stats = await asyncio.to_thread(maintain, cleanup_due)
+                    if any(stats.get(key) for key in ("expired", "reclaimed", "promoted")):
+                        # 维护批次改变若干任务状态，浏览器只需要按当前页补一次。
+                        hub.publish({"type": "task_resync"})
+                    elif stats.get("product_reclaimed"):
+                        hub.publish({"type": "queue_changed"})
+                    if any(stats.values()):
                         _log.info(
-                            "维护 reclaim=%s promote=%s",
-                            stats.get("reclaimed"),
-                            stats.get("promoted"),
+                            "队列维护 过期=%s 任务回收=%s 渠道回收=%s 晋级=%s",
+                            stats.get("expired"), stats.get("reclaimed"),
+                            stats.get("product_reclaimed"), stats.get("promoted"),
                         )
                 except Exception:  # noqa: BLE001
                     _log.exception("dispatch 维护 tick 失败")
-                await asyncio.sleep(2)
+                try:
+                    await asyncio.wait_for(stop_maintenance.wait(), timeout=2)
+                except TimeoutError:
+                    continue
 
         tick = asyncio.create_task(_promote_loop())
         stop_update = asyncio.Event()
@@ -89,14 +146,13 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
         try:
             yield
         finally:
-            tick.cancel()
-            try:
-                await tick
-            except asyncio.CancelledError:
-                pass
+            # 等线程中的维护完成再关数据库，避免仍在执行的游标使用已关闭连接。
+            stop_maintenance.set()
+            stop_update.set()
+            await tick
             if update_tick:
-                stop_update.set()
                 await update_tick
+            await hub.stop_redis()
             db.close()
 
     @asynccontextmanager
@@ -110,7 +166,7 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
                         product_count = db.conn.execute("SELECT COUNT(*) FROM product_tasks").fetchone()[0]
                     _log.info(
                         "TaskHub Server 已启动 db=%s 任务队列=%s 渠道队列=%s",
-                        db.path.resolve(), dispatch_count, product_count,
+                        db.backend, dispatch_count, product_count,
                     )
                     yield
                     _log.info("TaskHub Server 正在停止")
@@ -133,7 +189,12 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
     )
 
     @app.get("/health")
-    def health():
+    def health(request: Request):
+        try:
+            request.app.state.db.check()
+        except Exception as exc:
+            _log.warning("TaskHub 数据库健康探测失败（%s）", type(exc).__name__)
+            raise HTTPException(503, "TaskHub 数据库暂不可用") from None
         revision = docker_revision()
         return {"ok": True, "revision": revision} if revision else {"ok": True}
 

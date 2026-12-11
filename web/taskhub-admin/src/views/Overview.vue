@@ -202,10 +202,10 @@ async function load() {
 
 onMounted(() => {
   load()
-  // 任务变更时刷新统计，避免总览停留在旧计数。
+  // Redis 重新订阅后可能有消息缺口，和普通任务变更一样重新读取统计。
   socket = connectTaskSocket((msg) => {
     if (!msg || !msg.type) return
-    if (['task_updated', 'task_created', 'task_batch'].includes(msg.type)) {
+    if (['task_updated', 'task_created', 'task_deleted', 'task_batch', 'task_resync'].includes(msg.type)) {
       loadStats()
     }
   })

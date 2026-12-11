@@ -18,12 +18,13 @@ from common.feishu import BitableClient, FeishuAuth, FeishuApiError, FeishuMedia
 |------|------|
 | `FEISHU_APP_ID` | 企业自建应用 app_id |
 | `FEISHU_APP_SECRET` | app_secret（勿提交仓库） |
-| `FEISHU_BASE_URL` | 可选，默认 `https://open.feishu.cn` |
 | `FEISHU_WEBHOOK_URL` | 群机器人默认 Webhook |
 | `FEISHU_WEBHOOK_<NAME>` | 按场景命名，如 `FEISHU_WEBHOOK_ALERT` |
 
 表维度参数在调用时传入：`app_token`、`table_id`（以及单条的 `record_id`）。  
 群通知：`channel="alert"` → 读 `FEISHU_WEBHOOK_ALERT`，缺则回落 `FEISHU_WEBHOOK_URL`。
+
+飞书客户端默认使用 `https://open.feishu.cn`。需更换接口基址时，构造客户端传入 `base_url`。
 
 ## CLI 自检
 

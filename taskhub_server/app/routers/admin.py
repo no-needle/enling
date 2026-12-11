@@ -19,8 +19,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from common.taskhub import TaskHubClient, TaskHubError
 
 from ..auth import require_admin, require_perm
-from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_IMPORTED, STATUS_PAUSED, STATUS_QUEUED, STATUS_SCHEDULED, session
-from ..events import publish_task_event
+from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_IMPORTED, STATUS_PAUSED, STATUS_QUEUED, STATUS_SCHEDULED
+from ..events import get_event_hub, publish_task_event
 from ..mesh_desktop import desktop_url
 from apps.feishu.prepare_product import JOB_NAME as PREPARE_PRODUCT_JOB
 
@@ -56,7 +56,9 @@ def _db(request: Request):
 
 @router.get("/stats", dependencies=[Depends(require_perm("dashboard:read"))])
 def admin_stats(request: Request):
-    return store.stats(_db(request).conn)
+    db = _db(request)
+    with db.lock:
+        return store.stats(db.conn)
 
 
 @router.get("/apps", dependencies=[Depends(require_perm("app:read"))])
@@ -65,74 +67,75 @@ def admin_list_apps(
     enabled_only: bool = Query(False),
 ):
     """应用目录；创建任务时应选 enabled 应用。"""
-    return {
-        "items": store.list_apps(
-            _db(request).conn, enabled_only=bool(enabled_only)
-        )
-    }
+    db = _db(request)
+    with db.lock:
+        return {"items": store.list_apps(db.conn, enabled_only=bool(enabled_only))}
 
 
 @router.post("/apps", dependencies=[Depends(require_perm("app:write"))])
 def admin_create_app(request: Request, body: AdminCreateApp):
     db = _db(request)
-    try:
-        row = store.create_app(
-            db.conn,
-            job_name=body.job_name,
-            display_name=body.display_name,
-            description=body.description,
-            env_packages=body.env_packages,
-            default_payload=body.default_payload,
-            enabled=body.enabled,
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    db.conn.commit()
+    with db.lock:
+        try:
+            row = store.create_app(
+                db.conn,
+                job_name=body.job_name,
+                display_name=body.display_name,
+                description=body.description,
+                env_packages=body.env_packages,
+                default_payload=body.default_payload,
+                enabled=body.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        db.conn.commit()
     return row
 
 
 @router.put("/apps/{job_name}", dependencies=[Depends(require_perm("app:write"))])
 def admin_update_app(request: Request, job_name: str, body: AdminUpdateApp):
     db = _db(request)
-    row = store.update_app(
-        db.conn,
-        job_name,
-        display_name=body.display_name,
-        description=body.description,
-        env_packages=body.env_packages,
-        default_payload=body.default_payload,
-        enabled=body.enabled,
-    )
-    if not row:
-        raise HTTPException(404, "app not found")
-    db.conn.commit()
+    with db.lock:
+        row = store.update_app(
+            db.conn,
+            job_name,
+            display_name=body.display_name,
+            description=body.description,
+            env_packages=body.env_packages,
+            default_payload=body.default_payload,
+            enabled=body.enabled,
+        )
+        if not row:
+            raise HTTPException(404, "app not found")
+        db.conn.commit()
     return row
 
 
 @router.delete("/apps/{job_name}", dependencies=[Depends(require_perm("app:write"))])
 def admin_delete_app(request: Request, job_name: str):
     db = _db(request)
-    ok = store.delete_app(db.conn, job_name)
-    if not ok:
-        raise HTTPException(404, "app not found")
-    db.conn.commit()
+    with db.lock:
+        ok = store.delete_app(db.conn, job_name)
+        if not ok:
+            raise HTTPException(404, "app not found")
+        db.conn.commit()
     return {"ok": True, "job_name": job_name}
 
 
 @router.get("/jobs", dependencies=[Depends(require_perm("app:read"))])
 def admin_list_jobs(request: Request):
     """兼容旧前端：返回已启用应用的 job_name 列表。"""
-    items = store.list_apps(_db(request).conn, enabled_only=True)
+    db = _db(request)
+    with db.lock:
+        items = store.list_apps(db.conn, enabled_only=True)
     return {"items": [a["job_name"] for a in items]}
 
 
 @router.get("/devices", dependencies=[Depends(require_perm("device:read"))])
 def admin_list_devices(request: Request, enabled_only: bool = Query(False)):
-    return {
-        "items": catalog.list_devices(
-            _db(request).conn, enabled_only=bool(enabled_only)
-        )
-    }
+    db = _db(request)
+    with db.lock:
+        return {"items": catalog.list_devices(db.conn, enabled_only=bool(enabled_only))}
 
 
 @router.post("/devices/{device_id}/remote-desktop")
@@ -226,11 +229,9 @@ def admin_delete_device(request: Request, device_id: str):
 
 @router.get("/shops", dependencies=[Depends(require_perm("shop:read"))])
 def admin_list_shops(request: Request, enabled_only: bool = Query(False)):
-    return {
-        "items": catalog.list_shops(
-            _db(request).conn, enabled_only=bool(enabled_only)
-        )
-    }
+    db = _db(request)
+    with db.lock:
+        return {"items": catalog.list_shops(db.conn, enabled_only=bool(enabled_only))}
 
 
 @router.post("/shops", dependencies=[Depends(require_perm("shop:write"))])
@@ -490,13 +491,11 @@ def admin_list_product(
     if legacy:
         items = _list_legacy_products(legacy, channel, shop, status, limit)
         return {"items": items, "source": "legacy"}
-    items = store.list_product_tasks(
-        _db(request).conn,
-        channel=channel,
-        shop=shop,
-        status=status,
-        limit=limit,
-    )
+    db = _db(request)
+    with db.lock:
+        items = store.list_product_tasks(
+            db.conn, channel=channel, shop=shop, status=status, limit=limit,
+        )
     return {"items": items, "source": "local"}
 
 
@@ -515,7 +514,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
     copied = []
     unsupported = 0
     # 同一写事务内查来源并创建副本，防止重试或并发点击重复入队。
-    with db.lock, session(db.path) as conn:
+    with db.lock, db.session() as conn:
         conn.execute("BEGIN IMMEDIATE")
         app_cache: dict[str, dict | None] = {}
         registered_shops = catalog.list_shops(conn, include_account_password=True)
@@ -688,15 +687,18 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
 @router.post("/product-tasks", dependencies=[Depends(require_perm("product:write"))])
 def admin_create_product(request: Request, body: AdminCreateProduct):
     db = _db(request)
-    row = store.create_product_task(
-        db.conn,
-        channel=body.channel,
-        shop=body.shop,
-        link_no=body.link_no,
-        record_id=body.record_id,
-        extra=body.extra,
-    )
-    db.conn.commit()
+    with db.lock:
+        row = store.create_product_task(
+            db.conn,
+            channel=body.channel,
+            shop=body.shop,
+            link_no=body.link_no,
+            record_id=body.record_id,
+            extra=body.extra,
+        )
+        db.conn.commit()
+    if row.get("status") == STATUS_QUEUED:
+        get_event_hub().publish({"type": "queue_changed"})
     return row
 
 
@@ -717,7 +719,7 @@ def admin_import_product(request: Request, body: AdminImportProduct):
     skipped = 0
     unsupported = 0
     # 新连接隔离请求事务；先取得 SQLite 写锁，再读来源，避免重复点击导入同一批。
-    with db.lock, session(db.path) as conn:
+    with db.lock, db.session() as conn:
         conn.execute("BEGIN IMMEDIATE")
         app_cache: dict[str, dict | None] = {}
         registered_shops = catalog.list_shops(conn, include_account_password=True)
@@ -872,6 +874,8 @@ def admin_requeue_product(request: Request, task_id: str):
         db.conn.commit()
     if not row:
         raise HTTPException(404, "task not found")
+    if row.get("status") == STATUS_QUEUED:
+        get_event_hub().publish({"type": "queue_changed"})
     return row
 
 
@@ -915,7 +919,7 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
             "飞书上架数据准备仅支持：" + "、".join(sorted(PREPARE_FEISHU_JOBS)),
         )
     recurring = body.schedule_type.strip().lower() in ("cron", "crontab")
-    with db.lock, session(db.path) as conn:
+    with db.lock, db.session() as conn:
         conn.execute("BEGIN IMMEDIATE")
         app = store.get_app_by_job(conn, body.job)
         if not app or not app.get("enabled"):
@@ -990,7 +994,7 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
                 row = store.create_dispatch_task(conn, **downstream)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-    publish_task_event(kind="task_updated", task=row)
+    publish_task_event(kind="task_created", task=row)
     return row
 
 
@@ -1028,7 +1032,7 @@ def admin_batch_dispatch(request: Request, body: AdminBatchDispatch):
 def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpdateDispatchPayload):
     """编辑尚可重跑的业务参数，保留路由与旧队列来源。"""
     db = _db(request)
-    with db.lock, session(db.path) as conn:
+    with db.lock, db.session() as conn:
         # 与领取使用同一事务锁，避免保存时任务已经被 Worker 取走。
         conn.execute("BEGIN IMMEDIATE")
         row = store.get_dispatch_by_id(conn, task_id)
@@ -1074,9 +1078,8 @@ def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpd
             current["run_device_id"] = row["device_ids"]
 
         conn.execute(
-            """UPDATE dispatch_tasks SET payload_json = ?,
-               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE task_id = ?""",
-            (json.dumps(current, ensure_ascii=False), task_id),
+            "UPDATE dispatch_tasks SET payload_json = ?, updated_at = ? WHERE task_id = ?",
+            (json.dumps(current, ensure_ascii=False), store.format_iso(store.utc_now()), task_id),
         )
         updated = store.get_dispatch_by_id(conn, task_id)
     publish_task_event(kind="task_updated", task=updated)
@@ -1184,6 +1187,17 @@ def _guard_update_running_tasks(conn, task_ids):
         row["task_id"] for row in managed_update.running(conn)
     ):
         raise HTTPException(409, "维护期间请等待执行中的任务自然结束")
+
+
+@router.get("/dispatch-tasks/{task_id}", dependencies=[Depends(require_perm("dispatch:read"))])
+def admin_dispatch_detail(request: Request, task_id: str):
+    """WebSocket 只传列表字段，详情和报错正文按单条任务读取。"""
+    db = _db(request)
+    with db.lock:
+        row = store.get_dispatch_by_id(db.conn, task_id)
+    if not row:
+        raise HTTPException(404, "task not found")
+    return row
 
 
 @router.get("/dispatch-tasks/{task_id}/runs", dependencies=[Depends(require_perm("dispatch:read"))])
