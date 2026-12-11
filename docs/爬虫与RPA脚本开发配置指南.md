@@ -134,7 +134,7 @@ register(JOB_NAME, run)
 
 Windows Worker 仓库根 `.env` 存 `TASKHUB_BASE_URL`、`TASKHUB_TOKEN`、`DEVICE_ID` 和公共飞书、MySQL、接码等配置，平台目录 `.env` 存业务专用键。用对应的 `.env.example` 作模板。`TASKHUB_BASE_URL` 填 Worker 能访问的生产 HTTPS 入口，`MYSQL_HOST` 填 Worker 能访问的业务 MySQL 内网地址。
 
-Server 和 Web 的环境变量由独立的 Compose 环境文件提供。Server 的任务、租约和运行批次持久化到 `taskhub_data` 卷中的 SQLite。MySQL 用于业务接码和商品结果写入，Redis 作为基础设施部署，TaskHub 当前尚未接入 Redis。
+本机原生开发 Server 默认读取根 `.env` 的 `MYSQL_*`，可用 `REDIS_URL` 复用旧队列的 Redis。测试或隔离联调可显式指定 SQLite 文件。生产的 Server 和 Web 通过独立的 Compose 环境文件配置。任务、租约和运行批次写入专用 MySQL 调度库，每个调度库运行一个活动 Server。Redis Pub/Sub 转发任务事件并唤醒领单，断线时 Server 继续通过数据库领单并重试 Redis 连接。Worker 仍通过 HTTP 接口领取和回报，生产业务接码和商品结果继续使用独立的 MySQL 业务库。
 
 同一台电脑的实例使用登记一致的 `DEVICE_ID`。在 TaskHub 的设备和店铺管理页配置匹配的设备、平台、子账号和允许登录设备。任务指定的设备只有符合这些约束才会领单。对需要 Chrome 界面的任务，Worker 应运行在目标账户的交互式 Windows 会话，Chrome 与 profile 对该账户可访问。
 

@@ -24,11 +24,11 @@ schtasks.exe /Query /TN '\TaskHub\RestartWorker'
 
 使用具有 `user:admin` 和 `role:admin` 权限的管理端账号登录，在「设备管理 → 更新并重启」确认 Docker 宿主机代理在线且显示当前镜像的 Git 版本。选择 Worker 后，为每台设备填写 Scheduler 实际使用的仓库根目录和计划任务名称。弹窗可复用上一批配置，也可仅更新 Docker Server。Docker 宿主机工作区须干净，Worker 本地无冲突的改动可保留。Git 快进会覆盖 Worker 本地文件时，更新停止并报告该设备。
 
-Server 暂停两个本地队列的新领取，等待在跑任务结束。选中的 Worker 先更新和重启，随后宿主机重建 Server 与 Web。Server 从原 `taskhub_data` 卷的 SQLite 库恢复批次，在核验镜像及 Worker 运行版本后开放领单。MySQL 业务库和 Redis 数据服务独立运行。
+Server 暂停两个本地队列的新领取，等待在跑任务结束。选中的 Worker 先更新和重启，随后宿主机重建 Server 与 Web。新 Server 连接同一个专用 MySQL 调度库恢复批次，在核验镜像及 Worker 运行版本后开放领单。每个调度库运行一个活动 Server。Worker 的 MySQL 业务库独立运行，Redis Pub/Sub 在 Server 重连后继续转发任务事件。
 
 ## 原生 Windows Server 兼容
 
-已有原生 Windows Server 可沿用本地更新方式。为 Server 进程配置它自己的 `TASKHUB_UPDATE_RESTART_TASK`、SSH `origin`、发布分支和 Worker 密钥表，在弹窗额外填写 Server 仓库根目录与重启任务。Server 重启后应继续打开原 `TASKHUB_DB_PATH`。原生部署如有前端构建或依赖安装，由本机受控重启脚本处理。
+已有原生 Windows Server 可沿用本地更新方式。为 Server 进程配置它自己的 `TASKHUB_UPDATE_RESTART_TASK`、SSH `origin`、发布分支和 Worker 密钥表，在弹窗额外填写 Server 仓库根目录与重启任务。Server 重启后应连接原调度库。原生开发默认读取根 `.env` 的 `MYSQL_*`，可用 `REDIS_URL` 复用旧队列的 Redis。仍在使用已有 SQLite 文件的实例应保留显式的 `TASKHUB_DB_BACKEND=sqlite` 和原 `TASKHUB_DB_PATH`。切换到 MySQL 时需要显式迁移旧库。原生部署如有前端构建或依赖安装，由本机受控重启脚本处理。
 
 ## 测试要点
 
