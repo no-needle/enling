@@ -7,7 +7,7 @@
 2. 若关联缺失/无效：回退商品表「其他图片」附件 zip（兼容无选择素材的单）
 3. 再不行：回退「素材附件」字段 zip
 4. ``FeishuMediaClient.download_file`` 落盘 → 解压 → 找资料根
-5. 若缺 ``01.jpg``，从「主图首图-电脑/手机」附件补下
+5. 电脑和手机首图取素材目录排序第一张
 
 rar：本仓一期不强制依赖 rarfile；遇到 .rar 抛明确错误，提示先转 zip。
 """
@@ -29,6 +29,9 @@ from urllib.parse import quote
 # Path：素材路径。
 from pathlib import Path
 
+# re：拆出文件名里的数字，按数值确定素材首图顺序。
+import re
+
 # typing：商品 dict。
 from typing import Any
 
@@ -36,7 +39,7 @@ from common.feishu import BitableClient, FeishuApiError, FeishuMediaClient
 from common.runlog import get_logger
 
 from .load import build_bitable_client
-from .product import DEFAULT_FOLDERS
+from .product import DEFAULT_FOLDERS, list_images
 
 
 class AssetError(Exception):
@@ -169,16 +172,6 @@ def resolve_existing_asset_root(product: dict[str, Any]) -> Path | None:
     return None
 
 
-def _attachment_item(field: Any) -> dict[str, Any] | None:
-    """取飞书附件字段第一项（含 file_token / url / name）。"""
-    if isinstance(field, list) and field:
-        item = field[0]
-        return item if isinstance(item, dict) else None
-    if isinstance(field, dict):
-        return field
-    return None
-
-
 def _attachment_token(att: dict[str, Any]) -> str:
     """附件 token：file_token / token / attachmentToken / id。"""
     return str(
@@ -237,100 +230,28 @@ def pick_zip_attachment(field: Any) -> dict[str, Any] | None:
     return first if _attachment_token(first) else None
 
 
-def _download_attachment_as(
-    media: FeishuMediaClient,
-    field: Any,
-    dest: Path,
-) -> Path | None:
-    """把附件字段第一项下载到 dest；成功返回 Path，缺 token 返回 None。
-
-    对齐影刀：上架商品表「主图首图-电脑/手机」「详情页首图」是独立附件，
-    不一定打进「选择素材」zip；zip 里常见只有 02.jpg 起的其他主图。
-    """
-    att = _attachment_item(field)
-    if not att:
-        return None
-    file_token = _attachment_token(att)
-    if not file_token:
-        return None
-    extra_url = _attachment_extra_url(att)
-    dest = Path(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    return media.download_file(file_token, dest, extra_url=extra_url)
-
-
 def _fill_first_pic_paths(
     product: dict[str, Any],
     root: Path,
-    *,
-    media: FeishuMediaClient | None = None,
 ) -> None:
-    """解压后按约定子目录填首图路径；缺文件时分别从飞书三字段补下。
-
-    约定
-    ----
-    - ``主图首图-电脑`` → ``{根}/电脑端主图-其他素材/01.jpg`` → ``主图首图_电脑_路径``
-    - ``主图首图-手机`` → ``{根}/手机端主图-其他素材/01.jpg`` → ``主图首图_手机_路径``
-    - ``详情页首图`` → ``{根}/详情页切片-其他素材/00_详情首图.jpg`` → ``详情首图_路径``
-      （若无详情页首图附件，路径回退电脑首图）
-    """
+    """从素材目录选主图，详情首图复用电脑主图的第一张。"""
     pc_dir = root / DEFAULT_FOLDERS["pc"]
     phone_dir = root / DEFAULT_FOLDERS["phone"]
-    detail_dir = root / DEFAULT_FOLDERS["detail"]
-    pc_first = pc_dir / "01.jpg"
-    phone_first = phone_dir / "01.jpg"
-    detail_first = detail_dir / "00_详情首图.jpg"
 
-    def _has_stem(folder: Path, stem: str) -> bool:
-        # zip 里常见 01.jpeg；只认 01.jpg 会再补一张首图，手机目录变成 6 张超限。
-        return any(
-            (folder / f"{stem}{ext}").is_file()
-            for ext in (".jpg", ".jpeg", ".png", ".webp")
-        )
+    def _first_image(folder: Path) -> Path | None:
+        # 用数字顺序处理运营命名，例如 2.jpg 排在 10.jpg 前。
+        def order(path: Path) -> tuple:
+            pieces = re.split(r"([0-9]+)", path.name.casefold())
+            return tuple(int(piece) if index % 2 else piece for index, piece in enumerate(pieces)), path.name
 
-    def _existing_stem(folder: Path, stem: str) -> Path | None:
-        for ext in (".jpg", ".jpeg", ".png", ".webp"):
-            path = folder / f"{stem}{ext}"
-            if path.is_file():
-                return path
-        return None
+        return min(list_images(folder), key=order, default=None)
 
-    # zip 往往不含首图；有 media 时按字段分别落盘
-    if media is not None:
-        if not _has_stem(pc_dir, "01"):
-            try:
-                _download_attachment_as(
-                    media, product.get("主图首图-电脑"), pc_first
-                )
-            except FeishuApiError as exc:
-                raise AssetError(f"下载主图首图-电脑失败: {exc}") from exc
-        if not _has_stem(phone_dir, "01"):
-            try:
-                _download_attachment_as(
-                    media, product.get("主图首图-手机"), phone_first
-                )
-            except FeishuApiError as exc:
-                raise AssetError(f"下载主图首图-手机失败: {exc}") from exc
-        if not detail_first.is_file() and _attachment_item(
-            product.get("详情页首图")
-        ):
-            try:
-                _download_attachment_as(
-                    media, product.get("详情页首图"), detail_first
-                )
-            except FeishuApiError as exc:
-                raise AssetError(f"下载详情页首图失败: {exc}") from exc
-
-    product["资料文件夹地址"] = str(root)
-    pc_path = _existing_stem(pc_dir, "01")
-    phone_path = _existing_stem(phone_dir, "01")
+    pc_path = _first_image(pc_dir)
+    phone_path = _first_image(phone_dir)
     product["主图首图_电脑_路径"] = str(pc_path) if pc_path else ""
     product["主图首图_手机_路径"] = str(phone_path) if phone_path else ""
-    if detail_first.is_file():
-        product["详情首图_路径"] = str(detail_first)
-    else:
-        # 无独立详情首图时回退电脑首图
-        product["详情首图_路径"] = product["主图首图_电脑_路径"]
+    product["详情首图_路径"] = product["主图首图_电脑_路径"]
+
 
 
 def _resolve_select_material_zip(
@@ -424,7 +345,6 @@ def prepare_product_assets(
 
     ``prefer_local=True`` 仅调试用：已有本地解压目录时可跳过下载。
     """
-    # 首图附件补下也需要 media；prefer_local 时同样可能缺 01.jpg
     if media is None:
         aid = _env("FEISHU_APP_ID")
         sec = _env("FEISHU_APP_SECRET")
@@ -435,7 +355,7 @@ def prepare_product_assets(
     if prefer_local:
         existing = resolve_existing_asset_root(product)
         if existing is not None:
-            _fill_first_pic_paths(product, existing, media=media)
+            _fill_first_pic_paths(product, existing)
             return existing
 
     work = Path(
@@ -475,6 +395,6 @@ def prepare_product_assets(
         pass
 
     root = find_asset_root(extracted, DEFAULT_FOLDERS["pc"])
-    # 第二步：zip 解压后，用商品表「主图首图-*」附件补 01.jpg（影刀同款）
-    _fill_first_pic_paths(product, root, media=media)
+    # 第二步：解压后按素材目录选首图
+    _fill_first_pic_paths(product, root)
     return root

@@ -73,28 +73,41 @@ def _chrome_pids_on_port(port: int) -> list[int]:
     """
     pids: set[int] = set()
 
-    # ① 命令行匹配
+    # ① 命令行匹配。**Windows 走 PowerShell CIM，不用 wmic**（2026-12-09 修）。
+    #
+    # ``wmic`` 从 Windows 11 24H2 起被移出系统（实测本机 10.0.26300 已没有），
+    # 调它会抛 ``FileNotFoundError``；而下面有 ``except: pass`` 兜底，
+    # 于是**静默失效**——清场看起来执行了，其实一个 pid 都没找到。
+    #
+    # 用 ``Get-CimInstance Win32_Process`` 替代，Win10/11 都自带，字段一致。
     try:
         if sys.platform.startswith("win"):
+            ps = (
+                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" "
+                "| Where-Object { $_.CommandLine -like '*--remote-debugging-port=*' } "
+                "| ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
+            )
             out = subprocess.run(
-                [
-                    "wmic", "process", "where",
-                    "name='chrome.exe'", "get", "ProcessId,CommandLine", "/format:csv",
-                ],
-                capture_output=True, text=True, timeout=10,
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True, text=True, timeout=20,
             ).stdout
+            marker = f"--remote-debugging-port={port}"
+            for line in out.splitlines():
+                # 形如: <pid>\t<commandline>
+                pid_text, _, cmdline = line.partition("\t")
+                if marker in cmdline and pid_text.strip().isdigit():
+                    pids.add(int(pid_text.strip()))
         else:
             out = subprocess.run(
                 ["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=10
             ).stdout
-        marker = f"--remote-debugging-port={port}"
-        for line in out.splitlines():
-            if marker not in line:
-                continue
-            # wmic csv 形如: Node,CommandLine,ProcessId（末尾一段是 pid）
-            tail = line.rstrip().rsplit(",", 1)[-1].strip() if sys.platform.startswith("win") else line.split(None, 1)[0].strip()
-            if tail.isdigit():
-                pids.add(int(tail))
+            marker = f"--remote-debugging-port={port}"
+            for line in out.splitlines():
+                if marker not in line:
+                    continue
+                head = line.split(None, 1)[0].strip()
+                if head.isdigit():
+                    pids.add(int(head))
     except Exception:  # noqa: BLE001 — 拿不到就靠第 ② 步
         pass
 
@@ -152,13 +165,14 @@ def close_chrome_on_cdp_port(
     for pid in pids:
         if keep:
             try:
+                # 同样不用 wmic（Win11 24H2 起已移除），走 PowerShell CIM。
                 if sys.platform.startswith("win"):
                     out = subprocess.run(
                         [
-                            "wmic", "process", "where", f"ProcessId={pid}",
-                            "get", "CommandLine", "/format:list",
+                            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                            f"(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").CommandLine",
                         ],
-                        capture_output=True, text=True, timeout=10,
+                        capture_output=True, text=True, timeout=20,
                     ).stdout
                 else:
                     out = subprocess.run(

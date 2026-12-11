@@ -266,27 +266,11 @@ def shape_task_params_from_record(record: dict[str, Any]) -> dict[str, Any]:
         "品牌": fields.get("品牌"),
         "链接长标题": fields.get("链接长标题"),
         "产品短标题": fields.get("产品短标题"),
-        "主图首图-电脑": fields.get("主图首图-电脑"),
-        "主图首图-手机": fields.get("主图首图-手机"),
         "其他图片": fields.get("其他图片"),
         "上架状态": fields.get("上架状态"),
         "商品ID": str(fields.get("商品ID") or "").strip(),
         "记录id": str(rid).strip(),
     }
-    if fields.get("详情页首图"):
-        target["详情页首图"] = fields["详情页首图"]
-    # 修正飞书附件 URL 里偶发的 ``https: //`` 空格
-    for key in ("主图首图-电脑", "主图首图-手机", "详情页首图"):
-        items = target.get(key)
-        if not isinstance(items, list):
-            continue
-        for it in items:
-            if not isinstance(it, dict):
-                continue
-            for uk in ("url", "tmp_url"):
-                raw = it.get(uk)
-                if isinstance(raw, str) and "://" not in raw and ": //" in raw:
-                    it[uk] = raw.replace(": //", "://", 1)
     if isinstance(target.get("属性模版表"), list):
         for it in target["属性模版表"]:
             if isinstance(it, dict) and isinstance(it.get("link"), str):
@@ -548,16 +532,12 @@ class DoudianFeishuLoader:
             "品牌": fields.get("品牌"),
             "链接长标题": fields.get("链接长标题"),
             "产品短标题": fields.get("产品短标题"),
-            "主图首图-电脑": fields.get("主图首图-电脑"),
-            "主图首图-手机": fields.get("主图首图-手机"),
             "其他图片": fields.get("其他图片"),
             "上架状态": fields.get("上架状态"),
             "商品ID": str(fields.get("商品ID") or "").strip(),
             "上架属性": attr_map[attr_name],
             "记录id": record.get("id") or record.get("record_id"),
         }
-        if fields.get("详情页首图"):
-            target["详情页首图"] = fields["详情页首图"]
 
         smap = spec_map if spec_map is not None else self.load_spec_map()
         cmap = spec_code_map if spec_code_map is not None else {}

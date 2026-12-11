@@ -3,7 +3,7 @@
   "env_packages": ["doudian"],
   "payload": {
     "mode": "once",
-    "do_submit": false,
+    "do_submit": true,
     "update_feishu": true,
     "shop": "示例店铺",
     "anti_risk": {

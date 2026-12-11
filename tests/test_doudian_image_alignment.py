@@ -17,7 +17,7 @@ def test_detail_first_is_kept_without_mixing_main_images(tmp_path):
     for path in (main, first, slice_image):
         path.touch()
     assert _detail_image_paths(folder, first, [main]) == [first, slice_image]
-    assert _detail_image_paths(folder, main, [main]) == [slice_image]
+    assert _detail_image_paths(folder, main, [main]) == [main, slice_image]
 
 
 def test_strict_image_ratios(tmp_path):

@@ -418,3 +418,46 @@ def test_mobile_slot_rejects_ambiguous_candidates():
     }
     with pytest.raises(AutoPublishError, match="多个手机"):
         _resolve_mobile_image_slot(schema, {})
+
+
+def test_standalone_assets_ignore_old_cover_fields_and_preserve_detail_order(monkeypatch):
+    # Path 只用于断言素材目录分流，测试无需写入磁盘。
+    from pathlib import Path
+
+    from apps.tmall_publish import _publish_asset_paths
+    from tmall.publish import feishu_map
+
+    tmp_path = Path("mock-assets")
+    monkeypatch.setattr(
+        feishu_map, "download_main_image",
+        lambda task, *, workdir: workdir / task["素材主图"][0]["name"],
+    )
+    detail_cover = {"name": "cover.jpg"}
+    paths = _publish_asset_paths({}, {
+        "主图首图-电脑": [{"name": "pc.jpg"}],
+        "主图首图-手机": [{"name": "mobile.jpg"}],
+        "素材主图": [{"name": "main.jpg"}],
+        "详情页首图": [detail_cover],
+        "详情图": [detail_cover, {"name": "slice.jpg"}],
+    }, tmp_path)
+    assert paths["main"] == [str(tmp_path / "main" / "main.jpg")]
+    assert paths["mobile"] == []
+    assert paths["detail"] == [
+        str(tmp_path / "detail-0" / "cover.jpg"),
+        str(tmp_path / "detail-1" / "slice.jpg"),
+    ]
+
+
+def test_draft_writeback_only_updates_remark(monkeypatch):
+    # Mock 只记录回写字段，避免测试连接真实多维表。
+    from unittest.mock import Mock
+
+    from apps.tmall_publish import _write_warehouse_draft_note
+    from tmall.publish import feishu_writeback
+
+    loader = Mock(app_token="app", product_table="product")
+    monkeypatch.setattr(feishu_writeback, "build_tmall_feishu_loader", lambda: loader)
+    assert _write_warehouse_draft_note("record", "123")["ok"]
+    loader.client.update_record.assert_called_once_with(
+        "app", "product", "record", {"备注": "天猫仓库草稿已保存，未正式上架（草稿 ID：123）"},
+    )

@@ -516,12 +516,11 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
 
 
 def _detail_image_paths(folder: Path, first, main_paths: list[Path]) -> list[Path]:
-    """对齐影刀详情首图和切片，同时排除素材准备流程的电脑首图回退。"""
+    """详情切片排除混放的主图，再把约定的电脑首图放在第一位。"""
     main_files = {path.resolve() for path in main_paths}
-    return [
-        path for path in ensure_first(list_images(folder), first)
-        if path.resolve() not in main_files
-    ]
+    slices = [path for path in list_images(folder) if path.resolve() not in main_files]
+    return ensure_first(slices, first)
+
 
 
 def _build_publish_sku_rows(skus, value_ids, spec_urls):

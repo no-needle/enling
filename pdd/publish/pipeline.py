@@ -2371,7 +2371,10 @@ def publish_from_task_params(
                 image_set = None
             if image_set is not None:
                 task["主图"] = [str(p) for p in image_set.mains]
-                task["详情图"] = [str(p) for p in image_set.details]
+                # 详情首图复用电脑主图，后面接素材包的切片。
+                cover = image_set.mains[:1]
+                detail_paths = cover + [path for path in image_set.details if path not in cover]
+                task["详情图"] = [str(path) for path in detail_paths]
                 task["规格图"] = [str(p) for p in image_set.specs]
                 if image_set.white is not None:
                     task["白底图"] = str(image_set.white)

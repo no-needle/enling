@@ -101,7 +101,13 @@ def test_taskhub_subaccount_falls_back_to_shop_session(monkeypatch):
         {"account_name": "哇爱旗舰店:数据员", "_worker_device_id": "waai017"},
         shop_info,
     )
-    assert login_id == phone == "19179655345"
+    # 登录账号用**账号名**，不是手机号（2026-12-09 杰哥定）。
+    #
+    # 拼多多子账号要用「店铺名:子账号名」登录，填绑定手机号只在主账号场景成立。
+    # 原断言是 ``login_id == phone == "19179655345"``，那是按主账号口径写的。
+    # ``phone`` 仍然是手机号——它只服务短信二次验证，与登录账号无关。
+    assert login_id == "哇爱旗舰店:数据员"
+    assert phone == "19179655345"
     assert password == "secret"
 
 

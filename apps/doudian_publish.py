@@ -15,7 +15,7 @@
 
     run_job("doudian_publish", {
         "task_params": { ...当前商品... },
-        "do_submit": false,
+        "do_submit": true,
     })
 """
 

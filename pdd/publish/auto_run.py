@@ -657,6 +657,51 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
                 cookies,
                 fresh or cookies,
             )
+            # **把「实际用了哪种登录方式」打出来**（2026-12-09 加）。
+            #
+            # 之前只打 mode / Cookie 数，看不出走的是账号密码还是手机号短信登录——
+            # 排查「是不是拿手机号登录了」只能去翻 ``ensure_login`` 的内部结构，
+            # 现场看不到。``_apply_password_login`` 和 ``_apply_phone_login``
+            # 都把填表细节放在 ``summary["auto"]`` 里：
+            #
+            #   账号密码：account_filled / password_filled / captcha_solved
+            #   短信登录：phone_filled / code_sent / code_filled
+            #
+            # 这里按关键字判定走的是哪条路，并把选择器与成败一并落日志。
+            auto = summary.get("auto") or {}
+            if isinstance(auto, dict) and auto:
+                if auto.get("account_filled") is not None:
+                    route = "账号密码"
+                elif auto.get("phone_filled") is not None:
+                    route = "手机号短信"
+                elif auto.get("qr_clicked") is not None:
+                    route = "扫码"
+                else:
+                    route = "未知"
+                logger.info(
+                    "步骤:登录方式 route=%s account_filled=%s password_filled=%s "
+                    "phone_filled=%s code_filled=%s challenge_rounds=%s sms_required=%s",
+                    route,
+                    auto.get("account_filled"),
+                    auto.get("password_filled"),
+                    auto.get("phone_filled"),
+                    auto.get("code_filled"),
+                    auto.get("challenge_rounds"),
+                    (auto.get("sms_verify") or {}).get("sms_required"),
+                )
+                # 账号没填进去是硬伤：后面必然登录失败，但要等超时才报，
+                # 中间那 600 秒看着像「卡住了」。这里提前告警并带上选择器。
+                if auto.get("account_filled") is False or auto.get("phone_filled") is False:
+                    logger.warning(
+                        "步骤:登录表单没填进去 route=%s account_selector=%r "
+                        "password_selector=%r phone_selector=%r tab_clicked=%s hint=%s",
+                        route,
+                        auto.get("account_selector"),
+                        auto.get("password_selector"),
+                        auto.get("phone_selector"),
+                        auto.get("account_tab_clicked"),
+                        auto.get("account_tab_hint") or auto.get("hint"),
+                    )
             # 浏览器登录过 → **无条件重读**（2026-12-07 修）。
             # 之前只比 Cookie **条数**：而浏览器重登最常见的结果就是「同名 Cookie
             # 换值、条数不变」，于是被判成"没变"，发布继续拿旧票据（43001）。
@@ -756,12 +801,15 @@ def _prepare_assets(
 
     task["图片目录"] = str(work)
     task["主图"] = [str(p) for p in image_set.mains]
-    task["详情图"] = [str(p) for p in image_set.details]
+    # 详情首图复用电脑主图，后面接素材包的切片。
+    cover = image_set.mains[:1]
+    detail_paths = cover + [path for path in image_set.details if path not in cover]
+    task["详情图"] = [str(path) for path in detail_paths]
     task["规格图"] = [str(p) for p in image_set.specs]
     if image_set.white is not None:
         task["白底图"] = str(image_set.white)
     # 详情图本地路径留着：写 decorationDetail 楼层要量真实宽高
-    task["_详情图本地"] = [str(p) for p in image_set.details]
+    task["_详情图本地"] = list(task["详情图"])
     logger.info("步骤:素材分流 %s", image_set.summary())
 
 

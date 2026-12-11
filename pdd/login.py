@@ -43,6 +43,17 @@
 
 from __future__ import annotations
 
+# logging：把登录过程写进 ``logs/{job}/`` 的运行日志。
+#
+# **为什么必须加**（2026-12-09）：本模块原先全靠 ``print`` 输出。交互式
+# CLI 下看得见，但调度器把任务跑在子进程里，``print`` 进的是那个子进程的
+# stdout，``common.runlog`` 只接管 ``app.*`` 的 logging —— 于是登录阶段
+# **一条日志都不会落盘**。现场表现就是日志停在「接下来会走登录流程」
+# 之后长时间空白，无法判断卡在起浏览器、填表单还是等验证码。
+#
+# 命名用 ``app.pdd.login`` 是为了落进 ``runlog`` 已配置的 ``app`` 树。
+import logging
+
 # os：读 PDD_* 环境变量（CDP 地址、登录超时、手机号）。
 import os
 
@@ -77,6 +88,16 @@ from .session.import_cookies import (
 # 登录页 / 首页（对齐影刀 process74 / process73 打开的地址）。
 DEFAULT_LOGIN_URL = "https://mms.pinduoduo.com/login/"
 DEFAULT_HOME_URL = "https://mms.pinduoduo.com/home/"
+
+# 登录过程的日志出口。
+#
+# 名字用 ``app.pdd.login`` 才能落进 ``common.runlog`` 已配置的 ``app`` 日志树；
+# 用 ``__name__``（读作 ``pdd.login``）不会被 runlog 的 handler 接住，
+# 这也是本模块原先「登录阶段一行日志都没有」的直接原因（2026-12-09 修）。
+logger = logging.getLogger("app.pdd.login")
+
+# ``print`` 在调度器子进程里进的是 stdout，runlog 不收，落不到日志文件。
+# 保留 ``print`` 是为了 CLI 前台还能看到即时反馈，但关键节点必须同时走 logger。
 
 # 探针用的 goods_id：随便一个不存在的 ID 都会返回「成功但全 null」，
 # 不读也不写任何真实商品。
@@ -796,6 +817,10 @@ def browser_login(
                 from common.browser.launch import close_chrome_on_cdp_port
 
                 swept = close_chrome_on_cdp_port(cdp, keep_user_data_dir=target_profile)
+                logger.info(
+                    "步骤:CDP 清场 closed=%s kept=%s port=%s",
+                    swept.get("closed"), swept.get("kept"), swept.get("port"),
+                )
                 if swept.get("closed"):
                     print(
                         f"[pdd.login] 已关闭占用 {swept['port']} 端口的 Chrome: "
@@ -809,6 +834,7 @@ def browser_login(
             except Exception as exc:  # noqa: BLE001 — 清场失败就让 ensure_chrome_cdp 自己处理
                 print(f"[pdd.login] 清场失败（继续尝试拉起）: {type(exc).__name__}: {exc}")
 
+        logger.info("步骤:拉起/附着 Chrome profile=%s cdp=%s", target_profile, cdp)
         chrome = ensure_chrome_cdp(
             cdp,
             auto_launch=auto_launch,
