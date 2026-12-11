@@ -1,5 +1,7 @@
 # TaskHub 批次更新
 
+本页的 SSH 用于目标机器拉取 Git `origin`。中枢远程登录 Windows 设备的配置另见 [虚拟内网与 Windows SSH 接入手册](虚拟内网与Windows-SSH接入.md)。
+
 管理员从「设备管理 → 更新并重启」选择 Worker，并填写 Server 和各 Worker 的本机代码目录、重启计划任务名称。上一次批次的配置可在窗口中重新使用。
 
 ## 本机设置

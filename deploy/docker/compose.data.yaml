@@ -1,0 +1,32 @@
+# 配合应用编排启动 MySQL 业务库及 Redis 基础设施。当前 Server 仍使用自己的 SQLite 卷。
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请设置 MySQL 管理密码}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-taskhub_business}
+      MYSQL_USER: ${MYSQL_USER:-taskhub_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请设置 MySQL 业务账号密码}
+    # 独立 Windows Worker 需要时显式绑定宿主机内网地址。
+    ports:
+      - "${MYSQL_BIND:-127.0.0.1}:3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "/run/secrets/redis_config"]
+    secrets:
+      - redis_config
+    volumes:
+      - redis_data:/data
+
+secrets:
+  redis_config:
+    file: ${REDIS_CONFIG_PATH:?请指定本机 Redis 配置文件的绝对路径}
+
+volumes:
+  mysql_data:
+  redis_data:

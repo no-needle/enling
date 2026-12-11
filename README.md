@@ -1,5 +1,13 @@
 # spider/p1 — 多业务库 + 公共能力 + 任务入口
 
+从一条上架任务了解项目结构、各模块用法和技术栈，参见 [多平台自动化项目模块功能与使用手册](docs/模块功能与使用手册.md)。
+
+开发新任务时，可以从 [爬虫与 RPA 脚本开发配置指南](docs/爬虫与RPA脚本开发配置指南.md) 跑通本机练习，再用 [公共模块使用手册](docs/公共模块使用手册.md) 查已有接口。
+
+容器启动、外置 Windows Worker、MySQL 和 Redis 数据服务及生产存储迁移，参见 [TaskHub Docker 部署与生产数据方案](docs/TaskHub-Docker部署.md)。
+
+异地 Windows Worker 加入虚拟内网、配置 SSH 公钥及验证中枢连接，参见 [虚拟内网与 Windows SSH 接入手册](docs/虚拟内网与Windows-SSH接入.md)。
+
 | 层 | 包 | 文档 |
 |----|------|------|
 | 业务库 | [`bianjie/`](bianjie/)、[`doudian/`](doudian/)、[`kwaixiaodian/`](kwaixiaodian/)、[`tmall/`](tmall/) | 各包 [`docs/`](doudian/docs/) |

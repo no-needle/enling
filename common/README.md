@@ -2,6 +2,8 @@
 
 与业务库（`doudian/` 等）、任务入口（`apps/`）分离。
 
+开发时可按业务场景查阅 [公共模块使用手册](../docs/公共模块使用手册.md)，其中包括主要接口、配置及用法。
+
 | 子包 | import | CLI |
 |------|--------|-----|
 | 飞书 | `from common.feishu import …` | `python -m common.feishu …` |
