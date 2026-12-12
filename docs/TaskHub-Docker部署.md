@@ -23,7 +23,7 @@
 
 - **应用入口。** `TASKHUB_HTTP_BIND` 和 `TASKHUB_HTTP_PORT` 对应 Docker 宿主机的 Web 发布地址。穿透客户端与 Docker 同机时，保留默认 `127.0.0.1:18088`。公网 Nginx 通过虚拟网直连时，将 Web 绑定到 YFLMQ 的实际虚拟 IP，并按实际来源收窄防火墙。宿主机更新代理也从这两个变量读取本机 Web 地址。
 - **认证。** `TASKHUB_TOKEN` 与 Worker 一致。`TASKHUB_JWT_SECRET` 每次重建保持同一个值。`TASKHUB_ADMIN_USER` 和 `TASKHUB_ADMIN_PASSWORD` 用于初始化空库，已有账户由后台维护。容器默认关闭样例任务。
-- **旧渠道。** 生产的「渠道队列」默认通过当前 Server 查询原网关 `https://hub.waai.space`。在部署环境文件填写旧网关的 `TASKHUB_LEGACY_TOKEN`；可用 `TASKHUB_LEGACY_BASE_URL` 指定其他可达入口。重建 Server 后请求 `/api/admin/product-tasks`，确认响应的 `source` 为 `legacy`。
+- **旧渠道。** 生产的「渠道队列」默认通过当前 Server 查询原网关 `https://hub.waai.space`。填写旧网关的 `TASKHUB_LEGACY_TOKEN`，或沿用 Compose 部署环境里影刀使用的 `GATEWAY_TOKEN`。两者均配置时优先使用 `TASKHUB_LEGACY_TOKEN`，由 Server 通过 `X-Auth-Token` 发送给旧网关。可用 `TASKHUB_LEGACY_BASE_URL` 指定其他可达入口。重建 Server 后请求 `/api/admin/product-tasks`，确认响应的 `source` 为 `legacy`。
 - **MySQL 调度库。** 使用 `TASKHUB_DB_BACKEND=mysql` 和 `TASKHUB_MYSQL_*`。同一 Compose 的服务器地址填 `mysql`，端口 `3306`，库名默认 `taskhub`，账号默认 `taskhub_scheduler`。填入专用账号密码，并在 Server 首次启动前按下一节创建库和账号。外置实例填写容器可达的主机与端口。
 - **MySQL 业务库。** 加载 `compose.mysql.yaml` 或 `compose.data.yaml` 时填 `MYSQL_ROOT_PASSWORD`、`MYSQL_DATABASE`、`MYSQL_USER` 和 `MYSQL_PASSWORD`。默认绑定 `127.0.0.1:3306`。确需跨机访问时，用 `MYSQL_BIND` 绑定宿主机内网地址，仅向授权的 Worker 开放 TCP 3306。Worker 的 `MYSQL_HOST` 填该内网地址或可解析域名。空 MySQL 卷会初始化业务库和账号，已有卷沿用原库和账号。短信、商品链接和规格等业务表按生产备份或业务表结构准备。
 

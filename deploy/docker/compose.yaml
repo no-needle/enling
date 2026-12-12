@@ -31,7 +31,8 @@ services:
       TASKHUB_UPDATE_WORKER_KEYS: ${TASKHUB_UPDATE_WORKER_KEYS:-}
       # 渠道队列继续查旧 HTTP 网关。空地址也使用默认值，避免误查本地空队列。
       TASKHUB_LEGACY_BASE_URL: ${TASKHUB_LEGACY_BASE_URL:-https://hub.waai.space}
-      TASKHUB_LEGACY_TOKEN: ${TASKHUB_LEGACY_TOKEN:-}
+      # 影刀旧网关使用 GATEWAY_TOKEN；新网关的 TASKHUB_TOKEN 独立配置。
+      TASKHUB_LEGACY_TOKEN: ${TASKHUB_LEGACY_TOKEN:-${GATEWAY_TOKEN:-}}
     volumes:
       # 同一 Compose 项目保留旧 SQLite 卷，临时迁移容器也复用这个挂载点。
       - taskhub_data:/var/lib/taskhub

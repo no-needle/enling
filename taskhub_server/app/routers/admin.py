@@ -364,7 +364,7 @@ def _legacy_product_client():
         return None
     token = os.getenv("TASKHUB_LEGACY_TOKEN", config.get("TASKHUB_LEGACY_TOKEN") or "").strip()
     if not token:
-        raise HTTPException(503, "未配置旧队列网关口令")
+        raise HTTPException(503, "未配置旧队列网关口令，请设置 TASKHUB_LEGACY_TOKEN；Docker 部署也可沿用 GATEWAY_TOKEN")
     try:
         return TaskHubClient(base_url=legacy_url, token=token, default_timeout=10)
     except TaskHubError as exc:
