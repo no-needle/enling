@@ -132,7 +132,9 @@ register(JOB_NAME, run)
 
 ### 本机与 Worker 配置
 
-Windows Worker 仓库根 `.env` 存 `TASKHUB_BASE_URL`、`TASKHUB_TOKEN`、`DEVICE_ID` 和公共飞书、MySQL、接码等配置，平台目录 `.env` 存业务专用键。用对应的 `.env.example` 作模板。`TASKHUB_BASE_URL` 填 Worker 能访问的生产 HTTPS 入口，`MYSQL_HOST` 填 Worker 能访问的业务 MySQL 内网地址。
+Windows Worker 仓库根 `.env` 存 `TASKHUB_BASE_URL`、`TASKHUB_TOKEN`、`DEVICE_ID` 和公共飞书、MySQL、接码等配置，平台目录 `.env` 存业务专用键。用对应的 `.env.example` 作模板。生产 Worker 设置 `TASKHUB_BASE_URL=https://taskhub.waai.space`，同机联调设置 `TASKHUB_BASE_URL=http://127.0.0.1:8088`。地址填到域名或端口即可，客户端会拼接接口路径。`TASKHUB_TOKEN` 填对应网关的口令，`MYSQL_HOST` 填 Worker 能访问的业务 MySQL 内网地址。
+
+从生产 Worker 执行 `curl.exe -fsS https://taskhub.waai.space/health`，可检查公网 Nginx、内网穿透和 Docker Web 到 Server 的 HTTP 链路。再从管理后台确认设备心跳。`GET /dispatch/next` 可能领取实际任务，领单与续租应在隔离任务上验收。
 
 本机原生开发 Server 默认读取根 `.env` 的 `MYSQL_*`，可用 `REDIS_URL` 复用旧队列的 Redis。测试或隔离联调可显式指定 SQLite 文件。生产的 Server 和 Web 通过独立的 Compose 环境文件配置。任务、租约和运行批次写入专用 MySQL 调度库，每个调度库运行一个活动 Server。Redis Pub/Sub 转发任务事件并唤醒领单，断线时 Server 继续通过数据库领单并重试 Redis 连接。Worker 仍通过 HTTP 接口领取和回报，生产业务接码和商品结果继续使用独立的 MySQL 业务库。
 

@@ -6,7 +6,7 @@
 
 在独立 Windows Worker 的仓库根目录安装依赖，将业务配置写入 `kwaixiaodian/.env`。在 Worker 本机登录生意通并导入 Cookie，协作视频列表使用该 Worker 的 Session 文件直接请求平台。
 
-TaskHub 服务、管理前端、MySQL 和 Redis 由生产 Docker Compose 编排。生意通客户端的 Cookie 导入和协作查询使用本地会话与平台 HTTP 接口。部署与设备接入见 [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)。
+TaskHub 负责调度，由独立 Worker 经生产 HTTPS 入口领取和回报任务。生意通客户端的 Cookie 导入和协作查询使用本地会话与平台 HTTP 接口。 [生产入口](https://taskhub.waai.space/) · [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)
 
 ## Session 文件
 

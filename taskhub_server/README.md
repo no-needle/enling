@@ -11,11 +11,11 @@ Server 在中枢同一个 Docker 引擎里时可复用已有 `redis-net`。也�
 | 队列 | 路径 | 谁用 |
 |------|------|------|
 | 渠道队列（兼容） | `/tasks/*`、`/task-statuses`、`/task-status` | 旧 channel+shop 商品单；`take_task` / `mode=loop` |
-| 任务队列（多脚本） | `/dispatch/next`、`/dispatch/ack` | `python -m scheduler` |
+| 任务队列（多脚本） | `/dispatch/next`、`/dispatch/renew`、`/dispatch/ack` | `python -m scheduler` |
 
 | 功能 | 路径 | 谁用 |
 |------|------|------|
-| 管理 | `/api/admin/*` | Vue 管理页（JWT 或网关 Token） |
+| 管理 | `/api/admin/*` | Vue 管理页和飞书工作流（JWT 或网关令牌） |
 | 登录 / IAM | `/api/auth/*`、`/api/admin/iam/*` | JWT 登录、用户/角色权限配置 |
 | 实时推送 | `WS /api/ws?token=` | 任务状态变更 |
 
@@ -24,7 +24,9 @@ Server 在中枢同一个 Docker 引擎里时可复用已有 `redis-net`。也�
 先在管理页 **应用** 登记可调度脚本（`job_name` / 默认参数 / env_packages），创建任务时**必须选择已启用应用**。  
 还可指定：定时计划（立即 / 定点一次 / cron）、优先级、是否指定设备、payload 任务参数。
 
-`common.taskhub` 客户端通过 `TASKHUB_BASE_URL` 选择目标网关。本地联调指向本机，生产 Worker 指向 Compose 对外的 HTTPS 入口。渠道任务导入仍需访问独立旧网关时，部署配置中填写 `TASKHUB_LEGACY_BASE_URL` 和 `TASKHUB_LEGACY_TOKEN`。 [TaskHub 客户端](../common/taskhub/client.py)
+生产入口为 `https://taskhub.waai.space/`。公网 Nginx 经内网穿透连到 Docker Web，由 Web 同源提供管理页并转发 API。`common.taskhub` 客户端通过 `TASKHUB_BASE_URL` 选择目标网关，生产 Worker 填 `https://taskhub.waai.space`，同机联调填 `http://127.0.0.1:8088`。飞书工作流向 `https://taskhub.waai.space/api/admin/dispatch-tasks` 提交任务。 [公网 Nginx 配置](../deploy/nginx/taskhub.waai.space.conf.example) · [飞书工作流配置](../docs/飞书工作流创建TaskHub任务.md)
+
+从独立旧网关 `https://hub.waai.space` 查询和复制渠道商品时，在 Server 部署配置中填写 `TASKHUB_LEGACY_BASE_URL` 和 `TASKHUB_LEGACY_TOKEN`。旧网关身份与当前 Worker 的网关身份分别配置。 [Docker 生产部署](../docs/TaskHub-Docker部署.md)
 
 ## 本地运行后端
 
@@ -51,7 +53,7 @@ python -m taskhub_server
 | `TASKHUB_REDIS_URL` / `REDIS_URL` | 已有 Redis 的连接地址；都为空时也可用 `REDIS_HOST` 与端口、认证等拆分配置 |
 | `TASKHUB_REDIS_CHANNEL` | Pub/Sub 通道名，默认 `taskhub:events:v1`，共用 Redis 时为各部署设置不同值 |
 | `TASKHUB_SEED` | 空 SQLite 库默认生成示例任务，空 MySQL 库默认关闭；`0` 显式关闭 |
-| `TASKHUB_LEGACY_BASE_URL` / `TASKHUB_LEGACY_TOKEN` | 管理端从独立旧渠道队列导入商品时使用 |
+| `TASKHUB_LEGACY_BASE_URL` / `TASKHUB_LEGACY_TOKEN` | Server 查询和复制独立旧网关任务时使用 |
 | `TASKHUB_HOST` / `TASKHUB_PORT` | 监听地址 |
 | `TASKHUB_LEASE_SECONDS` | 领取租约秒数（默认 600）；超时未 ack 回收为「排队中」 |
 | `TASKHUB_MAX_RUN_SECONDS` | 单次执行最长占用（默认至少 7200，且 ≥ 6×租约）；超时拒绝续租并强制回收，避免挂死占设备 |
@@ -67,7 +69,7 @@ python -m taskhub_server
 
 ### WebSocket
 
-任务页连接 `WS /api/ws?token=<jwt或网关token>`，服务端在创建/暂停/领取/ack 等变更时推送 `task_updated` / `task_deleted`。
+生产任务页连接 `wss://taskhub.waai.space/api/ws?token=<JWT或网关令牌>`。公网 Nginx 和 Docker Web 保留 WebSocket Upgrade。服务端在创建、暂停、领取和确认等变更时推送任务事件。代理与排查日志避免记录含令牌的查询串。
 
 SQLite 写事务使用 `BEGIN IMMEDIATE`，MySQL 写事务锁定调度库中的专用行。领取由事务和状态条件保证单消费者，ack 对终态幂等。每个 MySQL 调度库由一个活动 Server 管理，后台回收过期租约并晋级到期计划。
 
@@ -105,7 +107,7 @@ TaskHub 心跳与 Mesh Agent 连通性分别由各自服务维护。
 
 ## Worker 本地联调
 
-在 Worker 仓库根目录运行以下命令。生产环境把示例 URL 换成部署入口的 HTTPS 地址，网关令牌与服务端一致。
+在 Worker 仓库根目录运行以下命令。单任务模式会实际领取任务，请连接隔离测试网关。生产环境使用 `https://taskhub.waai.space` 和当前 Server 的网关令牌，常驻运行 `python -m scheduler`。
 
 ```bash
 # 根 .env
@@ -115,6 +117,8 @@ TaskHub 心跳与 Mesh Agent 连通性分别由各自服务维护。
 
 python -m scheduler --max-tasks 1 --once-empty-exit
 ```
+
+`GET /dispatch/next` 的 `timeout` 控制空队列等待，支持 0 到 120 秒，默认 20 秒。Worker 通过 `--wait` 或 `SCHEDULER_WAIT_SECONDS` 配置该值。配置了设备更新密钥的 Worker 将等待上限缩短到 5 秒，以便及时处理维护指令。客户端 HTTP 超时为实际等待参数加 15 秒。生产两层 Nginx 的读取超时示例均为 180 秒，穿透也需要允许长轮询通过。HTTP 204 表示等待期间无可领任务。健康检查访问 `https://taskhub.waai.space/health`。 [TaskHub 客户端](../common/taskhub/README.md)
 
 ## 单测
 

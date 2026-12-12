@@ -4,11 +4,11 @@
 
 接口测试使用隔离的 SQLite 库。原生开发 Server 复用仓库根 `.env` 中的 MySQL 和旧队列 Redis。 [开发与生产环境边界](开发与生产环境边界.md)
 
-Server 与 Worker 通过虚拟内网互访时，先核对虚拟 IP、入口绑定和实际来源地址。需要从管理节点远程登录 Worker 时，再按 [虚拟内网与 Windows SSH 接入手册](虚拟内网与Windows-SSH接入.md) 配置公钥和防火墙。
+生产管理后台、Windows Worker 和飞书工作流统一使用 `https://taskhub.waai.space/`。公网 Nginx 负责 TLS，经内网穿透转发到 YFLMQ 上的 Docker Web。运维节点访问 Worker 的 SSH 和 Worker 访问业务 MySQL 走各自的虚拟内网链路。 [虚拟内网与 Windows SSH 接入手册](虚拟内网与Windows-SSH接入.md)
 
 ## 1. 定位服务和数据
 
-- **Web 容器 `web`**由 Nginx 提供静态管理页，把浏览器管理 API、Worker 接口和 WebSocket 同源转发给 Server。默认发布到宿主机 `127.0.0.1:18088`，生产流量由 HTTPS 入口接收。
+- **Web 容器 `web`**由 Nginx 提供静态管理页，把浏览器管理 API、Worker 接口和 WebSocket 同源转发给 Server。默认发布到宿主机 `127.0.0.1:18088`，供同机穿透客户端和更新代理访问。
 - **Server 容器 `server`**运行单实例 FastAPI。任务、租约、设备、店铺、用户权限和更新批次都写入 MySQL 调度库。运行日志使用 `taskhub_logs` 卷，`taskhub_data` 卷用于保留旧 SQLite 和迁移。
 - **MySQL `mysql`**可同时承载独立的调度库和业务库。Server 使用 `TASKHUB_MYSQL_*` 连接调度库，Worker 使用 `MYSQL_*` 连接业务库，用于接码或上架结果写回。同机数据服务将两个库都存到 `mysql_data` 卷，外置实例由数据库运维维护。
 - **Redis**通过 Pub/Sub 转发任务事件，唤醒等待领单的请求并触发 WebSocket 刷新。Redis 中断时，Server 仍使用 MySQL 保存任务、回查和领取。重新订阅后，管理页会补查当前列表。项目自管的 Redis 将 AOF 写入 `redis_data` 卷。
@@ -20,7 +20,7 @@ Server 与 Worker 通过虚拟内网互访时，先核对虚拟 IP、入口绑�
 
 将 [Compose 环境变量示例](../deploy/docker/compose.env.example) 复制到仓库外，例如 Linux 的 `/etc/taskhub/compose.env` 或 Windows 的 `D:/TaskHubConfig/compose.env`。部署账户应能读取配置，实际密钥留在部署机器。已有部署先用 `docker compose ls` 确认项目名，升级、恢复及宿主机代理使用同一个项目名，避免关联到新的空卷。
 
-- **应用入口。** `TASKHUB_HTTP_BIND` 和 `TASKHUB_HTTP_PORT` 对应宿主机的 Web 发布地址。HTTPS 入口与 Docker 在同一主机时，通常保留 `127.0.0.1:18088`。HTTPS 入口在另一主机或需要虚拟网直连时，绑定实际可达内网地址，再通过防火墙限制来源。
+- **应用入口。** `TASKHUB_HTTP_BIND` 和 `TASKHUB_HTTP_PORT` 对应 Docker 宿主机的 Web 发布地址。穿透客户端与 Docker 同机时，保留默认 `127.0.0.1:18088`。公网 Nginx 通过虚拟网直连时，将 Web 绑定到 YFLMQ 的实际虚拟 IP，并按实际来源收窄防火墙。宿主机更新代理也从这两个变量读取本机 Web 地址。
 - **认证。** `TASKHUB_TOKEN` 与 Worker 一致。`TASKHUB_JWT_SECRET` 每次重建保持同一个值。`TASKHUB_ADMIN_USER` 和 `TASKHUB_ADMIN_PASSWORD` 用于初始化空库，已有账户由后台维护。容器默认关闭样例任务。
 - **旧渠道。** 需要查旧渠道任务时填写 `TASKHUB_LEGACY_BASE_URL` 和 `TASKHUB_LEGACY_TOKEN`，同源管理 API 由当前 Server 提供。
 - **MySQL 调度库。** 使用 `TASKHUB_DB_BACKEND=mysql` 和 `TASKHUB_MYSQL_*`。同一 Compose 的服务器地址填 `mysql`，端口 `3306`，库名默认 `taskhub`，账号默认 `taskhub_scheduler`。填入专用账号密码，并在 Server 首次启动前按下一节创建库和账号。外置实例填写容器可达的主机与端口。
@@ -150,18 +150,51 @@ curl.exe -fsS http://127.0.0.1:18088/health
 docker compose @taskhubStack exec -T server python -m taskhub_server.check_redis
 ```
 
-启动后按实际绑定地址检查。生产 HTTPS 反代应保留 `/api/ws` 的 WebSocket Upgrade，并让读取超时覆盖 Worker 长轮询。容器内的 Nginx 已区分管理页 `/dispatch` 与 Worker API `/dispatch/next`。上游代理日志不要保存完整查询串，WebSocket 的查询参数使用登录令牌。
+上面的本机探测使用默认发布地址。若 Web 已绑定 `10.1.0.7` 或调整了端口，使用实际发布地址检查。
 
-1. **Server 和 Web**检查 `/health` 的 `ok` 和构建时的 `revision`。通过 HTTPS 登录后台并打开任务页，核对 WebSocket。用 `docker compose @taskhubStack logs --tail 100 server web` 查看启动日志中的 `db=mysql` 和队列计数。
+1. **Server 和 Web**检查 `/health` 的 `ok`。按本节设置 `TASKHUB_BUILD_REVISION` 构建的镜像还应返回对应的 `revision`。用 `docker compose @taskhubStack logs --tail 100 server web` 查看启动日志中的 `db=mysql` 和队列计数。
 2. **MySQL**核对调度库的任务、设备和权限。用两个请求同时领取同一条隔离任务，确认只发给一个消费者。从 Worker 使用实际业务账号连接业务库，并检查短信、商品和规格相关表是否已就绪。
 3. **Redis**上面的检查从 Server 容器使用实际连接配置执行 `PING`，再订阅 `TASKHUB_REDIS_CHANNEL`、校验回执并退订。检查的 Redis 操作仅限于认证、探测和订阅，可直接用于生产验证。检查通过后，可用一条隔离的测试任务验证页面刷新。`/health` 在 Redis 断开时仍可报告 MySQL 调度可用，Redis 连接以单独检查为准。
+
+### 配置公网 Nginx 与内网穿透
+
+公网 DNS 或现有边缘代理将 `taskhub.waai.space` 的访问导向公网 Nginx。示例适用于由 Nginx 终止 TLS 的入口，需提供该域名的有效证书链和私钥。先将原站点备份到 `include` 目录外。首次添加域名时，将示例放入主配置 `http` 块的 `include` 目录，例如 `/etc/nginx/conf.d/taskhub.waai.space.conf`。已有同名站点时，把示例的 `map` 和转发规则合入原配置，沿用当前 TLS 和证书续签配置。按现场设置日志路径及 `proxy_pass`。DNS 直接使用 Nginx 主机的 AAAA 记录时，同时验收 IPv6 监听与公网通路。 [外层 Nginx 示例](../deploy/nginx/taskhub.waai.space.conf.example)
+
+- **经穿透客户端转发。** YFLMQ 上的穿透客户端将 HTTP 流量送到 Docker Web 的 `127.0.0.1:18088`。公网 Nginx 的 `proxy_pass` 使用其所在主机视角下的实际穿透入口。示例中的 `http://127.0.0.1:18088` 指公网侧的隧道监听，端口以现场配置为准。两处回环地址分别属于各自的主机。
+- **经虚拟内网直连。** 公网 Nginx 所在主机已加入虚拟网且能访问 YFLMQ 时，可设 `proxy_pass http://10.1.0.7:18088`，同时将 `TASKHUB_HTTP_BIND` 设为 `10.1.0.7`，仅向反代的实际来源开放 Web 端口。先确认虚拟 IP 已就绪，再重新发布 `web`。
+
+外层 Nginx 把原始路径和查询参数交给 Docker Web。容器内的 Nginx 提供 `/dispatch` 页面，并把 `/dispatch/next` 和 `/tasks/next` 等请求转发到项目网络内的 `server:8088`。公网反代和中间的 HTTP 代理都应透传 `/api/ws` 的 WebSocket Upgrade，将读取超时设为至少 180 秒，留出 Worker 最长 120 秒的领单等待时间。关闭代理访问日志或只记录不含查询参数的路径，避免记录 `/api/ws` 的登录令牌。
+
+### 验收公网入口与回滚
+
+1. **核对两段回源。** 从 YFLMQ 检查 Web 的实际发布地址，再从公网 Nginx 主机请求它实际使用的上游。以下使用两端同为 `18088` 的隧道示例。两次 `/health` 都应返回 `ok: true`。带提交标识的镜像还应返回相同的 `revision`。
+
+   ```bash
+   # 在 YFLMQ 执行。本机是 Windows 时使用 curl.exe。
+   curl -fsS http://127.0.0.1:18088/health
+
+   # 在公网 Nginx 主机执行，按实际 proxy_pass 替换地址和端口。
+   curl -fsS -H 'Host: taskhub.waai.space' http://127.0.0.1:18088/health
+   ```
+
+2. **校验配置并从公网探测。** 安装站点配置后，在 Nginx 主机执行 `sudo nginx -t`，通过后执行 `sudo systemctl reload nginx`。用实际服务管理方式执行等效重载。再从公网或实际 Worker 网络确认 DNS 返回预期公网地址，HTTPS 校验证书成功且后台首页返回 `200`，健康接口与本机探测一致。按示例开启 HTTP 跳转时，HTTP 应返回 `308`，`Location` 应保留路径。
+
+   ```bash
+   nslookup taskhub.waai.space
+   curl -sS -I http://taskhub.waai.space/health
+   curl -fsS -o /dev/null -w 'HTTP %{http_code}\n' https://taskhub.waai.space/
+   curl -fsS https://taskhub.waai.space/health
+   ```
+
+3. **核对 WebSocket 和一次 Worker 领单。** 打开浏览器网络面板，登录公网后台并进入「任务管理」，在 WS 分类确认 `wss://taskhub.waai.space/api/ws` 握手返回 `101`，收到 `hello` 消息。按第 4 节从一台独立 Windows Worker 启动 Scheduler，使用仅指派给该设备的隔离测试任务，确认设备心跳、领取和结果回传，以及页面收到状态变化。需要验收空队列长轮询时，在未启用批次更新的测试设备上运行 `python -m scheduler --wait 120`，确认空等到期后能继续轮询。排查时仅记录状态码和消息类型。
+4. **入口回滚。** 公网验证失败时，恢复上一个站点配置。首次接入时撤下刚启用的站点文件。再次执行 `sudo nginx -t`，确认通过后重载，复查原入口和 YFLMQ 本地 `/health`。若公网返回 `502` 或 `504`，从公网 Nginx 主机重试实际隧道监听的 `/health`，再依次核对隧道和 Docker Web。
 
 ## 4. 接入独立 Windows Worker
 
 在 Worker 安装 Python 依赖和 Chrome，在仓库根目录的 `.env` 中写入实际管理入口、设备编号及业务数据库连接。同时参考各平台 `.env.example` 填业务账号或表定位。浏览器会话和 Session 保存在各机器本机。
 
 ```env
-TASKHUB_BASE_URL=https://taskhub.example.internal
+TASKHUB_BASE_URL=https://taskhub.waai.space
 TASKHUB_TOKEN=填写与服务器一致的令牌
 DEVICE_ID=worker-test-01
 
@@ -171,7 +204,7 @@ MYSQL_USER=taskhub_app
 MYSQL_PASSWORD=填写业务账号密码
 ```
 
-进入 Worker 仓库启动 `python -m scheduler`。需要看到 Chrome 界面时，在执行任务的 Windows 用户交互会话中托管。先看管理端设备心跳，再选一个隔离的测试任务核对领取、续租和结果回传。管理设备和店铺账号时核对登录设备限制。 [RPA 配置指南](爬虫与RPA脚本开发配置指南.md)
+进入 Worker 仓库启动 `python -m scheduler`。需要看到 Chrome 界面时，在执行任务的 Windows 用户交互会话中托管。先看管理端设备心跳，再选一个隔离的测试任务核对领取、续租和结果回传。管理设备和店铺账号时核对登录设备限制。飞书工作流的 HTTP 请求同样使用公网域名，并按任务接口填完整路径。 [RPA 配置指南](爬虫与RPA脚本开发配置指南.md) · [飞书工作流接入](飞书工作流创建TaskHub任务.md)
 
 ## 5. 用「更新并重启」升级 Docker Server
 
@@ -183,7 +216,7 @@ MYSQL_PASSWORD=填写业务账号密码
 2. **设置更新密钥、目标分支和 Worker 密钥。** 在部署用的 Compose 环境文件填 `TASKHUB_UPDATE_DOCKER_KEY`（独立强随机密钥，至少 24 字符）、`TASKHUB_UPDATE_BRANCH`（默认 `main`）、`TASKHUB_UPDATE_WORKER_KEYS`（参加更新的各 Worker 的独立密钥 JSON）。每台 Windows Worker 仍要配匹配的 `TASKHUB_UPDATE_WORKER_KEY`、同一目标分支和本机重启计划任务。只更新 Docker Server 时可以不选 Worker。
 3. **先手工部署一版带提交标识的镜像。** 初次启用代理或首次切换 Compose 附加文件前，完成正在进行的更新批次，安排独立维护窗口，暂停新投递和新领取并等待在跑任务结束。使用原项目名，在部署仓库所选的发布提交上执行第 3 节的预检、启动和验收。核对 `/health` 的发布提交和 Redis 检查结果，再按对应参数启动或重启宿主机代理。后续批次沿用这组附加文件和配置。
 
-4. **启动宿主机代理。** 在宿主机用 Python 3.12 或更高版本运行代理，将仓库、环境文件、状态目录和项目名换成实际值。代理按目标提交的干净归档构建镜像，由宿主机服务管理器常驻。代理程序本身随宿主机运维版本更新。按第 3 节选择的附加文件设置参数。
+4. **启动宿主机代理。** 在宿主机用 Python 3.12 或更高版本运行代理，将仓库、环境文件、状态目录和项目名换成实际值。代理按目标提交的干净归档构建镜像，由宿主机服务管理器常驻。代理按 Compose 的 `TASKHUB_HTTP_BIND` 和 `TASKHUB_HTTP_PORT` 访问本机 Web（默认 `http://127.0.0.1:18088`），用于轮询并检查发布后的 `/health`。代理程序本身随宿主机运维版本更新。按第 3 节选择的附加文件设置参数。
 
    - YFLMQ 复用现有 Redis 使用 `--with-existing-redis`。
    - 远程 MySQL 和项目内 Redis 使用 `--with-redis`。

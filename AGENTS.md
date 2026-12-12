@@ -69,6 +69,7 @@ from dotenv import load_dotenv
 | `pytest` | 单元测试 |
 | `responses` | mock HTTP，单测不打外网 |
 | `pymysql` | MySQL；公共 `common.db` 包 |
+| `redis` | TaskHub Server 的任务事件通知和领单唤醒 |
 | `numpy` / `opencv-python-headless` | 本地双缺口滑块图像匹配（`common.captcha`） |
 | `PyJWT` | TaskHub 管理端登录 `access_token`（HS256） |
 | `fastapi` / `uvicorn` | `taskhub_server` 双队列网关 + JWT/RBAC + WebSocket |
@@ -134,7 +135,7 @@ common/                # 公共能力命名空间
   fnyunhao/            # 蜂鸟云号 HTTP 接码（FNYUNHAO_TOKEN；只取最新一条短信）
   taskhub/             # 任务队列网关客户端
 scheduler/             # 按 DEVICE_ID 取调度任务 → apps.run_job → ack
-taskhub_server/        # 本仓双队列网关 MVP（FastAPI+SQLite：/tasks + /dispatch）
+taskhub_server/        # FastAPI 双队列网关；生产 MySQL/Redis，测试 SQLite
 web/taskhub-admin/     # 调度管理前端（Vue3；开发代理到 taskhub_server）
 tests/
 docs/风控说明.md

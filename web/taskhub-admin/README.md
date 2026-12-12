@@ -1,6 +1,8 @@
 # TaskHub 管理前端（Vue 3）
 
-前端使用 Vite、Vue 3 和 Element Plus。生产环境由 Docker 构建静态文件，使用 `web` 容器的 Nginx 同源转发 API 和 WebSocket。操作员访问环境配置中的 HTTPS 入口。 [TaskHub 生产部署与运维](../../docs/TaskHub-Docker部署.md)
+前端使用 Vite、Vue 3 和 Element Plus。生产管理后台为 `https://taskhub.waai.space/`。公网 Nginx 经内网穿透将请求转到 Docker 的 `web` 容器，容器内 Nginx 提供静态文件，并同源转发 API 和 WebSocket。 [生产管理后台](https://taskhub.waai.space/) · [TaskHub 生产部署与运维](../../docs/TaskHub-Docker部署.md)
+
+顶部「API Base」留空时，前端默认使用当前站点。如浏览器中保存过其他环境的地址，清空后点「保存」。任务管理页面路径为 `/dispatch`，Worker 领单路径为 `/dispatch/next`。任务页建立 `wss://taskhub.waai.space/api/ws` 连接并携带令牌。验收可在浏览器开发者工具中检查握手是否返回 101，再确认任务列表随事件刷新。排查时避免复制含令牌的完整请求 URL。
 
 ## 本地开发
 

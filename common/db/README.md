@@ -1,10 +1,10 @@
 # db — 公共 MySQL 客户端
 
-提供业务 MySQL 查询、批量写入和关键词匹配 SQL。生产由 Windows Worker 读取接码或业务数据，抖店和天猫的发布任务可写入商品及规格结果。TaskHub 调度状态由 Docker Server 写入自己的 SQLite 卷。 [Docker 生产部署](../../docs/TaskHub-Docker部署.md)
+提供业务 MySQL 查询、批量写入和关键词匹配 SQL。生产由 Windows Worker 读取接码或业务数据，抖店和天猫的发布任务可写入商品及规格结果。TaskHub Server 将任务、租约和权限写入独立 MySQL 调度库。 [Docker 生产部署](../../docs/TaskHub-Docker部署.md)
 
 ## 环境变量
 
-在 Worker 仓库根目录的 `.env` 或运行进程中配置业务数据库凭据。`MYSQL_HOST` 填 Worker 可以访问的内网地址或域名。Compose 创建的是空业务库，首次接入需确认相应业务表已初始化或恢复。
+在 Worker 仓库根目录的 `.env` 或运行进程中配置业务数据库凭据。`MYSQL_HOST` 填 Worker 可以访问的内网地址或域名。使用 `compose.mysql.yaml` 或 `compose.data.yaml` 时，MySQL 容器在空卷首次启动时创建业务库。接入远程 MySQL 时使用已有业务库。两种方式都需要确认对应业务表已初始化或恢复。
 
 ```bash
 MYSQL_HOST=

@@ -16,4 +16,4 @@
 
 ## 调度
 
-调度信封包含 `job` 和 `payload`，还带 `task_id` 和 `device_id`。生产任务由 TaskHub Server 下发给独立 Windows Worker，使用 `python -m scheduler` 领取和回报。 [调度信封字段示例](dispatch.example.json) · [Docker 生产部署](../../docs/TaskHub-Docker部署.md)
+调度信封包含 `job` 和 `payload`，还带 `task_id` 和 `device_id`。独立 Windows Worker 将 `TASKHUB_BASE_URL` 设为 `https://taskhub.waai.space`，用 `python -m scheduler` 领取和回报。飞书工作流可通过生产管理 API 创建任务。本机 JSON 试跑仍使用本页开头的 `python -m apps`。 [调度信封字段示例](dispatch.example.json) · [飞书工作流配置](../../docs/飞书工作流创建TaskHub任务.md) · [Docker 生产部署](../../docs/TaskHub-Docker部署.md)

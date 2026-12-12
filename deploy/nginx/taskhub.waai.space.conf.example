@@ -1,0 +1,48 @@
+# 在公网 Nginx 的 http 块中加载。证书路径和内网穿透监听地址按生产主机实际值填写。
+# Docker Web 容器提供页面、管理 API、Worker 接口和 WebSocket 的统一入口。
+map $http_upgrade $taskhub_edge_connection {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name taskhub.waai.space;
+    access_log off;
+    error_log /var/log/nginx/taskhub-edge-error.log crit;
+    # 308 保留请求方法。生产客户端直接使用 HTTPS。
+    return 308 https://taskhub.waai.space$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name taskhub.waai.space;
+
+    ssl_certificate     /etc/nginx/certs/taskhub.waai.space/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/taskhub.waai.space/privkey.pem;
+
+    # WebSocket 登录令牌在查询串中，避免访问日志记录完整请求。
+    access_log off;
+    error_log /var/log/nginx/taskhub-edge-error.log crit;
+
+    location / {
+        # 这是公网 Nginx 所在机的隧道监听地址。直走虚拟内网时可用 http://10.1.0.7:18088。
+        # 不追加 URI，保持管理页、API 和 Worker 请求路径及查询参数。
+        proxy_pass http://127.0.0.1:18088;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $taskhub_edge_connection;
+
+        # 领取接口允许最长 120 秒的等待，外层代理也要给它足够的响应时间。
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 180s;
+        proxy_send_timeout 180s;
+        proxy_buffering off;
+        proxy_cache off;
+    }
+}

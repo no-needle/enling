@@ -6,7 +6,7 @@
 
 ## 对齐 Docker 宿主机代理与生产编排
 
-保留应用正在使用的项目名和仓库外环境文件。按当前生产编排选择宿主机代理参数。
+保留应用正在使用的项目名和仓库外环境文件。宿主机代理从 `TASKHUB_HTTP_BIND` 和 `TASKHUB_HTTP_PORT` 读取 Docker Web 的本机地址，默认访问 `http://127.0.0.1:18088` 轮询更新指令并校验发布后的 `/health`。变更 Web 发布地址或端口后，按新配置重启代理并重新验收本机与公网入口。公网 Nginx 按穿透实际端点回源，Worker 及管理后台通过 `https://taskhub.waai.space/` 访问。按当前生产编排选择宿主机代理参数。 [公网入口配置](TaskHub-Docker部署.md#配置公网-nginx-与内网穿透)
 
 - YFLMQ（`10.1.0.7`）同一 Docker 引擎复用 `redis-copy` 和 `redis-net` 时，加载 `compose.existing-redis.yaml`，代理用 `--with-existing-redis`。项目内 MySQL 与 YFLMQ Redis 搭配时，再加载 `compose.mysql.yaml`，代理用 `--with-mysql --with-existing-redis`。
 - 远程 MySQL 配项目内 Redis 时，加载 `compose.redis.yaml`，代理用 `--with-redis`。
@@ -20,7 +20,7 @@
 1. 在 Worker 上用运行 Scheduler 的账号验收 Git SSH。`origin` 使用 SSH 地址，该账号的私钥和已核验的 `known_hosts` 保存在本机。检查配置的发布分支可免交互访问。
 2. 在 Windows 任务计划程序中注册可按需运行的重启任务，给实际运行 Scheduler 的账号查询和运行权限。计划任务启动独立进程，用固定脚本重启本机 Worker。需要操作 Chrome 时，在实际操作桌面的 Windows 用户会话中启动 Worker。现有 NSSM 托管可以沿用重启服务的脚本。
 3. 在 Worker 进程环境中设置 `TASKHUB_UPDATE_RESTART_TASK`，填写注册的任务名及其路径（如 `\TaskHub\RestartWorker`）。`TASKHUB_UPDATE_BRANCH` 与宿主机代理一致，默认 `main`。设置 `TASKHUB_UPDATE_WORKER_KEY` 为该设备专用的随机密钥，至少 24 字符。
-4. 在 Server 的 Compose 环境文件中设置 `TASKHUB_UPDATE_WORKER_KEYS`，内容为设备 ID 到对应更新密钥的 JSON 对象。按总手册重新加载 Server 容器配置，再重启已运行的 Worker 以读取配置。Worker 经 TaskHub HTTPS 入口访问更新接口，真实密钥只保存在部署机器。
+4. 在 Server 的 Compose 环境文件中设置 `TASKHUB_UPDATE_WORKER_KEYS`，内容为设备 ID 到对应更新密钥的 JSON 对象。按总手册重新加载 Server 容器配置，再重启已运行的 Worker 以读取配置。Worker 以 `TASKHUB_BASE_URL=https://taskhub.waai.space` 访问更新接口，真实密钥只保存在部署机器。
 
 可在 Worker 代码目录中使用实际运行账号检查分支和计划任务，将示例分支与任务名替换为本机配置。
 
@@ -45,5 +45,5 @@ Server 暂停两个本地队列的新领取，等待在跑任务结束。选中�
 
 1. 让两台测试 Worker 各领一条任务，同时保留排队和计划任务。启动更新，确认两个队列停止分发，旧任务能续租、回报并自然结束。
 2. 分别模拟宿主机代理离线、Docker 工作区有改动、Worker 离线、本地文件冲突、分支无法快进、SSH 失败和重启权限不足。确认页面能看到故障阶段及相关设备。验证 Worker 上无冲突的本地改动和未跟踪文件会保留。预检阶段可以结束维护，开始更新后须完成版本核验才能恢复领单。
-3. 准备一个测试提交，确认全部选中的 Worker 先重启并报告目标版本，再重建 Server 和 Web。经 Web 访问 `/health` 应返回目标 `revision`。Server 恢复后批次状态仍可见，选中的 Worker 再次报告版本后即可恢复领单。
+3. 准备一个测试提交，确认全部选中的 Worker 先重启并报告目标版本，再重建 Server 和 Web。从部署宿主机访问 Web 的本机 `/health`，再从 Worker 网络访问 `https://taskhub.waai.space/health`，两次应返回目标 `revision`。Server 恢复后批次状态仍可见，选中的 Worker 再次报告版本后即可恢复领单。
 4. 使用网关口令尝试启动更新，应该返回拒绝。用其他设备的更新密钥轮询也应失败。修改网页目录或任务名称时，应被本机校验拒绝。

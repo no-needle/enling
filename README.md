@@ -1,12 +1,13 @@
 # TaskHub 多平台自动化
 
-TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链。生产使用 **Docker Compose 部署 Server 和管理端**，独立 Windows Worker 在有授权的商家会话中执行浏览器任务。
+TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链。生产使用 Docker Compose 部署 Server 和管理端，独立 Windows Worker 执行浏览器任务。管理后台、Worker 和飞书工作流经外层 Nginx 和内网穿透访问同一个 HTTPS 入口。 [生产管理后台](https://taskhub.waai.space/)
 
-开发 Server 复用根 `.env` 的 MySQL 和旧队列的 Redis 服务，自动化测试使用独立 SQLite。生产调度状态保存到 MySQL 专用库，Redis 负责实时通知和唤醒领单，Windows Worker 仍经 HTTP 访问 Server。
+开发 Server 复用根 `.env` 的 MySQL，可配置旧队列的 Redis 服务。自动化测试使用独立 SQLite。生产调度状态保存到 MySQL 专用库，Redis 负责实时通知和唤醒领单。
 
 ## 从哪里开始
 
 - **生产上线、数据服务、备份和恢复**见 [TaskHub 生产部署与运维](docs/TaskHub-Docker部署.md)。在 YFLMQ（`10.1.0.7`）的同一 Docker 引擎使用 `compose.existing-redis.yaml`，复用 `redis-net` 上的 `redis-copy`。远程 MySQL 搭配项目内 Redis 时使用 `compose.redis.yaml`。
+- **生产域名与内网穿透**见 [Nginx 转发配置示例](deploy/nginx/taskhub.waai.space.conf.example)。公网 Nginx 转发到 Docker Web 入口，Web 再转发管理 API、Worker 请求和 WebSocket。
 - **测试、开发和生产的配置**见 [开发与生产环境边界](docs/开发与生产环境边界.md)。
 - **版本发布和设备维护**见 [批次更新](docs/TaskHub批次更新.md)。Docker Server 用宿主机代理重建镜像，Windows Worker 使用自己的计划任务。
 - **设备接入**见 [虚拟内网与 Windows SSH 接入手册](docs/虚拟内网与Windows-SSH接入.md)。从管理台直接看桌面时，继续看本页 MeshCentral 章节。
@@ -17,6 +18,7 @@ TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链
 ## 仓库结构
 
 - `deploy/docker/` 定义 Server、Web 镜像、MySQL/Redis 数据服务与宿主机更新代理。
+- `deploy/nginx/` 提供生产域名与内网穿透的外层 Nginx 配置示例。
 - `taskhub_server/` 提供队列、任务管理、设备、店铺、日志、权限和更新控制 API。
 - `web/taskhub-admin/` 提供 Vue 管理页面，容器生产环境通过 Nginx 同源访问 API。
 - `scheduler/` 是 Windows Worker 的常驻入口，负责设备心跳、领取、续租和回报。
@@ -28,7 +30,7 @@ TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链
 本节用于开发和调试。生产启动及 MySQL、Redis 配置按[生产部署手册](docs/TaskHub-Docker部署.md)。
 
 1. 在仓库根目录准备 Python 虚拟环境，用 `python -m pip install -r requirements.txt` 安装依赖。按[根配置模板](.env.example)填写本机 `.env`，再填实际使用平台的配置模板。真实的账号、Cookie、密钥和数据库文件留在运行设备。
-2. 开发 Server 默认复用根 `.env` 的 `MYSQL_*`。旧队列 Redis 的地址填到 `REDIS_URL`，或沿用已设置的同名变量。配好管理端和网关凭据后运行 `python -m taskhub_server --host 127.0.0.1 --port 8088`。
+2. 开发 Server 默认复用根 `.env` 的 `MYSQL_*`，可通过 `REDIS_URL` 接入旧队列 Redis。将 `TASKHUB_TOKEN`、`TASKHUB_JWT_SECRET` 和首次初始化所需的 `TASKHUB_ADMIN_PASSWORD` 设在 Server 启动进程中，再运行 `python -m taskhub_server --host 127.0.0.1 --port 8088`。
 3. 在 `web/taskhub-admin/` 运行 `npm ci` 和 `npm run dev`。开发页面默认在 5173，代理到本地 8088。
 4. 本机 Worker 的 `TASKHUB_BASE_URL` 指向 `http://127.0.0.1:8088`，配置唯一的 `DEVICE_ID` 和匹配令牌，再运行 `python -m scheduler`。
 
@@ -56,12 +58,12 @@ node .\node_modules\meshcentral\meshcentral.js --datapath D:\MeshCentral\meshcen
 ```json
 {
   "settings": {
-    "cert": "10.1.0.4",
+    "cert": "mesh.example.internal",
     "port": 18443,
     "redirPort": 0,
     "mpsPort": 0,
     "wanOnly": true,
-    "allowedFramingOrigins": ["https://taskhub.example.internal"],
+    "allowedFramingOrigins": ["https://taskhub.waai.space"],
     "sessionSameSite": "none"
   },
   "domains": {
@@ -74,7 +76,7 @@ node .\node_modules\meshcentral\meshcentral.js --datapath D:\MeshCentral\meshcen
 }
 ```
 
-- allowedFramingOrigins 填浏览器实际打开的 TaskHub 完整来源，包括协议与端口。localhost 和 127.0.0.1 属于不同来源。正式环境用实际 HTTPS 来源。
+- `cert` 改成实际 MeshCentral 主机名。`allowedFramingOrigins` 填浏览器实际打开的 TaskHub 来源，包含协议和非默认端口。生产使用 `https://taskhub.waai.space`。
 - 正式环境配置浏览器信任并匹配地址的证书。测试 CA 必须先核验证书来源，再由测试账号信任。Node 的 CA 配置与 Edge 的信任库分别处理。
 - MeshCentral 若提示 Windows 依赖缺失，按它输出的版本在自己的目录补装。Agent 文件下载失败时检查 GitHub 下载与代理连通性。
 - 在 MeshCentral 创建设备组，以及有目标组桌面分享权限的专用账号。保留桌面连接通知。

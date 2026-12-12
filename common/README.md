@@ -1,6 +1,6 @@
 # common — 公共能力
 
-公共模块供业务库（如 `doudian/`）及任务入口（`apps/`）复用。生产由独立 Windows Worker 执行业务，通过 Web 的 HTTPS 入口访问 Docker 中的 TaskHub Server，并在需要时连接 MySQL 业务库。TaskHub 的调度状态仍在 Server 的 SQLite 卷中，Redis 基础设施当前尚未接入 TaskHub。 [Docker 生产部署](../docs/TaskHub-Docker部署.md)
+公共模块供业务库（如 `doudian/`）及任务入口（`apps/`）复用。生产由独立 Windows Worker 执行业务，经 HTTPS 网关领单，并在需要时连接 MySQL 业务库。TaskHub Server 使用专用 MySQL 调度库和 Redis 通知通道，测试使用独立 SQLite。 [生产入口](https://taskhub.waai.space/) · [Docker 生产部署](../docs/TaskHub-Docker部署.md)
 
 开发时可按业务场景查阅 [公共模块使用手册](../docs/公共模块使用手册.md)，其中包括主要接口、配置及用法。
 

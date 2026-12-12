@@ -4,7 +4,7 @@
 
 在独立 Windows Worker 安装 Python 依赖和 Chrome，在仓库根 `.env` 配置 `TASKHUB_*`、`DEVICE_ID` 和业务共用凭据，在 `doudian/.env` 配置抖店业务参数。设备调度由 Worker 上的 `python -m scheduler` 领取 `doudian_publish` 任务。本机自动化 Chrome、会话文件和素材都由 Worker 使用。
 
-TaskHub 服务与管理前端由 Docker Compose 部署。Worker 可访问生产 MySQL 读取短信，并在正式上架成功后写入商品及规格结果。生产编排包含 Redis，当前抖店上架链路未直接连接 Redis。安装和设备接入见 [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)。
+Worker 经 TaskHub 生产 HTTPS 入口领单，按业务配置访问 MySQL 读取短信，并在正式上架成功后写入商品及规格结果。任务事件由 TaskHub Server 转发，Redis 连接配置设在 Server。 [生产入口](https://taskhub.waai.space/) · [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)
 
 ## 包内结构
 
