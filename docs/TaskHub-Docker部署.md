@@ -45,11 +45,13 @@ MySQL 可以使用外置的专用调度库。需要把 MySQL 放到 TaskHub 项�
 
 ### 远程 MySQL，TaskHub 自管 Redis
 
-加载基础编排和 [独立 Redis 编排](../deploy/docker/compose.redis.yaml)。将 `TASKHUB_MYSQL_HOST` 和 `TASKHUB_MYSQL_PORT` 改为 Server 容器能解析和访问的远程 MySQL 地址及端口。请数据库管理员提前按第 3 节建库和授权，并将实际专用库名和账号写入 `TASKHUB_MYSQL_DATABASE`、`TASKHUB_MYSQL_USER`、`TASKHUB_MYSQL_PASSWORD`。Worker 继续用各自的 `MYSQL_*` 和业务库账号。
+生产默认从 Compose 环境读取 `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_USER`、`MYSQL_PASSWORD` 和 `MYSQL_CONNECT_TIMEOUT`。可直接沿用现有配置，只要这些变量在 Compose 进程环境或部署命令 `--env-file` 指定的文件中。非空的对应 `TASKHUB_MYSQL_*` 优先。调度库名由 `TASKHUB_MYSQL_DATABASE` 指定，默认 `taskhub`。首次部署须提前建库，并给实际使用的账号授予调度库权限。
+
+加载基础编排和 [独立 Redis 编排](../deploy/docker/compose.redis.yaml)。确认远程地址和端口可从 Server 容器访问。使用独立调度账号时，在部署环境文件中填写 `TASKHUB_MYSQL_USER` 和 `TASKHUB_MYSQL_PASSWORD`。Worker 仍通过各自的 `MYSQL_*` 配置访问业务库。
 
 ```dotenv
-TASKHUB_MYSQL_HOST=mysql.example.internal
-TASKHUB_MYSQL_PORT=3306
+MYSQL_HOST=mysql.example.internal
+MYSQL_PORT=3306
 TASKHUB_REDIS_URL='redis://:ENCODED_PASSWORD@redis:6379/0'
 TASKHUB_REDIS_CHANNEL=taskhub:prod:events:v1
 ```
