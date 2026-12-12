@@ -29,8 +29,8 @@ services:
       # 独立更新身份只传给 Server。为空时保留原部署行为。
       TASKHUB_UPDATE_DOCKER_KEY: ${TASKHUB_UPDATE_DOCKER_KEY:-}
       TASKHUB_UPDATE_WORKER_KEYS: ${TASKHUB_UPDATE_WORKER_KEYS:-}
-      # 兼容旧渠道队列的可选地址和令牌。
-      TASKHUB_LEGACY_BASE_URL: ${TASKHUB_LEGACY_BASE_URL:-}
+      # 渠道队列继续查旧 HTTP 网关。空地址也使用默认值，避免误查本地空队列。
+      TASKHUB_LEGACY_BASE_URL: ${TASKHUB_LEGACY_BASE_URL:-https://hub.waai.space}
       TASKHUB_LEGACY_TOKEN: ${TASKHUB_LEGACY_TOKEN:-}
     volumes:
       # 同一 Compose 项目保留旧 SQLite 卷，临时迁移容器也复用这个挂载点。
