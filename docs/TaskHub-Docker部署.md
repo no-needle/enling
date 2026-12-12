@@ -1,6 +1,6 @@
 # TaskHub 生产部署与运维
 
-生产环境使用 Docker Compose 部署 TaskHub Server、管理前端、MySQL 和 Redis。需要操作 Chrome 的任务由独立 Windows Worker 执行。本文按当前分支的编排和实际连接关系说明安装、验收、更新及恢复。从部署仓库根目录执行命令。
+生产环境使用 Docker Compose 部署 TaskHub Server 和管理前端。**YFLMQ（`10.1.0.7`）同一 Docker 引擎**复用 `redis-net` 上的 `redis-copy`。**MySQL 在远程主机且 TaskHub 自管 Redis**时，单独启动项目内的 Redis。两种部署都由独立 Windows Worker 执行浏览器任务。以下命令从部署仓库根目录运行。
 
 接口测试使用隔离的 SQLite 库。原生开发 Server 复用仓库根 `.env` 中的 MySQL 和旧队列 Redis。 [开发与生产环境边界](开发与生产环境边界.md)
 
@@ -11,10 +11,10 @@ Server 与 Worker 通过虚拟内网互访时，先核对虚拟 IP、入口绑�
 - **Web 容器 `web`**由 Nginx 提供静态管理页，把浏览器管理 API、Worker 接口和 WebSocket 同源转发给 Server。默认发布到宿主机 `127.0.0.1:18088`，生产流量由 HTTPS 入口接收。
 - **Server 容器 `server`**运行单实例 FastAPI。任务、租约、设备、店铺、用户权限和更新批次都写入 MySQL 调度库。运行日志使用 `taskhub_logs` 卷，`taskhub_data` 卷用于保留旧 SQLite 和迁移。
 - **MySQL `mysql`**可同时承载独立的调度库和业务库。Server 使用 `TASKHUB_MYSQL_*` 连接调度库，Worker 使用 `MYSQL_*` 连接业务库，用于接码或上架结果写回。同机数据服务将两个库都存到 `mysql_data` 卷，外置实例由数据库运维维护。
-- **Redis `redis`**通过 Pub/Sub 唤醒等待领单的请求并触发 WebSocket 刷新，任务内容和领取结果以 MySQL 为准。连接中断时 Server 继续通过 MySQL 回查，重新订阅后管理页会补查当前列表。Redis AOF 文件写入 `redis_data` 卷。
+- **Redis**通过 Pub/Sub 转发任务事件，唤醒等待领单的请求并触发 WebSocket 刷新。Redis 中断时，Server 仍使用 MySQL 保存任务、回查和领取。重新订阅后，管理页会补查当前列表。项目自管的 Redis 将 AOF 写入 `redis_data` 卷。
 - **Windows Worker**连接 TaskHub HTTPS 入口，使用本机 Chrome、浏览器 profile 和平台账号。飞书查询、素材下载和平台提交由执行设备完成，Worker 访问 MySQL 走生产内网。
 
-生产应用始终使用 [应用编排](../deploy/docker/compose.yaml)。MySQL 和 Redis 可复用已有平台实例，或由同一项目加载 [数据服务编排](../deploy/docker/compose.data.yaml) 启动。Server 的两个连接地址从容器内解析，Worker 的业务 MySQL 地址从 Worker 所在网络解析。
+各模式都加载 [基础编排](../deploy/docker/compose.yaml)。根据下节选择附加文件。Server 从容器内解析 MySQL 和 Redis 地址，Worker 从自身网络解析业务 MySQL 地址。
 
 ## 2. 准备生产配置
 
@@ -22,10 +22,38 @@ Server 与 Worker 通过虚拟内网互访时，先核对虚拟 IP、入口绑�
 
 - **应用入口。** `TASKHUB_HTTP_BIND` 和 `TASKHUB_HTTP_PORT` 对应宿主机的 Web 发布地址。HTTPS 入口与 Docker 在同一主机时，通常保留 `127.0.0.1:18088`。HTTPS 入口在另一主机或需要虚拟网直连时，绑定实际可达内网地址，再通过防火墙限制来源。
 - **认证。** `TASKHUB_TOKEN` 与 Worker 一致。`TASKHUB_JWT_SECRET` 每次重建保持同一个值。`TASKHUB_ADMIN_USER` 和 `TASKHUB_ADMIN_PASSWORD` 用于初始化空库，已有账户由后台维护。容器默认关闭样例任务。
-- **旧渠道。** 生产仍需查旧网关时填写 `TASKHUB_LEGACY_BASE_URL` 和 `TASKHUB_LEGACY_TOKEN`，同源管理 API 由当前 Server 提供。
+- **旧渠道。** 需要查旧渠道任务时填写 `TASKHUB_LEGACY_BASE_URL` 和 `TASKHUB_LEGACY_TOKEN`，同源管理 API 由当前 Server 提供。
 - **MySQL 调度库。** 使用 `TASKHUB_DB_BACKEND=mysql` 和 `TASKHUB_MYSQL_*`。同一 Compose 的服务器地址填 `mysql`，端口 `3306`，库名默认 `taskhub`，账号默认 `taskhub_scheduler`。填入专用账号密码，并在 Server 首次启动前按下一节创建库和账号。外置实例填写容器可达的主机与端口。
-- **MySQL 业务库。** 加载数据服务编排时填 `MYSQL_ROOT_PASSWORD`、`MYSQL_DATABASE`、`MYSQL_USER` 和 `MYSQL_PASSWORD`。需要跨机访问时用 `MYSQL_BIND` 绑定宿主机内网地址，仅向授权的 Worker 开放 TCP 3306。Worker 的 `MYSQL_HOST` 填该内网地址或可解析域名。
-- **Redis。** `TASKHUB_REDIS_URL` 填实际连接地址，同一 Compose 用 `redis://:密码@redis:6379/0`，密码内的 URI 保留字符需百分号编码。共用实例时，各环境分别设置 `TASKHUB_REDIS_CHANNEL`，并给 Redis 账号授予对应通道的发布和订阅权限。同机 Redis 仅在 Compose 网络访问，配置文件放在仓库外并允许容器内 Redis 用户读取，绝对路径填到 `REDIS_CONFIG_PATH`。使用下面的配置时，先替换密码占位值。
+- **MySQL 业务库。** 加载 `compose.mysql.yaml` 或 `compose.data.yaml` 时填 `MYSQL_ROOT_PASSWORD`、`MYSQL_DATABASE`、`MYSQL_USER` 和 `MYSQL_PASSWORD`。默认绑定 `127.0.0.1:3306`。确需跨机访问时，用 `MYSQL_BIND` 绑定宿主机内网地址，仅向授权的 Worker 开放 TCP 3306。Worker 的 `MYSQL_HOST` 填该内网地址或可解析域名。空 MySQL 卷会初始化业务库和账号，已有卷沿用原库和账号。短信、商品链接和规格等业务表按生产备份或业务表结构准备。
+
+### YFLMQ 同一 Docker 引擎，复用现有 Redis
+
+在 YFLMQ（`10.1.0.7`）的 Docker 引擎上，加载基础编排和 [现有 Redis 编排](../deploy/docker/compose.existing-redis.yaml)。仅 `server` 加入外部网络 `redis-net`，同时保留项目默认网络供 Web 和可选的项目内 MySQL 通信。TaskHub 直接用容器名 `redis-copy` 访问 Redis。已有的 `redis-copy`、`redis-gateway`、`redis-net` 和各自的 `127.0.0.1` 端口绑定沿用现有部署。通过 `docker network inspect redis-net --format '{{range .Containers}}{{println .Name}}{{end}}'` 核对接入的容器名。
+
+```dotenv
+TASKHUB_REDIS_NETWORK=redis-net
+TASKHUB_REDIS_URL='redis://:ENCODED_PASSWORD@redis-copy:6379/0'
+TASKHUB_REDIS_CHANNEL=taskhub:prod:events:v1
+```
+
+在仓库外的 Compose 环境文件中替换 `ENCODED_PASSWORD`，对密码中的 URI 保留字符做百分号编码，保留外层单引号。使用专用 ACL 用户时，在冒号前填写百分号编码后的用户名，给该用户开通 `PING` 和生产通道的发布、订阅权限。共用 Redis 的各部署使用各自的通道名。
+
+仍需访问旧渠道时，可配置 `TASKHUB_LEGACY_BASE_URL=http://redis-gateway:8000`。在同一环境文件中填入现有网关的 `TASKHUB_LEGACY_TOKEN`。HTTP 网关令牌和 Redis 认证密码分别管理。
+
+MySQL 可以使用外置的专用调度库。需要把 MySQL 放到 TaskHub 项目内时，额外加载 [MySQL 编排](../deploy/docker/compose.mysql.yaml)，将 `TASKHUB_MYSQL_HOST` 设为 `mysql`。
+
+### 远程 MySQL，TaskHub 自管 Redis
+
+加载基础编排和 [独立 Redis 编排](../deploy/docker/compose.redis.yaml)。将 `TASKHUB_MYSQL_HOST` 和 `TASKHUB_MYSQL_PORT` 改为 Server 容器能解析和访问的远程 MySQL 地址及端口。请数据库管理员提前按第 3 节建库和授权，并将实际专用库名和账号写入 `TASKHUB_MYSQL_DATABASE`、`TASKHUB_MYSQL_USER`、`TASKHUB_MYSQL_PASSWORD`。Worker 继续用各自的 `MYSQL_*` 和业务库账号。
+
+```dotenv
+TASKHUB_MYSQL_HOST=mysql.example.internal
+TASKHUB_MYSQL_PORT=3306
+TASKHUB_REDIS_URL='redis://:ENCODED_PASSWORD@redis:6379/0'
+TASKHUB_REDIS_CHANNEL=taskhub:prod:events:v1
+```
+
+Redis 仅通过项目网络提供 `redis:6379`，使用项目内 `redis_data` 持久卷。将仓库外 Redis 配置文件的**绝对路径**填到 `REDIS_CONFIG_PATH`，例如 `/etc/taskhub/redis.conf` 或 `D:/TaskHubConfig/redis.conf`。配置文件须允许容器内 Redis 用户读取。填写同一密码时，Redis 配置使用原始值，`TASKHUB_REDIS_URL` 使用百分号编码后的值。
 
 ```conf
 bind 0.0.0.0
@@ -35,16 +63,30 @@ appendonly yes
 dir /data
 ```
 
-MySQL 镜像空卷初始化时创建指定的业务库和账号。短信、商品链接、规格等业务表从生产备份恢复或按业务表结构初始化。已有 MySQL 数据卷沿用各库和账号，账号变更在 MySQL 中执行。
+### 保留已有的全套数据服务编排
+
+同一项目同时托管 MySQL 和 Redis 的环境继续使用基础编排和 [全套数据服务编排](../deploy/docker/compose.data.yaml)，沿用原项目名、`mysql_data` 与 `redis_data`。配置 `TASKHUB_MYSQL_HOST=mysql`、`redis:6379` 的连接地址和 `REDIS_CONFIG_PATH`。MySQL、Redis 都由平台通过容器可访问地址独立托管的现有环境，可继续只加载基础编排。
 
 ## 3. 启动并验收生产栈
 
-以下以新环境项目名 `taskhub` 为例，已有环境替换成已部署的项目名。MySQL、Redis 由生产平台独立托管时，移除命令数组中数据服务的 `-f` 和文件路径，由平台提供数据服务并创建调度库。部署前检查仓库干净，镜像提交标识应对应实际构建的发布版本。
+以下以新环境项目名 `taskhub` 为例。已有环境沿用实际项目名。按部署模式选择一组 `overlays`，启动、验收和恢复都使用同一组文件。先确认仓库干净、`HEAD` 对应发布提交，再执行 `config -q` 检查配置。预检通过后继续，`-q` 避免将解析出的连接凭据打印到终端。
 
 ```bash
 export TASKHUB_BUILD_REVISION="$(git rev-parse HEAD)"
-stack=(--project-name taskhub --env-file /etc/taskhub/compose.env
-  -f deploy/docker/compose.yaml -f deploy/docker/compose.data.yaml)
+taskhub_project=taskhub
+taskhub_config=/etc/taskhub/compose.env
+
+# 选择一行。此处启用 YFLMQ 复用 Redis。
+overlays=(compose.existing-redis.yaml)
+# overlays=(compose.redis.yaml)                      # 远程 MySQL + 自管 Redis
+# overlays=(compose.mysql.yaml compose.existing-redis.yaml)  # 项目内 MySQL + YFLMQ Redis
+# overlays=(compose.data.yaml)                       # 项目内 MySQL 和 Redis
+# overlays=()                                       # 独立托管 MySQL 和 Redis，只加载基础编排
+
+stack=(--project-name "$taskhub_project" --env-file "$taskhub_config" -f deploy/docker/compose.yaml)
+for file in "${overlays[@]}"; do
+  stack+=(-f "deploy/docker/$file")
+done
 docker compose "${stack[@]}" config -q
 ```
 
@@ -52,54 +94,67 @@ docker compose "${stack[@]}" config -q
 $taskhubConfig = 'D:/TaskHubConfig/compose.env'
 $taskhubProject = 'taskhub'
 $env:TASKHUB_BUILD_REVISION = (git rev-parse HEAD).Trim()
+
+# 选择一行。此处启用 YFLMQ 复用 Redis。
+$taskhubOverlays = @('compose.existing-redis.yaml')
+# $taskhubOverlays = @('compose.redis.yaml')                       # 远程 MySQL + 自管 Redis
+# $taskhubOverlays = @('compose.mysql.yaml', 'compose.existing-redis.yaml') # 项目内 MySQL + YFLMQ Redis
+# $taskhubOverlays = @('compose.data.yaml')                        # 项目内 MySQL 和 Redis
+# $taskhubOverlays = @()                                          # 独立托管 MySQL 和 Redis，只加载基础编排
+
 $taskhubStack = @('--project-name', $taskhubProject, '--env-file', $taskhubConfig,
-    '-f', 'deploy/docker/compose.yaml', '-f', 'deploy/docker/compose.data.yaml')
+    '-f', 'deploy/docker/compose.yaml')
+foreach ($file in $taskhubOverlays) { $taskhubStack += @('-f', "deploy/docker/$file") }
 docker compose @taskhubStack config -q
 ```
 
 ### 初始化调度库
 
-加载数据服务编排时，先启动 MySQL 和 Redis，再进入 MySQL 客户端。按提示输入 `MYSQL_ROOT_PASSWORD`。外置实例由数据库管理员在选定实例执行下面的 SQL。
+加载 `compose.mysql.yaml` 或 `compose.data.yaml` 时，先启动项目内 MySQL，再进入 MySQL 客户端，按提示输入 `MYSQL_ROOT_PASSWORD`。外置实例由数据库管理员提前在选定实例创建专用库和账号，并向 Server 容器的实际来源开放访问。
 
 ```bash
-docker compose "${stack[@]}" up -d --wait mysql redis
+docker compose "${stack[@]}" up -d --wait mysql
 docker compose "${stack[@]}" exec -e MYSQL_HISTFILE=/dev/null mysql mysql -u root -p
 ```
 
 ```powershell
-docker compose @taskhubStack up -d --wait mysql redis
+docker compose @taskhubStack up -d --wait mysql
 docker compose @taskhubStack exec -e MYSQL_HISTFILE=/dev/null mysql mysql -u root -p
 ```
 
-在 MySQL 8.4 创建独立库和账号。替换占位密码，使其与 `TASKHUB_MYSQL_PASSWORD` 一致，并按实际部署限制账号的连接来源。已有调度库沿用原账号。
+以下 SQL 对应 MySQL 8.4。将 `TASKHUB_SERVER_SOURCE` 替换为数据库看到的 Server 来源地址或网段。将密码占位值替换为与 `TASKHUB_MYSQL_PASSWORD` 一致的密码，在受控客户端中执行。已有调度库沿用原账号。
 
 ```sql
 CREATE DATABASE taskhub CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
-CREATE USER 'taskhub_scheduler'@'%' IDENTIFIED BY 'REPLACE_WITH_THE_TASKHUB_MYSQL_PASSWORD';
-GRANT ALL PRIVILEGES ON taskhub.* TO 'taskhub_scheduler'@'%';
+CREATE USER 'taskhub_scheduler'@'TASKHUB_SERVER_SOURCE' IDENTIFIED BY 'REPLACE_WITH_THE_TASKHUB_MYSQL_PASSWORD';
+GRANT ALL PRIVILEGES ON taskhub.* TO 'taskhub_scheduler'@'TASKHUB_SERVER_SOURCE';
 ```
 
 Server 首次启动会创建表和管理员。已有 SQLite 数据的环境先执行第 7 节迁移，再启动 Server。
 
 ### 启动应用
 
+加载 `compose.redis.yaml` 或 `compose.data.yaml` 时，先用 `docker compose "${stack[@]}" up -d --wait redis`（Bash）或 `docker compose @taskhubStack up -d --wait redis`（PowerShell）启动项目内 Redis。复用 YFLMQ 时直接启动 `server` 和 `web`。
+
 ```bash
 docker compose "${stack[@]}" up -d --build --wait server web
 docker compose "${stack[@]}" ps
 curl -fsS http://127.0.0.1:18088/health
+docker compose "${stack[@]}" exec -T server python -m taskhub_server.check_redis
 ```
 
 ```powershell
 docker compose @taskhubStack up -d --build --wait server web
 docker compose @taskhubStack ps
 curl.exe -fsS http://127.0.0.1:18088/health
+docker compose @taskhubStack exec -T server python -m taskhub_server.check_redis
 ```
 
 启动后按实际绑定地址检查。生产 HTTPS 反代应保留 `/api/ws` 的 WebSocket Upgrade，并让读取超时覆盖 Worker 长轮询。容器内的 Nginx 已区分管理页 `/dispatch` 与 Worker API `/dispatch/next`。上游代理日志不要保存完整查询串，WebSocket 的查询参数使用登录令牌。
 
 1. **Server 和 Web**检查 `/health` 的 `ok` 和构建时的 `revision`。通过 HTTPS 登录后台并打开任务页，核对 WebSocket。用 `docker compose @taskhubStack logs --tail 100 server web` 查看启动日志中的 `db=mysql` 和队列计数。
 2. **MySQL**核对调度库的任务、设备和权限。用两个请求同时领取同一条隔离任务，确认只发给一个消费者。从 Worker 使用实际业务账号连接业务库，并检查短信、商品和规格相关表是否已就绪。
-3. **Redis**用同一网络内的授权客户端执行 `PING` 和 `PUBSUB NUMSUB`。同机部署执行 `docker compose @taskhubStack exec redis redis-cli --askpass PUBSUB NUMSUB taskhub:events:v1`，输入密码并按实际通道名检查至少有一个订阅者。变更一条隔离任务并观察已打开的任务页刷新。
+3. **Redis**上面的检查从 Server 容器使用实际连接配置执行 `PING`，再订阅 `TASKHUB_REDIS_CHANNEL`、校验回执并退订。检查的 Redis 操作仅限于认证、探测和订阅，可直接用于生产验证。检查通过后，可用一条隔离的测试任务验证页面刷新。`/health` 在 Redis 断开时仍可报告 MySQL 调度可用，Redis 连接以单独检查为准。
 
 ## 4. 接入独立 Windows Worker
 
@@ -126,12 +181,26 @@ MYSQL_PASSWORD=填写业务账号密码
 
 1. **宿主机准备部署仓库。** 使用专用于部署的干净工作区，预先配置可免交互访问的 SSH `origin` 和 `known_hosts`。运行代理的用户须能访问这份仓库、配置文件与本机 Docker。代理留在宿主机，应用容器通过有限的轮询接口交接更新动作。
 2. **设置更新密钥、目标分支和 Worker 密钥。** 在部署用的 Compose 环境文件填 `TASKHUB_UPDATE_DOCKER_KEY`（独立强随机密钥，至少 24 字符）、`TASKHUB_UPDATE_BRANCH`（默认 `main`）、`TASKHUB_UPDATE_WORKER_KEYS`（参加更新的各 Worker 的独立密钥 JSON）。每台 Windows Worker 仍要配匹配的 `TASKHUB_UPDATE_WORKER_KEY`、同一目标分支和本机重启计划任务。只更新 Docker Server 时可以不选 Worker。
-3. **先部署一版带提交标识的镜像。** 执行第 3 节的生产启动命令，保留当前项目名、配置文件与数据服务编排，确认 `/health` 返回发布提交。初次启用前先在维护窗口排空队列和运行中的任务。
+3. **先手工部署一版带提交标识的镜像。** 初次启用代理或首次切换 Compose 附加文件前，完成正在进行的更新批次，安排独立维护窗口，暂停新投递和新领取并等待在跑任务结束。使用原项目名，在部署仓库所选的发布提交上执行第 3 节的预检、启动和验收。核对 `/health` 的发布提交和 Redis 检查结果，再按对应参数启动或重启宿主机代理。后续批次沿用这组附加文件和配置。
 
-4. **启动宿主机代理。** 在宿主机用 Python 3.12 或更高版本执行下例，将仓库、环境文件、状态目录和项目名换成这个部署实际使用的值。有 MySQL 和 Redis 附加 Compose 时附加 `--with-data`。宿主机代理按目标提交的干净归档构建镜像，由宿主机服务管理器常驻。代理程序本身随宿主机运维版本更新。
+4. **启动宿主机代理。** 在宿主机用 Python 3.12 或更高版本运行代理，将仓库、环境文件、状态目录和项目名换成实际值。代理按目标提交的干净归档构建镜像，由宿主机服务管理器常驻。代理程序本身随宿主机运维版本更新。按第 3 节选择的附加文件设置参数。
+
+   - YFLMQ 复用现有 Redis 使用 `--with-existing-redis`。
+   - 远程 MySQL 和项目内 Redis 使用 `--with-redis`。
+   - 项目内 MySQL 和 YFLMQ Redis 使用 `--with-mysql --with-existing-redis`。
+   - 已有全套数据服务编排使用 `--with-data`。
+   - 只加载基础编排时，保留示例到状态目录参数即可。
+
+以下命令以 YFLMQ 复用 Redis 为例。
+
+```bash
+python3 deploy/docker/update_host.py --repo /opt/TaskHubDeploy --env-file "$taskhub_config" \
+  --project-name "$taskhub_project" --state-dir /var/lib/taskhub/update --with-existing-redis
+```
 
 ```powershell
-python deploy/docker/update_host.py --repo D:/TaskHubDeploy --env-file $taskhubConfig --project-name $taskhubProject --state-dir D:/TaskHubData/update --with-data
+python deploy/docker/update_host.py --repo D:/TaskHubDeploy --env-file $taskhubConfig `
+    --project-name $taskhubProject --state-dir D:/TaskHubData/update --with-existing-redis
 ```
 
 5. **检查设备页。** 弹窗应显示 Docker 模式、Server 镜像版本和宿主机代理在线状态。Docker Server 的路径由宿主机参数管理，网页只需要填写选中 Worker 的代码目录和计划任务。代理离线或者镜像缺提交标识时，Server 拒绝开启更新批次。
@@ -140,13 +209,28 @@ python deploy/docker/update_host.py --repo D:/TaskHubDeploy --env-file $taskhubC
 
 - **宿主机预检失败。** 先看后台给出的错误阶段，再查代理本机日志、仓库状态、SSH、远端分支及 Compose 项目名。修复后可重试。Worker 尚未更新时也可以结束维护。
 - **Worker 更新失败。** 先查设备在线、重启任务和实际运行版本，一直保留暂停领单，修复后按弹窗重试。仍需要 Worker 达到目标提交，才会重建 Server。
-- **容器构建或启动失败。** 代理会记录失败并保持维护。旧 Server 仍可访问时，在失败原因修复后从页面重试。旧 Server 已不可访问时，用代理状态目录的 `rollback-<批次>` 恢复包，可在确认数据库仍兼容后重建为原镜像。以下示例包含数据服务编排，外置 MySQL、Redis 的环境移除恢复包内的 `compose.data.yaml` 项。
+- **容器构建或启动失败。** 代理会记录失败并保持维护。旧 Server 仍可访问时，在修复后从页面重试。旧 Server 已不可访问时，确认数据库兼容后，用代理状态目录中的 `rollback-<批次>` 恢复应用镜像。
+
+恢复使用第 3 节的项目名、环境文件和原附加文件列表，路径统一改为恢复包目录，最后加载 `images.yaml`。恢复包包含 `extends` 引用的相邻文件。使用 `compose.data.yaml` 时，把配套的 `compose.mysql.yaml` 和 `compose.redis.yaml` 留在同一目录，由 `extends` 读取。将示例的批次 ID 换成实际值，`config -q` 通过后再重建应用容器。
+
+```bash
+rollback=/var/lib/taskhub/update/rollback-替换成批次ID
+rollback_stack=(--project-name "$taskhub_project" --env-file "$taskhub_config" -f "$rollback/compose.yaml")
+for file in "${overlays[@]}"; do
+  rollback_stack+=(-f "$rollback/$file")
+done
+rollback_stack+=(-f "$rollback/images.yaml")
+docker compose "${rollback_stack[@]}" config -q
+docker compose "${rollback_stack[@]}" up -d --no-build --pull never --no-deps --force-recreate --wait --wait-timeout 120 server web
+```
 
 ```powershell
 $rollback = 'D:/TaskHubData/update/rollback-替换成批次ID'
-docker compose --project-name $taskhubProject --env-file $taskhubConfig `
-    -f "$rollback/compose.yaml" -f "$rollback/compose.data.yaml" -f "$rollback/images.yaml" `
-    up -d --no-build --pull never --no-deps --force-recreate --wait --wait-timeout 120 server web
+$rollbackStack = @('--project-name', $taskhubProject, '--env-file', $taskhubConfig, '-f', "$rollback/compose.yaml")
+foreach ($file in $taskhubOverlays) { $rollbackStack += @('-f', "$rollback/$file") }
+$rollbackStack += @('-f', "$rollback/images.yaml")
+docker compose @rollbackStack config -q
+docker compose @rollbackStack up -d --no-build --pull never --no-deps --force-recreate --wait --wait-timeout 120 server web
 ```
 
 对已迁入 MySQL 的两个兼容版本，恢复旧镜像时沿用原调度库连接配置，维护状态也从该库加载。恢复访问后检查版本，再以原目标完成批次或按实际数据库兼容情况处理。跨后端切换的回退按第 7 节执行。
@@ -168,7 +252,7 @@ docker compose --project-name $taskhubProject --env-file $taskhubConfig `
 
 先用 SQLite 一致性备份在独立测试库演练。正式切换用维护窗口，暂停新投递和新领取，等待两个队列的执行中任务自然结束，确认已结束现有版本更新批次，再停旧网关和其他会写入 SQLite 的进程。目标 MySQL 调度库须为空，并保持目标 Server 停止。提前记录旧发布版本，使用 SQLite `.backup` 或 Python `sqlite3` 的备份接口将一致性副本保存在卷外。
 
-旧 Server 已由 Docker 托管时，沿用原 Compose 项目名和 `taskhub_data` 卷，迁移容器通过 `/var/lib/taskhub/hub.db` 读取旧数据库。源文件和目录须允许镜像用户 UID/GID `10001` 读写，以便 SQLite 获得写锁。迁移用同一个 Server 镜像，由 `run --no-deps` 启动一次性容器，复用数据卷、网络和 `TASKHUB_MYSQL_*` 配置。此时同机 MySQL 和 Redis 已按第 3 节启动。
+旧 Server 已由 Docker 托管时，沿用原 Compose 项目名和 `taskhub_data` 卷，迁移容器通过 `/var/lib/taskhub/hub.db` 读取旧数据库。源文件和目录须允许镜像用户 UID/GID `10001` 读写，以便 SQLite 获得写锁。迁移用同一个 Server 镜像，由 `run --no-deps` 启动一次性容器，复用数据卷、网络和 `TASKHUB_MYSQL_*` 配置。先按第 3 节启动所选编排中的项目内数据服务，并确认调度库已就绪。
 
 ```bash
 docker compose "${stack[@]}" stop web server

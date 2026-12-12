@@ -34,6 +34,15 @@ def _take_dispatch(client, device="box-a"):
     return client.get("/dispatch/next", params={"device_id": device, "timeout": 0})
 
 
+def _create_product(client, channel, *, record_id, link_no=""):
+    # 走正式入口的数据库锁，避免后台租约维护与测试线程共用一个未提交事务。
+    response = client.post("/api/admin/product-tasks", json={
+        "channel": channel, "shop": "测试店", "record_id": record_id, "link_no": link_no,
+    })
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 def _blocked_job_child(*args):
     time.sleep(60)
 
@@ -137,14 +146,7 @@ def test_dispatch_renew_keeps_same_run_from_reclaim(hub):
 
 def test_product_lease_reclaim_and_ack_requires_running(hub):
     client, clock = hub
-    created = store.create_product_task(
-        client.app.state.db.conn,
-        channel="抖音",
-        shop="测试店",
-        link_no="L1",
-        record_id="rec-1",
-    )
-    client.app.state.db.conn.commit()
+    created = _create_product(client, "抖音", link_no="L1", record_id="rec-1")
 
     taken = client.get(
         "/tasks/next",
@@ -176,14 +178,7 @@ def test_product_lease_reclaim_and_ack_requires_running(hub):
 
 def test_expired_product_running_is_reclaimed(hub):
     client, clock = hub
-    store.create_product_task(
-        client.app.state.db.conn,
-        channel="抖音",
-        shop="测试店",
-        link_no="L2",
-        record_id="rec-2",
-    )
-    client.app.state.db.conn.commit()
+    _create_product(client, "抖音", link_no="L2", record_id="rec-2")
     taken = client.get(
         "/tasks/next",
         params={"channel": "抖音", "shop": "测试店", "consumer": "c1", "timeout": 0},
@@ -217,14 +212,7 @@ def test_expired_product_running_is_reclaimed(hub):
 
 def test_product_renew_extends_lease(hub):
     client, clock = hub
-    store.create_product_task(
-        client.app.state.db.conn,
-        channel="拼多多",
-        shop="测试店",
-        link_no="L3",
-        record_id="rec-3",
-    )
-    client.app.state.db.conn.commit()
+    _create_product(client, "拼多多", link_no="L3", record_id="rec-3")
     taken = client.get(
         "/tasks/next",
         params={"channel": "拼多多", "shop": "测试店", "consumer": "c1", "timeout": 0},
@@ -331,8 +319,7 @@ def test_dispatch_max_run_refuses_renew_and_force_reclaims(hub, monkeypatch):
 
 def test_product_worker_cannot_ack_without_its_run_id(hub):
     client, _ = hub
-    store.create_product_task(client.app.state.db.conn, channel="拼多多", shop="测试店", record_id="rec-test")
-    client.app.state.db.conn.commit()
+    _create_product(client, "拼多多", record_id="rec-test")
     claim = client.get("/tasks/next", params={
         "channel": "拼多多", "shop": "测试店", "consumer": "box-a", "timeout": 0,
     }).json()

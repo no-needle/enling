@@ -2,6 +2,8 @@
 
 Docker Compose 运行 FastAPI Server 和 Nginx 管理前端。Server 将任务、租约、权限和更新批次保存到 MySQL 调度库，Redis 负责广播和唤醒领单。Redis 断开后仍可通过数据库领单，恢复时管理端补查当前页。 [TaskHub 生产部署与运维](../docs/TaskHub-Docker部署.md)
 
+Server 在中枢同一个 Docker 引擎里时可复用已有 `redis-net`。也可以使用远程 MySQL，在 TaskHub 的 Compose 项目中启动自己的 Redis。容器内运行 `python -m taskhub_server.check_redis` 可核对实际连接和订阅。
+
 本地测试用独立 SQLite，开发网关可复用根 `.env` 中的 MySQL 和旧队列 Redis。 [开发与生产环境边界](../docs/开发与生产环境边界.md)
 
 队列和管理接口如下。

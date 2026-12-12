@@ -25,6 +25,9 @@ import threading
 # typing：标注现有任务快照和同步数据库读取函数的接口。
 from typing import Any, Callable
 
+# urllib.parse：对拆分配置中的 Redis 用户名和密码做 URI 百分号编码。
+from urllib.parse import quote
+
 # uuid：为当前 Redis 发布者生成独立标识，过滤 Redis 回送给自己的通知。
 from uuid import uuid4
 
@@ -42,6 +45,26 @@ _WS_TASK_FIELDS = (
     "schedule_type", "schedule_expr", "next_run_at", "expires_at",
     "started_at", "finished_at", "duration_sec", "created_at", "updated_at",
 )
+
+
+def redis_settings(config: dict[str, str | None]) -> tuple[str, str]:
+    """运行时和部署检查使用同一个 Redis 地址与通道。"""
+    channel = (config.get("TASKHUB_REDIS_CHANNEL") or "").strip() or "taskhub:events:v1"
+    # 完整 URI 优先。没有 URI 时沿用旧队列的拆分环境变量。
+    url = (config.get("TASKHUB_REDIS_URL") or "").strip() or (config.get("REDIS_URL") or "").strip()
+    if url:
+        return url, channel
+    host = (config.get("REDIS_HOST") or "").strip()
+    if not host:
+        return "", channel
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    username = quote(config.get("REDIS_USERNAME") or config.get("REDIS_USER") or "", safe="")
+    password = quote(config.get("REDIS_PASSWORD") or "", safe="")
+    auth = f"{username}:{password}@" if username or password else ""
+    port = config.get("REDIS_PORT") or "6379"
+    index = config.get("REDIS_DB") or "0"
+    return f"redis://{auth}{host}:{port}/{index}", channel
 
 
 def _open_redis(url: str) -> Any:

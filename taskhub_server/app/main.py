@@ -18,16 +18,13 @@ from pathlib import Path
 # typing：AsyncIterator。
 from typing import AsyncIterator
 
-# urllib.parse：对 Redis URI 中的用户名和密码进行百分号编码。
-from urllib.parse import quote
-
 # FastAPI：应用工厂与健康探测；CORS 中间件处理浏览器跨域请求。
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import store, task_logs
 from .db import Database, server_config
-from .events import get_event_hub
+from .events import get_event_hub, redis_settings
 from .managed_update import Coordinator, deployment_mode, docker_revision, paused as update_paused
 from .seed import maybe_seed
 from .server_log import capture_server_log
@@ -35,24 +32,6 @@ from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, settings_a
 from .routers import managed_update
 
 _log = logging.getLogger("taskhub_server")
-
-
-def _redis_url(config: dict[str, str | None]) -> str:
-    # 优先复用旧队列的完整 URI。拆开的配置也支持，便于沿用原环境变量。
-    url = config.get("TASKHUB_REDIS_URL") or config.get("REDIS_URL")
-    if url:
-        return url.strip()
-    host = (config.get("REDIS_HOST") or "").strip()
-    if not host:
-        return ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    username = quote(config.get("REDIS_USERNAME") or config.get("REDIS_USER") or "", safe="")
-    password = quote(config.get("REDIS_PASSWORD") or "", safe="")
-    auth = f"{username}:{password}@" if username or password else ""
-    port = config.get("REDIS_PORT") or "6379"
-    index = config.get("REDIS_DB") or "0"
-    return f"redis://{auth}{host}:{port}/{index}"
 
 
 def create_app(*, db_path: str | Path | None = None) -> FastAPI:
@@ -74,9 +53,8 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
                 maybe_seed(db.conn, enable_examples=db.backend == "sqlite")
             # 显式注入 SQLite 文件的测试与真实 Redis 服务隔离。
             config = server_config() if db.backend == "mysql" else {}
-            url = _redis_url(config)
+            url, channel = redis_settings(config)
             if url:
-                channel = (config.get("TASKHUB_REDIS_CHANNEL") or "").strip() or "taskhub:events:v1"
                 await hub.start_redis(url, channel, load_task=load_task)
             elif db.backend == "mysql":
                 _log.info("Redis 未配置，队列继续通过数据库回查")

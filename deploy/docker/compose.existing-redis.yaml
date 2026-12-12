@@ -1,0 +1,16 @@
+# 中枢与 TaskHub 使用同一个 Docker 引擎时，复用现有 Redis 网络和容器。
+services:
+  server:
+    environment:
+      TASKHUB_REDIS_URL: ${TASKHUB_REDIS_URL:?请设置中枢 Redis 连接地址}
+      TASKHUB_REDIS_CHANNEL: ${TASKHUB_REDIS_CHANNEL:-taskhub:prod:events:v1}
+    networks:
+      # 保留默认网络，管理端和可选的本机 MySQL 仍用服务名访问 Server。
+      default: {}
+      hub_redis: {}
+
+networks:
+  hub_redis:
+    # 已有网络由中枢维护，TaskHub 的 up/down 不会创建或删除它。
+    name: ${TASKHUB_REDIS_NETWORK:-redis-net}
+    external: true

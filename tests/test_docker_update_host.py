@@ -1,4 +1,7 @@
-"""覆盖宿主机更新的断线恢复、Git 归档和部署验证，测试不连接远程网关。"""
+"""覆盖宿主机更新的断线恢复、Compose 拓扑、回滚和部署验证。
+
+用测试专用 Git 仓库检查归档，模拟 Docker 与网关调用，避免改变运行中的项目。
+"""
 
 # pathlib / subprocess：创建测试专用 Git 提交，核验构建上下文只含该提交的文件。
 from pathlib import Path
@@ -84,6 +87,118 @@ def test_prepare_checks_project_before_fetching():
     with pytest.raises(update_host.StageError, match="Compose 项目不符"):
         host.target(command)
     host.git.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("flags", "overlays", "network_setting", "network"),
+    [
+        ([], [], "unused", None),
+        (["--with-data"], ["compose.data.yaml"], "unused", None),
+        (["--with-mysql"], ["compose.mysql.yaml"], "unused", None),
+        (["--with-redis"], ["compose.redis.yaml"], "unused", None),
+        (["--with-existing-redis"], ["compose.existing-redis.yaml"], "hub-net", "hub-net"),
+        (["--with-mysql", "--with-existing-redis"], ["compose.mysql.yaml", "compose.existing-redis.yaml"], "", "redis-net"),
+        (["--with-redis", "--with-mysql"], ["compose.mysql.yaml", "compose.redis.yaml"], "unused", None),
+    ],
+)
+def test_cli_keeps_compose_topology_for_preflight_and_target(tmp_path, monkeypatch, flags, overlays, network_setting, network):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env_file = tmp_path / "compose.env"
+    env_file.touch()
+    state_dir = tmp_path / "state"
+    checkout = tmp_path / "checkout"
+    revision = "3" * 40
+    monkeypatch.setattr(update_host.sys, "argv", [
+        "update_host.py", "--repo", str(repo), "--env-file", str(env_file),
+        "--project-name", "taskhub", "--state-dir", str(state_dir), *flags,
+    ])
+
+    def run(args, stage, **kwargs):
+        if args[-2:] == ["config", "--environment"]:
+            return SimpleNamespace(stdout=(
+                f"TASKHUB_TOKEN=test-token\nTASKHUB_UPDATE_DOCKER_KEY={'a' * 24}\n"
+                f"TASKHUB_REDIS_NETWORK={network_setting}\n"
+            ))
+        if args[-3:] == ["port", "web", "80"]:
+            return SimpleNamespace(stdout="127.0.0.1:18088")
+        if args[-3:-1] == ["ps", "-q"]:
+            return SimpleNamespace(stdout="a" * 64)
+        return SimpleNamespace(stdout="")
+
+    def cycle(host, journal):
+        host._check_stack()
+        host.compose(checkout, ["build", "server", "web"], "构建目标镜像", revision=revision)
+        raise KeyboardInterrupt
+
+    runner = Mock(side_effect=run)
+    monkeypatch.setattr(update_host, "_run", runner)
+    monkeypatch.setattr(update_host, "_cycle", cycle)
+    assert update_host.main() == 0
+
+    compose_calls = [call for call in runner.call_args_list if call.args[0][:2] == ["docker", "compose"]]
+    for call in compose_calls:
+        root = call.kwargs["cwd"]
+        args = call.args[0]
+        files = [args[index + 1] for index, arg in enumerate(args) if arg == "-f"]
+        assert files == [str(root / "deploy" / "docker" / file) for file in ("compose.yaml", *overlays)]
+        assert args[2:6] == ["--project-name", "taskhub", "--env-file", str(env_file)]
+    assert compose_calls[0].kwargs["cwd"] == repo
+    assert compose_calls[-1].kwargs["cwd"] == checkout
+    assert compose_calls[-1].kwargs["env"]["TASKHUB_BUILD_REVISION"] == revision
+
+    network_calls = [call for call in runner.call_args_list if call.args[0][:2] == ["docker", "network"]]
+    assert [call.args[0] for call in network_calls] == (
+        [] if network is None else [["docker", "network", "inspect", "--", network]]
+    )
+    assert all(not call.kwargs["capture"] for call in network_calls)
+
+
+@pytest.mark.parametrize("flags", [
+    ("--with-data", "--with-mysql"),
+    ("--with-data", "--with-redis"),
+    ("--with-data", "--with-existing-redis"),
+    ("--with-redis", "--with-existing-redis"),
+])
+def test_cli_rejects_conflicting_overlays(monkeypatch, flags):
+    monkeypatch.setattr(update_host.sys, "argv", [
+        "update_host.py", "--repo", ".", "--env-file", ".", "--project-name", "taskhub", "--state-dir", ".", *flags,
+    ])
+    with pytest.raises(SystemExit) as error:
+        update_host.main()
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(("overlays", "siblings"), [
+    (["compose.data.yaml"], []),
+    (["compose.data.yaml"], ["compose.mysql.yaml", "compose.redis.yaml"]),
+    (["compose.mysql.yaml", "compose.existing-redis.yaml"], []),
+])
+def test_rollback_copies_compose_files_from_running_revision(tmp_path, monkeypatch, overlays, siblings):
+    command = _command()
+    host = object.__new__(update_host._Host)
+    host.repo = tmp_path
+    host.state_dir = tmp_path
+    host.compose_files = ["compose.yaml", *overlays]
+    host._check_stack = Mock(return_value={"server": "d" * 64, "web": "e" * 64})
+    monkeypatch.setattr(update_host, "_run", Mock(return_value=SimpleNamespace(stdout="sha256:" + "f" * 64)))
+
+    def git(args, stage):
+        if args[0] == "ls-tree":
+            assert args[2] == f"{command.version}:deploy/docker"
+            assert args[-2:] == ["compose.mysql.yaml", "compose.redis.yaml"]
+            return SimpleNamespace(stdout="\n".join(siblings))
+        assert args[0] == "show"
+        assert args[1].startswith(f"{command.version}:deploy/docker/")
+        return SimpleNamespace(stdout=args[1] + "\n")
+
+    host.git = Mock(side_effect=git)
+    host._save_rollback(command)
+    bundle = tmp_path / f"rollback-{command.batch}"
+    assert {path.name for path in bundle.iterdir()} == {"images.yaml", "compose.yaml", *overlays, *siblings}
+    for filename in ("compose.yaml", *overlays, *siblings):
+        assert (bundle / filename).read_text(encoding="utf-8") == f"{command.version}:deploy/docker/{filename}\n"
+    assert host.compose_files == ["compose.yaml", *overlays]
 
 
 def test_apply_builds_archived_target_and_waits_for_both_services(tmp_path):

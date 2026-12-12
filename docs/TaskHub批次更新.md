@@ -4,6 +4,17 @@
 
 更新时，Docker 宿主机代理和参与更新的 Worker 分别使用其运行账号通过 SSH 拉取各自的 Git `origin`。远程登录 Worker 使用入站 SSH，对应公钥单独配置。 [虚拟内网与 Windows SSH 接入手册](虚拟内网与Windows-SSH接入.md)
 
+## 对齐 Docker 宿主机代理与生产编排
+
+保留应用正在使用的项目名和仓库外环境文件。按当前生产编排选择宿主机代理参数。
+
+- YFLMQ（`10.1.0.7`）同一 Docker 引擎复用 `redis-copy` 和 `redis-net` 时，加载 `compose.existing-redis.yaml`，代理用 `--with-existing-redis`。项目内 MySQL 与 YFLMQ Redis 搭配时，再加载 `compose.mysql.yaml`，代理用 `--with-mysql --with-existing-redis`。
+- 远程 MySQL 配项目内 Redis 时，加载 `compose.redis.yaml`，代理用 `--with-redis`。
+- MySQL 和 Redis 都由同一项目管理的全套编排加载 `compose.data.yaml`，代理用 `--with-data`。
+- MySQL 和 Redis 均独立托管且应用仅加载 `compose.yaml` 时，代理使用基础参数。
+
+首次切换附加文件时，先结束正在进行的批次，再在独立维护窗口手工部署并验收。用部署所选的 Compose 文件执行 `config -q`、检查 `/health` 的 `revision`，并在 Server 容器运行 `python -m taskhub_server.check_redis` 验证实际 Redis 连接与订阅。确认通过后，用同一组附加文件对应的参数启动或重启代理，再发起新的批次。恢复包包含应用镜像标记、原编排及其 `extends` 依赖，恢复时沿用原项目名、环境文件和附加文件列表。 [启动、验收与恢复命令](TaskHub-Docker部署.md#3-启动并验收生产栈)
+
 ## 接入 Windows Worker
 
 1. 在 Worker 上用运行 Scheduler 的账号验收 Git SSH。`origin` 使用 SSH 地址，该账号的私钥和已核验的 `known_hosts` 保存在本机。检查配置的发布分支可免交互访问。

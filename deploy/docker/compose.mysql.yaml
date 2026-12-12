@@ -1,0 +1,25 @@
+# 需要在 TaskHub 项目内托管 MySQL 时单独加载；可与中枢 Redis 一起使用。
+services:
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请设置 MySQL 管理密码}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-taskhub_business}
+      MYSQL_USER: ${MYSQL_USER:-taskhub_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请设置 MySQL 业务账号密码}
+    # 独立 Windows Worker 需要时显式绑定宿主机内网地址。
+    ports:
+      - "${MYSQL_BIND:-127.0.0.1}:3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      # TCP 探测跳过镜像初始化期间仅开放 Unix 套接字的临时进程。
+      test: ["CMD", "mysqladmin", "ping", "--protocol=TCP", "--host=127.0.0.1", "--silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+volumes:
+  mysql_data:

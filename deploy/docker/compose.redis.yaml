@@ -1,0 +1,18 @@
+# MySQL 在远程时，只为 TaskHub 启动本机 Redis。Server 用 Compose 服务名 redis 访问。
+services:
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    # 认证配置从部署机挂载。服务只接入项目网络，不发布宿主机端口。
+    command: ["redis-server", "/run/secrets/redis_config"]
+    secrets:
+      - redis_config
+    volumes:
+      - redis_data:/data
+
+secrets:
+  redis_config:
+    file: ${REDIS_CONFIG_PATH:?请指定本机 Redis 配置文件的绝对路径}
+
+volumes:
+  redis_data:

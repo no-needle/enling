@@ -1,12 +1,12 @@
 # TaskHub 多平台自动化
 
-TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链。生产使用 **Docker Compose 部署 Server、管理端、MySQL 和 Redis**，独立 Windows Worker 在有授权的商家会话中执行浏览器任务。
+TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链。生产使用 **Docker Compose 部署 Server 和管理端**，独立 Windows Worker 在有授权的商家会话中执行浏览器任务。
 
 开发 Server 复用根 `.env` 的 MySQL 和旧队列的 Redis 服务，自动化测试使用独立 SQLite。生产调度状态保存到 MySQL 专用库，Redis 负责实时通知和唤醒领单，Windows Worker 仍经 HTTP 访问 Server。
 
 ## 从哪里开始
 
-- **生产上线、数据服务、备份和恢复**见 [TaskHub 生产部署与运维](docs/TaskHub-Docker部署.md)。这是 Docker、MySQL 和 Redis 的统一部署入口。
+- **生产上线、数据服务、备份和恢复**见 [TaskHub 生产部署与运维](docs/TaskHub-Docker部署.md)。在 YFLMQ（`10.1.0.7`）的同一 Docker 引擎使用 `compose.existing-redis.yaml`，复用 `redis-net` 上的 `redis-copy`。远程 MySQL 搭配项目内 Redis 时使用 `compose.redis.yaml`。
 - **测试、开发和生产的配置**见 [开发与生产环境边界](docs/开发与生产环境边界.md)。
 - **版本发布和设备维护**见 [批次更新](docs/TaskHub批次更新.md)。Docker Server 用宿主机代理重建镜像，Windows Worker 使用自己的计划任务。
 - **设备接入**见 [虚拟内网与 Windows SSH 接入手册](docs/虚拟内网与Windows-SSH接入.md)。从管理台直接看桌面时，继续看本页 MeshCentral 章节。

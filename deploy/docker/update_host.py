@@ -3,6 +3,7 @@
 Server 只下发批次、动作和提交。宿主机按本地指定的仓库和 Compose 项目执行，
 用 Git 祖先关系校验发布目标，使用目标提交的归档构建镜像。命令及反馈落盘，
 允许容器重建时网关暂时离线，也避免宿主机重启后重复应用同一命令。
+部署和回滚沿用宿主机选择的 Compose 配置，只重建 Server 和 Web。
 """
 
 # argparse：解析宿主机固定参数，控制接口不能传入路径或命令。
@@ -192,14 +193,12 @@ def _is_ssh_origin(remote):
 
 
 class _Host:
-    def __init__(self, repo, env_file, project_name, state_dir, *, with_data):
+    def __init__(self, repo, env_file, project_name, state_dir, *, compose_files):
         self.repo = repo
         self.env_file = env_file
         self.project = project_name
         self.state_dir = state_dir
-        self.compose_files = ["compose.yaml"]
-        if with_data:
-            self.compose_files.append("compose.data.yaml")
+        self.compose_files = compose_files
         self.git_env = {
             **os.environ,
             "GIT_ALLOW_PROTOCOL": "ssh",
@@ -214,6 +213,10 @@ class _Host:
         self.branch = settings.get("TASKHUB_UPDATE_BRANCH", "").strip() or "main"
         self.gateway_key = settings.get("TASKHUB_TOKEN", "").strip()
         self.update_key = settings.get("TASKHUB_UPDATE_DOCKER_KEY", "").strip()
+        self.redis_network = None
+        if "compose.existing-redis.yaml" in self.compose_files:
+            # 与 Compose 中的 ${TASKHUB_REDIS_NETWORK:-redis-net} 对齐，空值也使用默认网络。
+            self.redis_network = settings.get("TASKHUB_REDIS_NETWORK") or "redis-net"
         if not self.gateway_key or len(self.update_key) < 24:
             raise StageError("请设置网关令牌和至少 24 字符的 Docker 更新密钥")
         self.ref = "refs/heads/" + self.branch
@@ -319,6 +322,12 @@ class _Host:
             if len(containers) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", containers[0]):
                 raise StageError(f"当前 Compose 项目必须包含一个运行中的 {service} 容器")
             ids[service] = containers[0]
+        if self.redis_network:
+            # Compose 重建 Server 时需要外部网络已存在。Redis 进程故障仍由应用层回退到数据库轮询。
+            _run(
+                ["docker", "network", "inspect", "--", self.redis_network],
+                "检查 Compose 使用的外部 Redis 网络", cwd=self.repo, capture=False,
+            )
         return ids
 
     def _save_rollback(self, command):
@@ -340,8 +349,18 @@ class _Host:
                 raise StageError(f"当前 {service} 镜像标识无效")
             tags[service] = (image, f"local/taskhub-update-rollback-{service}:{match[1]}")
         bundle.mkdir(exist_ok=True)
-        for filename in self.compose_files:
-            source = f"{command.version or 'HEAD'}:deploy/docker/{filename}"
+        revision = command.version or "HEAD"
+        filenames = list(self.compose_files)
+        if "compose.data.yaml" in filenames:
+            # extends 通过相对路径读兄弟文件。旧版本把服务写在同一文件中，Git 树允许这两项缺席。
+            siblings = self.git(
+                ["ls-tree", "--name-only", f"{revision}:deploy/docker", "--",
+                 "compose.mysql.yaml", "compose.redis.yaml"],
+                "检查部署前的数据服务 Compose 文件",
+            ).stdout.splitlines()
+            filenames.extend(siblings)
+        for filename in filenames:
+            source = f"{revision}:deploy/docker/{filename}"
             contents = self.git(["show", source], "读取部署前的 Compose 配置").stdout
             _replace_text(bundle / filename, contents)
         config = ["services:"]
@@ -416,8 +435,24 @@ def main():
     parser.add_argument("--env-file", required=True, type=Path, help="仓库外 Compose 配置文件的绝对路径")
     parser.add_argument("--project-name", required=True, help="现有 Compose 项目名")
     parser.add_argument("--state-dir", required=True, type=Path, help="仓库外的宿主机状态目录")
-    parser.add_argument("--with-data", action="store_true", help="部署使用了 compose.data.yaml 时启用")
+    redis_mode = parser.add_mutually_exclusive_group()
+    redis_mode.add_argument("--with-data", action="store_true", help="部署使用了 compose.data.yaml 时启用")
+    redis_mode.add_argument("--with-existing-redis", action="store_true", help="部署使用了 compose.existing-redis.yaml 时启用")
+    redis_mode.add_argument("--with-redis", action="store_true", help="部署使用了 compose.redis.yaml 时启用")
+    parser.add_argument("--with-mysql", action="store_true", help="部署使用了 compose.mysql.yaml 时启用")
     args = parser.parse_args()
+    if args.with_data and args.with_mysql:
+        parser.error("--with-data 已包含 MySQL，不能同时使用 --with-mysql")
+    # 从基础配置到覆盖配置的顺序与手动 Compose 命令一致，预检和构建共用该列表。
+    compose_files = ["compose.yaml"]
+    if args.with_data:
+        compose_files.append("compose.data.yaml")
+    if args.with_mysql:
+        compose_files.append("compose.mysql.yaml")
+    if args.with_redis:
+        compose_files.append("compose.redis.yaml")
+    if args.with_existing_redis:
+        compose_files.append("compose.existing-redis.yaml")
     try:
         if not all(path.is_absolute() for path in (args.repo, args.env_file, args.state_dir)):
             raise StageError("仓库、Compose 配置和状态目录须使用绝对路径")
@@ -430,7 +465,7 @@ def main():
             raise StageError("Compose 配置和宿主机状态目录须在部署仓库外")
         state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         with _exclusive_runner(state_dir):
-            host = _Host(repo, env_file, args.project_name, state_dir, with_data=args.with_data)
+            host = _Host(repo, env_file, args.project_name, state_dir, compose_files=compose_files)
             journal = _Journal(state_dir)
             last_error = ""
             while True:

@@ -14,6 +14,10 @@ import json
 # threading：验证远端数据库查询交给独立线程，避免堵塞 WebSocket 事件循环。
 import threading
 
+# unittest.mock：记录验收命令实际发送的 Redis 操作，测试无需连接生产实例。
+from unittest.mock import AsyncMock, MagicMock
+
+from taskhub_server import check_redis
 from taskhub_server.app import events
 
 
@@ -94,6 +98,35 @@ async def _start(hub, load_task):
     # Redis 的 SUBSCRIBE 回执到达后，其他发布方才可以向此订阅者投递。
     assert (await _event(queue))["type"] == "task_resync"
     return queue
+
+
+def test_deployment_probe_checks_configured_channel_without_publishing(monkeypatch, capsys):
+    url = "redis://:test-only@redis-copy:6379/0"
+    channel = "taskhub:prod:events:v1"
+    subscriber = AsyncMock()
+    subscriber.get_message.return_value = {"type": "subscribe", "channel": channel.encode()}
+    client = MagicMock(ping=AsyncMock(return_value=True), aclose=AsyncMock())
+    client.pubsub.return_value.__aenter__.return_value = subscriber
+    open_client = MagicMock(return_value=client)
+    monkeypatch.setattr(check_redis, "_open_redis", open_client)
+    monkeypatch.setattr(check_redis, "server_config", lambda: {
+        "TASKHUB_REDIS_URL": url,
+        "REDIS_URL": "redis://ignored",
+        "TASKHUB_REDIS_CHANNEL": channel,
+    })
+
+    assert check_redis.main() == 0
+    open_client.assert_called_once_with(url)
+    subscriber.subscribe.assert_awaited_once_with(channel)
+    subscriber.unsubscribe.assert_awaited_once_with(channel)
+    client.aclose.assert_awaited_once()
+    client.publish.assert_not_called()
+    assert "检查通过" in capsys.readouterr().out
+
+    client.ping.side_effect = ConnectionError(url)
+    assert check_redis.main() == 1
+    error = capsys.readouterr().err
+    assert "ConnectionError" in error and url not in error
 
 
 def test_redis_reloads_sanitized_snapshot_and_skips_own_echo(monkeypatch):
