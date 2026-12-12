@@ -12,8 +12,9 @@
 - 远程 MySQL 配项目内 Redis 时，加载 `compose.redis.yaml`，代理用 `--with-redis`。
 - MySQL 和 Redis 都由同一项目管理的全套编排加载 `compose.data.yaml`，代理用 `--with-data`。
 - MySQL 和 Redis 均独立托管且应用仅加载 `compose.yaml` 时，代理使用基础参数。
+- 已启用 MeshCentral 时，在所选数据服务参数后追加 `--with-meshcentral`。例如 YFLMQ 复用现有 Redis 的代理参数使用 `--with-existing-redis --with-meshcentral`。代理会最后加载 `compose.meshcentral.yaml`，按现网编排构建包含 MeshCtrl 的 Server 镜像。 [MeshCentral 生产部署](TaskHub-Docker部署.md#可选-meshcentral)
 
-首次切换附加文件时，先结束正在进行的批次，再在独立维护窗口手工部署并验收。用部署所选的 Compose 文件执行 `config -q`、检查 `/health` 的 `revision`，并在 Server 容器运行 `python -m taskhub_server.check_redis` 验证实际 Redis 连接与订阅。确认通过后，用同一组附加文件对应的参数启动或重启代理，再发起新的批次。恢复包包含应用镜像标记、原编排及其 `extends` 依赖，恢复时沿用原项目名、环境文件和附加文件列表。 [启动、验收与恢复命令](TaskHub-Docker部署.md#3-启动并验收生产栈)
+首次切换附加文件时，先结束正在进行的批次，再在独立维护窗口手工部署并验收。用部署所选的 Compose 文件执行 `config -q`、检查 `/health` 的 `revision`，并在 Server 容器运行 `python -m taskhub_server.check_redis` 验证实际 Redis 连接与订阅。启用 MeshCentral 时，先用当前发布提交启动并初始化 MeshCentral，再验证一台测试 Agent 的远程桌面。确认通过后，用同一组附加文件对应的参数启动或重启代理，再发起新的批次。恢复包包含应用镜像标记、原编排及其 `extends` 依赖，恢复时沿用原项目名、环境文件和附加文件列表。 [启动和验收命令](TaskHub-Docker部署.md#3-启动并验收生产栈) · [应用回滚命令](TaskHub-Docker部署.md#失败后怎么处理)
 
 ## 接入 Windows Worker
 
@@ -37,6 +38,8 @@ schtasks.exe /Query /TN '\TaskHub\RestartWorker'
 
 Server 暂停两个本地队列的新领取，等待在跑任务结束。选中的 Worker 先更新和重启，随后宿主机重建 Server 与 Web。新 Server 连接同一个专用 MySQL 调度库恢复批次，在核验镜像及 Worker 运行版本后开放领单。每个调度库运行一个活动 Server。Worker 的 MySQL 业务库独立运行，Redis Pub/Sub 在 Server 重连后继续转发任务事件。
 
+启用 MeshCentral 的环境仍由批次重建 `server web`，原 MeshCentral 容器继续运行。应用回滚沿用原 MeshCentral 附加文件和环境配置，恢复包用于重建 `server web`。MeshCentral 服务升级和数据恢复在独立维护窗口进行。 [MeshCentral 备份和恢复](TaskHub-Docker部署.md#迁移备份与恢复-meshcentral)
+
 ## 原生 Windows Server 兼容
 
 已有原生 Windows Server 可沿用本地更新方式。为 Server 进程配置它自己的 `TASKHUB_UPDATE_RESTART_TASK`、SSH `origin`、发布分支和 Worker 密钥表，在弹窗额外填写 Server 仓库根目录与重启任务。Server 重启后应连接原调度库。原生开发默认读取根 `.env` 的 `MYSQL_*`，可用 `REDIS_URL` 复用旧队列的 Redis。仍在使用已有 SQLite 文件的实例应保留显式的 `TASKHUB_DB_BACKEND=sqlite` 和原 `TASKHUB_DB_PATH`。切换到 MySQL 时需要显式迁移旧库。原生部署如有前端构建或依赖安装，由本机受控重启脚本处理。
@@ -47,3 +50,4 @@ Server 暂停两个本地队列的新领取，等待在跑任务结束。选中�
 2. 分别模拟宿主机代理离线、Docker 工作区有改动、Worker 离线、本地文件冲突、分支无法快进、SSH 失败和重启权限不足。确认页面能看到故障阶段及相关设备。验证 Worker 上无冲突的本地改动和未跟踪文件会保留。预检阶段可以结束维护，开始更新后须完成版本核验才能恢复领单。
 3. 准备一个测试提交，确认全部选中的 Worker 先重启并报告目标版本，再重建 Server 和 Web。从部署宿主机访问 Web 的本机 `/health`，再从 Worker 网络访问 `https://taskhub.waai.space/health`，两次应返回目标 `revision`。Server 恢复后批次状态仍可见，选中的 Worker 再次报告版本后即可恢复领单。
 4. 使用网关口令尝试启动更新，应该返回拒绝。用其他设备的更新密钥轮询也应失败。修改网页目录或任务名称时，应被本机校验拒绝。
+5. 启用 MeshCentral 的测试环境在批次前后核对 `meshcentral` 容器 ID 和持久化挂载，例如用生产编排执行 `docker compose ps -q meshcentral`。通过更新后的管理端连接一台已绑定的测试 Agent，再用生成的恢复包演练应用回滚并复查远程桌面。

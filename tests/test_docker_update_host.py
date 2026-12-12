@@ -3,8 +3,7 @@
 用测试专用 Git 仓库检查归档，模拟 Docker 与网关调用，避免改变运行中的项目。
 """
 
-# pathlib / subprocess：创建测试专用 Git 提交，核验构建上下文只含该提交的文件。
-from pathlib import Path
+# subprocess：调用 Git 创建测试专用提交，核验构建上下文只含该提交的文件。
 import subprocess
 # types / unittest.mock：模拟故障和 Docker 输出，不启动容器。
 from types import SimpleNamespace
@@ -13,6 +12,7 @@ from unittest.mock import Mock
 # pytest：用 tmp_path 隔离测试持久状态，用 monkeypatch 替换外部调用。
 import pytest
 
+# update_host：从命令行入口验证覆盖文件顺序，并检查构建与回滚使用的配置。
 from deploy.docker import update_host
 
 
@@ -89,6 +89,7 @@ def test_prepare_checks_project_before_fetching():
     host.git.assert_not_called()
 
 
+@pytest.mark.parametrize("with_meshcentral", [False, True])
 @pytest.mark.parametrize(
     ("flags", "overlays", "network_setting", "network"),
     [
@@ -101,7 +102,9 @@ def test_prepare_checks_project_before_fetching():
         (["--with-redis", "--with-mysql"], ["compose.mysql.yaml", "compose.redis.yaml"], "unused", None),
     ],
 )
-def test_cli_keeps_compose_topology_for_preflight_and_target(tmp_path, monkeypatch, flags, overlays, network_setting, network):
+def test_cli_keeps_compose_topology_for_preflight_and_target(
+    tmp_path, monkeypatch, flags, overlays, network_setting, network, with_meshcentral,
+):
     repo = tmp_path / "repo"
     repo.mkdir()
     env_file = tmp_path / "compose.env"
@@ -109,6 +112,10 @@ def test_cli_keeps_compose_topology_for_preflight_and_target(tmp_path, monkeypat
     state_dir = tmp_path / "state"
     checkout = tmp_path / "checkout"
     revision = "3" * 40
+    if with_meshcentral:
+        # 命令行开关可以先写，Compose 仍须在所有数据覆盖文件之后加载 MeshCentral。
+        flags = ["--with-meshcentral", *flags]
+        overlays = [*overlays, "compose.meshcentral.yaml"]
     monkeypatch.setattr(update_host.sys, "argv", [
         "update_host.py", "--repo", str(repo), "--env-file", str(env_file),
         "--project-name", "taskhub", "--state-dir", str(state_dir), *flags,
@@ -169,16 +176,20 @@ def test_cli_rejects_conflicting_overlays(monkeypatch, flags):
     assert error.value.code == 2
 
 
+@pytest.mark.parametrize("with_meshcentral", [False, True])
 @pytest.mark.parametrize(("overlays", "siblings"), [
+    ([], []),
     (["compose.data.yaml"], []),
     (["compose.data.yaml"], ["compose.mysql.yaml", "compose.redis.yaml"]),
     (["compose.mysql.yaml", "compose.existing-redis.yaml"], []),
 ])
-def test_rollback_copies_compose_files_from_running_revision(tmp_path, monkeypatch, overlays, siblings):
+def test_rollback_copies_compose_files_from_running_revision(tmp_path, monkeypatch, overlays, siblings, with_meshcentral):
     command = _command()
     host = object.__new__(update_host._Host)
     host.repo = tmp_path
     host.state_dir = tmp_path
+    if with_meshcentral:
+        overlays = [*overlays, "compose.meshcentral.yaml"]
     host.compose_files = ["compose.yaml", *overlays]
     host._check_stack = Mock(return_value={"server": "d" * 64, "web": "e" * 64})
     monkeypatch.setattr(update_host, "_run", Mock(return_value=SimpleNamespace(stdout="sha256:" + "f" * 64)))
@@ -201,7 +212,7 @@ def test_rollback_copies_compose_files_from_running_revision(tmp_path, monkeypat
     assert host.compose_files == ["compose.yaml", *overlays]
 
 
-def test_apply_builds_archived_target_and_waits_for_both_services(tmp_path):
+def test_apply_builds_archived_target_and_waits_for_both_services(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
 
@@ -210,7 +221,12 @@ def test_apply_builds_archived_target_and_waits_for_both_services(tmp_path):
 
     git("init", "-q")
     (repo / "source.txt").write_text("committed", encoding="utf-8")
-    git("add", "source.txt")
+    docker_dir = repo / "deploy" / "docker"
+    docker_dir.mkdir(parents=True)
+    compose_files = ["compose.yaml", "compose.meshcentral.yaml"]
+    for filename in compose_files:
+        (docker_dir / filename).write_text("services: {}\n", encoding="utf-8")
+    git("add", "source.txt", "deploy/docker")
     git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "test")
     target = git("rev-parse", "HEAD")
     (repo / "source.txt").write_text("modified", encoding="utf-8")
@@ -219,22 +235,39 @@ def test_apply_builds_archived_target_and_waits_for_both_services(tmp_path):
     host = object.__new__(update_host._Host)
     host.repo = repo
     host.state_dir = tmp_path
+    host.env_file = tmp_path / "compose.env"
+    host.project = "taskhub"
+    host.compose_files = compose_files
     host.git_env = None
     host._save_rollback = Mock()
     host.poll = Mock(return_value=command)
     host._verify_runtime = Mock()
 
-    def compose(checkout: Path, args, stage, *, revision, **kwargs):
+    run_on_host = update_host._run
+    compose_actions = []
+
+    def run(args, stage, **kwargs):
+        # Git 归档实际执行。Docker 调用只检查归档目录及命令参数，避免操作宿主机容器。
+        if args[:2] != ["docker", "compose"]:
+            return run_on_host(args, stage, **kwargs)
+        checkout = kwargs["cwd"]
         assert (checkout / "source.txt").read_text(encoding="utf-8") == "committed"
         assert not (checkout / "secret.env").exists()
-        assert revision == target
+        assert kwargs["env"]["TASKHUB_BUILD_REVISION"] == target
+        base, meshcentral = (checkout / "deploy" / "docker" / filename for filename in compose_files)
+        assert base.is_file() and meshcentral.is_file()
+        assert args[6:10] == ["-f", str(base), "-f", str(meshcentral)]
+        compose_actions.append(args[10:])
+        return SimpleNamespace(stdout="")
 
-    host.compose = Mock(side_effect=compose)
+    monkeypatch.setattr(update_host, "_run", run)
     host.apply(command, target)
-    build, up = [call.args[1] for call in host.compose.call_args_list]
+    build, up = compose_actions
     assert build == ["build", "server", "web"]
-    assert {"--wait", "--no-deps", "--force-recreate"} <= set(up)
-    assert up[-2:] == ["server", "web"]
+    assert up == [
+        "up", "-d", "--no-build", "--pull", "never", "--no-deps", "--force-recreate",
+        "--wait", "--wait-timeout", "120", "server", "web",
+    ]
     host._verify_runtime.assert_called_once_with(target)
 
 

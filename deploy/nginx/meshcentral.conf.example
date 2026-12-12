@@ -1,0 +1,45 @@
+# 由公网 Nginx 的 http 块加载。域名、证书、内网穿透监听地址都按现场配置填写。
+map $http_upgrade $taskhub_mesh_connection {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name mesh.example.internal;
+    access_log off;
+    error_log /var/log/nginx/meshcentral-edge-error.log crit;
+    return 308 https://mesh.example.internal$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name mesh.example.internal;
+    ssl_certificate     /etc/nginx/certs/mesh.example.internal/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/mesh.example.internal/privkey.pem;
+
+    # 分享链接与桌面转发请求带短时凭据，不记录完整请求。
+    access_log off;
+    error_log /var/log/nginx/meshcentral-edge-error.log crit;
+
+    location / {
+        # 示例为公网侧本机的隧道监听地址。YFLMQ 上的 MeshCentral 回源端口与本地址分别配置。
+        proxy_pass http://127.0.0.1:18443;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        # MeshCentral 优先读取此头。由本入口清掉客户端提供的值，统一使用转发地址。
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $taskhub_mesh_connection;
+
+        # Agent 和远程桌面会保持长连接，允许跨过心跳周期。
+        proxy_read_timeout 360s;
+        proxy_send_timeout 360s;
+        proxy_buffering off;
+        proxy_cache off;
+    }
+}

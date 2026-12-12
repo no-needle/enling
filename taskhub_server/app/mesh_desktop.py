@@ -10,9 +10,9 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 def desktop_url(base, node, *, preview=False):
     cli = os.getenv("TASKHUB_MESHCTRL_PATH", "").strip()
-    # 官方 CLI 从 MESHCTRL_LOGINUSER、MESHCTRL_LOGINPASS 或 MESHCTRL_TOKEN 读取凭据。
-    if not cli or not (os.getenv("MESHCTRL_LOGINPASS") or os.getenv("MESHCTRL_TOKEN")):
-        raise RuntimeError("Server 未配置 MeshCentral 免密连接凭据或 CLI")
+    # 官方 CLI 用登录密码或 API 登录令牌密码建立会话，MESHCTRL_TOKEN 仅用于二次验证。
+    if not cli or not os.getenv("MESHCTRL_LOGINPASS", "").strip():
+        raise RuntimeError("Server 未配置 MeshCentral CLI 或专用登录密码")
     try:
         result = subprocess.run(
             ["node", cli, "DeviceSharing", "--url", "wss://" + base.removeprefix("https://"),

@@ -1,0 +1,23 @@
+{
+  "settings": {
+    "cert": "mesh.example.internal",
+    "port": 4430,
+    "exactPorts": true,
+    "aliasPort": 443,
+    "redirPort": 0,
+    "mpsPort": 0,
+    "wanOnly": true,
+    "tlsOffload": "172.30.87.1",
+    "allowedFramingOrigins": ["https://taskhub.waai.space"],
+    "sessionSameSite": "none",
+    "sessionSecure": true
+  },
+  "domains": {
+    "": {
+      "title": "TaskHub Remote",
+      "newAccounts": false,
+      "certUrl": "https://mesh.example.internal/",
+      "webPublicPath": "/opt/taskhub-mesh-web"
+    }
+  }
+}

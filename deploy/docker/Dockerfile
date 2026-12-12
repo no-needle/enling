@@ -1,3 +1,6 @@
+# 同一个版本用于 MeshCentral 服务和 TaskHub 签发桌面会话的 CLI。
+ARG TASKHUB_MESH_VERSION=1.3.2
+
 # Server 构建与 Worker 分离。Server 执行调度，Windows Worker 保留浏览器和本地会话。
 FROM python:3.12-slim AS server
 ARG TASKHUB_BUILD_REVISION=
@@ -19,6 +22,34 @@ RUN printf '%s\n' "$TASKHUB_BUILD_REVISION" > /opt/taskhub/.build-revision \
 USER 10001:10001
 EXPOSE 8088
 CMD ["python", "-m", "taskhub_server", "--host", "0.0.0.0", "--port", "8088"]
+
+# npm 安装对应版本的官方 CLI 与 JavaScript 依赖，运行镜像只拿 Node 和已安装的包。
+FROM node:24-bookworm-slim AS meshctrl-build
+ARG TASKHUB_MESH_VERSION
+RUN npm install --prefix /opt/taskhub-meshctrl --omit=dev --ignore-scripts --no-audit --no-fund "meshcentral@${TASKHUB_MESH_VERSION}"
+# 该版官方 CLI 默认跳过证书和主机名校验。容器部署在发送凭据前必须校验证书链和目标主机。
+RUN node -e 'const fs = require("node:fs"); \
+    const file = "/opt/taskhub-meshctrl/node_modules/meshcentral/meshctrl.js"; \
+    const source = fs.readFileSync(file, "utf8"); \
+    const permissive = "{ rejectUnauthorized: false, checkServerIdentity: onVerifyServer }"; \
+    if (!source.includes(permissive)) throw new Error("请复核该版 MeshCtrl 的 TLS 校验设置"); \
+    fs.writeFileSync(file, source.replaceAll(permissive, "{ rejectUnauthorized: true }"));'
+
+FROM server AS server-meshcentral
+USER root
+# Debian slim 运行 Node 需要 C++ 运行库，公网 HTTPS 使用可信 CA。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libstdc++6 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=meshctrl-build /usr/local/bin/node /usr/local/bin/node
+COPY --from=meshctrl-build /opt/taskhub-meshctrl /opt/taskhub-meshctrl
+USER 10001:10001
+# 在最终镜像内校验 Node 的运行库以及 CLI 文件可读，构建时即可发现依赖问题。
+RUN test -r /opt/taskhub-meshctrl/node_modules/meshcentral/meshctrl.js && node --version
+
+# 复用官方入口与数据目录，只加入 TaskHub 分享页的自动连接和快照脚本。
+FROM ghcr.io/ylianst/meshcentral:${TASKHUB_MESH_VERSION} AS meshcentral
+COPY taskhub_server/meshcentral/taskhub-desktop.js /opt/taskhub-mesh-web/scripts/custom.js
 
 # Vite 只在构建阶段使用 Node。运行阶段由 Nginx 提供静态文件和同源转发。
 FROM node:22-alpine AS web-build

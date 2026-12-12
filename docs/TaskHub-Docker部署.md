@@ -13,6 +13,7 @@
 - **MySQL `mysql`**可同时承载独立的调度库和业务库。Server 使用 `TASKHUB_MYSQL_*` 连接调度库，Worker 使用 `MYSQL_*` 连接业务库，用于接码或上架结果写回。同机数据服务将两个库都存到 `mysql_data` 卷，外置实例由数据库运维维护。
 - **Redis**通过 Pub/Sub 转发任务事件，唤醒等待领单的请求并触发 WebSocket 刷新。Redis 中断时，Server 仍使用 MySQL 保存任务、回查和领取。重新订阅后，管理页会补查当前列表。项目自管的 Redis 将 AOF 写入 `redis_data` 卷。
 - **Windows Worker**连接 TaskHub HTTPS 入口，使用本机 Chrome、浏览器 profile 和平台账号。飞书查询、素材下载和平台提交由执行设备完成，Worker 访问 MySQL 走生产内网。
+- **可选 MeshCentral 容器 `meshcentral`**通过独立的 HTTPS 域名接入浏览器与 Worker 上的 Agent。启用时由 Server 调用内置 MeshCtrl 签发远程桌面分享链接，MeshCentral 自己持久化设备组、账号和服务器身份。 [部署和验收](#可选-meshcentral)
 
 各模式都加载 [基础编排](../deploy/docker/compose.yaml)。根据下节选择附加文件。Server 从容器内解析 MySQL 和 Redis 地址，Worker 从自身网络解析业务 MySQL 地址。
 
@@ -69,7 +70,7 @@ dir /data
 
 ## 3. 启动并验收生产栈
 
-以下以新环境项目名 `taskhub` 为例。已有环境沿用实际项目名。按部署模式选择一组 `overlays`，启动、验收和恢复都使用同一组文件。先确认仓库干净、`HEAD` 对应发布提交，再执行 `config -q` 检查配置。预检通过后继续，`-q` 避免将解析出的连接凭据打印到终端。
+以下以新环境项目名 `taskhub` 为例。已有环境沿用实际项目名。按部署模式选择一组 `overlays`，启动、验收和恢复都使用同一组文件。启用远程桌面时先按第 6 节准备 MeshCentral 配置，再将该附加文件放在文件列表末尾。先确认仓库干净、`HEAD` 对应发布提交，再执行 `config -q` 检查配置。预检通过后继续，`-q` 避免将解析出的连接凭据打印到终端。
 
 ```bash
 export TASKHUB_BUILD_REVISION="$(git rev-parse HEAD)"
@@ -82,6 +83,7 @@ overlays=(compose.existing-redis.yaml)
 # overlays=(compose.mysql.yaml compose.existing-redis.yaml)  # 项目内 MySQL + YFLMQ Redis
 # overlays=(compose.data.yaml)                       # 项目内 MySQL 和 Redis
 # overlays=()                                       # 独立托管 MySQL 和 Redis，只加载基础编排
+# overlays+=(compose.meshcentral.yaml)              # 启用远程桌面时，取消此行注释
 
 stack=(--project-name "$taskhub_project" --env-file "$taskhub_config" -f deploy/docker/compose.yaml)
 for file in "${overlays[@]}"; do
@@ -101,6 +103,7 @@ $taskhubOverlays = @('compose.existing-redis.yaml')
 # $taskhubOverlays = @('compose.mysql.yaml', 'compose.existing-redis.yaml') # 项目内 MySQL + YFLMQ Redis
 # $taskhubOverlays = @('compose.data.yaml')                        # 项目内 MySQL 和 Redis
 # $taskhubOverlays = @()                                          # 独立托管 MySQL 和 Redis，只加载基础编排
+# $taskhubOverlays += 'compose.meshcentral.yaml'                  # 启用远程桌面时，取消此行注释
 
 $taskhubStack = @('--project-name', $taskhubProject, '--env-file', $taskhubConfig,
     '-f', 'deploy/docker/compose.yaml')
@@ -134,7 +137,7 @@ Server 首次启动会创建表和管理员。已有 SQLite 数据的环境先�
 
 ### 启动应用
 
-加载 `compose.redis.yaml` 或 `compose.data.yaml` 时，先用 `docker compose "${stack[@]}" up -d --wait redis`（Bash）或 `docker compose @taskhubStack up -d --wait redis`（PowerShell）启动项目内 Redis。复用 YFLMQ 时直接启动 `server` 和 `web`。
+加载 `compose.redis.yaml` 或 `compose.data.yaml` 时，先用 `docker compose "${stack[@]}" up -d --wait redis`（Bash）或 `docker compose @taskhubStack up -d --wait redis`（PowerShell）启动项目内 Redis。启用远程桌面时，先按第 6 节单独启动 `meshcentral` 并完成账号配置，再启动 `server` 和 `web`。
 
 ```bash
 docker compose "${stack[@]}" up -d --build --wait server web
@@ -223,17 +226,18 @@ MYSQL_PASSWORD=填写业务账号密码
    - 项目内 MySQL 和 YFLMQ Redis 使用 `--with-mysql --with-existing-redis`。
    - 已有全套数据服务编排使用 `--with-data`。
    - 只加载基础编排时，保留示例到状态目录参数即可。
+   - 启用 MeshCentral 时追加 `--with-meshcentral`，可与上述任一数据服务模式搭配。日常批次重建 `server web`，运行中的 MeshCentral 及其持久化数据继续使用。
 
-以下命令以 YFLMQ 复用 Redis 为例。
+以下命令以 YFLMQ 复用 Redis 并启用 MeshCentral 为例。按实际编排选择参数。
 
 ```bash
 python3 deploy/docker/update_host.py --repo /opt/TaskHubDeploy --env-file "$taskhub_config" \
-  --project-name "$taskhub_project" --state-dir /var/lib/taskhub/update --with-existing-redis
+  --project-name "$taskhub_project" --state-dir /var/lib/taskhub/update --with-existing-redis --with-meshcentral
 ```
 
 ```powershell
 python deploy/docker/update_host.py --repo D:/TaskHubDeploy --env-file $taskhubConfig `
-    --project-name $taskhubProject --state-dir D:/TaskHubData/update --with-existing-redis
+    --project-name $taskhubProject --state-dir D:/TaskHubData/update --with-existing-redis --with-meshcentral
 ```
 
 5. **检查设备页。** 弹窗应显示 Docker 模式、Server 镜像版本和宿主机代理在线状态。Docker Server 的路径由宿主机参数管理，网页只需要填写选中 Worker 的代码目录和计划任务。代理离线或者镜像缺提交标识时，Server 拒绝开启更新批次。
@@ -244,7 +248,7 @@ python deploy/docker/update_host.py --repo D:/TaskHubDeploy --env-file $taskhubC
 - **Worker 更新失败。** 先查设备在线、重启任务和实际运行版本，一直保留暂停领单，修复后按弹窗重试。仍需要 Worker 达到目标提交，才会重建 Server。
 - **容器构建或启动失败。** 代理会记录失败并保持维护。旧 Server 仍可访问时，在修复后从页面重试。旧 Server 已不可访问时，确认数据库兼容后，用代理状态目录中的 `rollback-<批次>` 恢复应用镜像。
 
-恢复使用第 3 节的项目名、环境文件和原附加文件列表，路径统一改为恢复包目录，最后加载 `images.yaml`。恢复包包含 `extends` 引用的相邻文件。使用 `compose.data.yaml` 时，把配套的 `compose.mysql.yaml` 和 `compose.redis.yaml` 留在同一目录，由 `extends` 读取。将示例的批次 ID 换成实际值，`config -q` 通过后再重建应用容器。
+恢复使用第 3 节的项目名、环境文件和原附加文件列表，路径统一改为恢复包目录，最后加载 `images.yaml`。恢复包包含 `extends` 引用的相邻文件。使用 `compose.data.yaml` 时，把配套的 `compose.mysql.yaml` 和 `compose.redis.yaml` 留在同一目录，由 `extends` 读取。使用 MeshCentral 时，保留恢复包中的 `compose.meshcentral.yaml`、原数据目录和 MeshCentral 环境配置。下列命令恢复应用镜像，MeshCentral 自身的备份恢复见第 6 节。将示例的批次 ID 换成实际值，`config -q` 通过后再重建应用容器。
 
 ```bash
 rollback=/var/lib/taskhub/update/rollback-替换成批次ID
@@ -279,7 +283,103 @@ docker compose @rollbackStack up -d --no-build --pull never --no-deps --force-re
 
 ### 可选 MeshCentral
 
-当前标准 Server 镜像未包含 Node.js 和 MeshCentral CLI。需要从设备页远程连接时，单独部署 MeshCentral 和 Agent，再构建带 Node.js、可信 CA 与对应版本 `meshctrl.js` 的 Server 镜像。给容器进程注入 `TASKHUB_MESH_URL`、容器内的 `TASKHUB_MESHCTRL_PATH` 和所需 Mesh 凭据。操作员浏览器也须能访问并信任用于签发会话的 MeshCentral HTTPS 地址。 [MeshCentral 与 Agent 部署](../README.md#meshcentral-远程桌面)
+在基础编排和所选 MySQL、Redis 编排后加载 [MeshCentral 编排](../deploy/docker/compose.meshcentral.yaml)。`TASKHUB_MESH_VERSION` 默认 `1.3.2`，同时固定官方 MeshCentral 基础镜像和 Server 镜像内的 npm MeshCtrl 版本。`server-meshcentral` 构建目标提供 Node.js 和可信 CA，编排会自动设置 `TASKHUB_MESHCTRL_PATH`。MeshCentral 镜像将远程桌面自动连接和快照脚本放在 `/opt/taskhub-mesh-web/scripts/custom.js`。
+
+#### 准备域名、证书和持久化配置
+
+给 MeshCentral 配置独立域名和匹配的可信证书链。操作员浏览器、TaskHub Server 容器、MeshCentral 容器及 Windows Worker 均需通过实际域名访问同一 HTTPS 入口。示例中的 `mesh.example.internal` 需替换为实际域名，正常部署使用公网信任的证书。若使用私有 CA，通过本地 Compose 附加配置把已核验的 CA 证书只读挂到 `server`，并将 `NODE_EXTRA_CA_CERTS` 指向容器内路径。按各自的环境要求配置信任并验收浏览器和 Agent。
+
+新部署创建一个仓库外的持久化目录，预先将配置示例复制为 `config.json`。该目录由运维账号和容器访问，须允许容器写入配置、数据库和密钥。已有 MeshCentral 实例按下文迁移，保留原数据和密钥。
+
+```bash
+mesh_data_dir=/var/lib/taskhub/meshcentral-data
+mkdir -p "$mesh_data_dir"
+if [ ! -e "$mesh_data_dir/config.json" ]; then
+  cp deploy/docker/meshcentral.config.example.json "$mesh_data_dir/config.json"
+fi
+```
+
+```powershell
+$meshDataDir = 'D:/TaskHubData/meshcentral-data'
+New-Item -ItemType Directory -Force $meshDataDir | Out-Null
+$meshConfig = Join-Path $meshDataDir 'config.json'
+if (-not (Test-Path -LiteralPath $meshConfig)) {
+    Copy-Item -LiteralPath 'deploy/docker/meshcentral.config.example.json' -Destination $meshConfig
+}
+```
+
+在仓库外的 Compose 环境文件填以下变量。Windows 将示例目录替换成 Windows 命令所用的绝对路径。`TASKHUB_MESH_URL` 填根地址，使用 HTTPS 且无子路径、查询参数或片段。
+
+```dotenv
+TASKHUB_MESH_URL=https://mesh.example.internal
+TASKHUB_MESH_DATA_DIR=/var/lib/taskhub/meshcentral-data
+TASKHUB_MESH_VERSION=1.3.2
+TASKHUB_MESH_BIND=127.0.0.1
+TASKHUB_MESH_PORT=18443
+```
+
+修改持久化目录的 `config.json`。`settings.cert` 填实际主机名，默认域下的 `certUrl` 填该 HTTPS 入口。MeshCentral 通过它读取 Agent 实际看到的外层 TLS 证书。`port` 保持容器的 HTTP 监听端口 `4430`，`aliasPort` 对应外部 HTTPS 端口 `443`。`allowedFramingOrigins` 填 TaskHub 的完整来源，包括协议及适用的非默认端口。示例启用安全会话 Cookie 以支持 HTTPS 内嵌桌面。使用镜像自带脚本时保留示例的 `webPublicPath`。 [MeshCentral 配置示例](../deploy/docker/meshcentral.config.example.json) · [MeshCentral 1.3.2 配置定义](https://github.com/Ylianst/MeshCentral/blob/1.3.2/meshcentral-config-schema.json)
+
+MeshCentral 使用单独的 Docker 网络。默认网段和网关为 `172.30.87.0/24`、`172.30.87.1`，适用于转发请求在容器内呈现为该 Docker 网关的场景。若该网段与已有 Docker 或 VNT 路由重叠，在 Compose 环境文件调整 `TASKHUB_MESH_SUBNET` 和 `TASKHUB_MESH_GATEWAY`。`tlsOffload` 始终填 MeshCentral 容器实际见到的可信回源 IP。Docker Desktop 或公网 Nginx 跨机经 VNT 直连时，核对实际来源后填写，让 MeshCentral 只从该来源接受 HTTPS 转发头。
+
+#### 启动、开户和绑定 Agent
+
+将示例复制到公网 Nginx 的 `http` 配置加载目录，替换域名、证书路径和内网回源。已有同域名站点时合入现有配置。执行 `sudo nginx -t` 后重载。启动 MeshCentral 前先让外层 Nginx 接受该域名的 TLS 握手，供容器通过 `certUrl` 读取证书。沿途代理保留原 Host、HTTPS 转发头及 WebSocket Upgrade，隧道允许长连接。日志设置沿用示例，避免记录带临时凭据的桌面分享 URL。 [MeshCentral Nginx 示例](../deploy/nginx/meshcentral.conf.example)
+
+- **经隧道。** YFLMQ 上的穿透客户端回源到本机 `127.0.0.1:18443`。示例 Nginx 的 `proxy_pass http://127.0.0.1:18443` 使用公网 Nginx 本机的隧道监听，按实际端口改写。
+- **经 VNT 直连。** 公网 Nginx 能经 VNT 访问 YFLMQ 时，将 `TASKHUB_MESH_BIND` 改为该主机的虚拟 IP（如 `10.1.0.7`），将 Nginx 的上游改为 `http://10.1.0.7:18443`。仅允许反代的实际来源访问该 HTTP 端口，按容器内看到的来源配置 `tlsOffload`。
+
+空数据目录首次启动后，MeshCentral 允许创建第一个账号并将其设为管理员，即使示例已设置 `newAccounts: false`。初次启用 HTTPS 站点时，在 Nginx 临时只允许初始化管理员的来源访问。 [MeshCentral 1.3.2 首次开户规则](https://github.com/Ylianst/MeshCentral/blob/1.3.2/webserver.js#L1647-L1655)
+
+按第 3 节构造包含 `compose.meshcentral.yaml` 的启动参数。先检查挂载目录中有已配置的 `config.json`，再运行预检并构建、启动 MeshCentral。
+
+```bash
+docker compose "${stack[@]}" config -q
+docker compose "${stack[@]}" up -d --build --wait meshcentral
+docker compose "${stack[@]}" ps meshcentral
+docker compose "${stack[@]}" logs --tail 100 meshcentral
+curl -fsS -H 'Host: mesh.example.internal' http://127.0.0.1:18443/health.ashx
+```
+
+```powershell
+docker compose @taskhubStack config -q
+docker compose @taskhubStack up -d --build --wait meshcentral
+docker compose @taskhubStack ps meshcentral
+docker compose @taskhubStack logs --tail 100 meshcentral
+curl.exe -fsS -H 'Host: mesh.example.internal' http://127.0.0.1:18443/health.ashx
+```
+
+上面请求应返回 `ok`。按现场替换 `Host`、发布地址和端口。检查日志中的 `Loaded web certificate`，确认已读取实际 HTTPS 入口的证书。
+
+在 HTTPS 站点完成首次开户后，保留 `newAccounts: false`，再放开预定的操作员、Server 和 Agent 来源。用管理员创建设备组，建立具有目标组桌面分享权限的专用账号，保留桌面连接通知。
+
+在仓库外的 Compose 环境文件设置 `MESHCTRL_LOGINUSER` 和 `MESHCTRL_LOGINPASS`。若用 MeshCentral 生成的 API 登录令牌，分别填该令牌提供的用户名和密码。两个值都由编排注入 `server`，用于远程桌面签发。凭据就绪后按第 3 节构建并启动 `server web`。已有部署首次启用时，在结束当前批次后的维护窗口执行，并在验收后用 `--with-meshcentral` 启动宿主机更新代理。
+
+从 MeshCentral 的目标设备组下载 Windows Agent 安装包。容器首次启动可能从 GitHub 下载 Agent 文件，出口受限时提前按官方镜像说明准备对应版本的文件。安装后在 MeshCentral 确认节点在线，把该节点 ID 写入 TaskHub「设备管理 → 编辑 → 远程节点」。已有 Agent 先核对管理地址和分组。 [Windows Agent 安装与绑定](../README.md#安装并绑定-mesh-agent) · [MeshCentral Docker 说明](https://github.com/Ylianst/MeshCentral/tree/1.3.2/docker)
+
+#### 验收远程桌面
+
+1. 用浏览器访问 MeshCentral 的 HTTPS 根地址，确认域名、证书链和登录页。再从 Server 容器通过 Node 检查同一实际地址，HTTP 应返回 `200`。命令使用环境里的域名，输出状态码即可。
+
+   ```bash
+   docker compose "${stack[@]}" exec -T server node -e 'fetch(process.env.TASKHUB_MESH_URL).then(r => { console.log(r.status); if (!r.ok) process.exitCode = 1; }).catch(e => { console.error(e.cause?.code ?? e.message); process.exitCode = 1; })'
+   ```
+
+   ```powershell
+   docker compose @taskhubStack exec -T server node -e 'fetch(process.env.TASKHUB_MESH_URL).then(r => { console.log(r.status); if (!r.ok) process.exitCode = 1; }).catch(e => { console.error(e.cause?.code ?? e.message); process.exitCode = 1; })'
+   ```
+
+2. 从一台 Windows Worker 确认实际 MeshCentral 域名可解析、443 可访问，Mesh Agent 服务在运行，节点在正确设备组内上线。另在 TaskHub 核对 Scheduler 心跳。
+3. 用具备设备读取和管理权限的 TaskHub 账号，验证已绑定测试设备的「远程连接」能在设备页内自动连接，键鼠和全屏可用。浏览器网络面板应显示相应桌面 WebSocket 握手返回 `101`，卡片快照可取得并约每 30 秒刷新。另用缺少对应权限的账号确认服务端拒绝签发。排查时只记录状态码，分享链接包含临时凭据。
+4. Agent 上线但桌面打不开时，核对 Server 访问 MeshCentral 的 HTTPS、专用账号的目标组分享权限及 TaskHub 节点 ID。浏览器若拒绝嵌入，再检查 `allowedFramingOrigins`、安全 Cookie 和浏览器的跨站 Cookie 策略。Agent 一直离线时，检查 Nginx 和隧道的 WebSocket、`certUrl` 读取的证书和 Agent 安装包使用的入口。Nginx 证书续签后同样验收 Agent 重连和桌面签发，确保 MeshCentral 已加载更新后的外层证书。
+
+#### 迁移、备份与恢复 MeshCentral
+
+迁移已有 MeshCentral 时，记录当前版本、域名和持久化路径，先用原版本和数据副本演练。正式切换时停止旧 MeshCentral 的写入，将整个 `meshcentral-data` 目录及现有文件、Web 定制、备份、录屏复制到目标持久化存储。保留原有数据库、配置、服务器身份的证书和私钥；使用外置数据库时同时备份该库，并沿用对应的连接和解密配置。保持原 Agent 访问域名及相关服务身份，按容器布局合并 TLS 回源和 Web 配置，确认挂载和权限后再切换流量。使用自有 `webPublicPath` 时，将所需文件和合并过 TaskHub 逻辑的 `scripts/custom.js` 一起放入可持久化的容器目录。没有迁移原服务身份或入口时，应按 Agent 重接入流程安排设备切换。
+
+备份 `TASKHUB_MESH_DATA_DIR`、仓库外的 Compose 环境文件和 Nginx 配置及证书，并归档项目的 `meshcentral_files`、`meshcentral_web`、`meshcentral_backups`、`meshcentral_recordings` 命名卷。停写后获取一致性副本，私钥和数据库备份按凭据管理。恢复时使用同一项目名、MeshCentral 镜像版本和持久化目录，将副本恢复到对应位置，先启动 `meshcentral` 核对原节点、设备组和 Agent 重连，再验证 TaskHub 远程桌面。
+
+TaskHub 应用批次与 MeshCentral 服务版本分别维护。MeshCentral 版本变更安排独立维护窗口，备份数据后更新 `TASKHUB_MESH_VERSION`，在同一份编排重建 MeshCentral 和带配套 CLI 的 Server，执行本节验收。MeshCentral 版本变更失败时，使用切换前镜像和与该版本配套的数据副本恢复。仅回滚 TaskHub 应用时，按第 5 节恢复 `server web`。
 
 ## 7. 从旧 SQLite 迁入 MySQL
 

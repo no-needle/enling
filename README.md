@@ -40,9 +40,9 @@ TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链
 
 ## MeshCentral 远程桌面
 
-需要在设备管理页查看桌面和快照时，在可达的主机部署 MeshCentral，每台 Windows Worker 安装对应的 Mesh Agent。生产 TaskHub Server 镜像需要另外提供 Node.js、受信任的 CA 和与 MeshCentral 版本匹配的 CLI。
+生产部署将 `deploy/docker/compose.meshcentral.yaml` 加在所选 MySQL、Redis 编排之后。该编排启动独立的 MeshCentral 服务，并为 TaskHub Server 构建带 Node.js、可信 CA 和对应版本 MeshCtrl 的镜像。MeshCentral 使用独立 HTTPS 域名，每台参与远程桌面的 Windows Worker 安装对应的 Mesh Agent。 [生产 MeshCentral 部署、迁移与验收](docs/TaskHub-Docker部署.md#可选-meshcentral)
 
-### 部署 MeshCentral
+### 原生 Windows 联调
 
 先在受控的测试网络部署。联调版本是 MeshCentral 1.3.2。创建独立安装目录和持久化数据目录：
 
@@ -93,23 +93,23 @@ Get-Service -Name 'Mesh Agent'
 
 3. 在 MeshCentral 中核对在线节点的主机和 IP，复制节点 ID。进入 TaskHub「设备管理 → 编辑」，把该 ID 填到「远程节点」。TaskHub 心跳与 Mesh Agent 在线是两项独立检查。
 
-### 启用 TaskHub 内嵌远程桌面
+### 联调 TaskHub 内嵌远程桌面
 
-生产用本机 Compose 扩展提供包含 Node.js 和 MeshCentral CLI 的 Server 镜像。下面的键必须实际进入 `server` 容器的环境，单独写在 Compose 插值文件里不会自动注入。示例容器路径按实际镜像或只读挂载配置。
+原生启动 TaskHub Server 时，在 Server 进程环境中填写以下配置。`TASKHUB_MESHCTRL_PATH` 指向本机已安装的 MeshCtrl 脚本，系统需能运行 `node`。生产编排会注入镜像内的固定路径。
 
 ```dotenv
 TASKHUB_MESH_URL=https://mesh.example.internal
-TASKHUB_MESHCTRL_PATH=/opt/meshcentral/meshctrl.js
+TASKHUB_MESHCTRL_PATH=D:/MeshCentral/node_modules/meshcentral/meshctrl.js
 MESHCTRL_LOGINUSER=<有目标设备组分享权限的专用账号>
 MESHCTRL_LOGINPASS=<专用账号密码>
-# 也可使用官方 CLI 所支持的令牌 MESHCTRL_TOKEN。
-# 使用私有 CA 时填写容器内的实际证书路径。
-NODE_EXTRA_CA_CERTS=/run/taskhub/mesh-ca.crt
+# MESHCTRL_TOKEN 对应账号登录所需的二次验证代码。
+# 使用私有 CA 时，在启动 Node 前配置已核验的 CA 文件。
+NODE_EXTRA_CA_CERTS=D:/MeshCentral/mesh-ca.crt
 ```
 
-Windows Worker 的 Mesh Agent 连接配置随安装包带入，远程桌面凭据保存在 Server 环境中。主机运行 Docker 或独立 MeshCentral 时分别用本机服务管理方式维护。需要 Chrome 界面的 Worker 仍以目标用户交互会话托管；Mesh Agent 作为 Windows 服务运行。已有检查脚本可分别核对 Scheduler、Agent 和 MeshCentral。
+使用 MeshCentral 生成的 API 登录令牌时，将它提供的用户名、密码分别填到 `MESHCTRL_LOGINUSER`、`MESHCTRL_LOGINPASS`。Windows Worker 的 Mesh Agent 连接配置随安装包带入，远程桌面凭据保存在 Server 环境中。需要 Chrome 界面的 Worker 仍在目标用户交互会话运行，Mesh Agent 由 Windows 服务管理器托管。
 
-将仓库里的 taskhub_server/meshcentral/taskhub-desktop.js 放到 MeshCentral 域的 webPublicPath/scripts/custom.js；已有自定义脚本时合并内容。重启相关服务后，用拥有设备读取和管理权限的 TaskHub 账号验证：
+原生联调时，将仓库里的 `taskhub_server/meshcentral/taskhub-desktop.js` 放到 MeshCentral 域的 `webPublicPath/scripts/custom.js`。已有自定义脚本时合并内容。生产 MeshCentral 镜像已包含这段脚本。重启相关服务后，用拥有设备读取和管理权限的 TaskHub 账号验收。
 
 - 点「远程连接」，在设备页内自动连接桌面，验证键鼠和全屏。
 - 切换「卡片」，确认已绑定设备能取得快照，每 30 秒发起新一轮；点击快照可进入操作会话。

@@ -3,7 +3,7 @@
 Server 只下发批次、动作和提交。宿主机按本地指定的仓库和 Compose 项目执行，
 用 Git 祖先关系校验发布目标，使用目标提交的归档构建镜像。命令及反馈落盘，
 允许容器重建时网关暂时离线，也避免宿主机重启后重复应用同一命令。
-部署和回滚沿用宿主机选择的 Compose 配置，只重建 Server 和 Web。
+部署和回滚沿用宿主机选择的 Compose 配置，可同时使用数据服务和 MeshCentral 覆盖文件。更新只重建 Server 和 Web。
 """
 
 # argparse：解析宿主机固定参数，控制接口不能传入路径或命令。
@@ -401,7 +401,8 @@ class _Host:
             )
             if self.poll({}) != command:
                 raise StageError("构建结束时更新命令已失效，请检查批次状态")
-            # 只重建两个应用服务，显式保留数据服务和持久卷。--wait 检查两个健康状态。
+            # 显式指定应用服务并用 --no-deps，保留数据服务、MeshCentral 和持久卷。
+            # --wait 等待 Server 和 Web 都通过健康检查，再核对实际运行的提交。
             self.compose(
                 checkout, ["up", "-d", "--no-build", "--pull", "never", "--no-deps", "--force-recreate",
                            "--wait", "--wait-timeout", "120", "server", "web"],
@@ -440,6 +441,7 @@ def main():
     redis_mode.add_argument("--with-existing-redis", action="store_true", help="部署使用了 compose.existing-redis.yaml 时启用")
     redis_mode.add_argument("--with-redis", action="store_true", help="部署使用了 compose.redis.yaml 时启用")
     parser.add_argument("--with-mysql", action="store_true", help="部署使用了 compose.mysql.yaml 时启用")
+    parser.add_argument("--with-meshcentral", action="store_true", help="部署使用了 compose.meshcentral.yaml 时启用")
     args = parser.parse_args()
     if args.with_data and args.with_mysql:
         parser.error("--with-data 已包含 MySQL，不能同时使用 --with-mysql")
@@ -453,6 +455,9 @@ def main():
         compose_files.append("compose.redis.yaml")
     if args.with_existing_redis:
         compose_files.append("compose.existing-redis.yaml")
+    if args.with_meshcentral:
+        # MeshCentral 独立于数据服务模式，沿用手动部署顺序，在数据覆盖文件之后加载。
+        compose_files.append("compose.meshcentral.yaml")
     try:
         if not all(path.is_absolute() for path in (args.repo, args.env_file, args.state_dir)):
             raise StageError("仓库、Compose 配置和状态目录须使用绝对路径")
