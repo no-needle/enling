@@ -16,6 +16,12 @@
 
 首次切换附加文件时，先结束正在进行的批次，再在独立维护窗口手工部署并验收。用部署所选的 Compose 文件执行 `config -q`、检查 `/health` 的 `revision`，并在 Server 容器运行 `python -m taskhub_server.check_redis` 验证实际 Redis 连接与订阅。启用 MeshCentral 时，先用当前发布提交启动并初始化 MeshCentral，再验证一台测试 Agent 的远程桌面。确认通过后，用同一组附加文件对应的参数启动或重启代理，再发起新的批次。恢复包包含应用镜像标记、原编排及其 `extends` 依赖，恢复时沿用原项目名、环境文件和附加文件列表。 [启动和验收命令](TaskHub-Docker部署.md#3-启动并验收生产栈) · [应用回滚命令](TaskHub-Docker部署.md#失败后怎么处理)
 
+## Server 定时更新
+
+在设备管理的「更新并重启」窗口启用「Server 定时更新」，选择每天的北京时间并保存。Windows Server 还需填写本机仓库目录。Docker Server 使用宿主机代理现有的仓库与 Compose 配置。
+
+Server 在所选时刻的一分钟内最多发起一次更新。已有更新批次或 Docker 代理未就绪时，当天错过的计划不会补跑。定时批次沿用暂停领单、排空和重启后的版本核验。发布分支已经是运行版本时，检查结束后恢复领单。关闭定时开关只影响后续触发。
+
 ## 接入 Windows Worker
 
 1. 在 Worker 上用运行 Scheduler 的账号验收 Git SSH。`origin` 使用 SSH 地址，该账号的私钥和已核验的 `known_hosts` 保存在本机。检查配置的发布分支可免交互访问。

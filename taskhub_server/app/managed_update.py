@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 # time：阶段超时。
 import time
+# datetime：使用北京时间计算每天一次的触发时段。
+from datetime import datetime, timedelta, timezone
 # uuid：进程和批次标识。
 from uuid import uuid4
 
@@ -104,13 +106,19 @@ def phase(state, name):
     state.update(phase=name, since=time.time(), error="")
 
 
-def start(conn, server, workers, *, mode="windows", scope="legacy"):
-    if _active(read(conn)):
+def start(conn, server, workers, *, mode="windows", scope="legacy", scheduled_date=None):
+    previous = read(conn)
+    if _active(previous):
         raise ValueError("已有更新批次处于维护状态")
     state = {
         "batch": uuid4().hex, "server": server, "server_mode": mode, "scope": scope,
         "workers": {key: {"config": config, "status": "等待"} for key, config in workers.items()},
     }
+    if "schedule" in previous:
+        state["schedule"] = previous["schedule"]
+    if scheduled_date:
+        state["scheduled"] = True
+        state["schedule"]["last_started"] = scheduled_date
     phase(state, "workers" if scope == "worker" else "drain")
     save(conn, state)
     return state
@@ -209,7 +217,7 @@ def docker_poll(conn, body):
         if not re.fullmatch(r"[0-9a-f]{40}", body.target) or state.get("target", body.target) != body.target:
             raise ValueError("Docker 宿主机预检返回的提交无效或与批次目标不一致")
         state["target"] = body.target
-        phase(state, "prepare")
+        phase(state, "complete" if state.get("scheduled") and body.target == docker_revision() else "prepare")
         save(conn, state)
         return {}
     if matches and stage == "server_restart" and body.report == "deployed":
@@ -234,10 +242,22 @@ class Coordinator:
         self.boot = uuid4().hex
         self.version = docker_revision() if deployment_mode() == "docker" else deploy_local.running_commit()
 
-    def tick(self, db):
+    def tick(self, db, *, docker_ready=False):
         action = None
         with db.lock:
             state = read(db.conn)
+            if not _active(state) and state.get("schedule", {}).get("enabled"):
+                schedule = state["schedule"]
+                now = datetime.now(timezone(timedelta(hours=8)))
+                today = now.date().isoformat()
+                mode = deployment_mode()
+                if (now.strftime("%H:%M") == schedule["time"] and schedule.get("last_started") != today
+                        and mode == schedule["mode"] and (mode != "docker" or docker_ready)):
+                    server = schedule.get("server")
+                    if mode == "windows":
+                        server = {**server, "service": os.getenv("TASKHUB_UPDATE_RESTART_TASK", "").strip()}
+                    start(db.conn, server, {}, mode=mode, scope="server", scheduled_date=today)
+                    return
             current = state.get("phase")
             docker = state.get("server_mode") == "docker"
             scope = state.get("scope")
@@ -324,8 +344,10 @@ class Coordinator:
             if action == "prepare":
                 target = deploy_local.prepare(state["server"], state.get("target"))
                 with db.lock:
+                    # Git 检查在锁外执行，保存阶段时读取管理员最新的定时配置。
+                    state = read(db.conn)
                     state["target"] = target
-                    phase(state, "prepare")
+                    phase(state, "complete" if state.get("scheduled") and target == self.version else "prepare")
                     save(db.conn, state)
             elif action == "restart":
                 deploy_local.apply(state["server"], state["target"])

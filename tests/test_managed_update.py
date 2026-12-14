@@ -138,6 +138,32 @@ def test_idle_workers_update_in_parallel_while_another_worker_runs(tmp_path, mon
             assert not update.paused(db.conn, "worker-a")
 
 
+def test_daily_server_update_triggers_once_after_agent_is_ready(tmp_path, monkeypatch):
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    monkeypatch.setattr(update, "deployment_mode", lambda: "docker")
+    clock = SimpleNamespace(now=lambda tz: SimpleNamespace(
+        strftime=lambda fmt: "03:00", date=lambda: SimpleNamespace(isoformat=lambda: "2026-12-14"),
+    ))
+    monkeypatch.setattr(update, "datetime", clock)
+    with TestClient(create_app(db_path=tmp_path / "hub.db")) as client:
+        db = client.app.state.db
+        with db.lock:
+            update.save(db.conn, {"schedule": {"enabled": True, "time": "03:00", "mode": "docker"}})
+            coordinator = update.Coordinator()
+            coordinator.tick(db)
+            assert not update.paused(db.conn)
+            coordinator.tick(db, docker_ready=True)
+            state = update.read(db.conn)
+            assert state["scope"] == "server"
+            assert state["workers"] == {}
+            assert update.paused(db.conn)
+            assert state["schedule"]["last_started"] == "2026-12-14"
+            update.phase(state, "complete")
+            update.save(db.conn, state)
+            coordinator.tick(db, docker_ready=True)
+            assert update.read(db.conn)["phase"] == "complete"
+
+
 def test_docker_update_waits_for_host_deploy_and_fresh_worker_report(tmp_path, monkeypatch):
     """网关重启后仍关闭领单，直到宿主机和选中 Worker 均确认目标版本。"""
     monkeypatch.setenv("TASKHUB_SEED", "0")

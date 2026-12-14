@@ -11,6 +11,8 @@ from contextlib import asynccontextmanager
 
 # logging：tick 异常。
 import logging
+# time：用单调时钟判断 Docker 更新代理的心跳是否有效。
+import time
 
 # pathlib：临时测试库。
 from pathlib import Path
@@ -109,7 +111,9 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
             coordinator = await asyncio.to_thread(Coordinator)
             while not stop_update.is_set():
                 try:
-                    await asyncio.to_thread(coordinator.tick, db)
+                    seen = getattr(app.state, "docker_update_last_seen", None)
+                    docker_ready = seen is not None and time.monotonic() - seen < 30 and bool(docker_revision())
+                    await asyncio.to_thread(coordinator.tick, db, docker_ready=docker_ready)
                 except Exception:
                     _log.exception("版本更新协调失败")
                 try:

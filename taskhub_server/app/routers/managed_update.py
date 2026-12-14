@@ -49,6 +49,12 @@ class WorkerPoll(BaseModel):
     error: str = Field(default="", max_length=512)
 
 
+class ServerSchedule(BaseModel):
+    enabled: bool
+    time: str = Field(default="03:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    server: LocalTarget | None = None
+
+
 class DockerPoll(BaseModel):
     batch: str = Field(default="", max_length=64)
     command_id: str = Field(default="", max_length=64)
@@ -89,7 +95,7 @@ def status(request: Request):
                     task for task in state["running_tasks"] if task["consumer"] in state["workers"]
                 ]
             devices = {item["device_id"]: item for item in catalog.list_devices(db.conn)}
-            for key, item in state["workers"].items():
+            for key, item in state.get("workers", {}).items():
                 item["online"] = devices.get(key, {}).get("rpa_online", False)
                 item["agent_online"] = time.time() - item.get("last_seen", 0) < 60
         state["deployment_mode"] = update.deployment_mode()
@@ -97,6 +103,27 @@ def status(request: Request):
             state["server_revision"] = update.docker_revision()
             state["docker_agent_online"] = _docker_agent_online(request.app)
     return state
+
+
+@admin.post("/schedule")
+def save_schedule(request: Request, body: ServerSchedule):
+    mode = update.deployment_mode()
+    if body.enabled and mode == "disabled":
+        raise HTTPException(400, "Server 未启用托管更新")
+    if body.enabled and mode == "windows" and not body.server:
+        raise HTTPException(400, "请填写 Server 代码目录")
+    db = request.app.state.db
+    with db.lock:
+        state = update.read(db.conn)
+        state["schedule"] = {
+            "enabled": body.enabled,
+            "time": body.time,
+            "mode": mode,
+            "server": {"path": body.server.path} if mode == "windows" and body.server else None,
+            "last_started": state.get("schedule", {}).get("last_started"),
+        }
+        update.save(db.conn, state)
+    return status(request)
 
 
 @admin.post("")

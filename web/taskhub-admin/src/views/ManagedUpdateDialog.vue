@@ -112,6 +112,28 @@
       </el-form>
 
       <!-- 进度：维护进行中或刚结束有阶段信息时展示 -->
+      <section v-if="isWindows || isDocker" class="update-section">
+        <header class="section-head">
+          <span class="section-title">Server 定时更新</span>
+          <span class="section-hint">每天按北京时间检查发布分支</span>
+        </header>
+        <el-form label-position="top" @submit.prevent="saveSchedule">
+          <el-form-item label="启用">
+            <el-switch v-model="schedule.enabled" />
+          </el-form-item>
+          <el-form-item label="触发时间">
+            <el-time-picker v-model="schedule.time" format="HH:mm" value-format="HH:mm" :clearable="false" />
+          </el-form-item>
+          <el-form-item v-if="isWindows && schedule.enabled" label="Server 代码目录">
+            <el-input v-model.trim="schedule.path" />
+          </el-form-item>
+          <el-button native-type="submit" :loading="saving">保存定时设置</el-button>
+          <span v-if="state.schedule?.last_started" class="section-hint">
+            最近触发 {{ state.schedule.last_started }}
+          </span>
+        </el-form>
+      </section>
+
       <section v-if="state.phase" class="update-section progress-section">
         <header class="section-head">
           <span class="section-title">进度</span>
@@ -209,6 +231,7 @@ const state = ref({})
 const deployment = ref({ mode: '', agentOnline: false, revision: '' })
 const refreshError = ref('')
 const server = reactive({ path: DEFAULT_CODE_PATH, service: '' })
+const schedule = reactive({ enabled: false, time: '03:00', path: DEFAULT_CODE_PATH })
 const selected = ref([])
 const enabledDevices = computed(() => props.devices.filter((device) => device.enabled))
 const scope = ref('worker')
@@ -288,6 +311,11 @@ async function refresh() {
     // 初次成功读到批次时恢复上次填写的配置，之后轮询保留当前编辑内容。
     if (restoreConfigOnRefresh.value) {
       restoreConfigOnRefresh.value = false
+      Object.assign(schedule, {
+        enabled: Boolean(result.schedule?.enabled),
+        time: result.schedule?.time || '03:00',
+        path: result.schedule?.server?.path || DEFAULT_CODE_PATH,
+      })
       if (isWindows.value) Object.assign(server, withDefaultPath(result.server || server))
       selected.value = Object.keys(result.workers || {})
       for (const id of selected.value) {
@@ -325,6 +353,18 @@ async function submit(action, body) {
     saving.value = false
     if (visible.value) void refresh()
   }
+}
+
+async function saveSchedule() {
+  if (isWindows.value && schedule.enabled && !schedule.path) {
+    ElMessage.warning('请填写 Server 代码目录')
+    return
+  }
+  await submit('schedule', {
+    enabled: schedule.enabled,
+    time: schedule.time,
+    server: isWindows.value && schedule.path ? { path: schedule.path } : null,
+  })
 }
 
 async function confirmStopped(task) {
