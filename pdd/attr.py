@@ -201,42 +201,51 @@ def build_properties(
         texts = _as_texts(raw_value)
         if not texts:
             continue
-        if len(texts) > 1:
-            # 影刀是逐个勾选多选值的，而纯接口这边还没用真实报文确认平台
-            # 多选属性怎么编码（多个 goods_properties 条目？一个条目多值？）。
-            # 没确认前宁可明确报错，也不静默只发第一个值 —— 后者会让商品
-            # 「适用场景=室内/户外」变成只有「室内」，而报告仍显示成功。
-            raise AttrError(
-                "属性「%s」收到 %d 个值（%s）：接口版目前只支持单值属性。"
-                "请先只保留一个值，或补一份真实的多选保存报文后再开放多值。"
-                % (name, len(texts), "、".join(texts))
+        # **多选属性：同一个 template_pid 拆成多个条目，每条一个 vid**
+        # （2026-12-14 抓包确认，形状已定）。
+        #
+        # 真实报文里「适用月龄」勾了 3 个值，goods_properties 里就是 3 条：
+        #
+        #   {"template_pid":684290,"template_module_id":93118,"ref_pid":889,
+        #    "pid":264,"vid":949507,"value":"","value_unit":"",
+        #    "content":"3个月（含）—6个月（不含）"},
+        #   {"template_pid":684290,...,"vid":949508,"content":"6个月（含）—12个月（不含）"},
+        #   {"template_pid":684290,...,"vid":949336,"content":"1岁（含）—2岁（不含）"}
+        #
+        # 关键点：
+        # - template_pid / template_module_id / ref_pid / pid **四条完全相同**
+        # - vid 每条不同，各自对应一个选项
+        # - value 仍然是空串（选项类），选中的文本放 content
+        #
+        # 早先这里直接抛 AttrError（「只支持单值」），因为当时没有真实报文，
+        # 不知道是「一条多值」还是「多条单值」。现在按抓包改成后者。
+        #
+        # 拼多多侧没有「一条里塞多个 vid」的写法，所以不要合并。
+        for text in texts:
+            vid, content = match_option(prop, text)
+            out.append(
+                {
+                    "template_pid": int(prop.get("id") or 0),
+                    "template_module_id": int(module_id or 0),
+                    "ref_pid": int(prop.get("ref_pid") or 0),
+                    "pid": int(prop.get("pid") or 0),
+                    "vid": vid,
+                    # 选到选项时 value 留空、值放 content；自由文本两个都写
+                    "value": "" if vid else content,
+                    # **单位必须从模板取**（2026-12-08 修）。
+                    #
+                    # 早先这里写死空串，于是「长度」「容量」「净含量」这类**带单位的
+                    # 数值属性**被填成 value=600 / value_unit=""，submit 直接拒：
+                    #
+                    #     600123 属性[长度]校验错误： 属性长度缺少单位
+                    #
+                    # 模板里每个属性自带 ``value_unit``（类目 15390 的「长度」是 "mm"），
+                    # 照抄即可。纯选项类属性该字段本身是空串，读出来也是空串，
+                    # 对它们没有任何副作用。
+                    "value_unit": str(prop.get("value_unit") or "").strip(),
+                    "content": content,
+                }
             )
-        text = texts[0]
-
-        vid, content = match_option(prop, text)
-        out.append(
-            {
-                "template_pid": int(prop.get("id") or 0),
-                "template_module_id": int(module_id or 0),
-                "ref_pid": int(prop.get("ref_pid") or 0),
-                "pid": int(prop.get("pid") or 0),
-                "vid": vid,
-                # 选到选项时 value 留空、值放 content；自由文本两个都写
-                "value": "" if vid else content,
-                # **单位必须从模板取**（2026-12-08 修）。
-                #
-                # 早先这里写死空串，于是「长度」「容量」「净含量」这类**带单位的
-                # 数值属性**被填成 value=600 / value_unit=""，submit 直接拒：
-                #
-                #     600123 属性[长度]校验错误： 属性长度缺少单位
-                #
-                # 模板里每个属性自带 ``value_unit``（类目 15390 的「长度」是 "mm"），
-                # 照抄即可。纯选项类属性该字段本身是空串，读出来也是空串，
-                # 对它们没有任何副作用。
-                "value_unit": str(prop.get("value_unit") or "").strip(),
-                "content": content,
-            }
-        )
     return out
 
 
