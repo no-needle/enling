@@ -2444,6 +2444,44 @@ def publish_from_task_params(
 
                 main_paths = [str(p) for p in _as_list(task.get("主图"))]
                 if main_paths:
+                    # **天然 1:1 的图优先排第一**（2026-12-14 杰哥要求）。
+                    #
+                    # 平台的驳回文案说的是「第 1 张轮播图」，所以第一张是谁很关键。
+                    # 素材包「电脑端主图-其他素材」里的文件已按数字升序（01、02…），
+                    # 但若 01 不是 1:1（比如被运营放成 4:3），把它转成 1:1 会留白边；
+                    # 而 02 可能本身就是标准方图，直接用更好。
+                    #
+                    # 规则：**天然合规（1:1 或 3:4，且宽高都 >480）的排前面**，
+                    # 各自内部保持原有数字顺序。这样第一张要么本来就是 1:1，
+                    # 要么是唯一能救的那张，不会因为某个不合规素材顶在首位被驳回。
+                    try:
+                        from ..decorate import image_size as _rank_measure
+                        from ..image_prep import main_size_ok as _rank_ok
+
+                        def _rank_key(item: tuple[int, str]) -> tuple[int, int]:
+                            index, path_text = item
+                            try:
+                                rw, rh = _rank_measure(Path(path_text))
+                                native = _rank_ok(rw, rh)
+                            except Exception:  # noqa: BLE001 — 量不出当不合规
+                                native = False
+                            return (0 if native else 1, index)
+
+                        ranked = [
+                            p for _, p in sorted(
+                                enumerate(main_paths), key=_rank_key
+                            )
+                        ]
+                        if ranked != main_paths:
+                            logger.info(
+                                "步骤:轮播图重排 天然合规的提到前面 %s -> %s",
+                                [Path(p).name for p in main_paths],
+                                [Path(p).name for p in ranked],
+                            )
+                        main_paths = ranked
+                    except Exception as exc:  # noqa: BLE001 — 排序失败就用原顺序
+                        logger.warning("步骤:轮播图排序跳过（用原顺序）%s: %s",
+                                       type(exc).__name__, exc)
                     work_dir = Path(tempfile.mkdtemp(prefix="pdd-main-fit-"))
                     fitted_main: list[str] = []
                     kept = converted = 0
@@ -2500,6 +2538,35 @@ def publish_from_task_params(
                             "多半是图像库没装：pip install Pillow  然后重跑。"
                             % (len(main_paths), failed[0] if failed else "")
                         )
+                    # **把第一张轮播图是谁打出来**（2026-12-14 加）。
+                    #
+                    # 平台驳回说的是「第 1 张轮播图」，但日志原先只有「gallery
+                    # 主图 5 张」这种汇总，看不出实际排第一的是哪个文件、多大、
+                    # 是否天然合规——现场只能猜。这里逐张列出顺序，
+                    # 第一张单独强调，对不上时一眼能看出来。
+                    try:
+                        from ..decorate import image_size as _measure_main
+
+                        ordered: list[str] = []
+                        for idx, local in enumerate(fitted_main):
+                            try:
+                                mw, mh = _measure_main(Path(local))
+                                ordered.append(
+                                    "%d)%s %dx%d" % (idx + 1, Path(local).name, mw, mh)
+                                )
+                            except Exception:  # noqa: BLE001 — 量不出就只记文件名
+                                ordered.append("%d)%s" % (idx + 1, Path(local).name))
+                        if ordered:
+                            logger.info(
+                                "步骤:轮播图顺序 共%d张 首图=%s | %s",
+                                len(ordered),
+                                ordered[0],
+                                "; ".join(ordered),
+                            )
+                            _step(report, "main_order", total=len(ordered),
+                                  first=ordered[0], all=ordered)
+                    except Exception:  # noqa: BLE001 — 纯观测，失败不影响流程
+                        pass
             except Exception as exc:  # noqa: BLE001 — 整段失败就按原图走
                 logger.warning(
                     "步骤:轮播图规范化整段失败（按原图继续）%s: %s",
@@ -2546,10 +2613,28 @@ def publish_from_task_params(
                             fitted.append(local)
                             failed.append(f"{src.name}: {exc}")
                     # 用转好的路径替换 raw_images 里对应的原图条目，顺序不变
+                    #
+                    # **必须按位置替换，不能按值查**（2026-12-14 修，这是个真 bug）。
+                    #
+                    # 分流阶段有意让「详情首图复用主图首张」：
+                    #     cover = image_set.mains[:1]
+                    #     detail_paths = cover + [详情切片...]
+                    # 于是 ``raw_images`` 里 **同一个 01.jpg 出现两次**——
+                    # 位置 0（主图）和位置 n_main（详情首图）。
+                    #
+                    # 而 ``raw_images.index(old)`` 返回的是**第一个**匹配，也就是
+                    # 位置 0。结果主图首张被详情图的转码产物（1200x1500）覆盖，
+                    # 上传后 gallery 里 type=1 的第一张就成了 4:3 竖图，
+                    # 平台按「第 1 张轮播图宽高比不是 1:1」驳回。
+                    #
+                    # 详情图段在 raw_images 里的起点就是主图张数，按
+                    # ``起点 + i`` 定位即可，绝不会碰到主图段。
+                    offset = int(counts.get("main") or 0)
                     replaced = 0
-                    for old, new in zip(detail_paths, fitted):
-                        if old in raw_images:
-                            raw_images[raw_images.index(old)] = new
+                    for i, new in enumerate(fitted):
+                        pos = offset + i
+                        if pos < len(raw_images):
+                            raw_images[pos] = new
                             replaced += 1
                     # task["详情图"] 也要跟着换：后面 build_draft 要靠它对齐 URL 顺序
                     task["详情图"] = fitted
@@ -2590,6 +2675,28 @@ def publish_from_task_params(
             backoff=opts.retry_backoff_sec,
             what="图片上传",
         )
+        # **核对上传输入顺序与输出顺序是否一致**（2026-12-14 加）。
+        #
+        # 现场问题：日志里 main_order 明确说首图是 01.jpg 1200x1200，但上传完
+        # image_urls[0] 下载回来量到 1200x1500（详情图转码尺寸），随后
+        # gallery type=1 的第一张就成了详情图 —— 平台按「第 1 张轮播图」驳回。
+        #
+        # 上传输出是 ``slots[index]`` 按输入下标回填的，理论上保序；这里把
+        # 输入前 n_main 个文件名和输出前 n_main 个 URL 尾巴一起打出来，
+        # 一眼能看出是「输入就错了」还是「输出错位了」。
+        try:
+            n_head = int(counts.get("main") or 0)
+            if n_head:
+                head_in = [Path(str(p)).name for p in raw_images[:n_head]]
+                head_out = [str(u)[-28:] for u in image_urls[:n_head]]
+                logger.info(
+                    "步骤:上传顺序核对 主图位 %d 张 输入=%s 输出=%s",
+                    n_head, head_in, head_out,
+                )
+                _step(report, "upload_order_check",
+                      main_slots=n_head, inputs=head_in, outputs=head_out)
+        except Exception:  # noqa: BLE001 — 纯观测
+            pass
         # 按上传时的顺序切回 URL：主图 → 详情 → 规格 → 白底。
         # 只有走过分流（counts 非零）才切；没分流时保持老行为（全部当图源）。
         if sum(counts.values()):
