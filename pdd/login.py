@@ -214,6 +214,7 @@ __all__ = [
     "probe_session",
     "session_is_valid",
     "default_captcha_solver",
+    "default_slider_solver",
     "browser_login",
     "ensure_login",
     "login_with_cookie",
@@ -438,6 +439,160 @@ def _find_captcha_image(page: Any) -> Any | None:
         return None
 
 
+def _find_slider_nodes(page: Any) -> tuple[Any, Any] | None:
+    """探测页面上是否出现**双图缺口滑块**，返回 ``(背景图元素, 滑块手柄元素)``。
+
+    为什么不能只靠文字识别
+    ----------------------
+    拼多多登录的人机校验是**双图缺口滑块**（2026-12-14 杰哥确认），不是
+    字母数字图。原来 ``default_captcha_solver`` 只做「截图 → 云码文字识别 →
+    填输入框」，那套在这里完全无效：滑块没有输入框，要的是**按住手柄拖动**。
+
+    判定思路（DOM 结构会改版，所以按「结构 + 尺寸特征」而不是具体 class）：
+    - 手柄：宽高都在 24–90px 之间、可拖动的元素，class/id 里带 slider/drag/btn
+    - 背景：同一容器里明显更大的图（宽度 ≥ 手柄的 2.5 倍）
+
+    返回 None 表示「没看到滑块」，调用方回退到文字识别路径——两种形态都留着，
+    免得平台灰度时又卡死。
+    """
+    try:
+        handle = page.evaluate_handle(
+            """() => {
+                const all = Array.from(document.querySelectorAll('div,span,img,button'));
+                const hasWord = (el, words) => {
+                    const s = ((el.className || '') + ' ' + (el.id || '')).toString().toLowerCase();
+                    return words.some(w => s.includes(w));
+                };
+                // ① 手柄：小方块 + class 带 slider/drag/btn 语义
+                const handles = all.filter(el => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 24 || r.width > 90 || r.height < 24 || r.height > 90) return false;
+                    if (r.width < r.height * 0.6) return false;
+                    return hasWord(el, ['slider', 'drag', 'slide-btn', 'handler', 'thumb']);
+                });
+                if (!handles.length) return null;
+                const handle = handles[0];
+                const hRect = handle.getBoundingClientRect();
+                // ② 背景图：同容器内更宽的那张（或 canvas）
+                const box = handle.closest('div') || handle.parentElement;
+                if (!box) return { handle, background: null };
+                const cands = Array.from(box.querySelectorAll('img,canvas'));
+                let best = null, bestW = 0;
+                for (const el of cands) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > bestW && r.width >= hRect.width * 2.5) { best = el; bestW = r.width; }
+                }
+                return { handle, background: best };
+            }"""
+        )
+        obj = handle.as_element()
+        if obj is None:
+            return None
+        # JSHandle 里分别取两个元素；取不到就当没识别出来
+        bg = None
+        try:
+            bg_handle = handle.evaluate_handle("o => o.background")
+            bg = bg_handle.as_element()
+        except Exception:  # noqa: BLE001
+            bg = None
+        return obj, bg
+    except Exception:  # noqa: BLE001 — 页面没渲染完/不是滑块，一律当没有
+        return None
+
+
+def _solve_slider_challenge(page: Any, *, steps: dict[str, Any]) -> bool:
+    """解一次双图缺口滑块；成功返回 True。
+
+    两条路，和腾讯滑块同一套策略：
+
+    1. **本地 OpenCV 匹配**（``common.captcha.solve_double_slider``）——
+       免费、快，但要求环境装了 numpy/opencv；
+    2. **云码双图**（``recognize_slider_pair_distance``，type ``22222``）——
+       兜底，只要 token 在就能用。
+
+    本地优先是因为滑块经常要连试好几次，每次都走云码既慢又费积分。
+    """
+    found = _find_slider_nodes(page)
+    if found is None:
+        return False
+    handle_el, bg_el = found
+    steps["slider_found"] = True
+
+    # ── ① 本地匹配 ──────────────────────────────────────────────
+    if bg_el is not None:
+        try:
+            from common.captcha import solve_double_slider
+
+            result = solve_double_slider(
+                page,
+                background=bg_el,
+                slider=handle_el,
+                retry=3,
+                settle_sec=1.0,
+            )
+            steps["slider_mode"] = "local"
+            steps["slider_result"] = result
+            if result and result.get("dx") is not None:
+                steps["slider_dx"] = result.get("dx")
+                logger.info("步骤:拼多多滑块已拖动（本地匹配）dx=%s", result.get("dx"))
+                return True
+        except Exception as exc:  # noqa: BLE001 — 没装 cv2 / 匹配失败，退云码
+            steps["slider_local_error"] = "%s: %s" % (type(exc).__name__, exc)
+            logger.warning("步骤:滑块本地匹配失败，改用云码 %s: %s", type(exc).__name__, exc)
+
+    # ── ② 云码双图 ──────────────────────────────────────────────
+    try:
+        from common.captcha import human_drag
+
+        slide_png = handle_el.screenshot()
+        # 背景图拿不到时，用整个滑块容器截图（云码对裁切容忍度尚可）
+        if bg_el is not None:
+            bg_png = bg_el.screenshot()
+        else:
+            bg_png = slide_png
+        distance = default_slider_solver(slide_png, bg_png)
+        steps["slider_mode"] = "jfbym"
+        steps["slider_distance"] = distance
+        # 手柄自身有宽度：云码给的是「缺口在背景图里的 x」，实际拖动量要减去
+        # 手柄左边缘到背景图左边缘的偏移，否则会多拖半个手柄的宽度。
+        offset = 0.0
+        try:
+            hb = handle_el.bounding_box()
+            bb = bg_el.bounding_box() if bg_el is not None else None
+            if hb and bb:
+                offset = float(hb.get("x", 0)) - float(bb.get("x", 0))
+        except Exception:  # noqa: BLE001
+            offset = 0.0
+        dx = max(6.0, float(distance) - offset)
+        human_drag(page, handle_el, dx)
+        steps["slider_dx"] = dx
+        logger.info("步骤:拼多多滑块已拖动（云码）distance=%.1f offset=%.1f dx=%.1f",
+                    float(distance), offset, dx)
+        return True
+    except Exception as exc:  # noqa: BLE001 — 两条路都失败，降级人工
+        steps["hint"] = "滑块自动拖动失败（%s: %s），请手动拖动" % (
+            type(exc).__name__, exc)
+        return False
+
+
+def default_slider_solver(slide_image: Any, background_image: Any) -> float:
+    """云码双图缺口：返回水平拖动距离（像素）。"""
+    from common.jfbym import JfbymClient
+    from common.jfbym.types import SLIDER_GAP_PAIR
+
+    client = JfbymClient()
+    if not client.token_configured:
+        raise PddLoginError(
+            "未配置云码 token（根 .env 的 JFBYM_TOKEN），无法识别滑块缺口"
+        )
+    tid = (os.getenv("PDD_SLIDER_TYPE") or SLIDER_GAP_PAIR).strip() or SLIDER_GAP_PAIR
+    return client.recognize_slider_pair_distance(
+        slide_image=slide_image,
+        background_image=background_image,
+        type_id=tid,
+    )
+
+
 def default_captcha_solver(
     page: Any,
     *,
@@ -487,7 +642,20 @@ def _solve_and_fill_captcha(
     click_timeout_ms: int,
     steps: dict[str, Any],
 ) -> bool:
-    """识别并填入一次验证码；成功返回 True。"""
+    """处理一次人机挑战；成功返回 True。
+
+    **先判形态再动手**（2026-12-14 改）：
+
+    拼多多的人机校验是**双图缺口滑块**，没有输入框，要的是拖动。原来这里
+    无条件走「识别文字 → 填输入框」，在滑块面前必然失败（`captcha_filled=False`
+    然后被迫人工拖）。现在先探测滑块，有就拖，没有才退文字识别——两种形态
+    都留着，平台灰度时不至于卡死。
+    """
+    if _solve_slider_challenge(page, steps=steps):
+        steps["captcha_mode"] = "slider"
+        return True
+    # 不是滑块（或滑块没解开）→ 退回文字识别
+    steps["captcha_mode"] = "text"
     solver = captcha_solver or (lambda p: default_captcha_solver(p))
     try:
         code = str(solver(page)).strip()
@@ -555,12 +723,19 @@ def _apply_password_login(
         steps["hint"] = "账号或密码输入框没找到，请在浏览器里手动登录"
         return steps
 
-    # 首屏若已经要求验证码（少数灰度形态），先解决它再点登录
+    # 首屏若已经要求人机校验（少数灰度形态），先解决它再点登录。
+    #
+    # **触发条件不能只判「有没有验证码输入框」**（2026-12-14 修）：
+    # 拼多多当前用的是双图缺口滑块，**没有输入框**。原来只调
+    # ``_captcha_input_selector``，滑块形态下它返回 None，整段被跳过，
+    # 于是「填完账密 → 点登录 → 静默失败 → 等人工」。
+    #
+    # 现在两种形态都算「有挑战」：有输入框，或者探测到滑块。
     pre = _captcha_input_selector(page)
-    if pre:
+    if pre or _find_slider_nodes(page) is not None:
         if not _solve_and_fill_captcha(
             page,
-            selector=pre,
+            selector=pre or "",
             captcha_solver=captcha_solver,
             click_timeout_ms=click_timeout_ms,
             steps=steps,
@@ -573,19 +748,21 @@ def _apply_password_login(
         steps["hint"] = "没找到登录按钮，请手动点击登录"
         return steps
 
-    # 点完登录再看是否弹出验证码挑战（最多补两次，超过就交给人）
+    # 点完登录再看是否弹出人机挑战（最多补两次，超过就交给人）
     for _ in range(2):
         try:
             page.wait_for_timeout(settle_ms)
         except Exception:  # noqa: BLE001 — 页面在跳转
             break
         selector = _captcha_input_selector(page)
-        if not selector:
+        # 同上：滑块形态没有输入框，必须同时按滑块判一次
+        has_slider = _find_slider_nodes(page) is not None
+        if not selector and not has_slider:
             break
         steps["challenge_rounds"] = int(steps.get("challenge_rounds") or 0) + 1
         if not _solve_and_fill_captcha(
             page,
-            selector=selector,
+            selector=selector or "",
             captcha_solver=captcha_solver,
             click_timeout_ms=click_timeout_ms,
             steps=steps,

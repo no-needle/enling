@@ -252,11 +252,27 @@ class JfbymClient:
         返回原始 ``data.data`` 字符串（常见为距离数字，或 ``[x,y]``）。
         """
         tid = str(type_id or "").strip() or captcha_types.SLIDER_GAP_PAIR
+        # **字段名必须用 ``image`` / ``image2``**（2026-12-14 实测修正）。
+        #
+        # 原来传的是 ``slide_image`` / ``background_image``，云码直接回：
+        #
+        #     code=10001 msg=缺少参数image
+        #
+        # 也就是说这条「双图缺口」路径一直是**完全不可用**的——只要走到它
+        # 就必然失败，然后调用方降级人工。受影响的调用方有三个：
+        # ``solve_tencent_slider_with_jfbym``、``doudian/publish/human_gate``、
+        # ``pdd/login`` 的滑块。
+        #
+        # 实测对照（type=22222，同一对图）：
+        #   image + image2                 -> 10007 图片未识别成功  ← 参数正确
+        #   slide_image + background_image -> 10001 缺少参数image    ← 字段名错
+        #
+        # 按云码文档：``image`` 是背景大图，``image2`` 是缺口小图（拼图块）。
         payload = {
             "token": (token or require_token(self._cfg)),
             "type": tid,
-            "slide_image": to_base64(slide_image),
-            "background_image": to_base64(background_image),
+            "image": to_base64(background_image),
+            "image2": to_base64(slide_image),
         }
         raw = self.custom_api(payload)
         return parse_result_data(raw)
