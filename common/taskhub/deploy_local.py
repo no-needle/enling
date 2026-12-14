@@ -37,8 +37,12 @@ def _approved_target(config):
     root = Path(config["path"]).resolve()
     approved = Path(__file__).resolve().parents[2]
     service = os.getenv("TASKHUB_UPDATE_RESTART_TASK", "").strip()
-    if os.name != "nt" or root != approved or not service or config["service"] != service:
-        raise RuntimeError("代码目录或重启计划任务未获本机配置授权")
+    if os.name != "nt" or root != approved:
+        raise RuntimeError("代码目录与本机运行目录不一致")
+    if not service:
+        raise RuntimeError("本机进程未配置 TASKHUB_UPDATE_RESTART_TASK")
+    if config["service"] != service:
+        raise RuntimeError("重启计划任务未获本机配置授权")
     _restart(service, query=True)
     remote = _git(root, "remote", "get-url", "origin")
     if not (remote.startswith("ssh://") or re.fullmatch(r"[^\s/@]+@[^\s:]+:[^\s]+", remote)):

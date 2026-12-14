@@ -42,7 +42,7 @@ async def tasks_next(
         # 与管理端导入共用写锁，避免兼容客户端同时领走正在导入的商品。
         with db.lock:
             task = None
-            if not managed_update.paused(db.conn):
+            if not managed_update.paused(db.conn, consumer):
                 task = store.take_product_task(
                     db.conn, channel=channel, shop=shop, consumer=consumer
                 )

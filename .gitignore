@@ -60,3 +60,6 @@ web/taskhub-admin/dist/
 pdd/.tmp/.anti_content.json
 # å¤šè´¦å·ä¸“ç”¨ Chrome ç”¨æˆ·ç›®å½•ï¼ˆä¸€ä¸ªè´¦å·ä¸€ä¸ªï¼‰
 .chrome_profiles/
+
+# MeshCentral CLI ÀëÏß°ü£¨69MB ¶ş½øÖÆ£¬±¾µØ docker build ÓÃ£¬²»½ø²Ö¿â£©
+_meshcentral-*.tgz

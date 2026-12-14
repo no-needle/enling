@@ -36,7 +36,9 @@ schtasks.exe /Query /TN '\TaskHub\RestartWorker'
 
 使用具有 `user:admin` 和 `role:admin` 权限的管理端账号登录，在「设备管理 → 更新并重启」确认 Docker 宿主机代理在线且显示当前镜像的 Git 版本。选择 Worker 后，为每台设备填写 Scheduler 实际使用的仓库根目录和计划任务名称。弹窗可复用上一批配置，也可仅更新 Docker Server。Docker 宿主机工作区须干净，Worker 本地无冲突的改动可保留。Git 快进会覆盖 Worker 本地文件时，更新停止并报告该设备。
 
-Server 暂停两个本地队列的新领取，等待在跑任务结束。选中的 Worker 先更新和重启，随后宿主机重建 Server 与 Web。新 Server 连接同一个专用 MySQL 调度库恢复批次，在核验镜像及 Worker 运行版本后开放领单。每个调度库运行一个活动 Server。Worker 的 MySQL 业务库独立运行，Redis Pub/Sub 在 Server 重连后继续转发任务事件。
+选择「更新 Worker」时，可以选一台、多台或全选已启用设备。各设备在空闲时开始预检，多台可以同时更新。进入预检的设备暂停领取新任务，重启后的运行版本核验通过就恢复领单。首次使用前，Worker 需要先升级 Scheduler。后台填写代码目录，重启计划任务由 Windows 本机进程的 `TASKHUB_UPDATE_RESTART_TASK` 指定。
+
+选择「更新 Server」时，两个本地队列暂停新领取，等待运行中的任务结束。Docker 宿主机重建 Server 和 Web 后，新 Server 连接同一个专用 MySQL 调度库，核验运行版本后恢复领单。每个调度库运行一个活动 Server。Worker 的 MySQL 业务库独立运行，Redis Pub/Sub 在 Server 重连后继续转发任务事件。
 
 启用 MeshCentral 的环境仍由批次重建 `server web`，原 MeshCentral 容器继续运行。应用回滚沿用原 MeshCentral 附加文件和环境配置，恢复包用于重建 `server web`。MeshCentral 服务升级和数据恢复在独立维护窗口进行。 [MeshCentral 备份和恢复](TaskHub-Docker部署.md#迁移备份与恢复-meshcentral)
 

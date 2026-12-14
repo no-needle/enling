@@ -27,6 +27,8 @@ CMD ["python", "-m", "taskhub_server", "--host", "0.0.0.0", "--port", "8088"]
 # npm 安装对应版本的官方 CLI 与 JavaScript 依赖，运行镜像只拿 Node 和已安装的包。
 FROM node:24-bookworm-slim AS meshctrl-build
 ARG TASKHUB_MESH_VERSION
+# 离线包：_meshcentral-1.3.2.tgz 不入仓库（.gitignore 已忽略），仅本地/构建机放置。
+# 换构建机时需先把 `npm pack meshcentral@1.3.2` 产出的 tgz 放到仓库根目录，否则本步骤失败。
 COPY _meshcentral-1.3.2.tgz /tmp/meshcentral.tgz
 RUN npm install --prefix /opt/taskhub-meshctrl --omit=dev --ignore-scripts --no-audit --no-fund /tmp/meshcentral.tgz
 # 该版官方 CLI 默认跳过证书和主机名校验。容器部署在发送凭据前必须校验证书链和目标主机。

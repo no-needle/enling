@@ -49,8 +49,17 @@ def save(conn, state):
     conn.commit()
 
 
-def paused(conn):
-    return read(conn).get("phase") not in (None, "complete", "aborted")
+def _active(state):
+    return state.get("phase") not in (None, "complete", "aborted")
+
+
+def paused(conn, device=None):
+    """Server 更新暂停全局领取，Worker 更新只隔离选中的设备。"""
+    state = read(conn)
+    return _active(state) and (
+        state.get("scope") != "worker"
+        or state.get("workers", {}).get(device, {}).get("status") in {"检查中", "已检查", "重启中", "失败"}
+    )
 
 
 def running(conn):
@@ -69,6 +78,8 @@ def running(conn):
 
 def confirm_stopped(conn, state, task_id, consumer, queue):
     """只核销管理员确认已停止的旧领取，维护门闩保持关闭。"""
+    if state.get("scope") == "worker" and consumer not in state["workers"]:
+        raise ValueError("只能核销当前待更新设备的执行记录")
     if state.get("phase") != "drain" and not (
         state.get("phase") == "blocked" and state.get("resume_phase") == "drain"
     ):
@@ -93,14 +104,14 @@ def phase(state, name):
     state.update(phase=name, since=time.time(), error="")
 
 
-def start(conn, server, workers, *, mode="windows"):
-    if paused(conn):
+def start(conn, server, workers, *, mode="windows", scope="legacy"):
+    if _active(read(conn)):
         raise ValueError("已有更新批次处于维护状态")
     state = {
-        "batch": uuid4().hex, "server": server, "server_mode": mode,
+        "batch": uuid4().hex, "server": server, "server_mode": mode, "scope": scope,
         "workers": {key: {"config": config, "status": "等待"} for key, config in workers.items()},
     }
-    phase(state, "drain")
+    phase(state, "workers" if scope == "worker" else "drain")
     save(conn, state)
     return state
 
@@ -108,10 +119,14 @@ def start(conn, server, workers, *, mode="windows"):
 def worker_poll(conn, device, body):
     state = read(conn)
     worker = state.get("workers", {}).get(device)
-    if not worker or not paused(conn):
+    if not worker or not _active(state):
         return {}
     worker.update(last_seen=time.time(), reported_version=body.version, reported_boot=body.boot)
     stage = state["phase"]
+    if state.get("scope") == "worker":
+        command = _poll_independent_worker(conn, state, worker, device, body)
+        save(conn, state)
+        return command
     if body.batch == state["batch"] and body.error:
         worker.update(status="失败", error=body.error)
     elif stage == "prepare" and body.batch == state["batch"] and body.report == "prepared":
@@ -131,8 +146,45 @@ def worker_poll(conn, device, body):
     }.get(stage, "")
     if command:
         return {"batch": state["batch"], "action": command,
-                "target": state["target"], "config": worker["config"]}
+                "target": state.get("target", ""), "config": worker["config"]}
     return {}
+
+
+def _poll_independent_worker(conn, state, worker, device, body):
+    """空闲设备自行进入预检，其他设备的运行任务不影响它。"""
+    if state["phase"] != "workers":
+        return {}
+    status = worker["status"]
+    same_batch = body.batch == state["batch"]
+    if same_batch and body.error and status in {"检查中", "已检查", "重启中"}:
+        worker.update(status="失败", error=body.error)
+    elif same_batch and body.report == "prepared" and status == "检查中":
+        if not re.fullmatch(r"[0-9a-f]{40}", body.target) or state.get("target", body.target) != body.target:
+            worker.update(status="失败", error="Worker 未回传有效的批次目标提交，或提交与本批次不一致")
+        else:
+            state["target"] = body.target
+            worker.update(status="已检查", boot=body.boot)
+    elif same_batch and body.report == "restarting" and status == "已检查":
+        worker["status"] = "重启中"
+    elif status == "重启中" and body.boot != worker["boot"]:
+        if body.version == state["target"]:
+            worker.update(status="已更新", error="")
+        else:
+            worker.update(status="失败", error="Worker 重启后的运行版本与目标不一致")
+
+    if worker["status"] in {"等待", "检查中"}:
+        if any(task["consumer"] == device for task in running(conn)):
+            return {}
+        # 在同一把数据库锁内标记预检，随后只暂停这台设备领取。
+        if worker["status"] == "等待":
+            worker.update(status="检查中", update_started=time.time())
+        action = "prepare"
+    elif worker["status"] == "已检查":
+        action = "apply"
+    else:
+        return {}
+    return {"batch": state["batch"], "action": action,
+            "target": state.get("target", ""), "config": worker["config"]}
 
 
 def docker_poll(conn, body):
@@ -188,7 +240,29 @@ class Coordinator:
             state = read(db.conn)
             current = state.get("phase")
             docker = state.get("server_mode") == "docker"
-            if current == "drain" and not running(db.conn):
+            scope = state.get("scope")
+            if current == "workers" and scope == "worker":
+                now = time.time()
+                busy_devices = {task["consumer"] for task in running(db.conn)}
+                changed = False
+                for key, worker in state["workers"].items():
+                    if key in busy_devices or worker["status"] in {"已更新", "失败"}:
+                        continue
+                    since = worker.get("update_started", max(state["since"], worker.get("last_seen", 0)))
+                    if now - since >= 600:
+                        worker.update(status="失败", error="等待 Worker 更新或重新上线超时")
+                        changed = True
+                statuses = {item["status"] for item in state["workers"].values()}
+                if statuses == {"已更新"}:
+                    phase(state, "complete")
+                elif statuses <= {"已更新", "失败"}:
+                    phase(state, "blocked")
+                    state.update(resume_phase="workers", error="部分 Worker 更新失败")
+                else:
+                    if changed:
+                        save(db.conn, state)
+                    return
+            elif current == "drain" and not running(db.conn):
                 phase(state, "server_check")
                 if docker:
                     state["docker_command_id"] = uuid4().hex
@@ -214,7 +288,9 @@ class Coordinator:
                 state.get("docker_deployed") if docker else state.get("server_boot") != self.boot
             ):
                 # 由宿主机确认两个服务就绪，再由新进程核验自己的镜像版本。
-                if self.version == state["target"] and state.get("server_boot") != self.boot:
+                if scope == "server" and self.version == state["target"] and state.get("server_boot") != self.boot:
+                    phase(state, "complete")
+                elif self.version == state["target"] and state.get("server_boot") != self.boot:
                     phase(state, "verify")
                     state.update(server_restarted=True, server_boot=self.boot)
                     for item in state["workers"].values():
