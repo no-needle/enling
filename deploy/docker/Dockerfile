@@ -3,12 +3,13 @@ ARG TASKHUB_MESH_VERSION=1.3.2
 
 # Server 构建与 Worker 分离。Server 执行调度，Windows Worker 保留浏览器和本地会话。
 FROM python:3.12-slim AS server
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 ARG TASKHUB_BUILD_REVISION=
 LABEL org.opencontainers.image.revision=$TASKHUB_BUILD_REVISION
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /opt/taskhub
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -i "$PIP_INDEX_URL" -r requirements.txt
 COPY apps ./apps
 COPY common ./common
 COPY doudian ./doudian
@@ -26,7 +27,8 @@ CMD ["python", "-m", "taskhub_server", "--host", "0.0.0.0", "--port", "8088"]
 # npm 安装对应版本的官方 CLI 与 JavaScript 依赖，运行镜像只拿 Node 和已安装的包。
 FROM node:24-bookworm-slim AS meshctrl-build
 ARG TASKHUB_MESH_VERSION
-RUN npm install --prefix /opt/taskhub-meshctrl --omit=dev --ignore-scripts --no-audit --no-fund "meshcentral@${TASKHUB_MESH_VERSION}"
+COPY _meshcentral-1.3.2.tgz /tmp/meshcentral.tgz
+RUN npm install --prefix /opt/taskhub-meshctrl --omit=dev --ignore-scripts --no-audit --no-fund /tmp/meshcentral.tgz
 # 该版官方 CLI 默认跳过证书和主机名校验。容器部署在发送凭据前必须校验证书链和目标主机。
 RUN node -e 'const fs = require("node:fs"); \
     const file = "/opt/taskhub-meshctrl/node_modules/meshcentral/meshctrl.js"; \
@@ -38,6 +40,7 @@ RUN node -e 'const fs = require("node:fs"); \
 FROM server AS server-meshcentral
 USER root
 # Debian slim 运行 Node 需要 C++ 运行库，公网 HTTPS 使用可信 CA。
+RUN sed -i "s|http://deb.debian.org|https://mirrors.aliyun.com|g" /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources 2>/dev/null || true
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libstdc++6 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
