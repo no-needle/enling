@@ -254,23 +254,26 @@ def make_detail_thumb(
                 work = img.convert("RGB")
             src_w, src_h = work.size
 
-            # thumbnail 原地等比缩放，取「不超过画布」的最大尺寸
+            # thumbnail 原地等比缩放：只缩，不裁，不套画布
             thumb = work.copy()
             thumb.thumbnail((max_width, max_height), Image.LANCZOS)
-
-            canvas = Image.new("RGB", (max_width, max_height), _BACKDROP)
-            offset = (
-                (max_width - thumb.width) // 2,
-                (max_height - thumb.height) // 2,
-            )
-            canvas.paste(thumb, offset)
+            new_w, new_h = thumb.width, thumb.height
 
             dst.parent.mkdir(parents=True, exist_ok=True)
-            canvas.save(dst, format="JPEG", quality=90, optimize=True)
+            # **直接存缩放后的图，不再贴 1200x1500 白底画布**（2026-12-14 杰哥要求）。
+            #
+            # 早先的做法是「缩到不超过画布 → 居中贴到固定尺寸白底 → 存画布」，
+            # 1200x2000 的长图会被压成 900x1500 贴在 1200x1500 上，左右各留
+            # 150px 白边。视觉上像图被裁小了，运营看到会以为做了裁切。
+            #
+            # 现在只做等比缩放，产物尺寸就是缩放后的真实尺寸（900x1500），
+            # 既满足「宽度 480-1200、高度 1500 以内」，又保持原图比例和内容完整，
+            # 没有任何人为留白。quality 提到 92：少了白边填充，同样体积下细节更多。
+            thumb.save(dst, format="JPEG", quality=92, optimize=True)
     else:
         # ── cv2 兜底 ──────────────────────────────────────────────
         # cv2 的 resize 用 INTER_AREA（缩小时最平滑），语义和 PIL 的 LANCZOS 接近。
-        # 画布逻辑保持一致：等比缩到不超过画布，再居中贴到白底，不裁不拉。
+        # 与 PIL 分支保持一致：**只等比缩放，不套画布、不留白边**。
         try:
             import cv2  # type: ignore[import-not-found]
             import numpy as np  # type: ignore[import-not-found]
@@ -284,7 +287,7 @@ def make_detail_thumb(
         raw = cv2.imread(str(src), cv2.IMREAD_UNCHANGED)
         if raw is None:
             raise ValueError(f"cv2 读不出图片: {src}")
-        # 带 alpha 的先铺白底，避免贴到白画布上出现黑边
+        # 带 alpha 的先铺白底，避免转 RGB 后出现黑边
         if raw.ndim == 3 and raw.shape[2] == 4:
             alpha = raw[:, :, 3:4].astype(np.float32) / 255.0
             rgb = raw[:, :, :3].astype(np.float32)
@@ -292,26 +295,24 @@ def make_detail_thumb(
             raw = (rgb * alpha + backdrop * (1.0 - alpha)).astype(np.uint8)
         src_h, src_w = raw.shape[:2]
 
-        scale = min(max_width / src_w, max_height / src_h)
+        # 只缩不放：scale 上限 1.0，原图本来就合规时保持原尺寸
+        scale = min(1.0, max_width / src_w, max_height / src_h)
         new_w = max(1, int(round(src_w * scale)))
         new_h = max(1, int(round(src_h * scale)))
-        resized = cv2.resize(raw, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
-        canvas = np.full((max_height, max_width, 3), _BACKDROP[0], dtype=np.uint8)
-        # _BACKDROP 是 RGB 三元组；cv2 的通道序是 BGR，写回时整体翻转即可
-        canvas[:, :] = np.array(_BACKDROP[::-1], dtype=np.uint8)
-        top = (max_height - new_h) // 2
-        left = (max_width - new_w) // 2
-        canvas[top:top + new_h, left:left + new_w] = resized
+        if (new_w, new_h) != (src_w, src_h):
+            resized = cv2.resize(raw, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        else:
+            resized = raw
 
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if not cv2.imwrite(str(dst), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 90]):
+        # 直接写缩放结果，不再合成白底画布
+        if not cv2.imwrite(str(dst), resized, [int(cv2.IMWRITE_JPEG_QUALITY), 92]):
             raise ValueError(f"cv2 写不出图片: {dst}")
 
     result = {
         "path": str(dst),
-        "width": max_width,
-        "height": max_height,
+        "width": new_w,
+        "height": new_h,
         "source_size": [src_w, src_h],
     }
     logger.info(
@@ -357,10 +358,73 @@ def make_main_image(
     src_w, src_h = image_size_header(src)
     canvas_w, canvas_h, ratio_num, ratio_den = main_target_size(src_w, src_h)
 
-    # 复用详情图那套画布算法：把尺寸当成「画布上限」传进去，
-    # 等比缩放到不超出后居中贴白底，效果与主图要的完全一致。
-    result = make_detail_thumb(src, dst, max_width=canvas_w, max_height=canvas_h)
-    result["ratio"] = "%d:%d" % (ratio_num, ratio_den)
+    # **主图必须自己套画布，不能复用 make_detail_thumb**（2026-12-14 拆开）。
+    #
+    # 详情图现在改成「只等比缩放、不套画布」，产物尺寸随原图比例走
+    # （比如 900x1500）。而轮播图的要求是**比例必须是 1:1 或 3:4**，
+    # 差一点就被驳回——所以必须缩放到画布内再贴到固定比例的白底上，
+    # 让产物严格等于 800x800 或 900x1200。
+    #
+    # 两者需求相反：
+    #   详情图：保原比例、不许有白边（杰哥要求「不能裁剪」的观感）
+    #   主图  ：保固定比例、允许白边（否则比例不合规）
+    try:
+        from PIL import Image
+
+        with Image.open(src) as img:
+            if img.mode in ("RGBA", "LA", "P"):
+                rgba = img.convert("RGBA")
+                base = Image.new("RGB", rgba.size, _BACKDROP)
+                base.paste(rgba, mask=rgba.split()[-1])
+                work = base
+            else:
+                work = img.convert("RGB")
+            thumb = work.copy()
+            thumb.thumbnail((canvas_w, canvas_h), Image.LANCZOS)
+            canvas = Image.new("RGB", (canvas_w, canvas_h), _BACKDROP)
+            canvas.paste(
+                thumb,
+                ((canvas_w - thumb.width) // 2, (canvas_h - thumb.height) // 2),
+            )
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            canvas.save(dst, format="JPEG", quality=92, optimize=True)
+    except ModuleNotFoundError:
+        # 没有 Pillow 时用 cv2 做同一件事
+        try:
+            import cv2  # type: ignore[import-not-found]
+            import numpy as np  # type: ignore[import-not-found]
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "轮播图规范化需要图像库，但 Pillow 和 OpenCV 都没装。"
+                "请执行：pip install Pillow"
+            ) from exc
+        raw = cv2.imread(str(src), cv2.IMREAD_UNCHANGED)
+        if raw is None:
+            raise ValueError(f"cv2 读不出图片: {src}")
+        if raw.ndim == 3 and raw.shape[2] == 4:
+            alpha = raw[:, :, 3:4].astype(np.float32) / 255.0
+            rgb = raw[:, :, :3].astype(np.float32)
+            backdrop = np.array(_BACKDROP, dtype=np.float32).reshape(1, 1, 3)
+            raw = (rgb * alpha + backdrop * (1.0 - alpha)).astype(np.uint8)
+        h0, w0 = raw.shape[:2]
+        scale = min(canvas_w / w0, canvas_h / h0)
+        nw, nh = max(1, int(round(w0 * scale))), max(1, int(round(h0 * scale)))
+        resized = cv2.resize(raw, (nw, nh), interpolation=cv2.INTER_AREA)
+        canvas = np.full((canvas_h, canvas_w, 3), _BACKDROP[0], dtype=np.uint8)
+        canvas[:, :] = np.array(_BACKDROP[::-1], dtype=np.uint8)
+        top, left = (canvas_h - nh) // 2, (canvas_w - nw) // 2
+        canvas[top:top + nh, left:left + nw] = resized
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not cv2.imwrite(str(dst), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 92]):
+            raise ValueError(f"cv2 写不出图片: {dst}")
+
+    result = {
+        "path": str(dst),
+        "width": canvas_w,
+        "height": canvas_h,
+        "ratio": "%d:%d" % (ratio_num, ratio_den),
+        "source_size": [src_w, src_h],
+    }
     logger.info(
         "步骤:轮播图已规范化 %s %dx%d -> %dx%d (%d:%d)",
         src.name,
