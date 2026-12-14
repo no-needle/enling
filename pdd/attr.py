@@ -157,18 +157,72 @@ def _as_text(value: Any) -> str:
     return texts[0] if texts else ""
 
 
-def match_option(prop: dict[str, Any], text: str) -> tuple[int, str]:
-    """按值文本匹配选项，返回 ``(vid, 规范值文本)``。
+def _normalize_option_text(text: str) -> str:
+    """把选项文案归一化后再比对，容忍排版差异。
 
-    匹配不到返回 ``(0, text)``——表示这是自由文本，调用方据此把值写进 ``value``。
+    飞书表里的值和平台选项**经常只差排版**，严格 ``==`` 会误判成「不存在」：
+
+        飞书写「0-3个月（不含）」   平台选项「0-3个月(不含)」     全角/半角括号
+        飞书写「0 - 3 个月」        平台选项「0-3个月」           多余空格
+        飞书写「3个月—6个月」        平台选项「3个月-6个月」       破折号写法
+        飞书写「6个月（含）以上」     平台选项「6个月（含）以上 」   首尾空格
+
+    归一化规则：去所有空白、全角括号转半角、各类连字符/破折号统一成 ``-``、
+    全角冒号转半角。只做**排版层面**的收敛，不改动文字本身——
+    「（含）」和「（不含）」是不同的值，归一化不会把它们混为一谈。
     """
-    for opt in value_options(prop):
+    s = str(text or "")
+    if not s:
+        return ""
+    # 全角标点 → 半角（括号、冒号、逗号）
+    table = {
+        "（": "(", "）": ")", "：": ":", "，": ",",
+        "－": "-", "‐": "-", "‑": "-", "‒": "-",
+        "–": "-", "—": "-", "―": "-", "−": "-", "~": "-", "～": "-",
+    }
+    for src, dst in table.items():
+        s = s.replace(src, dst)
+    # 去掉所有空白（含全角空格）
+    s = "".join(ch for ch in s if not ch.isspace())
+    return s.lower()
+
+
+def match_option(prop: dict[str, Any], text: str) -> tuple[int, str]:
+    """按值文本匹配选项，返回 ``(vid, 平台上的规范值文本)``。
+
+    先严格相等，再归一化比对（见 :func:`_normalize_option_text`）。
+    命中时返回**平台侧的原始文案**，避免把飞书的写法带进 ``content``
+    ——平台认自己的文案，带别的写法容易在审核阶段出问题。
+
+    匹配不到返回 ``(0, text)``。调用方（:func:`build_properties`）会再判断
+    这个属性到底有没有选项：有选项却匹配不上，说明飞书表的值写错了，
+    必须报错而不是发 ``vid=0`` 让平台回「属性值不存在」。
+    """
+    options = value_options(prop)
+    if not options:
+        return 0, text
+
+    # ① 严格相等
+    for opt in options:
         name = str(opt.get("value") or "").strip()
         if name and name == text:
             try:
                 return int(opt.get("vid") or 0), name
             except (TypeError, ValueError):
                 return 0, name
+
+    # ② 归一化相等
+    target = _normalize_option_text(text)
+    if target:
+        for opt in options:
+            name = str(opt.get("value") or "").strip()
+            if name and _normalize_option_text(name) == target:
+                try:
+                    return int(opt.get("vid") or 0), name
+                except (TypeError, ValueError):
+                    return 0, name
+
+    # ③ 都没命中：把可用选项带回去，供上层拼报错信息
     return 0, text
 
 
@@ -221,8 +275,37 @@ def build_properties(
         # 不知道是「一条多值」还是「多条单值」。现在按抓包改成后者。
         #
         # 拼多多侧没有「一条里塞多个 vid」的写法，所以不要合并。
+        #
+        # **有选项却匹配不上 → 直接报错**（2026-12-14 加）。早先匹配不到会退回
+        # ``vid=0`` + 自由文本，平台按选项类校验直接拒：
+        #
+        #     600xxx 属性[适用年龄段]校验错误：属性值0-3个月（不含）不存在
+        #
+        # 报错发生在 save/submit，运营只看到一句「不存在」，不知道模板里到底
+        # 有哪些值。这里提前拦下来，并把**可用选项全列出来**，一眼能改飞书表。
+        #
+        # 只有「模板本身没有选项」的属性（自由文本类，如品牌名、型号）
+        # 才允许走 vid=0 路径。
+        has_options = bool(value_options(prop))
         for text in texts:
             vid, content = match_option(prop, text)
+            if has_options and not vid:
+                available = [
+                    str(opt.get("value") or "").strip()
+                    for opt in value_options(prop)
+                    if str(opt.get("value") or "").strip()
+                ]
+                raise AttrError(
+                    "属性「%s」的值 %r 不在平台选项里（匹配不到 vid）。\n"
+                    "可选值（共 %d 个）：%s\n"
+                    "请把飞书表里这个属性的值改成上面任意一个。"
+                    % (
+                        name,
+                        text,
+                        len(available),
+                        "、".join(available[:30]) + ("…" if len(available) > 30 else ""),
+                    )
+                )
             out.append(
                 {
                     "template_pid": int(prop.get("id") or 0),

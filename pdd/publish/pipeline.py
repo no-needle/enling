@@ -72,6 +72,11 @@ import os
 # 随机区间更接近人工；多台设备同跑时也不会同一秒打出相同请求。
 import random
 
+# re：规格名归一化（去空格/分隔符）时做字符替换，见 _norm_spec_text。
+# 标准库，无第三方依赖。
+import re
+
+
 # tempfile：远程图先落临时目录再上传。
 import tempfile
 
@@ -821,6 +826,65 @@ def _to_float(value: Any, default: float) -> float:
         return default
 
 
+def _norm_spec_text(text: str) -> str:
+    """规格名归一化，用于「文件名 ↔ SKU 名」比对。
+
+    运营给规格图命名时，和飞书表里的写法常有排版差异：
+
+        飞书 SKU 名「加厚款/14片」     文件名「加厚款-14片.jpg」
+        飞书 SKU 名「1包装（体验装）」  文件名「1包装(体验装).jpg」
+
+    归一化：全角括号转半角、去掉空格和各种分隔符（``-`` ``_`` ``/`` ``、``），
+    统一小写。**不改文字本身** —— 「14片」和「21片」归一化后仍不同。
+    """
+    s = str(text or "")
+    s = s.replace("（", "(").replace("）", ")")
+    s = s.replace("【", "[").replace("】", "]")
+    # 括号本身不参与比对（内容保留）：
+    #   「纸巾250g4包【2包】」↔「纸巾250g4包/2包」要能对上
+    # 两边都去掉括号后都变成「纸巾250g4包2包」。
+    # 注意只去括号，不去内容 —— 「（含）」和「（不含）」仍然不同。
+    s = s.replace("(", "").replace(")", "").replace("[", "").replace("]", "")
+    s = re.sub(r"[\s\-_/、,，]+", "", s)
+    return s.lower()
+
+
+def _match_spec_image(sku_name: str, spec_locals: Sequence[str]) -> int | None:
+    """在规格图本地路径里找出与 ``sku_name`` 对应的那张，返回下标。
+
+    三级匹配，越靠前越可信：
+
+    1. **精确相等**：归一化后文件名 stem == 归一化后 SKU 名
+    2. **包含**：文件名 stem 包含 SKU 名（或反过来）—— 运营有时会在文件名
+       前后加店铺前缀/序号，比如「哇爱_加厚款-14片.jpg」
+    3. 都找不到返回 ``None``，调用方按下标兜底
+
+    为什么不直接用一个「包含」了事：包含关系会误配 —— SKU 名「14片」会同时
+    匹配「加厚款-14片.jpg」和「超薄款-14片.jpg」。所以精确优先，包含只作兜底。
+    """
+    target = _norm_spec_text(sku_name)
+    if not target:
+        return None
+    stems = [Path(str(p)).stem for p in spec_locals]
+
+    # ① 精确
+    for i, stem in enumerate(stems):
+        if _norm_spec_text(stem) == target:
+            return i
+    # ② 包含（长的更可信，避免短名乱命中）
+    best: tuple[int, int] | None = None
+    for i, stem in enumerate(stems):
+        norm_stem = _norm_spec_text(stem)
+        if not norm_stem:
+            continue
+        if target in norm_stem or norm_stem in target:
+            # 用「重叠长度」挑最像的那条
+            overlap = len(target) if target in norm_stem else len(norm_stem)
+            if best is None or overlap > best[0]:
+                best = (overlap, i)
+    return best[1] if best else None
+
+
 def _limit_combos_to_rows(
     combos: list[list[Any]],
     row_index: dict[tuple[str, ...], dict[str, Any]],
@@ -1458,12 +1522,57 @@ def build_draft_from_task_params(
         except Exception as exc:  # noqa: BLE001 — 单层失败不拖垮整条
             logger.warning("步骤:详情图楼层异常 %s: %s", type(exc).__name__, exc)
 
-    # 规格图按 SKU 顺序挂到 ``thumb_url``：素材包「规格图」目录里的图与规格模版表
-    # 的顺序一一对应（1盒 / 2盒 / 3盒 / 6盒 ↔ 第 1~N 个规格）。
+    # 规格图挂到 ``thumb_url``：**按 SKU 名称匹配**，不是按下标（2026-12-14 改）。
+    #
+    # 为什么不能按下标
+    # ----------------
+    # 规格图在素材包里是**用 SKU 名称命名的**，例如「加厚款-14片.jpg」
+    # 「加厚款-21片.jpg」「加厚款-7片.jpg」。而 ``image_set.specs`` 的顺序来自
+    # ``_natural_key``：按文件名里的**第一个数字**排序 —— 上面三张会排成
+    # 7片 → 14片 → 21片。
+    #
+    # ``skus`` 的顺序则是笛卡尔积（= 规格参数里值的顺序），跟文件名数字顺序
+    # 毫无关系。两者一旦不一致，预览图就挂到别的 SKU 上。
+    #
+    # 现在：先按文件名 stem 与 SKU 名归一化比对，匹配上的直接用；剩下没匹配上
+    # 的才按位置兜底（并打 warning），这样至少不会把已匹配的也带错。
     spec_urls = [str(u) for u in _as_list(task.get("规格图")) if str(u).startswith("http")]
+    spec_locals = [str(p) for p in _as_list(task.get("_规格图本地"))]
+    used_index: set[int] = set()
+
+    if spec_locals and spec_urls:
+        for sku in skus:
+            if sku.thumb_url:
+                continue
+            sku_name = "-".join(str(s.spec_name) for s in sku.spec)
+            hit = _match_spec_image(sku_name, spec_locals)
+            if hit is not None and hit < len(spec_urls) and hit not in used_index:
+                sku.thumb_url = spec_urls[hit]
+                used_index.add(hit)
+                logger.info(
+                    "步骤:规格图按名称匹配「%s」<- %s",
+                    sku_name, Path(spec_locals[hit]).name,
+                )
+
+    # 剩下的按下标兜底（老行为）。打了 warning 便于发现「没按名字匹配上」。
+    leftover = [i for i in range(len(spec_urls)) if i not in used_index]
+    cursor = 0
     for sku_index, sku in enumerate(skus):
-        if sku_index < len(spec_urls) and not sku.thumb_url:
-            sku.thumb_url = spec_urls[sku_index]
+        if sku.thumb_url:
+            continue
+        if cursor < len(leftover):
+            idx = leftover[cursor]
+            sku.thumb_url = spec_urls[idx]
+            cursor += 1
+            logger.warning(
+                "步骤:规格图按下标兜底 sku#%d %s <- %s",
+                sku_index,
+                "/".join(str(s.spec_name) for s in sku.spec) or "(无规格)",
+                Path(spec_locals[idx]).name if idx < len(spec_locals) else spec_urls[idx][-24:],
+            )
+        else:
+            break
+
     if spec_urls and len(spec_urls) != len(skus):
         logger.warning(
             "步骤:规格图数与 SKU 数不一致 specs=%d skus=%d（多出的图忽略，少的位置留空）",
@@ -2398,6 +2507,12 @@ def publish_from_task_params(
                 detail_paths = cover + [path for path in image_set.details if path not in cover]
                 task["详情图"] = [str(path) for path in detail_paths]
                 task["规格图"] = [str(p) for p in image_set.specs]
+                # 规格图的**本地路径**要留一份（2026-12-14 加）：
+                # 上传之后 ``task["规格图"]`` 会被图床 URL 覆盖，而图床 URL 的
+                # 结尾是随机串（``.../L90kF299...jpeg``），拿不到原文件名。
+                # 但 SKU 预览图必须**按文件名里的 SKU 名称**匹配，不能按下标
+                # （下标来自笛卡尔积/表格顺序，和文件名的数字顺序无关）。
+                task["_规格图本地"] = [str(p) for p in image_set.specs]
                 if image_set.white is not None:
                     task["白底图"] = str(image_set.white)
                 counts = {
