@@ -8,7 +8,9 @@ import { computed, reactive, ref } from 'vue'
 import { connectTaskSocket, fetchDispatch, listApps, listDispatch } from '../api'
 
 const SNAPSHOT_KEY = 'taskhub_dispatch_list_snapshot'
-const PAGE_SIZE = 50
+const PAGE_SIZES = [20, 50, 100, 200]
+const DEFAULT_PAGE_SIZE = 50
+export const pageSizes = PAGE_SIZES
 
 const emptyFilter = () => ({ q: '', job: '', device_id: '', status: '' })
 
@@ -34,9 +36,9 @@ export const rows = ref(snapshot?.items || [])
 export const loading = ref(false)
 export const listError = ref('')
 export const page = ref(Number(snapshot?.page) > 0 ? Number(snapshot.page) : 1)
-export const hasMore = ref(Boolean(snapshot?.has_more))
-export const pageSize = PAGE_SIZE
-export const listLoaded = ref(rows.value.length > 0)
+export const total = ref(snapshot?.total ?? 0)
+export const pageSize = ref(PAGE_SIZES.includes(snapshot?.page_size) ? snapshot.page_size : DEFAULT_PAGE_SIZE)
+export const listLoaded = ref(Number.isInteger(snapshot?.total))
 export const wsOk = ref(false)
 export const allApps = ref([])
 export const filter = reactive({ ...snapshotFilter })
@@ -94,7 +96,8 @@ function writeSnapshot() {
       JSON.stringify({
         saved_at: Date.now(),
         page: page.value,
-        has_more: hasMore.value,
+        total: total.value,
+        page_size: pageSize.value,
         filter: { ...appliedFilter },
         items: rows.value.map(slimRow),
       }),
@@ -172,6 +175,8 @@ export function applyWsEvent(msg) {
     const tid = msg.task_id || msg.task?.task_id
     if (!tid) return
     rows.value = rows.value.filter((row) => row.task_id !== tid)
+    // 删除通知只有任务 ID，需要由服务端核对筛选后的总数和补齐当前页。
+    scheduleSocketRefresh()
     writeSnapshot()
     return
   }
@@ -190,21 +195,21 @@ export function applyWsEvent(msg) {
     if (idx >= 0) {
       rows.value.splice(idx, 1)
       writeSnapshot()
-      // 当前页被筛出后补一格，避免留下空洞且不每条变化都狂刷。
-      if (activePage.value) scheduleSocketRefresh()
     }
+    // 其他页的任务也可能移出状态或关键词筛选，合并刷新服务端总数。
+    if (idx >= 0 || appliedFilter.status || appliedFilter.q) scheduleSocketRefresh()
     return
   }
   if (idx >= 0) {
     rows.value[idx] = updated
   } else if (page.value === 1 && msg.type === 'task_created') {
     rows.value.unshift(updated)
-    if (rows.value.length > PAGE_SIZE) {
+    if (rows.value.length > pageSize.value) {
       rows.value.pop()
-      hasMore.value = true
     }
-  } else if (msg.partial && appliedFilter.status) {
-    // 某个未显示的任务可能刚进入当前状态筛选。
+    scheduleSocketRefresh()
+  } else if (msg.type === 'task_created' || appliedFilter.status || appliedFilter.q) {
+    // 新任务和筛选范围变化会影响其他页，需要合并补查总数。
     scheduleSocketRefresh()
   }
   if (msg.partial && task.has_error && (idx >= 0 || msg.type === 'task_created')
@@ -271,7 +276,7 @@ export async function ensureApps() {
 }
 
 export async function loadPage(targetPage, query = { ...appliedFilter }, options = {}) {
-  const { quiet = false, manual = false } = options
+  const { quiet = false, manual = false, size = pageSize.value } = options
   const sequence = ++loadSequence
   if (manual) manualLoadDepth += 1
   loading.value = true
@@ -282,12 +287,16 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
       job: query.job || undefined,
       device_id: query.device_id || undefined,
       status: query.status || undefined,
-      limit: PAGE_SIZE,
-      offset: (targetPage - 1) * PAGE_SIZE,
+      limit: size,
+      offset: (targetPage - 1) * size,
     })
     if (sequence !== loadSequence) return null
-    if (targetPage > 1 && !data.items?.length) {
-      return await loadPage(1, query, options)
+    if (!Number.isInteger(data.total) || data.total < 0) {
+      throw new Error('任务接口未返回分页总数，请同步更新 TaskHub Server')
+    }
+    const lastPage = Math.max(1, Math.ceil(data.total / size))
+    if (targetPage > lastPage) {
+      return await loadPage(lastPage, query, options)
     }
     Object.assign(appliedFilter, {
       q: query.q || '',
@@ -297,7 +306,8 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
     })
     page.value = targetPage
     rows.value = mergeIncomingRows(data.items || [])
-    hasMore.value = Boolean(data.has_more)
+    total.value = data.total
+    pageSize.value = size
     listLoaded.value = true
     listError.value = ''
     writeSnapshot()

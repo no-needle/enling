@@ -114,6 +114,33 @@ def test_feishu_retry_can_run_alongside_another_device(hub):
     assert _take_dispatch(client, "box-b").status_code == 204
 
 
+def test_dispatch_pagination_counts_only_matching_tasks(hub):
+    client, _ = hub
+    endpoint = "/api/admin/dispatch-tasks"
+    matching_ids = []
+    for device in ("box-a", "box-b", "box-a"):
+        response = client.post(endpoint, json={
+            "job": "doudian_publish", "device_id": device, "assign_device": True,
+        })
+        assert response.status_code == 200, response.text
+        if device == "box-a":
+            matching_ids.append(response.json()["task_id"])
+
+    filters = {"device_id": "box-a", "status": STATUS_QUEUED, "job": "doudian_publish"}
+    for offset, expected_id in enumerate(reversed(matching_ids)):
+        response = client.get(endpoint, params={**filters, "limit": 1, "offset": offset})
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["total"] == 2
+        assert result["has_more"] == (offset == 0)
+        assert [task["task_id"] for task in result["items"]] == [expected_id]
+
+    last = client.get(endpoint, params={**filters, "limit": 1, "offset": 4}).json()
+    assert last == {"items": [], "total": 2, "has_more": False}
+    empty = client.get(endpoint, params={**filters, "q": "no-such-task"}).json()
+    assert empty == {"items": [], "total": 0, "has_more": False}
+
+
 def test_dispatch_renew_keeps_same_run_from_reclaim(hub):
     client, clock = hub
     created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"})

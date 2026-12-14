@@ -7,7 +7,7 @@
           clearable
           placeholder="task_id / job / 设备 / error"
           style="width: 200px"
-          @keyup.enter="load"
+          @keyup.enter="load()"
         />
       </el-form-item>
       <el-form-item label="应用">
@@ -29,7 +29,7 @@
         </el-select>
       </el-form-item>
       <el-form-item>
-        <el-button type="primary" @click="load">查询</el-button>
+        <el-button type="primary" @click="load()">查询</el-button>
         <el-button @click="resetFilters">清空筛选</el-button>
         <el-button type="success" @click="openCreate">创建任务</el-button>
       </el-form-item>
@@ -157,9 +157,16 @@
       </el-table-column>
     </el-table>
     <div class="task-pagination">
-      <el-button :disabled="loading || page === 1" @click="goPage(page - 1)">上一页</el-button>
-      <span>第 {{ page }} 页</span>
-      <el-button :disabled="loading || !hasMore" @click="goPage(page + 1)">下一页</el-button>
+      <span>共 {{ Math.max(1, Math.ceil(total / pageSize)) }} 页</span>
+      <el-pagination
+        :current-page="page"
+        :page-size="pageSize"
+        :page-sizes="pageSizes"
+        :total="total"
+        layout="total, sizes, prev, pager, next, jumper"
+        @update:current-page="goPage"
+        @update:page-size="changePageSize"
+      />
     </div>
 
     <el-dialog v-model="showPayload" title="任务参数 JSON" width="min(760px, 92vw)" destroy-on-close>
@@ -461,15 +468,17 @@ import {
   appliedFilter,
   enterPage,
   filter,
-  hasMore,
   leavePage,
   listError,
   load,
   loadPage,
   loading,
   page,
+  pageSize,
+  pageSizes,
   resetFilters,
   rows,
+  total,
   wsOk,
 } from '../stores/dispatchList'
 import { formatDateTime, formatUnixSeconds } from '../utils/datetime'
@@ -994,6 +1003,10 @@ function goPage(targetPage) {
   return loadPage(targetPage, { ...appliedFilter }, { manual: true })
 }
 
+function changePageSize(size) {
+  return loadPage(1, { ...appliedFilter }, { manual: true, size })
+}
+
 function findRelatedTask(taskId) {
   Object.assign(filter, { q: taskId, job: '', device_id: '', status: '' })
   void load()
@@ -1235,6 +1248,7 @@ onUnmounted(() => {
 <style scoped>
 .task-pagination {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 12px;

@@ -1346,7 +1346,7 @@ def list_dispatch_tasks(
     q: str | None = None,
     limit: int = 200,
     offset: int = 0,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], int]:
     clauses: list[str] = []
     args: list[Any] = []
     if device_id:
@@ -1366,11 +1366,15 @@ def list_dispatch_tasks(
         )
         args.extend([like, like, like, like])
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    # 总数和分页复用同一组筛选条件。计数不需要查询任务运行计时。
+    total = conn.execute(
+        f"SELECT COUNT(*) AS total FROM dispatch_tasks{where}", args
+    ).fetchone()["total"]
     rows = conn.execute(
         f"SELECT * FROM ({_DISPATCH_WITH_TIMING}) AS task_rows{where} ORDER BY id DESC LIMIT ? OFFSET ?",
         (*args, int(limit), int(offset)),
     ).fetchall()
-    return [x for x in (_dispatch_public(_row_to_dict(r)) for r in rows) if x]
+    return [x for x in (_dispatch_public(_row_to_dict(r)) for r in rows) if x], total
 
 
 def requeue_dispatch_by_id(

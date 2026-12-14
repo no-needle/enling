@@ -892,18 +892,18 @@ def admin_list_dispatch(
 ):
     db = _db(request)
     with db.lock:
-        items = store.list_dispatch_tasks(
+        items, total = store.list_dispatch_tasks(
             db.conn,
             device_id=device_id,
             status=status,
             job=job,
             q=q,
-            limit=limit + 1,
+            limit=limit,
             offset=offset,
         )
     response.headers["Cache-Control"] = "no-store"
-    request.state.dispatch_list_count = min(len(items), limit)
-    return {"items": items[:limit], "has_more": len(items) > limit}
+    request.state.dispatch_list_count = len(items)
+    return {"items": items, "total": total, "has_more": offset + len(items) < total}
 
 
 @router.post("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:write"))])
