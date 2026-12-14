@@ -260,13 +260,46 @@ def wrap_schema_model(flat: dict[str, Any]) -> dict[str, Any]:
     return {key: wrap_schema_field(val) for key, val in flat.items()}
 
 
+# 提交体顶层 ``context`` 只带身份/会话字段；``gray_components`` 这类大列表留在
+# ``schema.context`` 里（影刀抓包就是「schema.context 全量 + 顶层精简」两个版本）。
+TOP_LEVEL_CONTEXT_KEYS: tuple[str, ...] = (
+    "ability",
+    "biz_identity",
+    "business_code",
+    "capability_codes",
+    "category_id",
+    "fast_publish_type",
+    "feature",
+    "identity_extension",
+    "model_type",
+    "n_token",
+    "operation_list",
+    "operation_type",
+    "product_id",
+    "shop_id",
+    "token",
+    "version",
+)
+
+
 def extract_schema_context(get_schema_body: dict[str, Any]) -> dict[str, Any]:
-    """从 getSchema 响应取出可塞进 addWithSchema 的 ``context``。"""
+    """从 getSchema 响应取出可塞进 addWithSchema 的 ``context``（全量）。
+
+    为什么保留 ``gray_components``
+    ---------------------------
+    影刀成功包的 ``schema.context.gray_components`` 有 ~150 个组件名（含
+    ``detail_prettify_uri`` / ``qualification`` / ``support_c_preview`` 等）。
+    它相当于告诉后端“这次提交涉及哪些表单组件”，后端据此决定校验范围。
+    我们早期为了减小 body 把它丢了，等于把商品声明成“精简表单”，
+    审核侧就会按另一套更严的规则判「数据异常」。
+
+    顶层 ``context`` 的精简由 ``DoudianClient._build_schema_submit_payload``
+    用 ``TOP_LEVEL_CONTEXT_KEYS`` 完成，所以这里可以放心给全量。
+    """
     data = get_schema_body.get("data") or get_schema_body
     ctx = data.get("context") if isinstance(data, dict) else None
     if not isinstance(ctx, dict):
         raise ProductApiError("getSchema 响应缺少 data.context", body=get_schema_body)
-    # 提交时顶层 context 用精简字段；gray_components 太大可丢掉
     keep = (
         "ability",
         "biz_identity",
@@ -275,6 +308,7 @@ def extract_schema_context(get_schema_body: dict[str, Any]) -> dict[str, Any]:
         "category_id",
         "fast_publish_type",
         "feature",
+        "gray_components",
         "identity_extension",
         "model_type",
         "n_token",
@@ -333,6 +367,78 @@ def list_category_property_defs(
     return out
 
 
+def schema_prefilled_properties(
+    get_schema_body: dict[str, Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """取出 getSchema 里平台**已预填**的类目属性（``{属性ID: [值行]}``）。
+
+    为什么需要它
+    -----------
+    影刀 RPA 的做法是“读发布页表单当前值再整体提交”，而发布页打开时
+    平台会按标题/图片/类目给出预填属性（常见于「手口专用」「棉柔亲肤」
+    「无护翼」这类重点属性）。所以影刀包里这些属性是有的，我们只映射
+    飞书「上架属性」，就少了它们——审核侧会按“重点属性缺失”判数据异常。
+
+    这里只做“照抄平台自带值”，不做任何猜测：只有 getSchema 明确下发了
+    值才返回，没下发就是空 dict，调用方无需特殊处理。
+
+    兼容两种响应形态：
+    - ``model.category_properties.value`` → ``{"375": [{"value_id","value_name"}]}``
+    - ``model.category_properties.items[].value`` → 每项自带 ``value`` 列表
+    """
+    data = get_schema_body.get("data") or get_schema_body
+    model = (data.get("model") or {}) if isinstance(data, dict) else {}
+    props = model.get("category_properties") or {}
+    if not isinstance(props, dict):
+        return {}
+
+    out: dict[str, list[dict[str, Any]]] = {}
+
+    # 形态 1：整体 value 就是 {pid: [值行]}
+    whole = props.get("value")
+    if isinstance(whole, dict):
+        for pid, rows in whole.items():
+            cleaned = _clean_property_rows(rows)
+            if cleaned:
+                out[str(pid)] = cleaned
+
+    # 形态 2：每个 item 自带 value
+    items = props.get("items")
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("id") or "").strip()
+            cleaned = _clean_property_rows(item.get("value"))
+            if pid and cleaned and pid not in out:
+                out[pid] = cleaned
+    return out
+
+
+def _clean_property_rows(rows: Any) -> list[dict[str, Any]]:
+    """把 schema 下发的值行规整成可提交的最小结构（丢掉空值与纯占位）。"""
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("value_name") or "").strip()
+        if not name:
+            continue
+        value_id = row.get("value_id")
+        item: dict[str, Any] = {
+            "value_id": "" if value_id is None else str(value_id),
+            "value_name": name,
+        }
+        if isinstance(row.get("measure_info"), dict) and row["measure_info"]:
+            item["measure_info"] = row["measure_info"]
+        if row.get("diy_type") not in (None, ""):
+            item["diy_type"] = row["diy_type"]
+        out.append(item)
+    return out
+
+
 def schema_default_values(get_schema_body: dict[str, Any]) -> dict[str, Any]:
     """收集 getSchema ``model.*.value`` 非空默认值（已是裸 value，未再包一层）。"""
     data = get_schema_body.get("data") or get_schema_body
@@ -379,9 +485,12 @@ def build_publish_model(
     sku_detail: list[dict[str, Any]] | None = None,
     short_product_name: str | None = None,
     delivery_delay_day: str | int = "2",
-    reduce_type: str | int = "1",
+    reduce_type: str | int = "2",
     pickup_method: str = "0",
     start_sale_type: str | int = "0",
+    include_market_price: bool = False,
+    support_c_preview: bool = True,
+    interest_free_activity_id: str | None = None,
     wrap_values: bool = True,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -395,6 +504,30 @@ def build_publish_model(
     - ``description`` 为 HTML；另可有 ``detail_prettify_uri``
     - ``start_sale_type``：新建抓包为 ``\"0\"``，编辑曾见 ``\"1\"``
     - ``category_properties`` / 规格 ID 因类目而异，宜从 getSchema 或同类目模板抄
+
+    2026-12 影刀成功包对齐（本色刀纸 / 待产用品 1000005946）
+    --------------------------------------------------
+    影刀那次能过审的 ``model`` 比我们早期实现多出 8 个「端上默认值」字段，
+    它们不是业务参数，而是发布页 JS 初始化表单时会给每个组件写死的默认值；
+    后端校验/审核流程按 ``gray_components`` 走全量校验，缺字段会被当成
+    “未初始化表单”按另一套更严的规则判「数据异常」。逐项对照：
+
+    - ``ai_spec_assistant``        ``{task_results: null}``  规格 AI 助手占位
+    - ``field_appeals``            运费/标题申诉结构（未申诉 = false）
+    - ``interest_free_activity``   ``[]``（免息活动列表）
+    - ``interest_free_open``       ``false``
+    - ``published_warning_alerts`` ``{}``（预警提示）
+    - ``qualification``            ``{}``（资质，本类目不需要）
+    - ``support_c_preview``        ``true``（详情预览开关）
+    - ``reduce_type``              ``\"2\"``（影刀包是 2，我们旧默认 1）
+
+    另外影刀**没有**提交 ``market_price``：市场价由平台按类目规则推导，
+    手填反而会进「价格违规」校验；因此改成 ``include_market_price=False``
+    默认不发，需要时由调用方显式打开。
+
+    ``reduce_type`` / ``delivery_delay_day`` 的正确取值优先来自 getSchema 的
+    ``model.*.value`` 默认值（见 ``schema_default_values``），硬编码默认值
+    只是兜底。
 
     ``wrap_values=False`` 时返回扁平 dict，便于单测或二次加工。
     """
@@ -412,7 +545,6 @@ def build_publish_model(
         "title": title,
         "pic": build_pic_value(pic_urls),
         "sku_detail": sku,
-        "market_price": str(mp),
         "freight_id": str(freight_id),
         "delivery_delay_day": str(delivery_delay_day),
         "reduce_type": str(reduce_type),
@@ -420,7 +552,30 @@ def build_publish_model(
         "start_sale_type": str(start_sale_type),
         "presell_type": "0",
         "product_type": "0",
+        # ↓ 以下 7 项（加上 reduce_type 共 8 项）是影刀成功包里存在、我们早期
+        #   实现完全没有的“表单默认值”。它们不改业务语义，但决定后端走
+        #   “全量组件校验”还是“精简校验”，缺失正是「审核不通过 / 数据异常」
+        #   的高概率来源。
+        "ai_spec_assistant": {"task_results": None},
+        "field_appeals": {
+            "freight_appeal": {"appealed": False},
+            # block_reason 为空串（不是 None）：前端初始值就是 ""。
+            "title_appeal": {"appealed": False, "block_reason": ""},
+        },
+        "interest_free_activity": [],
+        "interest_free_open": False,
+        "published_warning_alerts": {},
+        "qualification": {},
+        "support_c_preview": bool(support_c_preview),
     }
+    # 市场价默认不发（对齐影刀）：平台按类目规则推导，手填易进「价格违规」校验。
+    if include_market_price:
+        flat["market_price"] = str(mp)
+    # 免息活动模板 ID 来自 getSchema 默认值；没有就别发空对象，避免后端报模板不存在。
+    if interest_free_activity_id:
+        flat["interest_free_activity_id"] = {
+            "activity_template_id": str(interest_free_activity_id)
+        }
     if short_product_name is not None:
         flat["short_product_name"] = short_product_name
     if main_image_three_to_four_urls:
@@ -497,10 +652,24 @@ class ProductPublisher:
         return body
 
     def _common_body_fields(self) -> dict[str, Any]:
-        """POST body 里再带一份公共字段（submitPredictTask 抓包如此）。"""
+        """POST body 里再带一份公共字段（submitPredictTask / getSchema 抓包如此）。
+
+        为什么 appid 要转成 int
+        ----------------------
+        query 里的 ``appid=1`` 天然是字符串（URL 只有文本）；但 **body** 里前端
+        发的是 JSON 数字：抓包 ``{"appid": 1, "__token": "...", "_bid": "...",
+        "_lid": "..."}`` —— 只有 ``appid`` 是数字，其余仍是字符串。
+
+        ``client.build_common_params()`` 返回的 appid 已被 ``str()`` 成 ``"1"``
+        （供 query 用）。若原样塞进 body，就等于把「字符串 1」交给后端 schema
+        校验，属于和前端不一致的隐形差异。这里只对纯数字做一次还原。
+        """
         params = self.client.build_common_params()
+        appid: Any = params.get("appid")
+        if isinstance(appid, str) and appid.isdigit():
+            appid = int(appid)
         return {
-            "appid": params.get("appid"),
+            "appid": appid,
             "__token": params.get("__token"),
             "_bid": params.get("_bid"),
             "_lid": params.get("_lid"),
@@ -1184,36 +1353,18 @@ class ProductPublisher:
         }
         if cid is not None:
             payload["category_id"] = str(cid)
-        # 顶层再带一份 context（编辑抓包如此；与 schema.context 同形精简版）
-        if context is not None:
-            payload["context"] = context
-        elif isinstance(schema, dict) and schema.get("context"):
-            # 去掉 gray_components 等超大列表，减小 body；保留关键身份字段
+        # 顶层再带一份 context：影刀抓包里它永远是**精简版**（不含
+        # gray_components），全量只放在 schema.context。这里统一裁剪，
+        # 避免调用方直接把 getSchema 的全量 context 传进来导致 body 膨胀。
+        full_ctx = None
+        if isinstance(context, dict):
+            full_ctx = context
+        elif isinstance(schema, dict) and isinstance(schema.get("context"), dict):
             full_ctx = schema["context"]
-            if isinstance(full_ctx, dict):
-                slim = {
-                    k: full_ctx[k]
-                    for k in (
-                        "ability",
-                        "biz_identity",
-                        "business_code",
-                        "capability_codes",
-                        "category_id",
-                        "fast_publish_type",
-                        "feature",
-                        "identity_extension",
-                        "model_type",
-                        "n_token",
-                        "operation_list",
-                        "operation_type",
-                        "product_id",
-                        "shop_id",
-                        "token",
-                        "version",
-                    )
-                    if k in full_ctx
-                }
-                payload["context"] = slim
+        if isinstance(full_ctx, dict) and full_ctx:
+            payload["context"] = {
+                k: full_ctx[k] for k in TOP_LEVEL_CONTEXT_KEYS if k in full_ctx
+            }
         if product_id is not None:
             payload["product_id"] = str(product_id)
         payload.update(extra)

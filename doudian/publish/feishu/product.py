@@ -89,15 +89,99 @@ def resolve_asset_dir(
     return Path(str(asset_dir or "."))
 
 
+def natural_sort_key(path: Path | str) -> tuple[Any, ...]:
+    """素材排序键：**数字感知**，``2.jpg`` 排在 ``10.jpg`` 前面。
+
+    为什么不能直接 ``sorted(name)``
+    ------------------------------
+    纯字符串排序下 ``1.jpg, 10.jpg, 2.jpg, 3.jpg``——素材包若不是补零命名
+    （``01.jpg``/``02.jpg``），轮播图第 2 张就会跳到 ``10.jpg``，详情切片也会错序。
+    运营给的不同产品包命名习惯并不统一，所以统一走数字感知排序。
+
+    实现要点：``re.split`` 带捕获组会把字符串切成 [文本, 数字, 文本, ...]；
+    每段再用 ``(0, 文本)`` / ``(1, 整数)`` 打标签，避免 str 与 int 直接比较
+    抛 ``TypeError``（两个文件名段结构不同时会遇到）。
+
+    入参兼容 ``Path`` 与 ``str``（调用方有时只有文件名）。
+    """
+    name = path.name if isinstance(path, Path) else str(path)
+    parts = re.split(r"(\d+)", name.casefold())
+    key = tuple(
+        (1, int(piece)) if piece.isdigit() else (0, piece) for piece in parts
+    )
+    return (*key, name)
+
+
+# 抖店 `batchupload` 可直传的后缀（主图/详情统一）。
+IMAGE_SUFFIXES: tuple[str, ...] = (".jpg", ".jpeg", ".png")
+
+# 已知是图片、但抖店不接受直传的后缀：不静默丢，改为在报告里 warn。
+UNSUPPORTED_IMAGE_SUFFIXES: tuple[str, ...] = (
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".heic",
+    ".avif",
+)
+
+
 def list_images(folder: Path) -> list[Path]:
-    """列出目录下 jpg/png，按文件名排序。"""
+    """列出目录下 jpg/jpeg/png，按**数字感知**文件名排序。"""
     if not folder.is_dir():
         return []
     files: list[Path] = []
-    for ext in ("*.jpg", "*.jpeg", "*.png", "*.JPG", "*.JPEG", "*.PNG"):
-        files.extend(folder.glob(ext))
+    for ext in IMAGE_SUFFIXES:
+        files.extend(folder.glob(f"*{ext}"))
+        files.extend(folder.glob(f"*{ext.upper()}"))
     uniq = {p.resolve(): p for p in files}
-    return sorted(uniq.values(), key=lambda p: p.name)
+    return sorted(uniq.values(), key=natural_sort_key)
+
+
+def list_unsupported_images(folder: Path) -> list[Path]:
+    """列出「是图片但抖店不吃」的文件（webp/gif/…），供上架报告提示。
+
+    为什么不直接报错：一张 webp 白底图不该阻断整单；但静默忽略会让
+    提交包少图、审核更严，所以要能在报告里看到到底丢了哪几个文件。
+    """
+    if not folder.is_dir():
+        return []
+    found = [
+        p
+        for p in folder.iterdir()
+        if p.is_file() and p.suffix.lower() in UNSUPPORTED_IMAGE_SUFFIXES
+    ]
+    return sorted(found, key=natural_sort_key)
+
+
+def normalize_asset_name(name: str) -> str:
+    """素材文件名/规格名的规范化形式，用于「容错匹配」。
+
+    不同素材包对同一规格的写法会差在这些地方：
+    全角括号 ``【2斤】`` vs 半角 ``[2斤]``、``（`` vs ``(``、顿号/逗号、
+    中间夹空格、英文大小写。规范化后比对，避免「规格名和图片名看着一样，
+    代码却绑不上图」这种静默失败。
+    """
+    table = str.maketrans(
+        {
+            "（": "(",
+            "）": ")",
+            "【": "[",
+            "】": "]",
+            "〔": "[",
+            "〕": "]",
+            "，": ",",
+            "、": ",",
+            "：": ":",
+            "；": ";",
+            "－": "-",
+            "—": "-",
+            "　": " ",
+        }
+    )
+    text = str(name or "").translate(table).casefold().strip()
+    return re.sub(r"\s+", "", text)
 
 
 def read_image_size(path: str | Path) -> tuple[int, int]:
@@ -256,11 +340,24 @@ def build_skus_from_product(
     product: dict[str, Any],
     spec_dir: Path,
 ) -> list[dict[str, Any]]:
-    """从 ``规格模板_list`` 拼 SKU；附带本地规格图路径 ``_spec_path``。"""
+    """从 ``规格模板_list`` 拼 SKU；附带本地规格图路径 ``_spec_path``。
+
+    规格图绑定做了**两轮匹配**：
+    1. 精确同名 ``{规格名}.jpg|jpeg|png``（历史行为，最快）；
+    2. 规范化后匹配（全角/半角括号、空格、大小写），覆盖不同素材包的命名差异。
+
+    第二轮存在的意义：绑定失败是**静默**的（提交包只是少了 img_url），
+    运营不会看到报错，只会发现规格图没上——所以宁可容错，并让调用方用
+    ``report`` 提示「哪些规格没绑上图」。
+    """
     tpl = product.get("规格模板_list") or {}
     skus: list[dict[str, Any]] = []
     if not isinstance(tpl, dict):
         return skus
+    # 规范化索引：一次构建，多个规格复用。
+    normalized_index: dict[str, Path] = {}
+    for path in list_images(spec_dir):
+        normalized_index.setdefault(normalize_asset_name(path.stem), path)
     for name, row in tpl.items():
         if not isinstance(row, dict):
             continue
@@ -270,11 +367,18 @@ def build_skus_from_product(
         stock = row.get("现货库存")
         code = row.get("聚水潭_编码") or ""
         spec_path = ""
-        for ext in (".jpg", ".jpeg", ".png", ".JPG", ".PNG"):
-            cand = spec_dir / f"{name}{ext}"
-            if cand.is_file():
-                spec_path = str(cand)
+        for ext in IMAGE_SUFFIXES:
+            for candidate_ext in (ext, ext.upper()):
+                cand = spec_dir / f"{name}{candidate_ext}"
+                if cand.is_file():
+                    spec_path = str(cand)
+                    break
+            if spec_path:
                 break
+        if not spec_path:
+            matched = normalized_index.get(normalize_asset_name(str(name)))
+            if matched is not None:
+                spec_path = str(matched)
         skus.append(
             {
                 "name": str(name),
