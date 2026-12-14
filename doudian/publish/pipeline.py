@@ -46,6 +46,7 @@ from typing import Any, Callable
 from ..client import DEFAULT_SESSION_PATH, DoudianClient
 from ..session.import_cookies import import_cookies_any
 from .category import resolve_category_by_names
+from .feishu.assets import AssetError, asset_name_hints, find_asset_root
 from .sign import (
     ExecuteJs,
     add_with_schema_via_browser,
@@ -74,6 +75,7 @@ from .feishu.product import (
     category_names_from_product,
     ensure_first,
     list_images,
+    list_unsupported_images,
     match_freight_id_from_options,
     normalize_attr_value,
     parse_freight_template_list,
@@ -92,6 +94,8 @@ from .product import (
     extract_schema_context,
     goods_category_from_resolve,
     list_category_property_defs,
+    schema_default_values,
+    schema_prefilled_properties,
 )
 from .size_ai import (
     analyze_size_info_from_image,
@@ -397,6 +401,12 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
                     )
                     continue
                 resolved.append({"value_id": option_id, "value_name": name})
+                # 选项 ID 命中但该属性本身支持自定义（diy_type=1）时，影刀包里
+                # 仍会带 ``diy_type``：如本色刀纸的 材质(3127) 提交
+                # ``{value_id:"0", value_name:"PE", diy_type:1}``。
+                # 少这个标记，后端会把 value_id=0 当成“空选项”而不是“自定义值”。
+                if definition.get("diy_type") not in (None, "", 0, "0", False):
+                    resolved[-1]["diy_type"] = definition["diy_type"]
                 continue
             # 对齐影刀成功包：枚举没有该项（如材质 PE）时新建属性。
             if supplied_id not in (None, "", "0"):
@@ -523,6 +533,25 @@ def _detail_image_paths(folder: Path, first, main_paths: list[Path]) -> list[Pat
 
 
 
+def _resolve_detail_prettify_uri(
+    product: dict[str, Any], schema_defaults: dict[str, Any]
+) -> str | None:
+    """取详情装修 token（``detail_prettify_uri``），没有就返回 None。
+
+    优先级：payload 显式 >>> getSchema 下发的 model 默认值。
+    知识点：抖店「装修详情」在提交体里是 ``detail_prettify_uri.value``，
+    形如 ``detail_prettify_<md5>_<rand>``；它和 ``description`` HTML 并存，
+    平台优先用装修产物渲染详情页，审核也按装修产物取图。
+    """
+    explicit = str(product.get("detail_prettify_uri") or "").strip()
+    if explicit:
+        return explicit
+    default = schema_defaults.get("detail_prettify_uri")
+    if isinstance(default, str) and default.strip():
+        return default.strip()
+    return None
+
+
 def _build_publish_sku_rows(skus, value_ids, spec_urls):
     """按规格项 ID 组 SKU，按规格名找已上传的图片，避免按图片顺序绑错。"""
     rows = []
@@ -536,6 +565,91 @@ def _build_publish_sku_rows(skus, value_ids, spec_urls):
             extra={"code": sku["code"]} if sku.get("code") else None,
         ))
     return rows
+
+
+# 影刀成功包（2026-12-14 本色刀纸 / 待产用品 1000005946）的 ``model`` 顶层键。
+# 用途：提交前自检——我们少发的键往往就是“审核不通过 / 数据异常”的根因，
+# 多发的键（如旧版 market_price）则可能触发额外的价格校验。
+YINGDAO_MODEL_KEYS: tuple[str, ...] = (
+    "after_sale",
+    "ai_spec_assistant",
+    "alli_promotion_plan_switch",
+    "area_stock_switcher",
+    "category_properties",
+    "delivery_delay_day",
+    "description",
+    "detail_prettify_uri",
+    "field_appeals",
+    "freight_id",
+    "goods_category",
+    "goods_category_appeal",
+    "interest_free_activity",
+    "interest_free_activity_id",
+    "interest_free_open",
+    "main_image_three_to_four",
+    "pickup_method",
+    "pic",
+    "presell_type",
+    "product_type",
+    "published_warning_alerts",
+    "qualification",
+    "reduce_type",
+    "reference_price_enable",
+    "short_product_name",
+    "sku_detail",
+    "spec_detail",
+    "start_sale_type",
+    "support_c_preview",
+    "title",
+    "title_prefix",
+    "title_suffix",
+    "title_use_brand_name",
+    "white_background_pic",
+)
+
+
+def _check_model_vs_yingdao(model: dict[str, Any], *, report: dict[str, Any]) -> None:
+    """把当前 model 顶层键与影刀基线对比，结果写进 report（不阻断提交）。
+
+    为什么不直接 raise：``detail_prettify_uri`` / ``interest_free_activity_id``
+    这类键依赖平台实时下发，拿不到时宁可少发也不能瞎填；用 warn 让人能看到
+    “本次和影刀包差在哪”，再去判断是不是审核失败原因。
+    """
+    present = set(model)
+    baseline = set(YINGDAO_MODEL_KEYS)
+    missing = [key for key in YINGDAO_MODEL_KEYS if key not in present]
+    extra = sorted(present - baseline)
+    report["model_diff"] = {"missing": missing, "extra": extra}
+    if missing:
+        report["warn"].append("与影刀包相比缺少 model 字段: " + "、".join(missing))
+    if extra:
+        report["warn"].append("影刀包没有的 model 字段: " + "、".join(extra))
+    if not missing and not extra:
+        report["ok"].append("model 顶层字段与影刀成功包完全一致")
+
+
+def _check_property_coverage(
+    schema_body: dict[str, Any],
+    category_properties: dict[str, Any] | None,
+    *,
+    report: dict[str, Any],
+) -> None:
+    """列出当前 schema 里“有定义但我们没提交”的属性名。
+
+    影刀会把手填属性 + 属性模版里的字段都带上；我们只吃 ``上架属性``，
+    所以这里能直接暴露“飞书漏填/字段名对不上”的属性，无需等审核回执。
+    """
+    filled = set((category_properties or {}).keys())
+    blank = [
+        item["label"]
+        for item in list_category_property_defs(schema_body)
+        if item.get("id") and item["label"] and item["id"] not in filled
+    ]
+    report["properties_blank"] = blank
+    if blank:
+        head = "、".join(blank[:12])
+        tail = f" 等 {len(blank)} 项" if len(blank) > 12 else ""
+        report["warn"].append(f"类目属性未提交: {head}{tail}")
 
 
 def _looks_like_sku_pic_unsupported(text: Any) -> bool:
@@ -679,6 +793,18 @@ def publish_product(
     folders = {**DEFAULT_FOLDERS, **(product.get("folders") or {})}
 
     asset = resolve_asset_dir(product, asset_dir)
+    if not (asset / folders["pc"]).is_dir():
+        # 传进来的可能是「上架文件夹」这类父目录，里面并存多个产品的同结构素材包。
+        # 必须按产品名收口；选不唯一就报错，绝不静默取第一个（会串素材）。
+        try:
+            asset = find_asset_root(
+                asset, folders["pc"], names=asset_name_hints(product)
+            )
+        except AssetError as exc:
+            report["block"].append(str(exc))
+            report["hint"] = "一次只保留一个产品的素材，或让外层目录名带上产品名"
+            dump_report(report, report_dir or ".")
+            return report
     report["asset_dir"] = str(asset)
     if not asset.is_dir():
         report["block"].append(f"素材目录不存在: {asset}")
@@ -856,8 +982,16 @@ def publish_product(
         product.get("主图首图_手机_路径"),
     )
     white = list_images(asset / folders["white"])
+    # 规格图**始终**写进 spec_values[].img_url（影刀成功包就是这样）；
+    # ``include_sku_pic`` 只控制要不要额外写 ``sku_detail.sku_pic``（部分类目 10013）。
+    # 早期实现把两者绑在一起，默认 False 时连 img_url 一起丢了 —— 提交包看起来
+    # 「规格没有图」，是审核侧能直接看到的差异。
+    # 详情首图对齐影刀：影刀 description 的第一张就是电脑主图首图。
+    # 单独调 pipeline（不经 prepare_product_assets）时 product 里没有
+    # ``详情首图_路径``，这里用电脑首图兜底，避免详情少一张。
+    detail_first = product.get("详情首图_路径") or (pc[0] if pc else None)
     detail = _detail_image_paths(
-        asset / folders["detail"], product.get("详情首图_路径"), [*pc, *phone],
+        asset / folders["detail"], detail_first, [*pc, *phone],
     )
     report["assets"] = {
         "pc": [p.name for p in pc],
@@ -865,6 +999,18 @@ def publish_product(
         "white": [p.name for p in white],
         "detail_n": len(detail),
     }
+    # 已知是图片但抖店不接受直传的后缀（webp/gif/…）：不阻断，但要让人看见
+    # 「提交包里到底少了哪几张图」，否则就像白底图莫名缺失。
+    unsupported: list[str] = []
+    for key in ("pc", "phone", "white", "detail", "spec"):
+        for path in list_unsupported_images(asset / folders[key]):
+            unsupported.append(f"{folders[key]}/{path.name}")
+    if unsupported:
+        report["assets"]["unsupported"] = unsupported
+        report["warn"].append(
+            "以下图片后缀不支持上传（仅 jpg/jpeg/png），已忽略: "
+            + "、".join(unsupported)
+        )
     if len(pc) < 3:
         report["block"].append(
             f"电脑主图不足 3 张（{len(pc)}）dir={asset / folders['pc']}"
@@ -906,6 +1052,16 @@ def publish_product(
             report["block"].append(f"规格名重复，无法对应规格图：{'、'.join(duplicates)}")
             dump_report(report, out_dir)
             return report
+
+    # 规格图「目录里有图但没绑上」是静默失败：提交包只是少 img_url。
+    # 绑定已做同名 + 规范化两轮（全角/半角括号、空格、大小写），仍没绑上就提示。
+    if spec_files:
+        unmatched = [str(s["name"]) for s in skus if not s.get("_spec_path")]
+        if unmatched:
+            report["warn"].append(
+                "以下规格未绑定规格图（需与「规格图」目录内文件名一致）: "
+                + "、".join(unmatched)
+            )
 
     # 直接提供的 SKU 可指向目录之外的规格图，这些图片也必须经过相同门禁。
     checked_specs = {path.resolve() for path in spec_files}
@@ -1166,6 +1322,25 @@ def publish_product(
         return report
     if category_properties:
         report["ok"].append(f"类目属性已按当前 schema 核对 {len(category_properties)} 项")
+    # ---- 4.5) 补平台预填属性（对齐影刀“整表单提交”）----
+    # 飞书只给业务属性；平台在 getSchema 里还会下发预填的重点属性
+    # （手口专用/棉柔亲肤/无护翼 等）。影刀是照抄表单当前值提交的，
+    # 我们若只发飞书映射出来的子集，审核侧会按“重点属性缺失”判数据异常。
+    # 冲突时以飞书/调用方显式值为准，预填只补空白位。
+    prefilled = schema_prefilled_properties(schema_body)
+    schema_pids = {item["id"] for item in list_category_property_defs(schema_body)}
+    adopted: dict[str, Any] = {}
+    for pid, rows in prefilled.items():
+        if pid in category_properties or pid not in schema_pids:
+            # 已有显式值优先；schema 里已无该属性定义（类目改版残留）别硬塞。
+            continue
+        category_properties[pid] = rows
+        adopted[pid] = rows
+    if adopted:
+        report["ok"].append(
+            f"已补平台预填属性 {len(adopted)} 项: " + "、".join(sorted(adopted))
+        )
+    _check_property_coverage(schema_body, category_properties, report=report)
 
     # ---- 5) model ----
     if not skus:
@@ -1173,14 +1348,16 @@ def publish_product(
         dump_report(report, out_dir)
         return report
 
-    sku_images = uploaded.get("spec_pics", {}) if include_sku_pic else {}
-    # 影刀成功包把规格图放在 spec_values.img_url，sku_detail 不带 sku_pic。
+    # 规格图写 spec_values.img_url（影刀成功包即如此）；sku_pic 默认不写（防 10013）。
+    sku_images = uploaded.get("spec_pics", {}) or {}
     spec_detail, value_ids = build_spec_detail(
         spec_name=_spec_name_from_product(product, skus),
         values=[str(s["name"]) for s in skus],
         value_images=sku_images,
     )
-    sku_rows = _build_publish_sku_rows(skus, value_ids, {})
+    sku_rows = _build_publish_sku_rows(
+        skus, value_ids, sku_images if include_sku_pic else {}
+    )
     if sku_images:
         report["ok"].append(f"已按规格绑定 {len(sku_images)} 张规格图（spec_values.img_url）")
 
@@ -1215,6 +1392,26 @@ def publish_product(
         if isinstance(product.get("size_info"), dict):
             model_extra["size_info"] = product["size_info"]
 
+    # getSchema 下发的 model 默认值：发布页 JS 就是拿这些值初始化表单的，
+    # 所以它比我们硬编码的默认值更贴近影刀实际提交（如 reduce_type）。
+    schema_defaults = schema_default_values(schema_body)
+
+    def _schema_default(field: str, fallback: Any) -> Any:
+        """取 getSchema 默认值，空值/占位符不算数。"""
+        value = schema_defaults.get(field)
+        if value in (None, "", [], {}, 0, "0"):
+            return fallback
+        return value
+
+    # 免息活动模板：getSchema 里常带 ``{activity_template_id: "IFA..."}``；
+    # 影刀原样回传，我们也只在拿到真实模板 ID 时提交（否则宁缺勿错）。
+    interest_free_id = ""
+    raw_ifa = _schema_default("interest_free_activity_id", {})
+    if isinstance(raw_ifa, dict):
+        interest_free_id = str(raw_ifa.get("activity_template_id") or "").strip()
+    elif isinstance(raw_ifa, str):
+        interest_free_id = raw_ifa.strip()
+
     model = build_publish_model(
         goods_category=goods_cat,
         title=title,
@@ -1223,6 +1420,8 @@ def publish_product(
         stock=int(skus[0].get("stock") or 0),
         freight_id=freight_id,
         market_price=market_price,
+        # 市场价默认不发（对齐影刀）；需要时 payload 里传 send_market_price=true。
+        include_market_price=bool(product.get("send_market_price")),
         # 影刀成功包写 short_product_name；飞书常放在「产品简称__」，本类目未必有「产品名称」。
         short_product_name=_attr_text(
             product, "产品短标题", "short_name", "产品简称__", "产品简称"
@@ -1232,16 +1431,26 @@ def publish_product(
         white_background_pic_urls=uploaded.get("white_background_pic"),
         description_image_urls=uploaded.get("description"),
         category_properties=category_properties or None,
+        # 装修 token：影刀包里 description(HTML) 与 detail_prettify_uri **同时**提交；
+        # 只发 HTML 时平台按“未装修详情”审核，图片 OCR 与属性冲突更容易被判异常。
+        # 拿不到 token 就别编造，交给 model 自检 warn 出来。
+        detail_prettify_uri=_resolve_detail_prettify_uri(product, schema_defaults),
         spec_detail=spec_detail,
         sku_detail=sku_rows,
         delivery_delay_day=str(
             product.get("delivery_delay_day")
             or product.get("发货时效")
-            or "1"
+            or _schema_default("delivery_delay_day", "2")
         ),
+        # 影刀包 reduce_type="2"；旧实现默认 "1" 是早期抓包残留。
+        reduce_type=str(_schema_default("reduce_type", "2")),
+        support_c_preview=bool(_schema_default("support_c_preview", True)),
+        interest_free_activity_id=interest_free_id or None,
         wrap_values=True,
         extra=model_extra,
     )
+    report["model_keys"] = sorted(model.keys())
+    _check_model_vs_yingdao(model, report=report)
 
     # ---- 5.5) 仅尺码图 → AI 图析回填 size_info* ----
     size_img = uploaded.get("size_info_template_img") or resolve_size_image_url(

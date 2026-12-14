@@ -403,22 +403,45 @@ class DoudianFeishuLoader:
         )[0]
 
     def ensure_product_attrs(self, product: dict[str, Any]) -> dict[str, Any]:
-        """无 ``上架属性`` 时按属性模版表链接现查（对照 process47）。"""
+        """按属性模版表链接现查，并**合并**进已有 ``上架属性``（对照 process47）。
+
+        为什么要合并而不是“有就跳过”
+        --------------------------
+        影刀 process47 是“属性模版 record + 上架商品 record 一起用”：
+        模版里补的是该类目的固定属性（如 手口专用/棉柔亲肤/无护翼/滋润），
+        商品表里补的是这条链接的个性值。早期实现写成
+        ``if 上架属性: return``，导致只要商品表填了属性就完全不读模版，
+        模版里那几项固定属性被整块丢掉——提交出去就是个“属性不全”的包。
+
+        冲突时以调用方/商品表为准（``dict.update`` 右侧覆盖），
+        因为个性值比模版默认值更可信。
+        """
         attrs = product.get("上架属性")
-        if isinstance(attrs, dict) and attrs:
+        if attrs is not None and not isinstance(attrs, dict):
+            # 交给 pipeline 报错（上架属性必须是对象），这里不擅自改写。
             return product
+        base = dict(attrs or {})
         if not product.get("属性模版表"):
-            raise FeishuLoadError(
-                "缺少上架属性，且无「属性模版表」链接可查"
-            )
+            if base:
+                return product
+            raise FeishuLoadError("缺少上架属性，且无「属性模版表」链接可查")
         attr_map = self.load_attr_template(product)
         attr_name = str(product.get("属性模版名称") or "").strip()
         if isinstance(product.get("属性模版名称"), list):
             attr_name = str(get_text(product.get("属性模版名称")) or "")
         if not attr_name or attr_name not in attr_map:
+            # 已有上架属性时模版名对不上不致命：保留商品表的值继续跑。
+            if base:
+                return product
             raise FeishuLoadError(f"找不到属性模版: {attr_name!r}")
         product["属性模版名称"] = attr_name
-        product["上架属性"] = attr_map[attr_name]
+        merged = dict(attr_map[attr_name])
+        merged.update(base)
+        product["上架属性"] = merged
+        # 模版里补进来的字段名另存一份，便于排查“哪些属性来自模版”。
+        product["属性模版字段"] = sorted(
+            key for key in attr_map[attr_name] if key not in base
+        )
         return product
 
     def ensure_product_for_publish(
