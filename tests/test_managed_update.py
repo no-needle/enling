@@ -95,6 +95,75 @@ def test_update_drains_and_verifies_worker_after_server_restart(tmp_path, monkey
         assert client.get(address, headers=headers).json()["task_id"] == second["task_id"]
 
 
+def test_idle_workers_update_in_parallel_while_another_worker_runs(tmp_path, monkeypatch):
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    monkeypatch.setenv("TASKHUB_TOKEN", "test-gateway")
+    headers = {"X-Auth-Token": "test-gateway"}
+    with TestClient(create_app(db_path=tmp_path / "hub.db")) as client:
+        db = client.app.state.db
+        with db.lock:
+            task = store.create_dispatch_task(db.conn, job="doudian_publish")
+            batch = update.start(
+                db.conn, None, {
+                    "worker-a": {"path": "repo", "service": "restart"},
+                    "worker-b": {"path": "repo", "service": "restart"},
+                    "worker-c": {"path": "repo", "service": "restart"},
+                },
+                scope="worker",
+            )["batch"]
+            coordinator = update.Coordinator()
+            coordinator.tick(db)
+            assert update.read(db.conn)["phase"] == "workers"
+        url = "/dispatch/next?timeout=0&device_id="
+        assert client.get(url + "worker-b", headers=headers).json()["task_id"] == task["task_id"]
+
+        with db.lock:
+            report = SimpleNamespace(batch="", report="", error="", boot="old", version="", target="a" * 40)
+            assert not update.worker_poll(db.conn, "worker-b", report)
+            assert update.worker_poll(db.conn, "worker-a", report)["action"] == "prepare"
+            assert update.worker_poll(db.conn, "worker-c", report)["action"] == "prepare"
+            assert update.paused(db.conn, "worker-a")
+            assert update.paused(db.conn, "worker-c")
+            assert not update.paused(db.conn, "worker-b")
+            report.batch, report.report = batch, "prepared"
+            update.worker_poll(db.conn, "worker-a", report)
+            coordinator.tick(db)
+            report.report = "restarting"
+            update.worker_poll(db.conn, "worker-a", report)
+            report.batch, report.report, report.boot = "", "", "new"
+            report.version = "a" * 40
+            update.worker_poll(db.conn, "worker-a", report)
+            coordinator.tick(db)
+            assert update.read(db.conn)["phase"] == "workers"
+            assert not update.paused(db.conn, "worker-a")
+
+
+def test_daily_server_update_triggers_once_after_agent_is_ready(tmp_path, monkeypatch):
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    monkeypatch.setattr(update, "deployment_mode", lambda: "docker")
+    clock = SimpleNamespace(now=lambda tz: SimpleNamespace(
+        strftime=lambda fmt: "03:00", date=lambda: SimpleNamespace(isoformat=lambda: "2026-12-14"),
+    ))
+    monkeypatch.setattr(update, "datetime", clock)
+    with TestClient(create_app(db_path=tmp_path / "hub.db")) as client:
+        db = client.app.state.db
+        with db.lock:
+            update.save(db.conn, {"schedule": {"enabled": True, "time": "03:00", "mode": "docker"}})
+            coordinator = update.Coordinator()
+            coordinator.tick(db)
+            assert not update.paused(db.conn)
+            coordinator.tick(db, docker_ready=True)
+            state = update.read(db.conn)
+            assert state["scope"] == "server"
+            assert state["workers"] == {}
+            assert update.paused(db.conn)
+            assert state["schedule"]["last_started"] == "2026-12-14"
+            update.phase(state, "complete")
+            update.save(db.conn, state)
+            coordinator.tick(db, docker_ready=True)
+            assert update.read(db.conn)["phase"] == "complete"
+
+
 def test_docker_update_waits_for_host_deploy_and_fresh_worker_report(tmp_path, monkeypatch):
     """网关重启后仍关闭领单，直到宿主机和选中 Worker 均确认目标版本。"""
     monkeypatch.setenv("TASKHUB_SEED", "0")

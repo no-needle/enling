@@ -30,10 +30,11 @@ worker = APIRouter(prefix="/api/managed-update", dependencies=[Depends(require_t
 
 class LocalTarget(BaseModel):
     path: str = Field(min_length=1, max_length=1024)
-    service: str = Field(min_length=1, max_length=256)
+    service: str = Field(default="", max_length=256)
 
 
 class UpdateRequest(BaseModel):
+    scope: Literal["legacy", "server", "worker"] = "legacy"
     server: LocalTarget | None = None
     workers: dict[str, LocalTarget] = Field(max_length=100)
 
@@ -44,7 +45,14 @@ class WorkerPoll(BaseModel):
     version: str = Field(max_length=64)
     batch: str = Field(default="", max_length=64)
     report: str = Field(default="", max_length=32)
+    target: str = Field(default="", max_length=40)
     error: str = Field(default="", max_length=512)
+
+
+class ServerSchedule(BaseModel):
+    enabled: bool
+    time: str = Field(default="03:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+    server: LocalTarget | None = None
 
 
 class DockerPoll(BaseModel):
@@ -82,8 +90,12 @@ def status(request: Request):
         state = update.read(db.conn)
         if state:
             state["running_tasks"] = update.running(db.conn)
+            if state.get("scope") == "worker":
+                state["running_tasks"] = [
+                    task for task in state["running_tasks"] if task["consumer"] in state["workers"]
+                ]
             devices = {item["device_id"]: item for item in catalog.list_devices(db.conn)}
-            for key, item in state["workers"].items():
+            for key, item in state.get("workers", {}).items():
                 item["online"] = devices.get(key, {}).get("rpa_online", False)
                 item["agent_online"] = time.time() - item.get("last_seen", 0) < 60
         state["deployment_mode"] = update.deployment_mode()
@@ -93,22 +105,49 @@ def status(request: Request):
     return state
 
 
+@admin.post("/schedule")
+def save_schedule(request: Request, body: ServerSchedule):
+    mode = update.deployment_mode()
+    if body.enabled and mode == "disabled":
+        raise HTTPException(400, "Server 未启用托管更新")
+    if body.enabled and mode == "windows" and not body.server:
+        raise HTTPException(400, "请填写 Server 代码目录")
+    db = request.app.state.db
+    with db.lock:
+        state = update.read(db.conn)
+        state["schedule"] = {
+            "enabled": body.enabled,
+            "time": body.time,
+            "mode": mode,
+            "server": {"path": body.server.path} if mode == "windows" and body.server else None,
+            "last_started": state.get("schedule", {}).get("last_started"),
+        }
+        update.save(db.conn, state)
+    return status(request)
+
+
 @admin.post("")
 def start(request: Request, body: UpdateRequest):
     mode = update.deployment_mode()
-    if mode == "disabled":
+    if body.scope == "worker":
+        if body.server is not None or not body.workers:
+            raise HTTPException(400, "请选择至少一台 Worker")
+    elif body.scope == "server" and body.workers:
+        raise HTTPException(400, "Server 更新不能同时选择 Worker")
+    if body.scope != "worker" and mode == "disabled":
         raise HTTPException(400, "Server 未启用托管更新")
-    if mode == "docker":
+    if body.scope != "worker" and mode == "docker":
         if body.server is not None:
             raise HTTPException(400, "Docker Server 的代码目录和 Compose 由宿主机配置")
         if not update.docker_revision():
             raise HTTPException(409, "当前镜像没有 Git 版本标识，请先部署带版本的镜像")
         if not _docker_agent_online(request.app):
             raise HTTPException(409, "Docker 宿主机更新代理未在线")
-    else:
+    elif body.scope != "worker":
         service = os.getenv("TASKHUB_UPDATE_RESTART_TASK", "").strip()
-        if body.server is None or body.server.service != service:
-            raise HTTPException(400, "Server 重启计划任务与本机配置不一致")
+        if body.server is None:
+            raise HTTPException(400, "请填写 Server 代码目录")
+        body.server.service = service
     unregistered = set(body.workers) - {key for key, value in _keys().items() if isinstance(value, str) and len(value) >= 24}
     if unregistered:
         raise HTTPException(400, f"设备未配置独立更新密钥：{'、'.join(sorted(unregistered))}")
@@ -123,6 +162,7 @@ def start(request: Request, body: UpdateRequest):
                 body.server.model_dump() if body.server else None,
                 {key: value.model_dump() for key, value in body.workers.items()},
                 mode=mode,
+                scope=body.scope,
             )
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -136,7 +176,12 @@ def retry(request: Request):
         if state.get("phase") != "blocked":
             raise HTTPException(409, "当前阶段不可重试")
         resume = state.get("resume_phase", "workers")
-        if resume == "verify":
+        if state.get("scope") == "worker":
+            for item in state["workers"].values():
+                if item["status"] == "失败":
+                    item.update(status="等待", error="")
+                    item.pop("update_started", None)
+        elif resume == "verify":
             for item in state["workers"].values():
                 if item.get("reported_version") and item["reported_version"] != state["target"]:
                     item.update(status="已检查", boot=item.get("reported_boot"), error="")

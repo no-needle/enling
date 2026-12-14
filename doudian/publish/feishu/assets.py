@@ -7,7 +7,18 @@
 2. 若关联缺失/无效：回退商品表「其他图片」附件 zip（兼容无选择素材的单）
 3. 再不行：回退「素材附件」字段 zip
 4. ``FeishuMediaClient.download_file`` 落盘 → 解压 → 找资料根
-5. 电脑和手机首图取素材目录排序第一张
+   5. 电脑和手机首图取素材目录排序第一张（数字感知，``2.jpg`` 在 ``10.jpg`` 前）
+
+多产品共存约定（2026-12 加固）
+----------------------------
+上架工作目录（默认桌面 ``上架文件夹``）里可能同时躺着多个产品的素材包，
+结构完全一样、只差目录名。因此：
+
+- **每个产品独占子目录** ``work/<产品名或zip名>/``，``clear_dir`` 只清自己那份，
+  绝不整目录清空（早期实现会删掉别的产品的包）；
+- ``find_asset_root`` 遇到多个同结构候选时，按 ``asset_name_hints(product)``
+  （销售产品 / 选择素材 / 链接编号 / zip 名）选中本产品；选不唯一就报错，
+  **不允许**「取第一个」——素材串包比报错更难查。
 
 rar：本仓一期不强制依赖 rarfile；遇到 .rar 抛明确错误，提示先转 zip。
 """
@@ -39,7 +50,11 @@ from common.feishu import BitableClient, FeishuApiError, FeishuMediaClient
 from common.runlog import get_logger
 
 from .load import build_bitable_client
-from .product import DEFAULT_FOLDERS, list_images
+from .product import (
+    DEFAULT_FOLDERS,
+    list_images,
+    normalize_asset_name,
+)
 
 
 class AssetError(Exception):
@@ -50,15 +65,130 @@ def _env(name: str, default: str = "") -> str:
     return (os.getenv(name, default) or "").strip()
 
 
-def find_asset_root(base: Path, marker: str = "电脑端主图-其他素材") -> Path:
-    """在 base 下递归找含 marker 子目录的父路径。"""
+def _first_text(value: Any) -> str:
+    """飞书字段 → 第一个文本值（兼容 str / list[dict{text}]）。"""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        for key in ("text", "name", "value"):
+            if value.get(key):
+                return str(value[key]).strip()
+        return ""
+    if isinstance(value, list):
+        for item in value:
+            text = _first_text(item)
+            if text:
+                return text
+    return ""
+
+
+def asset_name_hints(
+    product: dict[str, Any], archive_name: str = ""
+) -> list[str]:
+    """收集「可能是素材包目录名」的线索，用于多产品共存时定位本次的包。
+
+    来源优先级：``销售产品`` > ``选择素材`` 文本 > ``链接编号`` > zip 名。
+    用途见 :func:`find_asset_root`：同一个上架文件夹里放多个产品的同结构
+    素材包时，必须靠这些名字才能选对，否则会静默串包（拿别人的图去上架）。
+    """
+    hints: list[str] = []
+    for key in ("销售产品", "选择素材", "链接编号", "商品名称"):
+        text = _first_text(product.get(key))
+        if text:
+            hints.append(text)
+    if archive_name:
+        hints.append(Path(str(archive_name)).stem)
+    # 去重（按规范化形式判重），保持出现顺序
+    out: list[str] = []
+    seen: set[str] = set()
+    for hint in hints:
+        norm = normalize_asset_name(hint)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        out.append(hint)
+    return out
+
+
+def _root_matches(root: Path, base: Path, normalized_names: list[str]) -> bool:
+    """候选素材根是否命中某个产品名（比较相对路径的每一段目录名）。"""
+    try:
+        parts = root.resolve().relative_to(base.resolve()).parts
+    except ValueError:
+        parts = (root.name,)
+    for part in parts:
+        norm_part = normalize_asset_name(part)
+        for name in normalized_names:
+            if not norm_part or not name:
+                continue
+            if norm_part == name or (len(name) >= 2 and name in norm_part):
+                return True
+    return False
+
+
+def find_asset_root(
+    base: Path,
+    marker: str = DEFAULT_FOLDERS["pc"],
+    *,
+    names: list[str] | tuple[str, ...] | None = None,
+) -> Path:
+    """在 base 下找含 ``marker`` 子目录的素材根。
+
+    多个候选时**必须**靠 ``names`` 决定（``asset_name_hints`` 产出）：
+
+    - 命中唯一 → 返回它；
+    - 命中多个 / 一个都没命中 → 抛 :class:`AssetError` 并列出候选。
+
+    为什么不沿用「取 os.walk 第一个」
+    ------------------------------
+    实测：目录里同时放「本色刀纸」「会阴冲洗器」两个同结构素材包时，
+    ``os.walk`` 的顺序会让本产品拿到**另一个产品**的素材根，且不报错——
+    上架出去就是串图串规格。素材错投比报错更难排查，所以宁可停下来。
+    """
     base = Path(base)
+    candidates: list[Path] = []
     if (base / marker).is_dir():
-        return base
-    for root, dirs, _files in os.walk(base):
-        if marker in dirs:
-            return Path(root)
-    raise AssetError(f"未找到含 {marker!r} 的素材目录，搜索根={base}")
+        candidates.append(base)
+    else:
+        for root, dirs, _files in os.walk(base):
+            if marker in dirs:
+                candidates.append(Path(root))
+    uniq: dict[Path, Path] = {}
+    for candidate in candidates:
+        uniq[candidate.resolve()] = candidate
+    # 排序只为「同目录树多次调用顺序稳定」，不代表优先级。
+    found = sorted(uniq.values(), key=lambda p: str(p).casefold())
+    if not found:
+        raise AssetError(f"未找到含 {marker!r} 的素材目录，搜索根={base}")
+    if len(found) == 1:
+        return found[0]
+
+    normalized = [normalize_asset_name(text) for text in (names or []) if str(text).strip()]
+    normalized = [text for text in normalized if text]
+    shown = [str(path) for path in found]
+    if normalized:
+        matched = [path for path in found if _root_matches(path, base, normalized)]
+        if len(matched) == 1:
+            return matched[0]
+        if len(matched) > 1:
+            raise AssetError(
+                f"素材根不唯一：候选 {shown} 都与产品名 {list(names or [])} 相符，"
+                "请一次只放一个产品的素材，或清理重复目录"
+            )
+    raise AssetError(
+        f"素材根不唯一：{base} 下有 {len(found)} 个同结构素材包 {shown}，"
+        f"但产品名 {list(names or [])} 一个都没匹配上。"
+        "请确认目录名含产品名，或一次只保留一个产品的素材"
+    )
+
+
+def _safe_dir_name(text: str, fallback: str = "assets") -> str:
+    """把产品名/zip 名变成安全的 Windows 目录名。"""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(text or ""))
+    cleaned = cleaned.strip().strip(".").strip()
+    if not cleaned:
+        return fallback
+    return cleaned[:60]
 
 
 def clear_dir(path: Path) -> None:
@@ -151,13 +281,19 @@ def unzip_archive(archive: Path, dest: Path) -> Path:
 
 
 def resolve_existing_asset_root(product: dict[str, Any]) -> Path | None:
-    """若商品里已有本地素材路径且有效，直接返回资料根；否则 None。"""
+    """若商品里已有本地素材路径且有效，直接返回资料根；否则 None。
+
+    多产品共存时用 ``asset_name_hints`` 选中本产品那一份；选不唯一就当作
+    「没有可复用素材」返回 None（交给正常下载流程，避免用错包）。
+    """
     raw = product.get("资料文件夹地址") or product.get("asset_dir")
     if raw:
         p = Path(str(raw))
         if p.is_dir():
             try:
-                return find_asset_root(p, DEFAULT_FOLDERS["pc"])
+                return find_asset_root(
+                    p, DEFAULT_FOLDERS["pc"], names=asset_name_hints(product)
+                )
             except AssetError:
                 if (p / DEFAULT_FOLDERS["pc"]).is_dir():
                     return p
@@ -234,20 +370,18 @@ def _fill_first_pic_paths(
     product: dict[str, Any],
     root: Path,
 ) -> None:
-    """从素材目录选主图，详情首图复用电脑主图的第一张。"""
+    """从素材目录选主图，详情首图复用电脑主图的第一张。
+
+    ``list_images`` 已按数字感知排序（``2.jpg`` 在 ``10.jpg`` 前），
+    所以「第一张」直接取列表首项即可，不需要再单独排一次。
+    """
     pc_dir = root / DEFAULT_FOLDERS["pc"]
     phone_dir = root / DEFAULT_FOLDERS["phone"]
 
-    def _first_image(folder: Path) -> Path | None:
-        # 用数字顺序处理运营命名，例如 2.jpg 排在 10.jpg 前。
-        def order(path: Path) -> tuple:
-            pieces = re.split(r"([0-9]+)", path.name.casefold())
-            return tuple(int(piece) if index % 2 else piece for index, piece in enumerate(pieces)), path.name
-
-        return min(list_images(folder), key=order, default=None)
-
-    pc_path = _first_image(pc_dir)
-    phone_path = _first_image(phone_dir)
+    pc_list = list_images(pc_dir)
+    phone_list = list_images(phone_dir)
+    pc_path = pc_list[0] if pc_list else None
+    phone_path = phone_list[0] if phone_list else None
     product["主图首图_电脑_路径"] = str(pc_path) if pc_path else ""
     product["主图首图_手机_路径"] = str(phone_path) if phone_path else ""
     product["详情首图_路径"] = product["主图首图_电脑_路径"]
@@ -363,7 +497,7 @@ def prepare_product_assets(
         or _env("DOUDIAN_ASSET_DIR")
         or (Path.home() / "Desktop" / "上架文件夹")
     )
-    clear_dir(work)
+    work.mkdir(parents=True, exist_ok=True)
 
     att, source = resolve_material_zip_attachment(
         product,
@@ -376,25 +510,35 @@ def prepare_product_assets(
     extra_url = _attachment_extra_url(att)
     name = str(att.get("name") or "material.zip")
 
+    # 每个产品独占一个子目录，**只清自己的**：
+    # 早期实现是 ``clear_dir(work)`` 清空整个上架文件夹——只要目录里还放着
+    # 另一个产品的同结构素材包（或两台 worker 共用 DOUDIAN_ASSET_DIR），
+    # 就会被整块删掉，而且删的是「上次跑过的别人的素材」。
+    hints = asset_name_hints(product, name)
+    run_dir = work / _safe_dir_name(hints[0] if hints else Path(name).stem)
+    clear_dir(run_dir)
+
     get_logger("doudian.publish.assets").info(
-        "步骤:下载素材zip source=%s name=%s",
+        "步骤:下载素材zip source=%s name=%s dir=%s",
         source,
         name,
+        run_dir,
     )
 
-    archive_path = work / name
+    archive_path = run_dir / name
     try:
         media.download_file(file_token, archive_path, extra_url=extra_url)
     except FeishuApiError as exc:
         raise AssetError(f"下载素材失败({source}): {exc}") from exc
 
-    extracted = unzip_archive(archive_path, work)
+    extracted = unzip_archive(archive_path, run_dir)
     try:
         archive_path.unlink(missing_ok=True)
     except OSError:
         pass
 
-    root = find_asset_root(extracted, DEFAULT_FOLDERS["pc"])
+    # run_dir 内只会有一个产品的包；多候选时仍按产品名收口。
+    root = find_asset_root(extracted, DEFAULT_FOLDERS["pc"], names=hints)
     # 第二步：解压后按素材目录选首图
     _fill_first_pic_paths(product, root)
     return root

@@ -44,7 +44,7 @@ async def dispatch_next(
 
     def claim():
         with db.lock:
-            return None if managed_update.paused(db.conn) else store.take_dispatch_task(db.conn, device_id=device_id)
+            return None if managed_update.paused(db.conn, device_id) else store.take_dispatch_task(db.conn, device_id=device_id)
 
     while True:
         generation = hub.queue_generation()

@@ -4,6 +4,8 @@
     <div class="toolbar">
       <el-button type="success" @click="openCreate">添加设备</el-button>
       <el-button @click="load">刷新</el-button>
+      <el-input v-model="search" clearable class="list-search"
+        aria-label="搜索设备" placeholder="搜索设备编号、名称、IP 或备注" />
       <ManagedUpdateDialog v-if="hasPerm('user:admin') && hasPerm('role:admin')" :devices="rows" />
     </div>
 
@@ -12,7 +14,8 @@
       <el-radio-button value="cards">卡片</el-radio-button>
     </el-radio-group>
     <div v-if="deviceView === 'cards'" class="device-cards">
-      <el-card v-for="row in rows" :key="row.device_id">
+      <el-empty v-if="!pageRows.length && !loading" description="没有符合条件的设备" />
+      <el-card v-for="row in pageRows" :key="row.device_id">
         <button class="device-snapshot" type="button" :disabled="!canPreview(row)" @click="openDesktop(row)">
           <img v-if="snapshots[row.device_id]" :src="snapshots[row.device_id]" alt="远程桌面快照">
           <span v-else>{{ canPreview(row) ? '等待桌面快照' : '远程桌面不可用' }}</span>
@@ -23,8 +26,8 @@
     </div>
     <iframe v-if="snapshotUrl" ref="snapshotFrame" :src="snapshotUrl" class="snapshot-capture"
       title="获取设备快照" tabindex="-1" aria-hidden="true" referrerpolicy="no-referrer" @load="requestSnapshot" />
-    <el-table v-if="deviceView === 'list'" :data="rows" v-loading="loading" border stripe>
-      <el-table-column type="index" label="序号" width="70" align="center" />
+    <el-table v-if="deviceView === 'list'" :data="pageRows" v-loading="loading" border stripe>
+      <el-table-column type="index" :index="offset + 1" label="序号" width="70" align="center" />
       <el-table-column prop="device_id" label="device_id" min-width="120" />
       <el-table-column prop="display_name" label="显示名" width="140" />
       <el-table-column label="设备 IP" min-width="150" show-overflow-tooltip>
@@ -70,6 +73,8 @@
         </template>
       </el-table-column>
     </el-table>
+    <el-pagination class="list-pagination" v-model:current-page="page" v-model:page-size="pageSize"
+      :total="filteredRows.length" :page-sizes="[10, 20, 50, 100]" layout="total, sizes, prev, pager, next" />
 
     <el-dialog v-model="desktopVisible" :title="desktopTitle" :width="desktopLayout.width" top="3vh" destroy-on-close
       @close="closeDesktop">
@@ -126,7 +131,7 @@
 <script setup>
 defineOptions({ name: 'DevicesView' })
 
-import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { createDevice, deleteDevice, listDevices, openDeviceDesktop, updateDevice } from '../api'
 import { formatDateTime } from '../utils/datetime'
@@ -138,6 +143,22 @@ const saving = ref(false)
 const show = ref(false)
 const editing = ref(false)
 const rows = ref([])
+const search = ref('')
+const page = ref(1)
+const pageSize = ref(20)
+const filteredRows = computed(() => {
+  const keyword = search.value.trim().toLowerCase()
+  return rows.value.filter((row) =>
+    [row.device_id, row.display_name, row.ip_address, row.note]
+      .some((value) => String(value ?? '').toLowerCase().includes(keyword)))
+})
+const offset = computed(() => (page.value - 1) * pageSize.value)
+const pageRows = computed(() => filteredRows.value.slice(offset.value, offset.value + pageSize.value))
+// 搜索和切换每页条数时回到第一页，删除末页数据后回到有效页。
+watch([search, pageSize], () => { page.value = 1 })
+watch(() => filteredRows.value.length, (total) => {
+  page.value = Math.min(page.value, Math.max(1, Math.ceil(total / pageSize.value)))
+})
 const deviceView = ref('list')
 const snapshots = reactive(Object.create(null))
 const snapshotUrl = ref('')
@@ -175,7 +196,7 @@ async function refreshSnapshots() {
   if (snapshotRunning) return
   snapshotRunning = true
   try {
-    for (const row of rows.value.filter(canPreview)) {
+    for (const row of pageRows.value.filter(canPreview)) {
       if (!shouldCapture()) break
       try {
         const url = await openDeviceDesktop(row.device_id, { preview: true })
@@ -437,6 +458,8 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.list-search { width: min(100%, 280px); }
+.list-pagination { justify-content: flex-end; margin-top: 12px; flex-wrap: wrap; }
 .device-cards {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));

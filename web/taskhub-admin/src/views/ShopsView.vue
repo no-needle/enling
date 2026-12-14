@@ -3,10 +3,12 @@
     <el-form :inline="true" class="toolbar">
       <el-button type="success" @click="openCreateShop">添加店铺</el-button>
       <el-button @click="load">刷新</el-button>
+      <el-input v-model="search" clearable class="list-search"
+        aria-label="搜索店铺" placeholder="搜索店铺编号、名称、渠道或平台" />
     </el-form>
 
-    <el-table :data="rows" v-loading="loading" border stripe row-key="shop_key">
-      <el-table-column type="index" label="序号" width="70" align="center" />
+    <el-table :data="pageRows" v-loading="loading" border stripe row-key="shop_key">
+      <el-table-column type="index" :index="offset + 1" label="序号" width="70" align="center" />
       <el-table-column type="expand">
         <template #default="{ row }">
           <div class="accounts">
@@ -72,6 +74,8 @@
         </template>
       </el-table-column>
     </el-table>
+    <el-pagination class="list-pagination" v-model:current-page="page" v-model:page-size="pageSize"
+      :total="filteredRows.length" :page-sizes="[10, 20, 50, 100]" layout="total, sizes, prev, pager, next" />
 
     <el-dialog v-model="shopShow" :title="shopEditing ? '编辑店铺' : '添加店铺'" width="520px">
       <el-form label-width="100px">
@@ -161,7 +165,7 @@
 <script setup>
 defineOptions({ name: 'ShopsView' })
 
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   createAccount,
@@ -177,6 +181,22 @@ import {
 const loading = ref(false)
 const saving = ref(false)
 const rows = ref([])
+const search = ref('')
+const page = ref(1)
+const pageSize = ref(20)
+const filteredRows = computed(() => {
+  const keyword = search.value.trim().toLowerCase()
+  return rows.value.filter((row) =>
+    [row.shop_key, row.name, row.channel, row.platform]
+      .some((value) => String(value ?? '').toLowerCase().includes(keyword)))
+})
+const offset = computed(() => (page.value - 1) * pageSize.value)
+const pageRows = computed(() => filteredRows.value.slice(offset.value, offset.value + pageSize.value))
+// 搜索和切换每页条数时回到第一页，删除末页数据后回到有效页。
+watch([search, pageSize], () => { page.value = 1 })
+watch(() => filteredRows.value.length, (total) => {
+  page.value = Math.min(page.value, Math.max(1, Math.ceil(total / pageSize.value)))
+})
 const devices = ref([])
 const loadingDevices = ref(false)
 
@@ -379,6 +399,8 @@ onMounted(load)
 </script>
 
 <style scoped>
+.list-search { width: min(100%, 280px); }
+.list-pagination { justify-content: flex-end; margin-top: 12px; flex-wrap: wrap; }
 .toolbar {
   margin-bottom: 8px;
 }

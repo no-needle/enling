@@ -6,6 +6,8 @@ TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链
 
 ## 从哪里开始
 
+- **从空机器开始安装**见 [TaskHub 环境安装与部署](docs/TaskHub环境安装与部署.md)，包含设备 SSH 免密、GitHub SSH、Server 和 Worker 的安装验收。
+
 - **生产上线、数据服务、备份和恢复**见 [TaskHub 生产部署与运维](docs/TaskHub-Docker部署.md)。在 YFLMQ（`10.1.0.7`）的同一 Docker 引擎使用 `compose.existing-redis.yaml`，复用 `redis-net` 上的 `redis-copy`。远程 MySQL 搭配项目内 Redis 时使用 `compose.redis.yaml`。
 - **生产域名与内网穿透**见 [Nginx 转发配置示例](deploy/nginx/taskhub.waai.space.conf.example)。公网 Nginx 转发到 Docker Web 入口，Web 再转发管理 API、Worker 请求和 WebSocket。
 - **测试、开发和生产的配置**见 [开发与生产环境边界](docs/开发与生产环境边界.md)。

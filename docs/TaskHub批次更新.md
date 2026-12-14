@@ -16,6 +16,12 @@
 
 首次切换附加文件时，先结束正在进行的批次，再在独立维护窗口手工部署并验收。用部署所选的 Compose 文件执行 `config -q`、检查 `/health` 的 `revision`，并在 Server 容器运行 `python -m taskhub_server.check_redis` 验证实际 Redis 连接与订阅。启用 MeshCentral 时，先用当前发布提交启动并初始化 MeshCentral，再验证一台测试 Agent 的远程桌面。确认通过后，用同一组附加文件对应的参数启动或重启代理，再发起新的批次。恢复包包含应用镜像标记、原编排及其 `extends` 依赖，恢复时沿用原项目名、环境文件和附加文件列表。 [启动和验收命令](TaskHub-Docker部署.md#3-启动并验收生产栈) · [应用回滚命令](TaskHub-Docker部署.md#失败后怎么处理)
 
+## Server 定时更新
+
+在设备管理的「更新并重启」窗口启用「Server 定时更新」，选择每天的北京时间并保存。Windows Server 还需填写本机仓库目录。Docker Server 使用宿主机代理现有的仓库与 Compose 配置。
+
+Server 在所选时刻的一分钟内最多发起一次更新。已有更新批次或 Docker 代理未就绪时，当天错过的计划不会补跑。定时批次沿用暂停领单、排空和重启后的版本核验。发布分支已经是运行版本时，检查结束后恢复领单。关闭定时开关只影响后续触发。
+
 ## 接入 Windows Worker
 
 1. 在 Worker 上用运行 Scheduler 的账号验收 Git SSH。`origin` 使用 SSH 地址，该账号的私钥和已核验的 `known_hosts` 保存在本机。检查配置的发布分支可免交互访问。
@@ -36,7 +42,9 @@ schtasks.exe /Query /TN '\TaskHub\RestartWorker'
 
 使用具有 `user:admin` 和 `role:admin` 权限的管理端账号登录，在「设备管理 → 更新并重启」确认 Docker 宿主机代理在线且显示当前镜像的 Git 版本。选择 Worker 后，为每台设备填写 Scheduler 实际使用的仓库根目录和计划任务名称。弹窗可复用上一批配置，也可仅更新 Docker Server。Docker 宿主机工作区须干净，Worker 本地无冲突的改动可保留。Git 快进会覆盖 Worker 本地文件时，更新停止并报告该设备。
 
-Server 暂停两个本地队列的新领取，等待在跑任务结束。选中的 Worker 先更新和重启，随后宿主机重建 Server 与 Web。新 Server 连接同一个专用 MySQL 调度库恢复批次，在核验镜像及 Worker 运行版本后开放领单。每个调度库运行一个活动 Server。Worker 的 MySQL 业务库独立运行，Redis Pub/Sub 在 Server 重连后继续转发任务事件。
+选择「更新 Worker」时，可以选一台、多台或全选已启用设备。各设备在空闲时开始预检，多台可以同时更新。进入预检的设备暂停领取新任务，重启后的运行版本核验通过就恢复领单。首次使用前，Worker 需要先升级 Scheduler。后台填写代码目录，重启计划任务由 Windows 本机进程的 `TASKHUB_UPDATE_RESTART_TASK` 指定。
+
+选择「更新 Server」时，两个本地队列暂停新领取，等待运行中的任务结束。Docker 宿主机重建 Server 和 Web 后，新 Server 连接同一个专用 MySQL 调度库，核验运行版本后恢复领单。每个调度库运行一个活动 Server。Worker 的 MySQL 业务库独立运行，Redis Pub/Sub 在 Server 重连后继续转发任务事件。
 
 启用 MeshCentral 的环境仍由批次重建 `server web`，原 MeshCentral 容器继续运行。应用回滚沿用原 MeshCentral 附加文件和环境配置，恢复包用于重建 `server web`。MeshCentral 服务升级和数据恢复在独立维护窗口进行。 [MeshCentral 备份和恢复](TaskHub-Docker部署.md#迁移备份与恢复-meshcentral)
 

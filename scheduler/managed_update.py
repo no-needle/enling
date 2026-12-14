@@ -39,13 +39,15 @@ class UpdateAgent:
         if not command:
             return
         batch = command["batch"]
+        # 后台只指定代码目录，本机启动环境决定使用哪个重启任务。
+        config = {**command["config"], "service": os.getenv("TASKHUB_UPDATE_RESTART_TASK", "").strip()}
         try:
             if command["action"] == "prepare":
-                deploy_local.prepare(command["config"], command["target"])
-                self.feedback = {"batch": batch, "report": "prepared"}
+                target = deploy_local.prepare(config, command["target"])
+                self.feedback = {"batch": batch, "report": "prepared", "target": target}
             elif command["action"] == "apply":
-                deploy_local.apply(command["config"], command["target"])
+                deploy_local.apply(config, command["target"])
                 self._request(batch=batch, report="restarting")
-                deploy_local.restart(command["config"])
+                deploy_local.restart(config)
         except (RuntimeError, ValueError, OSError) as exc:
             self.feedback = {"batch": batch, "error": str(exc)[:512]}
