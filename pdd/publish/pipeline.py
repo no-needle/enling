@@ -2422,6 +2422,8 @@ def publish_from_task_params(
                 if detail_paths:
                     work_dir = Path(tempfile.mkdtemp(prefix="pdd-detail-fit-"))
                     fitted: list[str] = []
+                    converted = 0      # 真正转码成功的张数
+                    failed: list[str] = []
                     for index, local in enumerate(detail_paths):
                         src = Path(local)
                         if not src.is_file():
@@ -2431,11 +2433,13 @@ def publish_from_task_params(
                         try:
                             make_detail_thumb(src, out_path)
                             fitted.append(str(out_path))
+                            converted += 1
                         except Exception as exc:  # noqa: BLE001 — 转不了就用原图，让审核去说
                             logger.warning(
                                 "步骤:详情图转码失败（用原图）%s: %s", src.name, exc
                             )
                             fitted.append(local)
+                            failed.append(f"{src.name}: {exc}")
                     # 用转好的路径替换 raw_images 里对应的原图条目，顺序不变
                     replaced = 0
                     for old, new in zip(detail_paths, fitted):
@@ -2444,13 +2448,32 @@ def publish_from_task_params(
                             replaced += 1
                     # task["详情图"] 也要跟着换：后面 build_draft 要靠它对齐 URL 顺序
                     task["详情图"] = fitted
+                    # ``replaced`` 只说明「路径条目替换了几条」，**不代表转码成功**。
+                    # 早先一次 15 张全失败，报告仍写 replaced=15，看着像成功——
+                    # 现场就是这么被骗过去的。现在把 converted/failed 一起记上。
                     _step(
                         report,
                         "detail_fit",
                         count=len(fitted),
                         replaced=replaced,
+                        converted=converted,
+                        failed=len(failed),
                         dir=str(work_dir),
                     )
+                    if converted == 0 and detail_paths:
+                        # 一张都没转成，等于图全是超高原图，上架必被审核驳回。
+                        # 宁可在这里明确报出来，也别让下游白跑一趟上传。
+                        logger.error(
+                            "步骤:详情图转码全部失败 %d 张，原图将直接进 gallery 且很可能被"
+                            "「高度应 1500px 以内」驳回。首个原因：%s",
+                            len(detail_paths),
+                            failed[0] if failed else "未知",
+                        )
+                        raise PublishError(
+                            "详情图转码全部失败（%d 张），无法保证 gallery 尺寸合规。%s\n"
+                            "多半是图像库没装：pip install Pillow  然后重跑。"
+                            % (len(detail_paths), failed[0] if failed else "")
+                        )
             except Exception as exc:  # noqa: BLE001 — 整段失败就按原图走
                 logger.warning(
                     "步骤:详情图转码整段失败（按原图继续）%s: %s", type(exc).__name__, exc

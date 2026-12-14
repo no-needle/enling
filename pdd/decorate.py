@@ -87,8 +87,17 @@ class DecorationError(Exception):
 def image_size(target: str | Path) -> tuple[int, int]:
     """读图片真实宽高（``(width, height)``）。
 
-    先试 Pillow（只读文件头，快），没有再退 OpenCV；两条都拿不到就抛
-    :class:`DecorationError`——**不猜尺寸**，猜错前台占位高度会错。
+    三条路依次尝试：
+
+    1. **Pillow** —— 只读文件头，最快；
+    2. **OpenCV** —— requirements 里一直有，兜底；
+    3. **纯标准库解析文件头**（``image_prep.image_size_header``）——
+       JPEG 的 SOFn 段 / PNG 的 IHDR 段。
+
+    第 3 条是 2026-12-09 加的：测试机既没 Pillow 也没能用的 cv2，于是 15 张
+    详情图全部报「量不出图片宽高」被跳过，``decorationDetail`` 楼层一张都没
+    提交。读文件头只依赖标准库，任何环境都跑得通——**不猜尺寸**，猜错前台
+    占位高度会跟着错。
     """
     path = Path(target)
     if not path.is_file():
@@ -107,6 +116,13 @@ def image_size(target: str | Path) -> tuple[int, int]:
         if image is not None:
             height, width = image.shape[:2]
             return int(width), int(height)
+    except Exception:  # noqa: BLE001
+        pass
+    # 标准库兜底：JPEG/PNG 文件头里就有宽高，读几十字节即可
+    try:
+        from .image_prep import image_size_header
+
+        return image_size_header(path)
     except Exception:  # noqa: BLE001
         pass
     raise DecorationError(f"量不出图片宽高: {path}")

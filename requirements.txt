@@ -15,6 +15,12 @@ playwright>=1.40.0
 numpy>=1.26.0
 opencv-python-headless>=4.8.0
 
+# Pillow: 图片缩放与白底画布合成（pdd.image_prep 的详情图转码）。
+# 2026-12-09 补登记：早先只有 opencv，而 pdd 流程里用了 PIL 却没写进依赖，
+# 测试机直接报 No module named 'PIL'，15 张详情图全部转码失败、只能拿原图
+# 上架，随后被「高度应 1500px 以内」驳回。
+Pillow>=10.0.0
+
 # pymysql：MySQL 驱动，供 TaskHub 调度库和公共业务库使用。
 pymysql>=1.1.0
 

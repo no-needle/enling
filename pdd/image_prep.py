@@ -54,7 +54,65 @@ from common.runlog import get_logger
 
 logger = get_logger("pdd.image_prep")
 
+
+def image_size_header(path: str | Path) -> tuple[int, int]:
+    """**不依赖任何图像库**地读图片宽高，只解析文件头。
+
+    为什么需要
+    ----------
+    ``decorationDetail`` 的每个楼层都要带 ``width`` / ``height``（前端拿它算
+    占位高度）。早先只有 PIL → cv2 两条路，测试机两个库都没装，于是 15 张
+    详情图全部报「量不出图片宽高」被跳过，装修楼层一张都没提交 ——
+    而 ``gallery`` 里的原图又因为超高会被审核驳回，等于两头落空。
+
+    文件头里本来就有宽高：JPEG 在 SOF 段、PNG 在 IHDR 段，读几十字节就够，
+    比把整张图解码进内存快得多，也不占内存。
+
+    支持的格式：JPEG / PNG（素材包只会是这两种）。
+
+    :raises ValueError: 不是 JPEG/PNG，或文件被截断读不到 SOF/IHDR。
+    """
+    data = Path(path).read_bytes()
+
+    # ── PNG：8 字节签名 + IHDR（宽高是大端 uint32，紧跟在 8 字节长度/类型之后）
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        if len(data) < 24 or data[12:16] != b"IHDR":
+            raise ValueError("PNG 缺少 IHDR 段")
+        width = int.from_bytes(data[16:20], "big")
+        height = int.from_bytes(data[20:24], "big")
+        return width, height
+
+    # ── JPEG：逐段扫描，找到 SOFn（0xC0-0xCF，排除 C4/C8/CC 三个非 SOF 段）
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("不是 JPEG/PNG（文件头 %r）" % data[:4])
+
+    pos = 2
+    total = len(data)
+    while pos + 4 <= total:
+        if data[pos] != 0xFF:
+            pos += 1  # 段间可能有填充字节，向前挪一格继续找
+            continue
+        marker = data[pos + 1]
+        # 填充/无长度的标记：跳过
+        if marker in (0xFF, 0x01) or 0xD0 <= marker <= 0xD9:
+            pos += 2
+            continue
+        seg_len = int.from_bytes(data[pos + 2:pos + 4], "big")
+        if seg_len < 2:
+            raise ValueError("JPEG 段长度非法")
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            # SOFn 结构: FF Cn | len(2) | precision(1) | height(2) | width(2)
+            if pos + 9 > total:
+                raise ValueError("JPEG SOF 段被截断")
+            height = int.from_bytes(data[pos + 5:pos + 7], "big")
+            width = int.from_bytes(data[pos + 7:pos + 9], "big")
+            return width, height
+        pos += 2 + seg_len
+
+    raise ValueError("JPEG 里找不到 SOF 段（文件可能被截断）")
+
 __all__ = [
+    "image_size_header",
     "DETAIL_MIN_WIDTH",
     "DETAIL_MAX_WIDTH",
     "DETAIL_MAX_HEIGHT",
@@ -106,39 +164,88 @@ def make_detail_thumb(
 
     :return: ``{"path": str, "width": int, "height": int, "source_size": [w, h]}``
     """
-    # PIL 只在真正要处理图片时才导入：这个包不是所有 pdd 流程都要，
-    # 顶部无脑 import 会让没装 Pillow 的环境连模块都加载不了。
-    from PIL import Image
-
+    # 图像库是**延迟导入**的：不是所有 pdd 流程都要处理图片，顶部无脑 import
+    # 会让没装 Pillow 的环境连模块都加载不了。
+    #
+    # **兜底顺序 PIL → cv2**（2026-12-09 加）：``requirements.txt`` 里一直有
+    # ``opencv-python-headless``，但 Pillow 早先漏登记，测试机因此直接报
+    # ``No module named 'PIL'``，15 张详情图全部转码失败、只能拿原图上架。
+    # 两条都没有才真的抛错——此时错误信息要指名该装什么，而不是一句 ModuleNotFound。
     src = Path(source)
     dst = Path(target)
     if not src.is_file():
         raise FileNotFoundError("原图不存在: %s" % src)
 
-    with Image.open(src) as img:
-        # 统一成 RGB：PNG 带 alpha 直接贴到白底会变黑边，先铺白再转 RGB。
-        if img.mode in ("RGBA", "LA", "P"):
-            rgba = img.convert("RGBA")
-            base = Image.new("RGB", rgba.size, _BACKDROP)
-            base.paste(rgba, mask=rgba.split()[-1])
-            work = base
-        else:
-            work = img.convert("RGB")
-        src_w, src_h = work.size
+    try:
+        from PIL import Image
+    except ModuleNotFoundError:
+        Image = None  # type: ignore[assignment]
 
-        # thumbnail 原地等比缩放，取「不超过画布」的最大尺寸
-        thumb = work.copy()
-        thumb.thumbnail((max_width, max_height), Image.LANCZOS)
+    if Image is not None:
+        with Image.open(src) as img:
+            # 统一成 RGB：PNG 带 alpha 直接贴到白底会变黑边，先铺白再转 RGB。
+            if img.mode in ("RGBA", "LA", "P"):
+                rgba = img.convert("RGBA")
+                base = Image.new("RGB", rgba.size, _BACKDROP)
+                base.paste(rgba, mask=rgba.split()[-1])
+                work = base
+            else:
+                work = img.convert("RGB")
+            src_w, src_h = work.size
 
-        canvas = Image.new("RGB", (max_width, max_height), _BACKDROP)
-        offset = (
-            (max_width - thumb.width) // 2,
-            (max_height - thumb.height) // 2,
-        )
-        canvas.paste(thumb, offset)
+            # thumbnail 原地等比缩放，取「不超过画布」的最大尺寸
+            thumb = work.copy()
+            thumb.thumbnail((max_width, max_height), Image.LANCZOS)
+
+            canvas = Image.new("RGB", (max_width, max_height), _BACKDROP)
+            offset = (
+                (max_width - thumb.width) // 2,
+                (max_height - thumb.height) // 2,
+            )
+            canvas.paste(thumb, offset)
+
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            canvas.save(dst, format="JPEG", quality=90, optimize=True)
+    else:
+        # ── cv2 兜底 ──────────────────────────────────────────────
+        # cv2 的 resize 用 INTER_AREA（缩小时最平滑），语义和 PIL 的 LANCZOS 接近。
+        # 画布逻辑保持一致：等比缩到不超过画布，再居中贴到白底，不裁不拉。
+        try:
+            import cv2  # type: ignore[import-not-found]
+            import numpy as np  # type: ignore[import-not-found]
+        except ModuleNotFoundError as exc:
+            raise RuntimeError(
+                "详情图转码需要图像库，但 Pillow 和 OpenCV 都没装。"
+                "请执行：pip install Pillow  （或 pip install -r requirements.txt）"
+                f"  原始错误：{exc}"
+            ) from exc
+
+        raw = cv2.imread(str(src), cv2.IMREAD_UNCHANGED)
+        if raw is None:
+            raise ValueError(f"cv2 读不出图片: {src}")
+        # 带 alpha 的先铺白底，避免贴到白画布上出现黑边
+        if raw.ndim == 3 and raw.shape[2] == 4:
+            alpha = raw[:, :, 3:4].astype(np.float32) / 255.0
+            rgb = raw[:, :, :3].astype(np.float32)
+            backdrop = np.array(_BACKDROP, dtype=np.float32).reshape(1, 1, 3)
+            raw = (rgb * alpha + backdrop * (1.0 - alpha)).astype(np.uint8)
+        src_h, src_w = raw.shape[:2]
+
+        scale = min(max_width / src_w, max_height / src_h)
+        new_w = max(1, int(round(src_w * scale)))
+        new_h = max(1, int(round(src_h * scale)))
+        resized = cv2.resize(raw, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+        canvas = np.full((max_height, max_width, 3), _BACKDROP[0], dtype=np.uint8)
+        # _BACKDROP 是 RGB 三元组；cv2 的通道序是 BGR，写回时整体翻转即可
+        canvas[:, :] = np.array(_BACKDROP[::-1], dtype=np.uint8)
+        top = (max_height - new_h) // 2
+        left = (max_width - new_w) // 2
+        canvas[top:top + new_h, left:left + new_w] = resized
 
         dst.parent.mkdir(parents=True, exist_ok=True)
-        canvas.save(dst, format="JPEG", quality=90, optimize=True)
+        if not cv2.imwrite(str(dst), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 90]):
+            raise ValueError(f"cv2 写不出图片: {dst}")
 
     result = {
         "path": str(dst),
