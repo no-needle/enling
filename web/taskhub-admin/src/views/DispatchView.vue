@@ -68,6 +68,8 @@
       @selection-change="onSel"
     >
       <el-table-column type="selection" width="42" />
+      <!-- 分页请求的偏移量加上当前行位置，翻页后继续编号。 -->
+      <el-table-column type="index" :index="(page - 1) * pageSize + 1" label="序号" width="70" align="center" />
       <el-table-column prop="task_id" label="task_id" min-width="150" />
       <el-table-column label="关联任务" min-width="125">
         <template #default="{ row }">

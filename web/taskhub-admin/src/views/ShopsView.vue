@@ -6,6 +6,7 @@
     </el-form>
 
     <el-table :data="rows" v-loading="loading" border stripe row-key="shop_key">
+      <el-table-column type="index" label="序号" width="70" align="center" />
       <el-table-column type="expand">
         <template #default="{ row }">
           <div class="accounts">

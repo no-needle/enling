@@ -24,6 +24,7 @@
     <iframe v-if="snapshotUrl" ref="snapshotFrame" :src="snapshotUrl" class="snapshot-capture"
       title="获取设备快照" tabindex="-1" aria-hidden="true" referrerpolicy="no-referrer" @load="requestSnapshot" />
     <el-table v-if="deviceView === 'list'" :data="rows" v-loading="loading" border stripe>
+      <el-table-column type="index" label="序号" width="70" align="center" />
       <el-table-column prop="device_id" label="device_id" min-width="120" />
       <el-table-column prop="display_name" label="显示名" width="140" />
       <el-table-column label="设备 IP" min-width="150" show-overflow-tooltip>

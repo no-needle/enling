@@ -8,6 +8,7 @@
     </el-form>
 
     <el-table :data="rows" v-loading="loading" border stripe>
+      <el-table-column type="index" label="序号" width="70" align="center" />
       <el-table-column prop="job_name" label="job_name（脚本）" min-width="140" />
       <el-table-column prop="display_name" label="显示名" width="140" />
       <el-table-column prop="description" label="说明" min-width="180" show-overflow-tooltip />
