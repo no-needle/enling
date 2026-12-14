@@ -118,6 +118,10 @@ __all__ = [
     "DETAIL_MAX_HEIGHT",
     "detail_thumb_size_ok",
     "make_detail_thumb",
+    "MAIN_MIN_SIDE",
+    "main_size_ok",
+    "main_target_size",
+    "make_main_image",
 ]
 
 # 平台限制（驳回文案原文）。
@@ -131,6 +135,63 @@ DETAIL_MAX_HEIGHT = 1500
 
 # 画布用纯白：拼多多详情图位背景是白的，贴白底看不出边界。
 _BACKDROP = (255, 255, 255)
+
+# 轮播图（主图，``gallery type=1``）的限制。2026-12-14 审核驳回原文：
+#
+#     请重新上传第1张轮播图，注意图片应满足以下要求：
+#     1. 宽高比例为1：1或3:4； 2. 宽高须超过480px
+#
+# 与详情图是**两套规则**，早先只校验了详情图，主图原样直传，比例/尺寸不合规
+# 就会被驳回——而且驳回说的是「第 1 张轮播图」，运营得自己去后台猜是哪张。
+MAIN_MIN_SIDE = 480          # 宽和高都必须严格超过它
+MAIN_RATIO_SQUARE = (1, 1)   # 允许比例之一
+MAIN_RATIO_PORTRAIT = (3, 4) # 允许比例之二（宽:高）
+# 比例容差：像素取整 + 素材轻微偏差，2% 以内视为该比例。
+_MAIN_RATIO_TOLERANCE = 0.02
+# 判定「接近 3:4」的区间：3/4=0.75。落在 0.70–0.80 就当竖版，否则按方图处理。
+_MAIN_PORTRAIT_LOW = 0.70
+_MAIN_PORTRAIT_HIGH = 0.80
+# 输出尺寸：都远超 480 的下限，同时不至于太大拖慢上传。
+MAIN_SQUARE_SIDE = 800       # 1:1 → 800x800
+MAIN_PORTRAIT_SIZE = (900, 1200)  # 3:4 → 900x1200
+
+
+def main_size_ok(width: int, height: int) -> bool:
+    """判断一组宽高是否符合轮播图（``gallery type=1``）的限制。
+
+    两个条件同时成立才算合规：
+
+    1. 宽高比是 **1:1 或 3:4**（容差 2%，吸收像素取整误差）；
+    2. **宽和高都严格超过 480px** —— 平台原文是「宽高须超过480px」，
+       480 本身不算过。
+    """
+    if not width or not height:
+        return False
+    if width <= MAIN_MIN_SIDE or height <= MAIN_MIN_SIDE:
+        return False
+    ratio = width / height
+    square = MAIN_RATIO_SQUARE[0] / MAIN_RATIO_SQUARE[1]   # 1.0
+    portrait = MAIN_RATIO_PORTRAIT[0] / MAIN_RATIO_PORTRAIT[1]  # 0.75
+    return (
+        abs(ratio - square) <= _MAIN_RATIO_TOLERANCE
+        or abs(ratio - portrait) <= _MAIN_RATIO_TOLERANCE
+    )
+
+
+def main_target_size(width: int, height: int) -> tuple[int, int, int, int]:
+    """按原图比例挑一种合规画布，返回 ``(画布宽, 画布高, 比例分子, 比例分母)``。
+
+    竖图（比例落在 0.70–0.80）走 **3:4**，其余一律走 **1:1**。
+
+    为什么竖图不强行做成 1:1：3:4 的图塞进方画布后左右会留大片白边，
+    商品被压得很小；反过来方图塞进 3:4 也会上下留白。按原图意图选比例，
+    视觉最接近运营自己裁的效果。
+    """
+    ratio = (width / height) if height else 1.0
+    if _MAIN_PORTRAIT_LOW <= ratio <= _MAIN_PORTRAIT_HIGH:
+        w, h = MAIN_PORTRAIT_SIZE
+        return w, h, MAIN_RATIO_PORTRAIT[0], MAIN_RATIO_PORTRAIT[1]
+    return MAIN_SQUARE_SIDE, MAIN_SQUARE_SIDE, MAIN_RATIO_SQUARE[0], MAIN_RATIO_SQUARE[1]
 
 
 def detail_thumb_size_ok(width: int, height: int) -> bool:
@@ -260,5 +321,54 @@ def make_detail_thumb(
         src_h,
         max_width,
         max_height,
+    )
+    return result
+
+
+def make_main_image(
+    source: str | Path,
+    target: str | Path,
+) -> dict[str, Any]:
+    """把一张原图转成合规**轮播图**（``gallery type=1``）。
+
+    与 :func:`make_detail_thumb` 是同一套画布算法（等比缩放 + 白底居中，
+    不裁切不变形），差别只在**画布尺寸由原图比例决定**：
+
+    - 竖图（比例 0.70–0.80）→ 900x1200（3:4）
+    - 其余              → 800x800 （1:1）
+
+    两个尺寸都远高于平台 480px 下限，比例也正好是平台允许的两种之一。
+
+    为什么主图要单独处理
+    --------------------
+    轮播图与详情图是**两套完全不同的规则**（2026-12-14 审核驳回原文）::
+
+        请重新上传第1张轮播图，注意图片应满足以下要求：
+        1. 宽高比例为1：1或3:4； 2. 宽高须超过480px
+
+    早先代码只校验详详情图，主图原样直传，比例或尺寸不合规就被驳回；
+    而驳回文案只说「第 1 张轮播图」，运营得回后台自己找是哪张。
+
+    :return: ``{"path", "width", "height", "ratio", "source_size"}``
+    """
+    src = Path(source)
+    dst = Path(target)
+    # 先量原图，再按它的意图挑画布——量不出来就不猜，直接抛。
+    src_w, src_h = image_size_header(src)
+    canvas_w, canvas_h, ratio_num, ratio_den = main_target_size(src_w, src_h)
+
+    # 复用详情图那套画布算法：把尺寸当成「画布上限」传进去，
+    # 等比缩放到不超出后居中贴白底，效果与主图要的完全一致。
+    result = make_detail_thumb(src, dst, max_width=canvas_w, max_height=canvas_h)
+    result["ratio"] = "%d:%d" % (ratio_num, ratio_den)
+    logger.info(
+        "步骤:轮播图已规范化 %s %dx%d -> %dx%d (%d:%d)",
+        src.name,
+        src_w,
+        src_h,
+        canvas_w,
+        canvas_h,
+        ratio_num,
+        ratio_den,
     )
     return result

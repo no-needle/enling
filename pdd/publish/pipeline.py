@@ -2038,11 +2038,33 @@ def _reconcile_recorded_goods(task, client, verify_fn):
             details = {"state": "unknown", "ok": False}
     except Exception as exc:  # noqa: BLE001 — 查不到就保持数据异常，不能改去重发
         details = {"state": "unknown", "ok": False, "error_type": type(exc).__name__}
-    online = details.get("state") == "online" and details.get("ok") is True
+    # 「原商品算不算已经上架成功」的判据（2026-12-14 修）。
+    #
+    # **``submitted`` 也算成功。** 它在 ``verify_published`` 里的含义是：
+    # 商品页是前端壳、抓不到线上标题，但**后台已有素材**（``latest_material`` 非空）
+    # ——这正是「平台已受理、发布流程走完」的正常终态，不是异常。
+    #
+    # 旧条件只认 ``state == "online"``，于是现场这单被误判：
+    #
+    #     步骤:已有商品ID=1042111261976，只核验不重发 state=submitted
+    #     步骤:上架结束 submitted=False verify=submitted
+    #     网关：任务失败。原商品未确认在售，未重新提交
+    #
+    # 商品在后台明明正常，任务却被标失败，还害得下游以为要重发。
+    # ``feishu.write_publish_result`` 早就按 ``state in ("online", "submitted")``
+    # 判了，这里和它保持一致。
+    #
+    # 反过来，``offline`` / ``unknown`` / ``pending`` 仍然判不成功——
+    # 这个分支的语义是「**不重发**只核验」，把没确认上架的原商品当成功会掩盖问题。
+    online = (
+        details.get("state") in ("online", "submitted")
+        and details.get("ok") is True
+    )
     logger.info(
-        "步骤:已有商品ID=%s，只核验不重发 state=%s",
+        "步骤:已有商品ID=%s，只核验不重发 state=%s ok=%s",
         goods_text,
         details.get("state"),
+        online,
     )
     return {
         "ok": online,
@@ -2400,6 +2422,89 @@ def publish_from_task_params(
                     raw_images.append(text)
         if not raw_images:
             raise PublishError("task_params 里没有主图/详情图（主图、主图路径、详情图…）")
+
+        # ── ① 轮播图（主图）规范化：先于详情图处理 ──────────────────
+        #
+        # **顺序是杰哥定的：先轮播图，再压详情图**（2026-12-14）。
+        #
+        # 轮播图与详情图是**两套不同的平台规则**，审核驳回原文：
+        #
+        #     请重新上传第1张轮播图，注意图片应满足以下要求：
+        #     1. 宽高比例为1：1或3:4； 2. 宽高须超过480px
+        #
+        # 早先只处理了详情图，主图原样直传——素材主图若不是 1:1/3:4，
+        # 或者某一边没超过 480，就会被驳回，而驳回文案只说「第 1 张轮播图」，
+        # 运营得自己回后台找是哪张。
+        #
+        # 合规的主图**不重复转码**：素材包里的主图多数本来就是 1200x1200/800x800，
+        # 白转一遍既费时间又掉画质。
+        if counts.get("main"):
+            try:
+                from ..image_prep import main_size_ok, make_main_image
+
+                main_paths = [str(p) for p in _as_list(task.get("主图"))]
+                if main_paths:
+                    work_dir = Path(tempfile.mkdtemp(prefix="pdd-main-fit-"))
+                    fitted_main: list[str] = []
+                    kept = converted = 0
+                    failed: list[str] = []
+                    for index, local in enumerate(main_paths):
+                        src = Path(local)
+                        if not src.is_file():
+                            fitted_main.append(local)  # 远程 URL 原样传下去
+                            continue
+                        try:
+                            from ..decorate import image_size as _measure
+
+                            width, height = _measure(src)
+                        except Exception:  # noqa: BLE001 — 量不出就当不合规，走转码
+                            width = height = 0
+                        if main_size_ok(width, height):
+                            fitted_main.append(local)
+                            kept += 1
+                            continue
+                        out_path = work_dir / f"main_{index + 1:02d}.jpg"
+                        try:
+                            make_main_image(src, out_path)
+                            fitted_main.append(str(out_path))
+                            converted += 1
+                        except Exception as exc:  # noqa: BLE001 — 转不了就用原图，让审核去说
+                            logger.warning(
+                                "步骤:轮播图规范化失败（用原图）%s %dx%d: %s",
+                                src.name, width, height, exc,
+                            )
+                            fitted_main.append(local)
+                            failed.append(f"{src.name}: {exc}")
+                    # 替换 raw_images 里对应的原图条目，顺序不变
+                    for old, new in zip(main_paths, fitted_main):
+                        if old in raw_images:
+                            raw_images[raw_images.index(old)] = new
+                    task["主图"] = fitted_main
+                    _step(
+                        report,
+                        "main_fit",
+                        count=len(fitted_main),
+                        kept=kept,
+                        converted=converted,
+                        failed=len(failed),
+                        dir=str(work_dir),
+                    )
+                    if failed and converted == 0 and kept == 0:
+                        # 一张都没搞定 → 必定被「宽高比 1:1 或 3:4」驳回。
+                        logger.error(
+                            "步骤:轮播图规范化全部失败 %d 张，原图直传会被驳回。首个原因：%s",
+                            len(main_paths), failed[0] if failed else "未知",
+                        )
+                        raise PublishError(
+                            "轮播图规范化全部失败（%d 张），无法保证合规比例。%s\n"
+                            "多半是图像库没装：pip install Pillow  然后重跑。"
+                            % (len(main_paths), failed[0] if failed else "")
+                        )
+            except Exception as exc:  # noqa: BLE001 — 整段失败就按原图走
+                logger.warning(
+                    "步骤:轮播图规范化整段失败（按原图继续）%s: %s",
+                    type(exc).__name__, exc,
+                )
 
         # ── 详情图转码：全部压到宽度 ≤1200 / 高度 ≤1500 ──────────────
         #
