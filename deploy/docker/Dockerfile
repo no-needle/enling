@@ -9,7 +9,7 @@ LABEL org.opencontainers.image.revision=$TASKHUB_BUILD_REVISION
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /opt/taskhub
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -i "$PIP_INDEX_URL" -r requirements.txt
+RUN if [ -n "$PIP_INDEX_URL" ]; then pip install --no-cache-dir -i "$PIP_INDEX_URL" -r requirements.txt; else pip install --no-cache-dir -r requirements.txt; fi
 COPY apps ./apps
 COPY common ./common
 COPY doudian ./doudian
@@ -42,7 +42,8 @@ RUN node -e 'const fs = require("node:fs"); \
 FROM server AS server-meshcentral
 USER root
 # Debian slim 运行 Node 需要 C++ 运行库，公网 HTTPS 使用可信 CA。
-RUN sed -i "s|http://deb.debian.org|https://mirrors.aliyun.com|g" /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources 2>/dev/null || true
+ARG APT_MIRROR=https://mirrors.aliyun.com
+RUN if [ -n "$APT_MIRROR" ]; then sed -i "s|http://deb.debian.org|$APT_MIRROR|g" /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; fi
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libstdc++6 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
