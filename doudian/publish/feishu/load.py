@@ -85,9 +85,15 @@ def strip_star_keys(obj: Any) -> Any:
 
 
 def convert_spec_records(raw_data: list[dict[str, Any]]) -> dict[str, Any]:
-    """规格明细 records → 按模版名嵌套的规格树。"""
+    """规格明细 records → 按模版名嵌套的规格树。
+
+    每个叶子带 ``_row_order``：记录在飞书返回列表里的原始顺序。
+    飞书表按视图/手工排序后，``规格模板_list`` 会经过嵌套分组再拍平，
+    二维规格（如 颜色 × 尺码）会变成「按第一维分组」的顺序；带这个序号
+    后，上架阶段可以按原始行序重排 SKU（2026-12-15 修顺序乱）。
+    """
     result: dict[str, Any] = {}
-    for record in raw_data:
+    for row_order, record in enumerate(raw_data):
         f = record.get("fields") or {}
         record_id = record.get("record_id") or record.get("id") or ""
         template = f.get("规格模版名称")
@@ -119,6 +125,9 @@ def convert_spec_records(raw_data: list[dict[str, Any]]) -> dict[str, Any]:
             "价格": to_number(f.get("价格")),
             "创建日期": f.get("创建日期"),
             "记录id": record_id,
+            # 飞书原始行序（从 0 开始）。供 SPEC 拍平/上架阶段恢复顺序用，
+            # 不会发给平台（pdd 只读自己的规格字段）。
+            "_row_order": row_order,
         }
         for i, idx in enumerate(param_indexes, start=1):
             leaf[f"规格参数{i}-名称"] = f.get(f"规格参数{idx}-名称", "")

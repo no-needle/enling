@@ -911,7 +911,19 @@ def _limit_combos_to_rows(
         return list(combos), []
 
     combo_keys = [tuple(sv.spec_name for sv in combo) for combo in combos]
-    kept = [combo for combo, key in zip(combos, combo_keys) if key in row_index]
+    # **按规格明细表的行顺序重排**（2026-12-15 修顺序乱）。
+    #
+    # 以前 kept 按 combos（笛卡尔积）的顺序，单维时通常和飞书行序一致，
+    # 但二维（颜色 × 尺码）时笛卡尔积是「按第一维分组」，飞书表若按别的方式
+    # 排序（如手工拖行、按排序字段），线上 SKU 顺序就会乱。
+    # row_index 是按 task["规格模板_list"] 的 dict 顺序建的，这里按它的
+    # 顺序取组合，SKU 顺序就与飞书明细行一致。
+    by_key: dict[tuple[str, ...], list[list[Any]]] = {}
+    for combo, key in zip(combos, combo_keys):
+        by_key.setdefault(key, []).append(combo)
+    kept: list[list[Any]] = []
+    for key in row_index:
+        kept.extend(by_key.get(key, []))
     dropped = [key for key in combo_keys if key not in row_index]
 
     if not kept:
@@ -1129,6 +1141,14 @@ def _build_multi_skus(
                 spec=combo,
             )
         )
+    logger.info(
+        "步骤:SKU顺序 count=%d %s",
+        len(skus),
+        [
+            "/".join(str(sv.spec_name) for sv in sku.spec)
+            for sku in skus[:20]
+        ],
+    )
     return skus
 
 
