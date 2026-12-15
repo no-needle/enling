@@ -1,10 +1,12 @@
 # TaskHub 生产部署与运维
 
-生产环境使用 Docker Compose 部署 TaskHub Server 和管理前端。**YFLMQ（`10.1.0.7`）同一 Docker 引擎**复用 `redis-net` 上的 `redis-copy`。**MySQL 在远程主机且 TaskHub 自管 Redis**时，单独启动项目内的 Redis。两种部署都由独立 Windows Worker 执行浏览器任务。以下命令从部署仓库根目录运行。
+**常用路径**为远程 MySQL、项目内 Redis、容器化 MeshCentral 和独立 Windows Worker。以下以 `D:\waai_automation` 为 Windows 仓库根目录，命令均从仓库根目录执行。已有部署先核对 `docker compose ls`，沿用原项目名、配置文件、数据库和卷。仅当宿主机与 `redis-copy` 共用 Docker 引擎时才选 YFLMQ 方案。
 
-接口测试使用隔离的 SQLite 库。原生开发 Server 复用仓库根 `.env` 中的 MySQL 和旧队列 Redis。 [开发与生产环境边界](开发与生产环境边界.md)
+1. [准备配置](#2-准备生产配置)，按需先准备 [MeshCentral](#可选-meshcentral) 的域名、证书和持久目录。
+2. [构造编排参数](#3-启动并验收生产栈)，准备调度库，启动 Redis、MeshCentral，再启动 Server 和 Web。新开终端要重新构造参数。
+3. [验收公网](#验收公网入口与回滚)后[接入 Worker](TaskHub环境安装与部署.md#worker)。日常发布看[批次更新](TaskHub批次更新.md)，换库前看[备份与恢复](#持久卷与恢复验收)。
 
-生产管理后台、Windows Worker 和飞书工作流统一使用 `https://taskhub.waai.space/`。公网 Nginx 负责 TLS，经内网穿透转发到 YFLMQ 上的 Docker Web。运维节点访问 Worker 的 SSH 和 Worker 访问业务 MySQL 走各自的虚拟内网链路。 [虚拟内网与 Windows SSH 接入手册](虚拟内网与Windows-SSH接入.md)
+管理后台、Worker 和飞书工作流使用 `https://taskhub.waai.space/`。公网 Nginx 终止 TLS，经内网穿透转到 Docker Web。`https://hub.waai.space` 是旧渠道网关，两者令牌分开。
 
 ## 1. 定位服务和数据
 
@@ -21,27 +23,11 @@
 
 将 [Compose 环境变量示例](../deploy/docker/compose.env.example) 复制到仓库外，例如 Linux 的 `/etc/taskhub/compose.env` 或 Windows 的 `D:/TaskHubConfig/compose.env`。部署账户应能读取配置，实际密钥留在部署机器。已有部署先用 `docker compose ls` 确认项目名，升级、恢复及宿主机代理使用同一个项目名，避免关联到新的空卷。
 
-- **应用入口。** `TASKHUB_HTTP_BIND` 和 `TASKHUB_HTTP_PORT` 对应 Docker 宿主机的 Web 发布地址。穿透客户端与 Docker 同机时，保留默认 `127.0.0.1:18088`。公网 Nginx 通过虚拟网直连时，将 Web 绑定到 YFLMQ 的实际虚拟 IP，并按实际来源收窄防火墙。宿主机更新代理也从这两个变量读取本机 Web 地址。
+- **应用入口。** `TASKHUB_HTTP_BIND` 和 `TASKHUB_HTTP_PORT` 对应 Docker 宿主机的 Web 发布地址。穿透客户端与 Docker 同机时，保留默认 `127.0.0.1:18088`。公网 Nginx 通过虚拟网直连时，将 Web 绑定到部署宿主机的实际虚拟 IP，并按实际来源收窄防火墙。宿主机更新代理也从这两个变量读取本机 Web 地址。
 - **认证。** `TASKHUB_TOKEN` 与 Worker 一致。`TASKHUB_JWT_SECRET` 每次重建保持同一个值。`TASKHUB_ADMIN_USER` 和 `TASKHUB_ADMIN_PASSWORD` 用于初始化空库，已有账户由后台维护。容器默认关闭样例任务。
 - **旧渠道。** 生产的「渠道队列」默认通过当前 Server 查询原网关 `https://hub.waai.space`。填写旧网关的 `TASKHUB_LEGACY_TOKEN`，或沿用 Compose 部署环境里影刀使用的 `GATEWAY_TOKEN`。两者均配置时优先使用 `TASKHUB_LEGACY_TOKEN`，由 Server 通过 `X-Auth-Token` 发送给旧网关。可用 `TASKHUB_LEGACY_BASE_URL` 指定其他可达入口。重建 Server 后请求 `/api/admin/product-tasks`，确认响应的 `source` 为 `legacy`。
 - **MySQL 调度库。** 使用 `TASKHUB_DB_BACKEND=mysql` 和 `TASKHUB_MYSQL_*`。同一 Compose 的服务器地址填 `mysql`，端口 `3306`，库名默认 `taskhub`，账号默认 `taskhub_scheduler`。填入专用账号密码，并在 Server 首次启动前按下一节创建库和账号。外置实例填写容器可达的主机与端口。
 - **MySQL 业务库。** 加载 `compose.mysql.yaml` 或 `compose.data.yaml` 时填 `MYSQL_ROOT_PASSWORD`、`MYSQL_DATABASE`、`MYSQL_USER` 和 `MYSQL_PASSWORD`。默认绑定 `127.0.0.1:3306`。确需跨机访问时，用 `MYSQL_BIND` 绑定宿主机内网地址，仅向授权的 Worker 开放 TCP 3306。Worker 的 `MYSQL_HOST` 填该内网地址或可解析域名。空 MySQL 卷会初始化业务库和账号，已有卷沿用原库和账号。短信、商品链接和规格等业务表按生产备份或业务表结构准备。
-
-### YFLMQ 同一 Docker 引擎，复用现有 Redis
-
-在 YFLMQ（`10.1.0.7`）的 Docker 引擎上，加载基础编排和 [现有 Redis 编排](../deploy/docker/compose.existing-redis.yaml)。仅 `server` 加入外部网络 `redis-net`，同时保留项目默认网络供 Web 和可选的项目内 MySQL 通信。TaskHub 直接用容器名 `redis-copy` 访问 Redis。已有的 `redis-copy`、`redis-gateway`、`redis-net` 和各自的 `127.0.0.1` 端口绑定沿用现有部署。通过 `docker network inspect redis-net --format '{{range .Containers}}{{println .Name}}{{end}}'` 核对接入的容器名。
-
-```dotenv
-TASKHUB_REDIS_NETWORK=redis-net
-TASKHUB_REDIS_URL='redis://:ENCODED_PASSWORD@redis-copy:6379/0'
-TASKHUB_REDIS_CHANNEL=taskhub:prod:events:v1
-```
-
-在仓库外的 Compose 环境文件中替换 `ENCODED_PASSWORD`，对密码中的 URI 保留字符做百分号编码，保留外层单引号。使用专用 ACL 用户时，在冒号前填写百分号编码后的用户名，给该用户开通 `PING` 和生产通道的发布、订阅权限。共用 Redis 的各部署使用各自的通道名。
-
-仍需访问旧渠道时，可配置 `TASKHUB_LEGACY_BASE_URL=http://redis-gateway:8000`。在同一环境文件中填入现有网关的 `TASKHUB_LEGACY_TOKEN`。HTTP 网关令牌和 Redis 认证密码分别管理。
-
-MySQL 可以使用外置的专用调度库。需要把 MySQL 放到 TaskHub 项目内时，额外加载 [MySQL 编排](../deploy/docker/compose.mysql.yaml)，将 `TASKHUB_MYSQL_HOST` 设为 `mysql`。
 
 ### 远程 MySQL，TaskHub 自管 Redis
 
@@ -66,6 +52,22 @@ appendonly yes
 dir /data
 ```
 
+### YFLMQ 同一 Docker 引擎，复用现有 Redis
+
+在 YFLMQ（`10.1.0.7`）的 Docker 引擎上，加载基础编排和 [现有 Redis 编排](../deploy/docker/compose.existing-redis.yaml)。仅 `server` 加入外部网络 `redis-net`，同时保留项目默认网络供 Web 和可选的项目内 MySQL 通信。TaskHub 直接用容器名 `redis-copy` 访问 Redis。已有的 `redis-copy`、`redis-gateway`、`redis-net` 和各自的 `127.0.0.1` 端口绑定沿用现有部署。通过 `docker network inspect redis-net --format '{{range .Containers}}{{println .Name}}{{end}}'` 核对接入的容器名。
+
+```dotenv
+TASKHUB_REDIS_NETWORK=redis-net
+TASKHUB_REDIS_URL='redis://:ENCODED_PASSWORD@redis-copy:6379/0'
+TASKHUB_REDIS_CHANNEL=taskhub:prod:events:v1
+```
+
+在仓库外的 Compose 环境文件中替换 `ENCODED_PASSWORD`，对密码中的 URI 保留字符做百分号编码，保留外层单引号。使用专用 ACL 用户时，在冒号前填写百分号编码后的用户名，给该用户开通 `PING` 和生产通道的发布、订阅权限。共用 Redis 的各部署使用各自的通道名。
+
+仍需访问旧渠道时，可配置 `TASKHUB_LEGACY_BASE_URL=http://redis-gateway:8000`。在同一环境文件中填入现有网关的 `TASKHUB_LEGACY_TOKEN`。HTTP 网关令牌和 Redis 认证密码分别管理。
+
+MySQL 可以使用外置的专用调度库。需要把 MySQL 放到 TaskHub 项目内时，额外加载 [MySQL 编排](../deploy/docker/compose.mysql.yaml)，将 `TASKHUB_MYSQL_HOST` 设为 `mysql`。
+
 ### 保留已有的全套数据服务编排
 
 同一项目同时托管 MySQL 和 Redis 的环境继续使用基础编排和 [全套数据服务编排](../deploy/docker/compose.data.yaml)，沿用原项目名、`mysql_data` 与 `redis_data`。配置 `TASKHUB_MYSQL_HOST=mysql`、`redis:6379` 的连接地址和 `REDIS_CONFIG_PATH`。MySQL、Redis 都由平台通过容器可访问地址独立托管的现有环境，可继续只加载基础编排。
@@ -79,13 +81,13 @@ export TASKHUB_BUILD_REVISION="$(git rev-parse HEAD)"
 taskhub_project=taskhub
 taskhub_config=/etc/taskhub/compose.env
 
-# 选择一行。此处启用 YFLMQ 复用 Redis。
-overlays=(compose.existing-redis.yaml)
-# overlays=(compose.redis.yaml)                      # 远程 MySQL + 自管 Redis
+# 选择一种数据组合，再按需追加桌面服务。
+# overlays=(compose.existing-redis.yaml)
+overlays=(compose.redis.yaml)                      # 远程 MySQL + 自管 Redis
 # overlays=(compose.mysql.yaml compose.existing-redis.yaml)  # 项目内 MySQL + YFLMQ Redis
 # overlays=(compose.data.yaml)                       # 项目内 MySQL 和 Redis
 # overlays=()                                       # 独立托管 MySQL 和 Redis，只加载基础编排
-# overlays+=(compose.meshcentral.yaml)              # 启用远程桌面时，取消此行注释
+overlays+=(compose.meshcentral.yaml)              # 无需桌面时注释此行
 
 stack=(--project-name "$taskhub_project" --env-file "$taskhub_config" -f deploy/docker/compose.yaml)
 for file in "${overlays[@]}"; do
@@ -99,19 +101,22 @@ $taskhubConfig = 'D:/TaskHubConfig/compose.env'
 $taskhubProject = 'taskhub'
 $env:TASKHUB_BUILD_REVISION = (git rev-parse HEAD).Trim()
 
-# 选择一行。此处启用 YFLMQ 复用 Redis。
-$taskhubOverlays = @('compose.existing-redis.yaml')
-# $taskhubOverlays = @('compose.redis.yaml')                       # 远程 MySQL + 自管 Redis
+# 选择一种数据组合，再按需追加桌面服务。
+# $taskhubOverlays = @('compose.existing-redis.yaml')
+$taskhubOverlays = @('compose.redis.yaml')                       # 远程 MySQL + 自管 Redis
 # $taskhubOverlays = @('compose.mysql.yaml', 'compose.existing-redis.yaml') # 项目内 MySQL + YFLMQ Redis
 # $taskhubOverlays = @('compose.data.yaml')                        # 项目内 MySQL 和 Redis
 # $taskhubOverlays = @()                                          # 独立托管 MySQL 和 Redis，只加载基础编排
-# $taskhubOverlays += 'compose.meshcentral.yaml'                  # 启用远程桌面时，取消此行注释
+$taskhubOverlays += 'compose.meshcentral.yaml'                  # 无需桌面时注释此行
 
 $taskhubStack = @('--project-name', $taskhubProject, '--env-file', $taskhubConfig,
     '-f', 'deploy/docker/compose.yaml')
 foreach ($file in $taskhubOverlays) { $taskhubStack += @('-f', "deploy/docker/$file") }
 docker compose @taskhubStack config -q
+if ($LASTEXITCODE -ne 0) { throw '配置校验失败，请先核对文件路径和必填变量' }
 ```
+
+**常见启动错误**。出现 `no configuration file provided` 时，回到仓库根目录重新执行本节参数块。提示缺少令牌或密码时，检查 `--env-file` 文件和当前终端的同名环境变量。生产调度库名必须显式核对 `TASKHUB_MYSQL_DATABASE`，只改 `MYSQL_DATABASE` 不会切换容器的调度库。配置变更后用原参数重新执行 `up -d --wait server`，单纯 restart 不会加载新变量。
 
 ### 初始化调度库
 
@@ -166,7 +171,7 @@ docker compose @taskhubStack exec -T server python -m taskhub_server.check_redis
 公网 DNS 或现有边缘代理将 `taskhub.waai.space` 的访问导向公网 Nginx。示例适用于由 Nginx 终止 TLS 的入口，需提供该域名的有效证书链和私钥。先将原站点备份到 `include` 目录外。首次添加域名时，将示例放入主配置 `http` 块的 `include` 目录，例如 `/etc/nginx/conf.d/taskhub.waai.space.conf`。已有同名站点时，把示例的 `map` 和转发规则合入原配置，沿用当前 TLS 和证书续签配置。按现场设置日志路径及 `proxy_pass`。DNS 直接使用 Nginx 主机的 AAAA 记录时，同时验收 IPv6 监听与公网通路。 [外层 Nginx 示例](../deploy/nginx/taskhub.waai.space.conf.example)
 
 - **经穿透客户端转发。** YFLMQ 上的穿透客户端将 HTTP 流量送到 Docker Web 的 `127.0.0.1:18088`。公网 Nginx 的 `proxy_pass` 使用其所在主机视角下的实际穿透入口。示例中的 `http://127.0.0.1:18088` 指公网侧的隧道监听，端口以现场配置为准。两处回环地址分别属于各自的主机。
-- **经虚拟内网直连。** 公网 Nginx 所在主机已加入虚拟网且能访问 YFLMQ 时，可设 `proxy_pass http://10.1.0.7:18088`，同时将 `TASKHUB_HTTP_BIND` 设为 `10.1.0.7`，仅向反代的实际来源开放 Web 端口。先确认虚拟 IP 已就绪，再重新发布 `web`。
+- **经虚拟内网直连。** 公网 Nginx 所在主机已加入虚拟网且能访问 Docker 宿主机时（以下以 `10.1.0.7` 为例），可设 `proxy_pass http://10.1.0.7:18088`，同时将 `TASKHUB_HTTP_BIND` 设为 `10.1.0.7`，仅向反代的实际来源开放 Web 端口。先确认虚拟 IP 已就绪，再重新发布 `web`。
 
 外层 Nginx 把原始路径和查询参数交给 Docker Web。容器内的 Nginx 提供 `/dispatch` 页面，并把 `/dispatch/next` 和 `/tasks/next` 等请求转发到项目网络内的 `server:8088`。公网反代和中间的 HTTP 代理都应透传 `/api/ws` 的 WebSocket Upgrade，将读取超时设为至少 180 秒，留出 Worker 最长 120 秒的领单等待时间。关闭代理访问日志或只记录不含查询参数的路径，避免记录 `/api/ws` 的登录令牌。
 
@@ -196,20 +201,7 @@ docker compose @taskhubStack exec -T server python -m taskhub_server.check_redis
 
 ## 4. 接入独立 Windows Worker
 
-在 Worker 安装 Python 依赖和 Chrome，在仓库根目录的 `.env` 中写入实际管理入口、设备编号及业务数据库连接。同时参考各平台 `.env.example` 填业务账号或表定位。浏览器会话和 Session 保存在各机器本机。
-
-```env
-TASKHUB_BASE_URL=https://taskhub.waai.space
-TASKHUB_TOKEN=填写与服务器一致的令牌
-DEVICE_ID=worker-test-01
-
-MYSQL_HOST=mysql.example.internal
-MYSQL_DATABASE=taskhub_business
-MYSQL_USER=taskhub_app
-MYSQL_PASSWORD=填写业务账号密码
-```
-
-进入 Worker 仓库启动 `python -m scheduler`。需要看到 Chrome 界面时，在执行任务的 Windows 用户交互会话中托管。先看管理端设备心跳，再选一个隔离的测试任务核对领取、续租和结果回传。管理设备和店铺账号时核对登录设备限制。飞书工作流的 HTTP 请求同样使用公网域名，并按任务接口填完整路径。 [RPA 配置指南](爬虫与RPA脚本开发配置指南.md) · [飞书工作流接入](飞书工作流创建TaskHub任务.md)
+每台设备按 [Windows Worker 安装、配置与验收](TaskHub环境安装与部署.md#worker) 操作。飞书工作流通过公网调用 [创建任务接口](飞书工作流创建TaskHub任务.md)。
 
 ## 5. 用「更新并重启」升级 Docker Server
 
@@ -230,19 +222,19 @@ MYSQL_PASSWORD=填写业务账号密码
    - 只加载基础编排时，保留示例到状态目录参数即可。
    - 启用 MeshCentral 时追加 `--with-meshcentral`，可与上述任一数据服务模式搭配。日常批次重建 `server web`，运行中的 MeshCentral 及其持久化数据继续使用。
 
-以下命令以 YFLMQ 复用 Redis 并启用 MeshCentral 为例。按实际编排选择参数。
+以下命令以项目内 Redis 并启用 MeshCentral 为例。按实际编排选择参数。
 
 ```bash
 python3 deploy/docker/update_host.py --repo /opt/TaskHubDeploy --env-file "$taskhub_config" \
-  --project-name "$taskhub_project" --state-dir /var/lib/taskhub/update --with-existing-redis --with-meshcentral
+  --project-name "$taskhub_project" --state-dir /var/lib/taskhub/update --with-redis --with-meshcentral
 ```
 
 ```powershell
 python deploy/docker/update_host.py --repo D:/TaskHubDeploy --env-file $taskhubConfig `
-    --project-name $taskhubProject --state-dir D:/TaskHubData/update --with-existing-redis --with-meshcentral
+    --project-name $taskhubProject --state-dir D:/TaskHubData/update --with-redis --with-meshcentral
 ```
 
-5. **检查设备页。** 弹窗应显示 Docker 模式、Server 镜像版本和宿主机代理在线状态。Docker Server 的路径由宿主机参数管理，网页只需要填写选中 Worker 的代码目录和计划任务。代理离线或者镜像缺提交标识时，Server 拒绝开启更新批次。
+5. **检查设备页。** 弹窗应显示 Docker 模式、Server 镜像版本和宿主机代理在线状态。Docker Server 的路径由宿主机参数管理，网页填写选中 Worker 的代码目录，重启任务名由 Worker 本机配置。代理离线或者镜像缺提交标识时，Server 拒绝开启更新批次。
 
 ### 失败后怎么处理
 
@@ -329,7 +321,7 @@ MeshCentral 使用单独的 Docker 网络。默认网段和网关为 `172.30.87.
 将示例复制到公网 Nginx 的 `http` 配置加载目录，替换域名、证书路径和内网回源。已有同域名站点时合入现有配置。执行 `sudo nginx -t` 后重载。启动 MeshCentral 前先让外层 Nginx 接受该域名的 TLS 握手，供容器通过 `certUrl` 读取证书。沿途代理保留原 Host、HTTPS 转发头及 WebSocket Upgrade，隧道允许长连接。日志设置沿用示例，避免记录带临时凭据的桌面分享 URL。 [MeshCentral Nginx 示例](../deploy/nginx/meshcentral.conf.example)
 
 - **经隧道。** YFLMQ 上的穿透客户端回源到本机 `127.0.0.1:18443`。示例 Nginx 的 `proxy_pass http://127.0.0.1:18443` 使用公网 Nginx 本机的隧道监听，按实际端口改写。
-- **经 VNT 直连。** 公网 Nginx 能经 VNT 访问 YFLMQ 时，将 `TASKHUB_MESH_BIND` 改为该主机的虚拟 IP（如 `10.1.0.7`），将 Nginx 的上游改为 `http://10.1.0.7:18443`。仅允许反代的实际来源访问该 HTTP 端口，按容器内看到的来源配置 `tlsOffload`。
+- **经 VNT 直连。** 公网 Nginx 能经 VNT 访问 Docker 宿主机时，将 `TASKHUB_MESH_BIND` 改为该主机的虚拟 IP（如 `10.1.0.7`），将 Nginx 的上游改为 `http://10.1.0.7:18443`。仅允许反代的实际来源访问该 HTTP 端口，按容器内看到的来源配置 `tlsOffload`。
 
 空数据目录首次启动后，MeshCentral 允许创建第一个账号并将其设为管理员，即使示例已设置 `newAccounts: false`。初次启用 HTTPS 站点时，在 Nginx 临时只允许初始化管理员的来源访问。 [MeshCentral 1.3.2 首次开户规则](https://github.com/Ylianst/MeshCentral/blob/1.3.2/webserver.js#L1647-L1655)
 
@@ -357,7 +349,7 @@ curl.exe -fsS -H 'Host: mesh.example.internal' http://127.0.0.1:18443/health.ash
 
 在仓库外的 Compose 环境文件设置 `MESHCTRL_LOGINUSER` 和 `MESHCTRL_LOGINPASS`。若用 MeshCentral 生成的 API 登录令牌，分别填该令牌提供的用户名和密码。两个值都由编排注入 `server`，用于远程桌面签发。凭据就绪后按第 3 节构建并启动 `server web`。已有部署首次启用时，在结束当前批次后的维护窗口执行，并在验收后用 `--with-meshcentral` 启动宿主机更新代理。
 
-从 MeshCentral 的目标设备组下载 Windows Agent 安装包。容器首次启动可能从 GitHub 下载 Agent 文件，出口受限时提前按官方镜像说明准备对应版本的文件。安装后在 MeshCentral 确认节点在线，把该节点 ID 写入 TaskHub「设备管理 → 编辑 → 远程节点」。已有 Agent 先核对管理地址和分组。 [Windows Agent 安装与绑定](../README.md#安装并绑定-mesh-agent) · [MeshCentral Docker 说明](https://github.com/Ylianst/MeshCentral/tree/1.3.2/docker)
+从 MeshCentral 的目标设备组下载 Windows Agent 安装包。容器首次启动可能从 GitHub 下载 Agent 文件，出口受限时提前按官方镜像说明准备对应版本的文件。安装后在 MeshCentral 确认节点在线，把该节点 ID 写入 TaskHub「设备管理 → 编辑 → 远程节点」。已有 Agent 先核对管理地址和分组。 [Windows Agent 安装与绑定](TaskHub环境安装与部署.md#安装并绑定-mesh-agent) · [MeshCentral Docker 说明](https://github.com/Ylianst/MeshCentral/tree/1.3.2/docker)
 
 #### 验收远程桌面
 

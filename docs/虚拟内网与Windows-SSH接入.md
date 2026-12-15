@@ -96,9 +96,9 @@ Start-Service -Name sshd
 
 如果 SSH 登录用户属于 Windows 本地管理员组，默认 `sshd_config` 使用 `C:\ProgramData\ssh\administrators_authorized_keys`。该文件可对满足默认组规则的管理员账号授权，应只放经过确认的运维公钥。普通用户默认使用其用户目录的 `.ssh\authorized_keys`，按目标账号配置权限。
 
-从中枢管理员取得本次提供的两条公钥，分别保存为 `yflmq-hub-control.pub` 和 `vnt-docker-access.pub`。每个文件是一整行 `ssh-ed25519` 公钥，可先用 `ssh-keygen.exe -lf <公钥文件>` 同密钥持有人核验指纹。文件放到 Worker 的 `C:\TaskHubConfig\ssh-public\`，实际目录可调整。两把私钥分别留在原发起端。
+按[管理端密钥说明](TaskHub环境安装与部署.md#在发起连接的电脑生成并取得公钥)取得公钥。单台管理机只需将下方变量改为 `$publicKeyNames = @('taskhub_worker_ed25519.pub')`。两台管理机的示例文件为 `yflmq-hub-control.pub` 和 `vnt-docker-access.pub`。每个文件是一整行 `ssh-ed25519` 公钥，可先用 `ssh-keygen.exe -lf <公钥文件>` 同密钥持有人核验指纹。文件放到 Worker 的 `C:\TaskHubConfig\ssh-public\`，实际目录可调整。各自的私钥留在原发起端。
 
-在 Worker 的管理员 PowerShell 执行下面命令。它保留文件中原有授权、追加这两条公钥，并将访问权限限制为系统和本地管理员组。脚本按 SID 设置权限，以兼容中文和英文 Windows。
+在 Worker 的管理员 PowerShell 执行下面命令。它保留文件中原有授权、追加指定的公钥，并将访问权限限制为系统和本地管理员组。脚本按 SID 设置权限，以兼容中文和英文 Windows。
 
 ```powershell
 $publicKeyDir = 'C:\TaskHubConfig\ssh-public'

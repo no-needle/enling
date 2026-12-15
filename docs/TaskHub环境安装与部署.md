@@ -1,12 +1,12 @@
 # TaskHub 环境安装与部署
 
-按顺序完成组网、设备 SSH、GitHub SSH、Server、Worker，最后验收。示例使用中枢 `10.1.0.4`、生产 Docker 宿主机 `10.1.0.7` 和 Worker `10.1.0.25`，替换为现场实际地址与账号。
+只增加设备时直接看 [Worker](#worker)。生产上线看[第 4 节](#server)，开发和测试看[本地启动指南](开发与生产环境边界.md)。Worker 主动连接 Server，正常领单无需开放入站 SSH。第 2 节用于远程运维，第 3 节用于拉取代码，两种密钥分别管理。
 
 ## 1. 安装基础环境
 
-- **负责远程管理的电脑**安装 Git 和 Windows OpenSSH Client，加入 Worker 所在的虚拟内网。
-- **每台 Windows Worker**安装 Git、Python 3.12 和 Chrome，加入虚拟内网。需要远程命令行管理的机器另装 OpenSSH Server。
-- **生产 Server 宿主机**准备 Docker 引擎和 Docker Compose。使用受支持的 Windows 桌面宿主机时，可按官方说明安装 Docker Desktop 并启动 Linux 容器引擎。MySQL 和 Redis 按现有生产拓扑配置。 [Docker Windows 安装](https://docs.docker.com/desktop/setup/install/windows-install/)
+- **负责远程管理的电脑**日常使用浏览器。需要 SSH 时安装 OpenSSH Client，加入虚拟内网。
+- **每台 Windows Worker**安装 Git、Python 3.12 和 Chrome。访问内网数据库时接入对应网络。需要远程命令行管理的机器另装 OpenSSH Server。
+- **生产 Server 宿主机**准备 Git、Docker 引擎和 Compose v2。启用宿主机更新代理时另装 Python 和 SSH 客户端。使用受支持的 Windows 桌面宿主机时，可按官方说明安装 Docker Desktop 并启动 Linux 容器引擎。MySQL 和 Redis 按现有生产拓扑配置。 [Docker Windows 安装](https://docs.docker.com/desktop/setup/install/windows-install/)
 
 在对应机器上检查所需命令。Docker 命令只需要在宿主机执行。
 
@@ -88,46 +88,11 @@ ssh-add.exe "$env:USERPROFILE\.ssh\taskhub_worker_ed25519"
 
 ### 在被连接的 Windows 设备安装并授权
 
-先让双方加入同一个虚拟网络，分配不同的虚拟 IP。然后在被连接设备上用管理员 PowerShell 安装服务。
+由目标机管理员按[安装服务、限制来源、追加公钥与验收](虚拟内网与Windows-SSH接入.md#3-在-windows-worker-安装-openssh-server)操作。保留已有授权。核对主机指纹后，从管理端用实际账号和私钥验收。
 
 ```powershell
-Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'
-Get-Service sshd
+ssh.exe -o BatchMode=yes -o IdentitiesOnly=yes -i "$env:USERPROFILE\.ssh\taskhub_worker_ed25519" '用户名@目标虚拟IP' whoami
 ```
-
-如果没有 `sshd`，先核对安装状态和待重启提示。确认系统组件已安装、`%WINDIR%\System32\OpenSSH\sshd.exe` 存在且服务仍未注册，再按接入手册补注册。按现场地址配置 TCP 22 的入站规则，仅允许实际发起 SSH 的虚拟 IP，并检查安装时生成的宽范围规则。 [组网、服务修复和防火墙完整命令](虚拟内网与Windows-SSH接入.md) · [微软 OpenSSH 安装](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_install_firstuse)
-
-```powershell
-Set-Service sshd -StartupType Automatic
-Start-Service sshd
-Get-Service sshd | Select-Object Name, Status, StartType
-```
-
-默认配置下，如果打算用 Worker 的本地管理员账号登录，把下面整段复制到 **Worker 的管理员 PowerShell**。看到提示后，粘贴刚从发起端复制的完整公钥行并按回车。需要授权第二把密钥时，再运行一遍。追加操作会保留已有授权。
-
-```powershell
-$k = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
-$key = (Read-Host '请粘贴以 ssh-ed25519 开头的完整公钥行').Trim()
-if ($key -notmatch '^ssh-ed25519\s+[A-Za-z0-9+/]+={0,2}(?:\s+.*)?$') {
-    throw '公钥格式不正确，请复制 .pub 文件输出的完整一行'
-}
-if (!(Test-Path -LiteralPath $k) -or !(Select-String -LiteralPath $k -Pattern $key -SimpleMatch -Quiet)) {
-    $key | Out-File -LiteralPath $k -Encoding ascii -Append
-}
-icacls.exe $k /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F'
-icacls.exe $k
-```
-
-检查输出，授权文件权限只应包含 Administrators 和 SYSTEM。已有文件如果还包含其他显式权限，按接入手册清理。普通账号默认写入该账号自己的 `.ssh\authorized_keys`。 [双公钥追加和权限命令](虚拟内网与Windows-SSH接入.md#5-安装中枢与-docker-管理节点的公钥) · [微软授权文件规则](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh-server-configuration)
-
-在 Worker 本机运行 `ssh-keygen.exe -lf "$env:ProgramData\ssh\ssh_host_ed25519_key.pub"`，首次从管理端连接时核对主机指纹并确认。随后从实际管理账号执行免交互验收。
-
-```powershell
-Test-NetConnection 10.1.0.25 -Port 22
-ssh.exe -o BatchMode=yes -o IdentitiesOnly=yes -i "$env:USERPROFILE\.ssh\taskhub_worker_ed25519" mayn@10.1.0.25 whoami
-```
-
-若端口检测失败，查组网、IP 和防火墙。若端口通但返回 `Permission denied (publickey)`，检查目标账号、服务实际读取的授权文件、ACL 和发起端选用的私钥。服务显示 `Running` 只证明进程已启动，`whoami` 成功才证明登录链路可用。
 
 ## 3. 在每台需要拉代码的机器配置 GitHub SSH
 
@@ -157,15 +122,19 @@ Host github.com
 ```powershell
 ssh.exe -G github.com | Select-String 'hostname|identityfile|identitiesonly'
 ssh.exe -T git@github.com
-git ls-remote --exit-code git@github.com:no-needle/waai_automation.git refs/heads/master
-git clone --branch master git@github.com:no-needle/waai_automation.git D:\waai_automation
+git ls-remote --exit-code git@github.com:no-needle/waai_automation.git refs/heads/main
+git clone --branch main git@github.com:no-needle/waai_automation.git D:\waai_automation
 ```
 
 已有仓库时进入目录，用 `git remote get-url origin` 检查地址，确需切换时执行 `git remote set-url origin git@github.com:no-needle/waai_automation.git`。首次连接先核对 GitHub 官方主机指纹。提示认证成功但 GitHub 不提供 shell 属于正常结果，仓库能否读取以 `git ls-remote` 为准。 [GitHub SSH 测试](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/testing-your-ssh-connection) · [GitHub 主机指纹](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
 
 出现 `Permission denied (publickey)` 时，用 `ssh.exe -vT git@github.com` 查找 `Reading configuration data` 和 `Offering public key`，同时检查文件是否误存为 `config.txt`。如果收到认证成功但仓库读不到，检查 GitHub 账号或 Deploy Key 是否有该仓库的读取权限。如果 TCP 22 网络不通，按官方方式测试 SSH 443。 [GitHub SSH 443](https://docs.github.com/en/authentication/troubleshooting-ssh/using-ssh-over-the-https-port)
 
+<a id="server"></a>
+
 ## 4. 部署生产 Server 和 Web
+
+示例跟踪 `main`。已有生产环境使用 `master` 时沿用获批分支，确保仓库、宿主机代理、Worker 和 `TASKHUB_UPDATE_BRANCH` 一致。
 
 从仓库根目录复制一次环境模板，再填写独立的生产配置。已有配置文件时保留它。
 
@@ -179,24 +148,11 @@ if (!(Test-Path -LiteralPath $taskhubConfig)) {
 notepad.exe $taskhubConfig
 ```
 
-- 设置管理员初始账号和密码、`TASKHUB_JWT_SECRET`、`TASKHUB_TOKEN`。生产配置文件只保存在部署机器。
-- 填写 MySQL 连接，并提前创建 `TASKHUB_MYSQL_DATABASE` 指定的调度库，给连接账号分配对应权限。现有环境中的 `MYSQL_*` 可提供连接参数，非空的对应 `TASKHUB_MYSQL_*` 优先。
-- YFLMQ 上复用既有 Redis 时，确认 Docker 网络 `redis-net` 内存在 `redis-copy`，填写 `TASKHUB_REDIS_URL`。另一种部署使用远程 MySQL 和项目内 Redis，将下面的附加编排换成 `compose.redis.yaml`，先执行 `docker compose @taskhubStack up -d --wait redis`。
-- 渠道队列走旧网关，单独填写 `TASKHUB_LEGACY_BASE_URL` 和 `TASKHUB_LEGACY_TOKEN`。Worker 网关令牌填写在 `TASKHUB_TOKEN`。
+1. 在上述文件填写[认证、调度库和旧网关](TaskHub-Docker部署.md#2-准备生产配置)。生产使用远程 MySQL、项目内 Redis 和 MeshCentral 时，准备 `redis.conf` 和[桌面服务配置](TaskHub-Docker部署.md#可选-meshcentral)。
+2. 按[启动与验收](TaskHub-Docker部署.md#3-启动并验收生产栈)依次校验编排、初始化数据库、启动 Redis 和桌面服务、启动 Server 和 Web。已有部署沿用原项目名、配置文件和卷。
+3. 配置公网转发，在执行机检查 `/health`，验证登录和渠道队列。生产容器不读取 Worker 根 `.env`。
 
-```powershell
-$taskhubStack = @('--project-name', 'taskhub', '--env-file', $taskhubConfig,
-    '-f', 'deploy/docker/compose.yaml',
-    '-f', 'deploy/docker/compose.existing-redis.yaml')
-docker compose @taskhubStack config -q
-if ($LASTEXITCODE -ne 0) { throw 'Compose 配置校验失败' }
-docker compose @taskhubStack up -d --build --wait server web
-docker compose @taskhubStack ps
-curl.exe -fsS http://127.0.0.1:18088/health
-docker compose @taskhubStack exec -T server python -m taskhub_server.check_redis
-```
-
-配置公网 Nginx 和内网穿透后，再验收生产域名的 `/health`、登录和渠道队列。旧网关返回 503 时，先核对 `--env-file` 是否指向本次实际填写的文件。改动环境变量后用同一组 Compose 参数重建 Server 容器。可选 MeshCentral、MySQL 初始化和数据迁移按生产手册执行。 [TaskHub 生产部署手册](TaskHub-Docker部署.md)
+<a id="worker"></a>
 
 ## 5. 安装并启动 Windows Worker
 
@@ -208,10 +164,113 @@ if (!(Test-Path -LiteralPath '.env')) { Copy-Item '.env.example' '.env' }
 notepad.exe .env
 ```
 
-根 `.env` 中将 `TASKHUB_BASE_URL` 指向生产 HTTPS 入口，填写与 Server 一致的 `TASKHUB_TOKEN`，为每台 Worker 设置唯一 `DEVICE_ID`。按实际任务配置飞书、业务 MySQL 和平台子目录的模板，确保 Worker 能访问相关服务。启动 Scheduler 后在设备管理中确认对应设备在线，再用受控测试任务验证领取、日志、完成回报和上下游生成。
+### 每台机器分别配置
+
+在[根模板](../.env.example)复制出的 `.env` 中去掉所需变量前面的 `#`。替换以下三项，每个变量只保留一个有效值。
+
+```dotenv
+TASKHUB_BASE_URL=https://taskhub.waai.space
+TASKHUB_TOKEN=<与生产Server一致的令牌>
+DEVICE_ID=<本机唯一编号>
+```
+
+- **飞书准备与素材下载**填写 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`，授权目标表和附件。三平台共用准备流程，核对[抖店模板](../doudian/.env.example)里的 `DOUDIAN_FEISHU_*`。
+- **商品上架与回写**填写业务库 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`。按需复制 [抖店](../doudian/.env.example)、[天猫](../tmall/.env.example)、[拼多多](../pdd/.env.example) 模板到同目录 `.env`。在店铺管理启用账号，检查登录设备限制。新机单独登录，不复制其他设备的会话。
+- **浏览器和接码**默认 `CHROME_CDP=http://127.0.0.1:9222`，找不到 Chrome 时填 `CHROME_PATH`。按接码方式选配 `SMS_*`、`FNYUNHAO_*`、`JFBYM_TOKEN`。仅查飞书无需启动浏览器。
+- **运维**需要桌面时[安装 Agent](#安装并绑定-mesh-agent)。自动更新需每台独立的 `TASKHUB_UPDATE_WORKER_KEY`、发布分支和 `TASKHUB_UPDATE_RESTART_TASK`，与 Server 的 `TASKHUB_UPDATE_WORKER_KEYS` 对应，见[更新验收](TaskHub批次更新.md#接入-windows-worker)。不要分发管理员密码和 JWT 密钥。
+
+### 启动和常驻
+
+在使用 Chrome 的 Windows 用户桌面打开 PowerShell。首次前台启动便于查看日志，关闭窗口会停止。
 
 ```powershell
+Set-Location D:\waai_automation
+curl.exe -fsS https://taskhub.waai.space/health
 .\.venv\Scripts\python.exe -m scheduler
 ```
 
-需要批次更新时，按手册登记代码目录和重启计划任务，验证计划任务以实际 Worker 账号执行，能读取本机配置并通过 SSH 拉取 GitHub。需要网页远程桌面时，按生产手册部署 MeshCentral 并在 Worker 安装对应 Agent。测试环境使用隔离 SQLite，开发环境的 MySQL 和 Redis 按已有开发配置连接。 [批次更新](TaskHub批次更新.md) · [开发与生产环境边界](开发与生产环境边界.md)
+长期运行时在任务计划程序选择「用户登录时」「仅当用户登录时运行」，程序填 `D:\waai_automation\.venv\Scripts\python.exe`，参数填 `-m scheduler`，起始目录填 `D:\waai_automation`。设置失败后重启、已有实例时不启动新实例，取消运行时长限制。先停止手工实例。开机后需有用户登录，登录启动任务与更新重启任务分开。
+
+<a id="checks"></a>
+
+### 验收与排障
+
+1. 设备管理确认编号和心跳。健康检查成功但心跳 403 时核对网关令牌和反向代理响应。
+2. 分配一条隔离测试任务，检查领取、执行记录、日志和回报。飞书准备成功可能自动生成真实上架任务，先核对下游试跑参数。
+3. 悬停「排队中」查看账号绑定、浏览器占用、并发和维护状态。设备在线只代表有心跳。预检失败且确定未发安装指令时可恢复领取，安装结果不明时需核实并重试。
+4. 渠道队列 503 查 Server 的旧网关令牌和地址。桌面打不开查 Agent、节点 ID、证书和嵌入来源。
+
+## 可选的远程桌面联调
+
+### 原生 Windows 联调
+
+先在受控的测试网络部署。联调版本是 MeshCentral 1.3.2。创建独立安装目录和持久化数据目录：
+
+```powershell
+New-Item -ItemType Directory -Force D:\MeshCentral\meshcentral-data | Out-Null
+Set-Location D:\MeshCentral
+npm install meshcentral@1.3.2
+node .\node_modules\meshcentral\meshcentral.js --datapath D:\MeshCentral\meshcentral-data
+```
+
+首次只在受控环境初始化管理员，之后关闭开放注册。在 meshcentral-data/config.json 配置，例如：
+
+```json
+{
+  "settings": {
+    "cert": "mesh.example.internal",
+    "port": 18443,
+    "redirPort": 0,
+    "mpsPort": 0,
+    "wanOnly": true,
+    "allowedFramingOrigins": ["https://taskhub.waai.space"],
+    "sessionSameSite": "none"
+  },
+  "domains": {
+    "": {
+      "title": "TaskHub Remote",
+      "newAccounts": false,
+      "webPublicPath": "D:/MeshCentral/taskhub-public"
+    }
+  }
+}
+```
+
+- `cert` 改成实际 MeshCentral 主机名。`allowedFramingOrigins` 填浏览器实际打开的 TaskHub 来源，包含协议和非默认端口。生产使用 `https://taskhub.waai.space`。
+- 正式环境配置浏览器信任并匹配地址的证书。测试 CA 必须先核验证书来源，再由测试账号信任。Node 的 CA 配置与 Edge 的信任库分别处理。
+- MeshCentral 若提示 Windows 依赖缺失，按它输出的版本在自己的目录补装。Agent 文件下载失败时检查 GitHub 下载与代理连通性。
+- 在 MeshCentral 创建设备组，以及有目标组桌面分享权限的专用账号。保留桌面连接通知。
+
+#### 安装并绑定 Mesh Agent
+
+1. 在 MeshCentral 设备组下载 Windows 对应架构的安装包。已有 Agent 的机器先核对它属于哪个管理系统。
+2. 将生成的包复制到 Worker，用有安装权限的账号执行安装。
+
+```powershell
+Start-Process -FilePath 'D:\Installers\meshagent64-TaskHub.exe' -ArgumentList '-fullinstall' -Wait
+Get-Service -Name 'Mesh Agent'
+```
+
+3. 在 MeshCentral 中核对在线节点的主机和 IP，复制节点 ID。进入 TaskHub「设备管理 → 编辑」，把该 ID 填到「远程节点」。TaskHub 心跳与 Mesh Agent 在线是两项独立检查。
+
+### 联调 TaskHub 内嵌远程桌面
+
+原生启动 TaskHub Server 时，在 Server 进程环境中填写以下配置。`TASKHUB_MESHCTRL_PATH` 指向本机已安装的 MeshCtrl 脚本，系统需能运行 `node`。生产编排会注入镜像内的固定路径。
+
+```dotenv
+TASKHUB_MESH_URL=https://mesh.example.internal
+TASKHUB_MESHCTRL_PATH=D:/MeshCentral/node_modules/meshcentral/meshctrl.js
+MESHCTRL_LOGINUSER=<有目标设备组分享权限的专用账号>
+MESHCTRL_LOGINPASS=<专用账号密码>
+# MESHCTRL_TOKEN 对应账号登录所需的二次验证代码。
+# 使用私有 CA 时，在启动 Node 前配置已核验的 CA 文件。
+NODE_EXTRA_CA_CERTS=D:/MeshCentral/mesh-ca.crt
+```
+
+使用 MeshCentral 生成的 API 登录令牌时，将它提供的用户名、密码分别填到 `MESHCTRL_LOGINUSER`、`MESHCTRL_LOGINPASS`。Windows Worker 的 Mesh Agent 连接配置随安装包带入，远程桌面凭据保存在 Server 环境中。需要 Chrome 界面的 Worker 仍在目标用户交互会话运行，Mesh Agent 由 Windows 服务管理器托管。
+
+原生联调时，将仓库里的 `taskhub_server/meshcentral/taskhub-desktop.js` 放到 MeshCentral 域的 `webPublicPath/scripts/custom.js`。已有自定义脚本时合并内容。生产 MeshCentral 镜像已包含这段脚本。重启相关服务后，用拥有设备读取和管理权限的 TaskHub 账号验收。
+
+- 点「远程连接」，在设备页内自动连接桌面，验证键鼠和全屏。
+- 切换「卡片」，确认已绑定设备能取得快照，每 30 秒发起新一轮；点击快照可进入操作会话。
+- Edge 提示页面不可用时，先直接访问 MeshCentral 根地址确认测试证书，再核对 TaskHub 来源白名单。重新连接会签发新的短时会话。

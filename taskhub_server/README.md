@@ -30,14 +30,7 @@ Server 在中枢同一个 Docker 引擎里时可复用已有 `redis-net`。也�
 
 ## 本地运行后端
 
-以下命令在仓库根目录执行。需要打开已有 SQLite 的原生环境可显式设置 `TASKHUB_DB_BACKEND=sqlite` 并沿用原来的 `TASKHUB_DB_PATH`。
-
-```bash
-pip install -r requirements.txt
-python -m taskhub_server
-# 默认 http://127.0.0.1:8088
-# 可选：--port 8088 --reload
-```
+按[开发与隔离测试指南](../docs/开发与生产环境边界.md)启动，尤其注意鉴权配置需进入 Server 进程。
 
 后端进程读取以下环境变量。生产编排传入的配置以总手册为准。
 
@@ -77,12 +70,7 @@ SQLite 写事务使用 `BEGIN IMMEDIATE`，MySQL 写事务锁定调度库中的�
 
 ## 本地运行前端
 
-```bash
-cd web/taskhub-admin
-npm ci
-npm run dev
-# http://127.0.0.1:5173 ，Vite 代理到 8088
-```
+[启动与代理](../docs/开发与生产环境边界.md#窗口二启动管理页面)
 
 页面：登录 → 总览 / 应用 / 设备 / 店铺 / **任务**（WebSocket 实时状态）/ 渠道队列 / 运行日志 / **用户管理** / **角色权限**。菜单按 JWT 权限过滤；顶部仍可填网关 Token 作旁路。
 
@@ -90,9 +78,7 @@ npm run dev
 
 ## 可选的 MeshCentral 远程桌面
 
-生产在选定的 MySQL、Redis 编排后加载 `compose.meshcentral.yaml`。该文件启动 MeshCentral，并为 `server` 选择包含 Node.js、可信 CA 和同版本 MeshCtrl 的镜像。镜像内 CLI 路径由编排自动注入，签发会话时会校验证书链与主机名。另在 Windows Worker 安装对应的 Mesh Agent。 [生产 MeshCentral 部署与验收](../docs/TaskHub-Docker部署.md#可选-meshcentral) · [原生联调与 Agent 接入](../README.md#meshcentral-远程桌面)
-
-Server 使用 `TASKHUB_MESH_URL` 指向操作员浏览器、Server 容器和 Agent 均可访问的独立 HTTPS 根地址。`MESHCTRL_LOGINUSER` 与 `MESHCTRL_LOGINPASS` 填写有目标设备组桌面分享权限的专用账号凭据，也可分别填写 MeshCentral 生成的 API 登录令牌用户名和密码。`MESHCTRL_TOKEN` 的含义是登入时的二次验证代码。原生 Server 还需设置 `TASKHUB_MESHCTRL_PATH`，私有联调 CA 可通过 `NODE_EXTRA_CA_CERTS` 提供给 Node。
+[生产配置与验收](../docs/TaskHub-Docker部署.md#可选-meshcentral) · [原生联调](../docs/TaskHub环境安装与部署.md#原生-windows-联调)
 
 在管理端「设备管理」填入 MeshCentral 节点 ID 后，拥有设备读取和管理权限的用户可打开远程桌面。Server 调用 MeshCtrl 签发目标设备的 5 分钟桌面分享链接。生产镜像内置远程桌面自动连接和快照脚本，MeshCentral 通过 `allowedFramingOrigins` 仅允许部署配置指定的 TaskHub 来源嵌入。跨站使用时核对会话 Cookie 的 SameSite 设置和浏览器的第三方 Cookie 策略。TaskHub 心跳与 Mesh Agent 在线状态需分别检查。
 
@@ -103,8 +89,8 @@ Server 使用 `TASKHUB_MESH_URL` 指向操作员浏览器、Server 容器和 Age
 ```bash
 # 根 .env
 # TASKHUB_BASE_URL=http://127.0.0.1:8088
-# TASKHUB_TOKEN=（与网关一致，或都留空）
-# DEVICE_ID=waai004
+# TASKHUB_TOKEN=（与隔离网关一致）
+# DEVICE_ID=<唯一测试编号>
 
 python -m scheduler --max-tasks 1 --once-empty-exit
 ```

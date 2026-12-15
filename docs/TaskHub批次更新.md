@@ -6,13 +6,7 @@
 
 ## 对齐 Docker 宿主机代理与生产编排
 
-保留应用正在使用的项目名和仓库外环境文件。宿主机代理从 `TASKHUB_HTTP_BIND` 和 `TASKHUB_HTTP_PORT` 读取 Docker Web 的本机地址，默认访问 `http://127.0.0.1:18088` 轮询更新指令并校验发布后的 `/health`。变更 Web 发布地址或端口后，按新配置重启代理并重新验收本机与公网入口。公网 Nginx 按穿透实际端点回源，Worker 及管理后台通过 `https://taskhub.waai.space/` 访问。按当前生产编排选择宿主机代理参数。 [公网入口配置](TaskHub-Docker部署.md#配置公网-nginx-与内网穿透)
-
-- YFLMQ（`10.1.0.7`）同一 Docker 引擎复用 `redis-copy` 和 `redis-net` 时，加载 `compose.existing-redis.yaml`，代理用 `--with-existing-redis`。项目内 MySQL 与 YFLMQ Redis 搭配时，再加载 `compose.mysql.yaml`，代理用 `--with-mysql --with-existing-redis`。
-- 远程 MySQL 配项目内 Redis 时，加载 `compose.redis.yaml`，代理用 `--with-redis`。
-- MySQL 和 Redis 都由同一项目管理的全套编排加载 `compose.data.yaml`，代理用 `--with-data`。
-- MySQL 和 Redis 均独立托管且应用仅加载 `compose.yaml` 时，代理使用基础参数。
-- 已启用 MeshCentral 时，在所选数据服务参数后追加 `--with-meshcentral`。例如 YFLMQ 复用现有 Redis 的代理参数使用 `--with-existing-redis --with-meshcentral`。代理会最后加载 `compose.meshcentral.yaml`，按现网编排构建包含 MeshCtrl 的 Server 镜像。 [MeshCentral 生产部署](TaskHub-Docker部署.md#可选-meshcentral)
+沿用生产项目名和仓库外配置。远程 MySQL、项目内 Redis 和 MeshCentral 对应 `--with-redis --with-meshcentral`。其他组合和命令统一见[宿主机代理配置](TaskHub-Docker部署.md#首次启用)。变更 Web 绑定地址后重启代理，分别检查本机和公网健康状态。
 
 首次切换附加文件时，先结束正在进行的批次，再在独立维护窗口手工部署并验收。用部署所选的 Compose 文件执行 `config -q`、检查 `/health` 的 `revision`，并在 Server 容器运行 `python -m taskhub_server.check_redis` 验证实际 Redis 连接与订阅。启用 MeshCentral 时，先用当前发布提交启动并初始化 MeshCentral，再验证一台测试 Agent 的远程桌面。确认通过后，用同一组附加文件对应的参数启动或重启代理，再发起新的批次。恢复包包含应用镜像标记、原编排及其 `extends` 依赖，恢复时沿用原项目名、环境文件和附加文件列表。 [启动和验收命令](TaskHub-Docker部署.md#3-启动并验收生产栈) · [应用回滚命令](TaskHub-Docker部署.md#失败后怎么处理)
 
@@ -40,7 +34,7 @@ schtasks.exe /Query /TN '\TaskHub\RestartWorker'
 
 ## 发起批次
 
-使用具有 `user:admin` 和 `role:admin` 权限的管理端账号登录，在「设备管理 → 更新并重启」确认 Docker 宿主机代理在线且显示当前镜像的 Git 版本。选择 Worker 后，为每台设备填写 Scheduler 实际使用的仓库根目录和计划任务名称。弹窗可复用上一批配置，也可仅更新 Docker Server。Docker 宿主机工作区须干净，Worker 本地无冲突的改动可保留。Git 快进会覆盖 Worker 本地文件时，更新停止并报告该设备。
+使用具有 `user:admin` 和 `role:admin` 权限的管理端账号登录，在「设备管理 → 更新并重启」确认 Docker 宿主机代理在线且显示当前镜像的 Git 版本。选择 Worker 后，为每台设备填写 Scheduler 实际使用的仓库根目录，计划任务名在 Worker 本机设置。弹窗可复用上一批配置，也可仅更新 Docker Server。Docker 宿主机工作区须干净，Worker 本地无冲突的改动可保留。Git 快进会覆盖 Worker 本地文件时，更新停止并报告该设备。
 
 选择「更新 Worker」时，可以选一台、多台或全选已启用设备。选中设备立即暂停领取新任务，各自等待本机全部并发任务结束后再预检，多台可以同时更新。重启后的运行版本核验通过就恢复领单。首次使用前，Worker 需要先升级 Scheduler。后台填写代码目录，重启计划任务由 Windows 本机进程的 `TASKHUB_UPDATE_RESTART_TASK` 指定。
 
@@ -52,10 +46,15 @@ schtasks.exe /Query /TN '\TaskHub\RestartWorker'
 
 已有原生 Windows Server 可沿用本地更新方式。为 Server 进程配置它自己的 `TASKHUB_UPDATE_RESTART_TASK`、SSH `origin`、发布分支和 Worker 密钥表，在弹窗额外填写 Server 仓库根目录与重启任务。Server 重启后应连接原调度库。原生开发默认读取根 `.env` 的 `MYSQL_*`，可用 `REDIS_URL` 复用旧队列的 Redis。仍在使用已有 SQLite 文件的实例应保留显式的 `TASKHUB_DB_BACKEND=sqlite` 和原 `TASKHUB_DB_PATH`。切换到 MySQL 时需要显式迁移旧库。原生部署如有前端构建或依赖安装，由本机受控重启脚本处理。
 
+## 更新失败后能否领单
+
+- Worker 在安装指令发出前失败，且批次记录能证明未下发安装时，允许继续领单。已下发安装、版本不一致或旧批次缺少下发记录时，先排障，再重试并核验版本。
+- Server 排空时，有效租约继续等待。出现失效租约会中止本轮更新并恢复领单，相关任务标为失败。先核对设备、任务 ID、平台商品和飞书，再决定是否重跑。
+
 ## 测试要点
 
-1. 让两台测试 Worker 各领一条任务，同时保留排队和计划任务。启动更新，确认两个队列停止分发，旧任务能续租、回报并自然结束。
+1. 让两台测试 Worker 各领一条任务，同时保留排队和计划任务。启动 Server 更新，确认两个队列停止分发，旧任务能续租、回报并自然结束。
 2. 分别模拟宿主机代理离线、Docker 工作区有改动、Worker 离线、本地文件冲突、分支无法快进、SSH 失败和重启权限不足。确认页面能看到故障阶段及相关设备。验证 Worker 上无冲突的本地改动和未跟踪文件会保留。预检阶段可以结束维护，开始更新后须完成版本核验才能恢复领单。
 3. 准备一个测试提交，确认全部选中的 Worker 先重启并报告目标版本，再重建 Server 和 Web。从部署宿主机访问 Web 的本机 `/health`，再从 Worker 网络访问 `https://taskhub.waai.space/health`，两次应返回目标 `revision`。Server 恢复后批次状态仍可见，选中的 Worker 再次报告版本后即可恢复领单。
-4. 使用网关口令尝试启动更新，应该返回拒绝。用其他设备的更新密钥轮询也应失败。修改网页目录或任务名称时，应被本机校验拒绝。
+4. 使用网关口令尝试启动更新，应该返回拒绝。用其他设备的更新密钥轮询也应失败。核对网页代码目录与本机目录一致，重启任务取自本机配置。
 5. 启用 MeshCentral 的测试环境在批次前后核对 `meshcentral` 容器 ID 和持久化挂载，例如用生产编排执行 `docker compose ps -q meshcentral`。通过更新后的管理端连接一台已绑定的测试 Agent，再用生成的恢复包演练应用回滚并复查远程桌面。
