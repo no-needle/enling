@@ -52,13 +52,13 @@ from common.taskhub import TaskHubClient, TaskHubError
 from common.taskhub.lease import LeaseKeeper, renew_interval_seconds
 
 from ..browser.auth import ensure_login as doudian_ensure_login
+from ..browser.auth import logout as doudian_logout
 from ..browser.auth import switch_shop as doudian_switch_shop
 from ..browser.login import BrowserLoginError, resolve_home_url
 from ..browser.runtime import DoudianPublishBrowser
 from ..browser.shop_switch import (
     read_current_shop_name,
     resolve_shop_name,
-    shop_name_matches,
 )
 from .feishu.assets import AssetError, prepare_product_assets
 from .feishu.load import (
@@ -66,7 +66,10 @@ from .feishu.load import (
     FeishuLoadError,
     build_task_params_from_queue_task,
 )
-from .feishu.product import load_freight_config
+from .feishu.product import (
+    DEFAULT_FOLDERS, build_skus_from_product, list_images, list_unsupported_images,
+    load_freight_config, normalize_asset_name,
+)
 from .feishu.spec_db import (
     collect_spec_rows_from_product,
     load_spec_code_map,
@@ -102,12 +105,42 @@ def _verify_publish_shop(
     if not target:
         raise AutoPublishError("未提供上架目标店铺，已停止上架")
 
+    log = get_logger("doudian.publish.auto")
+    # 登录跳转可能关闭原标签。跨标签保留登录进度，限制恢复次数且不重放商品提交。
+    progress = {"sms": False, "logout": False}
+    for attempt in range(2):
+        page = browser.page
+        try:
+            _check_shop_page(browser, target, login=login, login_phone=login_phone,
+                             recovering=bool(attempt), progress=progress)
+            return
+        except Exception as exc:
+            if not page.is_closed() and "Target page, context or browser has been closed" not in str(exc):
+                raise
+            if attempt:
+                raise AutoPublishError("抖店页面再次关闭，未能核验店铺，已停止上架") from exc
+            log.warning("步骤:抖店页面关闭，在原浏览器中重新选择标签并核验登录态")
+            try:
+                browser._page = browser._select_cdp_page()
+            except Exception as reconnect_error:
+                raise AutoPublishError("抖店浏览器连接已断开，无法恢复标签页，请检查自动化 Chrome") from reconnect_error
+
+
+def _check_shop_page(
+    browser: DoudianPublishBrowser, target: str, *, login: bool, login_phone: str | None,
+    recovering: bool, progress: dict[str, bool],
+) -> None:
+    """每个标签独立监听店铺响应，切店和重新登录时丢弃上一轮请求。"""
     page = browser.page
     response_shop = ""
     shop_requests = set()
 
     def remember_shop_request(request: Any) -> None:
         url = urlsplit(request.url)
+        # 在登录流程返回之前标签也可能关闭，只记录发码动作，不保存手机号或请求内容。
+        if (url.hostname in {"fxg-sso.jinritemai.com", "fxg.jinritemai.com"}
+                and request.method == "POST" and "sms" in url.path.lower() and "send" in url.path.lower()):
+            progress["sms"] = True
         if url.hostname == "fxg.jinritemai.com" and url.path == "/center/qualification/shop/info":
             shop_requests.add(request)
 
@@ -136,24 +169,79 @@ def _verify_publish_shop(
             page.wait_for_timeout(800)
         return response_shop or read_current_shop_name(page)
 
+    def confirmed() -> bool:
+        # 接口返回纯店名。顶栏可能附带店铺类型和营业状态，只允许已知尾缀，拒绝相似店名。
+        current = current_shop().strip()
+        for _ in range(10):
+            if current or page.is_closed():
+                break
+            page.wait_for_timeout(300)
+            current = current_shop().strip()
+        if response_shop or current == target:
+            return current == target
+        suffix = current[len(target):].split()
+        return current.startswith(target + " ") and bool(suffix) and all(
+            word in {"旗舰店", "专卖店", "专营店", "普通店", "官方旗舰店", "正常营业", "店铺信息"}
+            for word in suffix
+        )
+
     # 必须在导航或登录前挂钩，浏览器自行管理 Cookie 和请求签名。
     page.on("request", remember_shop_request)
     page.on("response", capture_shop_response)
     try:
-        if login:
-            # 登录和选店分两步，清掉登录阶段的响应，避免旧店铺信息影响校验。
-            doudian_ensure_login(browser, shop=target, switch_after=False, phone=login_phone)
+        if not login or recovering:
+            rpa_action(page.goto, resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
+            if confirmed():
+                return
+            if not login:
+                raise AutoPublishError(f"无法确认上架店铺，任务店铺={target}，当前店铺={current_shop() or '未识别'}")
+            if progress["sms"] and not current_shop():
+                raise AutoPublishError("验证码已发送，恢复页面后未确认登录，请先完成登录再重试")
+
+        for attempt in range(2):
             shop_requests.clear()
             response_shop = ""
-            doudian_switch_shop(page, target)
-        else:
+            # 旧标签已发码时仅继续切店，避免重复进入短信登录流程。
+            if not (recovering and progress["sms"] and not attempt):
+                summary = doudian_ensure_login(
+                    browser, shop=target, switch_after=False, phone=login_phone,
+                    navigate=not recovering or bool(attempt),
+                )
+                if (summary.get("phone_login") or {}).get("attempted"):
+                    progress["sms"] = True
+            if confirmed():
+                return
+            previous = current_shop()
+            shop_requests.clear()
+            response_shop = ""
+            try:
+                doudian_switch_shop(page, target)
+                # 刷新主页确认实际生效的会话，不能仅凭切店按钮点击成功就提交。
+                shop_requests.clear()
+                response_shop = ""
+                rpa_action(page.goto, resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
+                if confirmed():
+                    return
+                reason = f"切换后店铺为{current_shop() or '未识别'}"
+            except BrowserLoginError as exc:
+                reason = f"未能完成切店或读取列表（{exc}）"
+            # 已进行过短信登录、没有明确的任务手机号或未识别当前店时，不退出未知账号。
+            if (attempt or not previous or previous == target or not login_phone
+                    or not (len(login_phone) == 11 and login_phone.isdigit())
+                    or progress["sms"] or progress["logout"]):
+                raise AutoPublishError(f"抖店核验失败，原店铺={previous or '未识别'}，目标={target}，{reason}")
+            get_logger("doudian.publish.auto").warning(
+                "步骤:旧会话切店失败，退出后按任务手机号重新登录一次，原店铺=%s 目标=%s", previous, target
+            )
+            shop_requests.clear()
+            response_shop = ""
             rpa_action(page.goto, resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
-
-        current = current_shop()
-        # 与切店同一套：页面顶栏常把「专卖店 / 正常营业 / 店铺信息」整段拼进来，
-        # 不能要求整串相等；任务店名出现在当前文案里即视为同一家。
-        if not shop_name_matches(current, target):
-            raise AutoPublishError(f"无法确认上架店铺，任务店铺={target}，当前店铺={current or '未识别'}")
+            if confirmed():
+                return
+            if not current_shop():
+                raise AutoPublishError("刷新后无法识别当前店铺，已停止自动退出和上架")
+            progress["logout"] = True
+            doudian_logout(page)
     finally:
         page.remove_listener("response", capture_shop_response)
         page.remove_listener("request", remember_shop_request)
@@ -162,6 +250,55 @@ def _verify_publish_shop(
 
 def _env(name: str, default: str = "") -> str:
     return (os.getenv(name, default) or "").strip()
+
+
+def _spec_binding_error(product: dict[str, Any], root: Path) -> str:
+    """有规格图时要求每个在售规格独立匹配，避免把「只」和「支」等差异猜成同一款。"""
+    folder = root / (product.get("folders") or {}).get("spec", DEFAULT_FOLDERS["spec"])
+    supported = list_images(folder)
+    files = supported + list_unsupported_images(folder)
+    direct = product.get("skus") or []
+    if not files and not any(s.get("_spec_path") or s.get("spec_pic") for s in direct):
+        return ""
+    # 复用发布流程的同名和规范化匹配，跳过模板中不参与上架的规格。
+    skus = direct or build_skus_from_product(product, folder)
+    # 同名优先；规范化后若存在多张候选，不能默认采用目录中排在第一张的图。
+    candidates: dict[str, list[Path]] = {}
+    for file in supported:
+        candidates.setdefault(normalize_asset_name(file.stem), []).append(file)
+    used = {}
+    missing = []
+    for sku in skus:
+        name = str(sku["name"])
+        path = sku.get("_spec_path") or (folder / sku["spec_pic"] if sku.get("spec_pic") else None)
+        if not path or not Path(path).is_file():
+            missing.append(name)
+            continue
+        if not direct:
+            matches = candidates.get(normalize_asset_name(name), [])
+            exact = [file for file in matches if file.stem == name]
+            choices = exact or matches
+            if len(choices) > 1:
+                return f"规格图匹配到多个文件：{name} → " + "、".join(file.name for file in choices)
+            if choices and choices[0].resolve() != Path(path).resolve():
+                return f"规格图匹配结果不一致：{name}，请核对图片文件名"
+        image = Path(path).resolve()
+        if image in used:
+            return f"规格图重复绑定：{used[image]}、{name} 同时匹配 {image.name}，请逐一核对"
+        used[image] = name
+    if missing:
+        return ("规格图匹配失败，请将图片文件名改为对应规格名。未匹配规格："
+                + "、".join(missing) + "；实际文件：" + ("、".join(p.name for p in files) or "无"))
+    return ""
+
+
+def _stock_delivery_days(product: dict[str, Any]) -> str:
+    """抖店现货以天为单位，未指定时按业务要求承诺 48 小时内发货。"""
+    for field in ("delivery_delay_day", "发货时效"):
+        value = product.get(field)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return "2"
 
 
 def _record_id_of(product: dict[str, Any]) -> str:
@@ -397,6 +534,20 @@ def publish_from_task_params(
             raise AutoPublishError(str(exc)) from exc
         log.info("步骤:素材就绪 root=%s", asset_root)
 
+        # 先返回标准阻断报告，让 Worker 按失败上报，飞书沿用已有租约校验和重试机制。
+        binding_error = _spec_binding_error(product, asset_root)
+        if binding_error:
+            log.error("步骤:%s", binding_error)
+            report["block"].append(binding_error)
+            report.update({"记录id": record_id, "asset_root": str(asset_root), "published_specs": []})
+            return _writeback_feishu(
+                report, loader=loader, record_id=record_id, do_submit=do_submit,
+                update_feishu=update_feishu, log=log,
+            )
+
+        # 下载和解压期间用户可能手动切店。正式上架在采集签名和 Cookie 前只核对，不切换账号。
+        if do_submit:
+            _verify_publish_shop(publish_browser, target_shop, login=False)
         log.info("步骤:创建页采签（日常Chrome）")
         risk = DoudianBrowserRiskSession.from_page(
             publish_browser.page,
@@ -421,8 +572,11 @@ def publish_from_task_params(
                 freight_cfg.get("freight_id") or "-",
                 len(freight_cfg.get("运费模版映射") or {}),
             )
+            # 在任务编排层显式传入天数，避免平台表单的默认值覆盖业务约定。
+            delivery_days = _stock_delivery_days(product)
+            log.info("步骤:现货发货时效 delivery_delay_day=%s", delivery_days)
             report = publish_product(
-                product,
+                {**product, "delivery_delay_day": delivery_days},
                 asset_dir=asset_root,
                 ms_token=signs.get("msToken"),
                 a_bogus=signs.get("a_bogus"),

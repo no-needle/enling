@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from common.taskhub import TaskHubClient, TaskHubError
 
 from ..auth import require_admin, require_perm
-from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_IMPORTED, STATUS_PAUSED, STATUS_QUEUED, STATUS_SCHEDULED
+from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_IMPORTED, STATUS_PAUSED, STATUS_QUEUED, STATUS_RUNNING, STATUS_SCHEDULED
 from ..events import get_event_hub, publish_task_event
 from ..mesh_desktop import desktop_url
 from apps.feishu.prepare_product import JOB_NAME as PREPARE_PRODUCT_JOB
@@ -84,6 +84,7 @@ def admin_create_app(request: Request, body: AdminCreateApp):
                 description=body.description,
                 env_packages=body.env_packages,
                 default_payload=body.default_payload,
+                max_concurrency=body.max_concurrency,
                 enabled=body.enabled,
             )
         except ValueError as exc:
@@ -103,6 +104,7 @@ def admin_update_app(request: Request, job_name: str, body: AdminUpdateApp):
             description=body.description,
             env_packages=body.env_packages,
             default_payload=body.default_payload,
+            max_concurrency=body.max_concurrency,
             enabled=body.enabled,
         )
         if not row:
@@ -1134,7 +1136,7 @@ def admin_requeue_dispatch(request: Request, task_id: str):
         db.conn.commit()
     if not row:
         raise HTTPException(404, "task not found")
-    if row["status"] != STATUS_QUEUED:
+    if row["status"] not in (STATUS_QUEUED, "重启中"):
         if downstream_exists:
             raise HTTPException(409, f"下游任务 {downstream_id} 仍存在。请先确认是否在任务管理中删除它，再重启上游。")
         raise HTTPException(409, "当前状态或历史下游配置不支持重启")
@@ -1173,12 +1175,75 @@ def admin_delete_dispatch(request: Request, task_id: str):
     db = _db(request)
     with db.lock:
         _guard_update_running_tasks(db.conn, [task_id])
+        if (store.get_dispatch_by_id(db.conn, task_id) or {}).get("status") in (STATUS_RUNNING, "取消中", "重启中"):
+            raise HTTPException(409, "请先取消任务，待设备确认退出后再删除")
         ok = store.delete_dispatch(db.conn, task_id)
         db.conn.commit()
     if not ok:
         raise HTTPException(404, "task not found")
     publish_task_event(kind="task_deleted", task_id=task_id)
     return {"ok": True, "task_id": task_id}
+
+
+@router.get("/dispatch-tasks/{task_id}/queue-info", dependencies=[Depends(require_perm("dispatch:read"))])
+def admin_queue_info(request: Request, task_id: str, response: Response):
+    """悬停时按需诊断。只返回任务编号和占用情况，避免把店铺凭据带到提示框。"""
+    db = _db(request)
+    response.headers["Cache-Control"] = "no-store"
+    with db.lock:
+        conn = db.conn
+        task = store.get_dispatch_by_id(conn, task_id)
+        if not task:
+            raise HTTPException(404, "任务不存在")
+        if task["status"] != STATUS_QUEUED:
+            return {"status": task["status"], "devices": []}
+        devices = {d["device_id"]: d for d in catalog.list_devices(conn)}
+        # 与领取查询相同，按当前店铺账号读取限制，不能依赖创建任务时保存的旧快照。
+        account = conn.execute(
+            """SELECT a.login_device_ids_json FROM shop_accounts a JOIN shops s ON s.id=a.shop_id
+               WHERE s.shop_key=? AND a.account_name=?""", (task["shop_key"], task["account_name"]),
+        ).fetchone()
+        allowed = json.loads(account["login_device_ids_json"] or "[]") if account else []
+        candidates = task["device_ids"] or allowed or list(devices)
+        active = {}
+        for row in conn.execute("SELECT task_id, job, consumer, leased_until FROM dispatch_tasks WHERE status=?",
+                                (STATUS_RUNNING,)):
+            active.setdefault(row["consumer"], []).append(row)
+        state = managed_update.read(conn)
+        app = conn.execute("SELECT max_concurrency FROM apps WHERE job_name=?", (task["job"],)).fetchone()
+        browser = task["job"] in store._BROWSER_JOBS
+        limit = 1 if browser or not app else app["max_concurrency"]
+        now = store._now()
+        result = []
+        for did in candidates:
+            device = devices.get(did)
+            runs = active.get(did, [])
+            browsers = [r for r in runs if r["job"] in store._BROWSER_JOBS]
+            used = len(browsers) if browser else sum(r["job"] == task["job"] for r in runs)
+            # 浏览器共用一个位置，普通应用同时受各自上限和整机八个普通位置限制。
+            free = max(0, min(limit - used, 1 if browser else 8 - len(runs) + len(browsers)))
+            pause_reason = managed_update._pause_reason(state, did)
+            if task["job"] in ("legacy_channel_copy", "doudian_prepare_feishu"):
+                reason = "旧任务不可领取，请补齐配置后重新创建"
+            elif allowed and did not in allowed:
+                reason = "账号仅允许设备 " + "、".join(allowed)
+            elif pause_reason:
+                reason = pause_reason
+            elif allowed and (not device or not device["enabled"]):
+                reason = "账号绑定的设备未登记或已禁用"
+            elif not free:
+                reason = "浏览器被占用" if browser else ("应用并发已满" if used >= limit else "普通任务名额已满")
+            elif not device or not device["device_online"]:
+                reason = "未收到近期设备心跳，请检查 Worker"
+            else:
+                reason = "当前有名额，等待 Worker 请求领取"
+            if any(not r["leased_until"] or r["leased_until"] <= now for r in runs):
+                reason += "，存在缺失或已过期租约，等待回收"
+            elif runs and (not device or not device["device_online"]):
+                reason += "，心跳异常但租约仍有效"
+            result.append({"device_id": did, "reason": reason, "free": free, "limit": limit,
+                           "running": [r["task_id"] for r in runs]})
+        return {"status": task["status"], "devices": result}
 
 
 def _guard_update_running_tasks(conn, task_ids):

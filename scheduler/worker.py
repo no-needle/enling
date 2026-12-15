@@ -6,6 +6,14 @@ from __future__ import annotations
 # multiprocessing：用 Windows 支持的 spawn 隔离阻塞的任务调用。
 import multiprocessing
 
+# concurrent.futures 只并发监护，实际应用仍由可单独终止的 spawn 子进程执行。
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
+# threading 用于将父进程调度日志限制在对应的任务线程内。
+import threading
+
+# contextlib 使本机资源在异常、取消及正常结束后都能释放。
+from contextlib import contextmanager
+
 # os：DEVICE_ID / SCHEDULER_WAIT_SECONDS。
 import os
 
@@ -70,7 +78,7 @@ def _job_ok(result: Any) -> bool:
     return bool(result.get("ok", True))
 
 
-def _execute_job_child(pipe, job, payload, gateway, task_id, run_id, log_path):
+def _execute_job_child(pipe, job, payload, gateway, task_id, run_id, log_path, packages=()):
     """子进程运行应用，提交前仍直接向网关检查本轮租约。"""
     hub = TaskHubClient(**gateway)
 
@@ -88,6 +96,9 @@ def _execute_job_child(pipe, job, payload, gateway, task_id, run_id, log_path):
                 get_logger().addHandler(handler)
             except sqlite3.Error:
                 get_logger("scheduler").warning("步骤:子进程任务日志暂存不可用")
+        # 环境变量是进程级状态，放到子进程加载，避免其他并发应用继承本任务配置。
+        if packages:
+            load_envs(*packages)
         ensure_builtin_jobs_loaded()
         pipe.send((True, run_job(job, payload)))
     except Exception as exc:
@@ -100,14 +111,41 @@ def _execute_job_child(pipe, job, payload, gateway, task_id, run_id, log_path):
         pipe.close()
 
 
-def _run_isolated_job(hub, job, payload, task_id, run_id, log_path, renew):
+# 网关回收租约或旧批次延迟退出时，数据库状态可能先于本机进程变化。
+# 本机只有一个 Scheduler，条件变量只保护资源登记，等待时不阻塞其他任务的续租。
+_local_condition = threading.Condition()
+_local_resources: set[str] = set()
+
+
+@contextmanager
+def _local_slot(job, task_id, renew):
+    keys = {"task:" + task_id}
+    if job in {"doudian_publish", "tmall_publish", "pdd_publish"}:
+        keys.add("automation_chrome")
+    while True:
+        with _local_condition:
+            if keys.isdisjoint(_local_resources):
+                _local_resources.update(keys)
+                break
+            _local_condition.wait(timeout=1)
+        # 新批次在等待旧进程退出时也必须响应撤销，失权后绝不启动业务。
+        renew()
+    try:
+        yield
+    finally:
+        with _local_condition:
+            _local_resources.difference_update(keys)
+            _local_condition.notify_all()
+
+
+def _run_isolated_job(hub, job, payload, task_id, run_id, log_path, renew, packages=()):
     """主进程独立检查租约，失权后结束子进程再继续领单，避免设备被挂死任务占住。"""
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(
         target=_execute_job_child,
         args=(sender, job, payload, {"base_url": hub.base_url, "token": hub.token},
-              task_id, run_id, log_path),
+              task_id, run_id, log_path, packages),
     )
     try:
         renew()
@@ -213,11 +251,14 @@ def process_one_dispatch(
     lease_state["renew"] = lambda: _renew_lease(required=True)
 
     try:
-        if pkgs:
+        if pkgs and not isolate:
             load_envs(*pkgs)
         if log_spool and run_id:
             try:
                 task_log = TaskLogHandler(log_spool, run_id)
+                if isolate:
+                    owner = threading.get_ident()
+                    task_log.addFilter(lambda record: record.thread == owner)
                 get_logger().addHandler(task_log)
             except sqlite3.Error:
                 logger.warning("步骤:任务日志暂存不可用 task_id=%s", task_id)
@@ -227,10 +268,11 @@ def process_one_dispatch(
         if (isolate or job == "pdd_publish") and not run_id:
             raise LeaseLost("调度任务缺少 run_id")
         if isolate:
-            result = _run_isolated_job(
-                hub, job, payload, task_id, run_id,
-                log_spool.path if log_spool else None, lease_state["renew"],
-            )
+            with _local_slot(job, task_id, lease_state["renew"]):
+                result = _run_isolated_job(
+                    hub, job, payload, task_id, run_id,
+                    log_spool.path if log_spool else None, lease_state["renew"], pkgs,
+                )
         else:
             with LeaseKeeper(_renew_lease, interval_sec=renew_interval_seconds()):
                 # 非常驻调用保留原执行方式，业务写入前仍会同步核对租约。
@@ -383,40 +425,61 @@ def run_worker(
     except (OSError, sqlite3.Error):
         log_spool = None
         log.warning("步骤:任务日志暂存不可用")
+    # 每个线程只负责一个子进程的租约、日志和结果。最多 8 个同类任务，另留一个上架位置。
+    capacity = 9
+    pending = set()
+    parallel = False
     hb.start()
     try:
-        while True:
-            if max_tasks and processed >= max_tasks:
-                break
+        with ThreadPoolExecutor(max_workers=capacity, thread_name_prefix="dispatch") as pool:
+            while True:
+                for future in tuple(pending):
+                    if not future.done():
+                        continue
+                    pending.remove(future)
+                    processed += 1
+                    try:
+                        succeeded = future.result().get("ok")
+                    except Exception:
+                        log.exception("步骤:任务监护异常，其他任务继续运行")
+                        succeeded = False
+                    if succeeded:
+                        ok_count += 1
+                    else:
+                        fail_count += 1
 
-            # 只有上一个任务退出并回报后，才允许本机更新。
-            try:
-                update_agent.poll()
-            except Exception as exc:
-                log.warning("步骤:设备更新检查失败 type=%s", type(exc).__name__)
-
-            try:
-                raw = client.take_dispatch_task(did, wait_seconds=wait)
-            except TaskHubError as exc:
-                log.warning("步骤:取调度任务失败，稍后重试: %s", exc)
-                time.sleep(min(5.0, max(1.0, wait / 4)))
-                continue
-
-            if not raw:
-                if exit_when_empty:
-                    log.info("步骤:调度队列空，结束 processed=%s", processed)
+                if max_tasks and processed >= max_tasks:
                     break
-                log.info(
-                    "步骤:调度队列空，继续轮询 device=%s wait=%ss", did, wait
-                )
-                continue
+                if not pending:
+                    try:
+                        update_agent.poll()
+                    except Exception as exc:
+                        log.warning("步骤:设备更新检查失败 type=%s", type(exc).__name__)
 
-            summary = process_one_dispatch(client, raw, log=log, log_spool=log_spool, isolate=True)
-            processed += 1
-            if summary.get("ok"):
-                ok_count += 1
-            else:
-                fail_count += 1
+                # 不提前领取后排队，保证每份租约从领取起就有独立监护。
+                if pending and (not parallel or len(pending) >= capacity
+                                or (max_tasks and processed + len(pending) >= max_tasks)):
+                    wait_futures(pending, return_when=FIRST_COMPLETED)
+                    continue
+                try:
+                    raw = client.take_dispatch_task(did, wait_seconds=0 if pending else wait)
+                except TaskHubError as exc:
+                    log.warning("步骤:取调度任务失败，稍后重试: %s", exc)
+                    time.sleep(min(5.0, max(1.0, wait / 4)))
+                    continue
+
+                if not raw:
+                    if pending:
+                        # 有任务结束就立刻尝试补领，否则定期发现其他应用的新任务。
+                        wait_futures(pending, timeout=1, return_when=FIRST_COMPLETED)
+                    elif exit_when_empty:
+                        break
+                    continue
+
+                parallel = raw.get("parallel_dispatch") is True
+                pending.add(pool.submit(
+                    process_one_dispatch, client, raw, log=log, log_spool=log_spool, isolate=True,
+                ))
     finally:
         hb.stop()
         if log_spool:

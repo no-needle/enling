@@ -181,6 +181,7 @@ def retry(request: Request):
                 if item["status"] == "失败":
                     item.update(status="等待", error="")
                     item.pop("update_started", None)
+                    item.pop("idle_since", None)
         elif resume == "verify":
             for item in state["workers"].values():
                 if item.get("reported_version") and item["reported_version"] != state["target"]:

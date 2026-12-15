@@ -17,6 +17,7 @@
           {{ (row.env_packages || []).join(', ') }}
         </template>
       </el-table-column>
+      <el-table-column prop="max_concurrency" label="单设备并发上限" width="145" align="center" />
       <el-table-column label="启用" width="80">
         <template #default="{ row }">
           <el-tag :type="row.enabled ? 'success' : 'info'" size="small">
@@ -61,6 +62,13 @@
         <el-form-item label="默认参数 JSON">
           <el-input v-model="form.payload_text" type="textarea" :rows="8" />
         </el-form-item>
+        <el-form-item label="单设备并发上限">
+          <el-input-number v-model="form.max_concurrency" :min="1" :max="8" :precision="0"
+            :disabled="browserJob" />
+          <div class="limit-help">{{ browserJob
+            ? '抖店、天猫、拼多多共用浏览器，同一设备最多运行一个上架任务。'
+            : '每台设备独立计数，范围 1–8。飞书准备可与上架同时运行，调低上限不会中断已领取的任务。' }}</div>
+        </el-form-item>
         <el-form-item label="启用">
           <el-switch v-model="form.enabled" />
         </el-form-item>
@@ -76,7 +84,7 @@
 <script setup>
 defineOptions({ name: 'AppsView' })
 
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { createApp, deleteApp, listApps, updateApp } from '../api'
 
@@ -91,8 +99,13 @@ const form = reactive({
   description: '',
   env_packages_text: '',
   payload_text: '{\n  "mode": "once"\n}',
+  max_concurrency: 1,
   enabled: true,
 })
+
+const browserJob = computed(() =>
+  ['doudian_publish', 'tmall_publish', 'pdd_publish'].includes(form.job_name.trim()))
+watch(browserJob, (locked) => { if (locked) form.max_concurrency = 1 })
 
 function resetForm() {
   form.job_name = ''
@@ -100,6 +113,7 @@ function resetForm() {
   form.description = ''
   form.env_packages_text = ''
   form.payload_text = '{\n  "mode": "once"\n}'
+  form.max_concurrency = 1
   form.enabled = true
 }
 
@@ -116,6 +130,7 @@ function openEdit(row) {
   form.description = row.description || ''
   form.env_packages_text = (row.env_packages || []).join(', ')
   form.payload_text = JSON.stringify(row.default_payload || {}, null, 2)
+  form.max_concurrency = row.max_concurrency || 1
   form.enabled = !!row.enabled
   showDialog.value = true
 }
@@ -151,6 +166,7 @@ async function onSave() {
       .map((x) => x.trim())
       .filter(Boolean),
     default_payload: payload,
+    max_concurrency: browserJob.value ? 1 : (form.max_concurrency || 1),
     enabled: !!form.enabled,
   }
   saving.value = true
@@ -186,6 +202,10 @@ async function onDelete(row) {
 
 onMounted(load)
 </script>
+
+<style scoped>
+.limit-help { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.6; margin-top: 6px; width: 100%; }
+</style>
 
 <style scoped>
 .toolbar {

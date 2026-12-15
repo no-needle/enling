@@ -195,6 +195,12 @@ export async function fetchDispatch(taskId) {
   return data
 }
 
+// 仅在用户查看排队原因时请求设备占用信息，不随每行列表一起加载。
+export async function fetchQueueInfo(taskId) {
+  const { data } = await client().get(`/api/admin/dispatch-tasks/${encodeURIComponent(taskId)}/queue-info`)
+  return data
+}
+
 export async function fetchDispatchRuns(taskId, params) {
   const { data } = await client().get(`/api/admin/dispatch-tasks/${encodeURIComponent(taskId)}/runs`, { params })
   return data

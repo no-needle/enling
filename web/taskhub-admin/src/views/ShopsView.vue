@@ -3,6 +3,10 @@
     <el-form :inline="true" class="toolbar">
       <el-button type="success" @click="openCreateShop">添加店铺</el-button>
       <el-button @click="load">刷新</el-button>
+      <el-select v-model="channelFilter" filterable clearable allow-create default-first-option
+        aria-label="渠道" placeholder="选择或输入渠道后回车" style="width: 210px; margin-right: 12px">
+        <el-option v-for="item in channels" :key="item" :label="item" :value="item" />
+      </el-select>
       <el-input v-model="search" clearable class="list-search"
         aria-label="搜索店铺" placeholder="搜索店铺编号、名称、渠道或平台" />
     </el-form>
@@ -181,19 +185,23 @@ import {
 const loading = ref(false)
 const saving = ref(false)
 const rows = ref([])
+// 渠道与关键词组合筛选后再分页，确保能搜到其他页的店铺。
+const channelFilter = ref('')
+const channels = computed(() => [...new Set(rows.value.map(row => row.channel?.trim()).filter(Boolean))])
 const search = ref('')
 const page = ref(1)
 const pageSize = ref(20)
 const filteredRows = computed(() => {
   const keyword = search.value.trim().toLowerCase()
   return rows.value.filter((row) =>
+    (!channelFilter.value || row.channel?.trim() === channelFilter.value.trim()) &&
     [row.shop_key, row.name, row.channel, row.platform]
       .some((value) => String(value ?? '').toLowerCase().includes(keyword)))
 })
 const offset = computed(() => (page.value - 1) * pageSize.value)
 const pageRows = computed(() => filteredRows.value.slice(offset.value, offset.value + pageSize.value))
 // 搜索和切换每页条数时回到第一页，删除末页数据后回到有效页。
-watch([search, pageSize], () => { page.value = 1 })
+watch([search, channelFilter, pageSize], () => { page.value = 1 })
 watch(() => filteredRows.value.length, (total) => {
   page.value = Math.min(page.value, Math.max(1, Math.ceil(total / pageSize.value)))
 })

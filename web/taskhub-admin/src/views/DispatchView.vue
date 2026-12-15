@@ -36,8 +36,8 @@
     </el-form>
 
     <div class="batch-bar">
-      <span class="ws-status" :class="wsOk ? 'on' : 'off'">
-        {{ wsOk ? '实时连接' : '实时断开' }}
+      <span class="ws-status" :title="syncError" :class="wsOk && !syncError ? 'on' : 'off'">
+        {{ syncError ? '同步重试' : wsOk ? '实时连接' : '实时断开' }}
       </span>
       <span>已选 {{ selected.length }} 条</span>
       <el-button
@@ -60,7 +60,9 @@
 
     <el-alert v-if="listError" :title="listError" type="error" :closable="false" />
     <el-table
+      ref="taskTable"
       :data="rows"
+      row-key="task_id"
       v-loading="loading"
       :empty-text="Object.values(appliedFilter).some(Boolean) ? '没有符合当前筛选条件的任务' : '暂无任务'"
       border
@@ -102,7 +104,22 @@
       </el-table-column>
       <el-table-column prop="status" label="状态" width="90">
         <template #default="{ row }">
-          <span class="task-status" :data-status="row.status">{{ row.status }}</span>
+          <el-popover v-if="row.status === '排队中'" trigger="hover" :width="380" placement="left"
+            :show-after="300" @show="showQueueInfo(row)">
+            <template #reference>
+              <span class="task-status queue-help" :data-status="row.status">{{ row.status }} ⓘ</span>
+            </template>
+            <strong>排队原因与设备占用</strong>
+            <div class="queue-detail">
+              <div v-if="queueTip">{{ queueTip }}</div>
+              <div v-for="item in queueDevices" :key="item.device_id" class="queue-device">
+                <b>{{ item.device_id }}</b> · {{ item.reason }}
+                <div>本应用剩余名额 {{ item.free }}/{{ item.limit }}</div>
+                <div v-if="item.running.length">占用任务 {{ item.running.join('、') }}</div>
+              </div>
+            </div>
+          </el-popover>
+          <span v-else class="task-status" :data-status="row.status">{{ row.status }}</span>
         </template>
       </el-table-column>
       <el-table-column label="最近一次执行" min-width="215">
@@ -141,7 +158,7 @@
               <el-button
                 size="small"
                 type="primary"
-                :disabled="['执行中', '取消中'].includes(row.status) || (row.status === '成功' && (row.job === 'feishu_prepare_product' || row.job === 'doudian_prepare_feishu' || row.payload?.downstream_task_id))"
+                :disabled="['执行中', '取消中', '重启中'].includes(row.status) || (row.status === '成功' && (row.job === 'feishu_prepare_product' || row.job === 'doudian_prepare_feishu' || row.payload?.downstream_task_id))"
                 @click.stop="onRunNow(row)"
               >立即执行</el-button>
             </span>
@@ -149,9 +166,9 @@
               <el-dropdown-menu>
                 <el-dropdown-item @click="openTaskRuns(row)">执行记录</el-dropdown-item>
                 <el-dropdown-item :disabled="!['计划中', '排队中'].includes(row.status)" @click="onPause(row)">暂停</el-dropdown-item>
-                <el-dropdown-item :disabled="row.status === '取消中'" @click="onRequeue(row)">重启</el-dropdown-item>
+                <el-dropdown-item :disabled="['取消中', '重启中'].includes(row.status)" @click="onRequeue(row)">重启</el-dropdown-item>
                 <el-dropdown-item :disabled="['成功', '失败', '取消中'].includes(row.status)" @click="onCancel(row)">取消</el-dropdown-item>
-                <el-dropdown-item divided class="dispatch-action-delete" :disabled="row.status === '取消中'" @click="onDelete(row)">删除</el-dropdown-item>
+                <el-dropdown-item divided class="dispatch-action-delete" :disabled="['执行中', '取消中', '重启中'].includes(row.status)" @click="onDelete(row)">删除</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
@@ -472,6 +489,7 @@ import {
   filter,
   leavePage,
   listError,
+  syncError,
   load,
   loadPage,
   loading,
@@ -479,6 +497,7 @@ import {
   pageSize,
   pageSizes,
   resetFilters,
+  scheduleSocketRefresh,
   rows,
   total,
   wsOk,
@@ -490,6 +509,7 @@ import {
   createDispatch,
   deleteDispatch,
   fetchDispatch,
+  fetchQueueInfo,
   fetchDispatchLog,
   fetchDispatchRuns,
   listApps,
@@ -501,7 +521,7 @@ import {
   updateDispatchPayload,
 } from '../api'
 
-const statuses = ['计划中', '等待上游', '等待重试', '排队中', '已暂停', '执行中', '取消中', '成功', '已跳过', '失败']
+const statuses = ['计划中', '等待上游', '等待重试', '排队中', '已暂停', '执行中', '取消中', '重启中', '成功', '已跳过', '失败']
 const creating = ref(false)
 const showCreate = ref(false)
 const showPayload = ref(false)
@@ -632,6 +652,31 @@ const detailTask = ref(null)
 const detailShops = ref([])
 const detailLoading = ref(false)
 let detailRequest = 0
+const queueTip = ref('')
+const queueDevices = ref([])
+let queueRequest = 0
+let queueTimer
+async function showQueueInfo(row) {
+  // 鼠标快速划过多行时仅展示最后一次查询，旧响应不能串到其他任务。
+  const request = ++queueRequest
+  queueTip.value = '正在查询…'
+  queueDevices.value = []
+  try {
+    const info = await fetchQueueInfo(row.task_id)
+    if (request !== queueRequest) return
+    if (info.status !== '排队中') {
+      queueTip.value = '任务已变为' + info.status
+      scheduleSocketRefresh()
+      return
+    }
+    queueDevices.value = info.devices
+    queueTip.value = info.devices.length ? '' : '没有已登记的设备，请检查 Worker 心跳'
+  } catch (error) {
+    if (request === queueRequest) queueTip.value = error?.response?.data?.detail || '读取排队原因失败'
+  }
+}
+
+const taskTable = ref(null)
 const selected = ref([])
 const apps = ref([])
 const shops = ref([])
@@ -1002,11 +1047,11 @@ async function openCreate() {
 }
 
 function goPage(targetPage) {
-  return loadPage(targetPage, { ...appliedFilter }, { manual: true })
+  return loadPage(targetPage, { ...appliedFilter })
 }
 
 function changePageSize(size) {
-  return loadPage(1, { ...appliedFilter }, { manual: true, size })
+  return loadPage(1, { ...appliedFilter }, { size })
 }
 
 function findRelatedTask(taskId) {
@@ -1118,7 +1163,7 @@ async function onCreate() {
     })
     ElMessage.success('已创建')
     showCreate.value = false
-    await load()
+    scheduleSocketRefresh()
   } catch (e) {
     const detail = e?.response?.data?.detail
     ElMessage.error(
@@ -1160,20 +1205,36 @@ async function onCancel(row) {
   }
 }
 
+// 重启无法撤回平台已经收到的商品，人工重试前提醒核对，批量操作也使用同一判断。
+function publishWarning(tasks) {
+  if (tasks.some(row => ['doudian_publish', 'tmall_publish', 'pdd_publish'].includes(row.job)
+    && row.status === '执行中')) return '正在上架的任务中断后需核验结果，不会自动重新上架。'
+  if (tasks.some(row => row.error?.includes('待核验') || row.error?.includes('未获设备确认')))
+    return '存在结果不明的任务，请确认平台和飞书中没有重复商品后再执行。'
+  return ''
+}
+
 async function onRunNow(row) {
   try {
+    const warning = publishWarning([row])
+    if (warning) await ElMessageBox.confirm(warning, '确认立即执行', { type: 'warning' })
     syncTaskFromResponse(row, await runNowDispatch(row.task_id))
     ElMessage.success('已立即入队，等待设备领取')
   } catch (e) {
+    if (e === 'cancel' || e === 'close') return
     ElMessage.error(e?.response?.data?.detail || e.message || '立即执行失败')
   }
 }
 
 async function onRequeue(row) {
   try {
-    syncTaskFromResponse(row, await requeueDispatch(row.task_id))
-    ElMessage.success('已重启入队')
+    const warning = publishWarning([row])
+    if (warning) await ElMessageBox.confirm(warning, '确认重启', { type: 'warning' })
+    const task = await requeueDispatch(row.task_id)
+    syncTaskFromResponse(row, task)
+    ElMessage.success(task.status === '重启中' ? '已请求重启，等待设备停止原任务' : '已重启入队')
   } catch (e) {
+    if (e === 'cancel' || e === 'close') return
     ElMessage.error(e?.response?.data?.detail || e.message || '重启失败')
   }
 }
@@ -1200,14 +1261,20 @@ async function batch(action) {
     delete: '删除',
   }
   try {
+    const warning = ['resume', 'run_now'].includes(action) ? publishWarning(selected.value) : ''
     await ElMessageBox.confirm(
-      `对 ${ids.length} 条任务执行「${labels[action] || action}」？`,
+      `对 ${ids.length} 条任务执行「${labels[action] || action}」？${warning}`,
       '批量操作',
       { type: action === 'delete' ? 'warning' : 'info' },
     )
     const res = await batchDispatch({ action, task_ids: ids })
+    // 表格按行对象维护勾选。仅取消服务端确认成功的项，保留失败项和请求期间新选的任务。
+    const succeeded = new Set(res.ok_ids || [])
+    for (const row of [...selected.value]) {
+      if (succeeded.has(row.task_id)) taskTable.value?.toggleRowSelection(row, false)
+    }
     ElMessage.success(`完成：成功 ${res.ok_count}，失败 ${res.fail_count}`)
-    await load()
+    scheduleSocketRefresh()
   } catch (e) {
     if (e === 'cancel' || e === 'close') return
     ElMessage.error(e?.response?.data?.detail || e.message || '批量失败')
@@ -1216,6 +1283,11 @@ async function batch(action) {
 
 onMounted(() => {
   pageVisible = true
+  // 只校准可见页中积压的任务，复用静默补查和退避机制，不打断勾选与编辑。
+  queueTimer = setInterval(() => {
+    if (pageVisible && !document.hidden && rows.value.some(row => row.status === '排队中'
+      && Date.now() - Date.parse(row.updated_at || row.created_at) >= 30000)) scheduleSocketRefresh()
+  }, 30000)
   taskLogTimer = setInterval(() => {
     if (pageVisible) void readTaskLog({ quiet: true })
   }, 3000)
@@ -1242,12 +1314,16 @@ onDeactivated(() => {
 })
 
 onUnmounted(() => {
+  clearInterval(queueTimer)
   clearInterval(taskLogTimer)
   leavePage()
 })
 </script>
 
 <style scoped>
+.queue-help { cursor: help; }
+.queue-detail { max-height: 320px; overflow: auto; overflow-wrap: anywhere; }
+.queue-device { padding: 6px 0; border-top: 1px solid var(--el-border-color-lighter); }
 .task-pagination {
   display: flex;
   flex-wrap: wrap;
@@ -1291,6 +1367,7 @@ onUnmounted(() => {
   --status-background: rgb(34 197 94 / 16%);
   --status-color: #166534;
 }
+.task-status[data-status="重启中"],
 .task-status[data-status="取消中"] {
   --status-background: rgb(219 39 119 / 16%);
   --status-color: #9d174d;

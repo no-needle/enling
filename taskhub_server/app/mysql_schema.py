@@ -36,6 +36,7 @@ MYSQL_TABLE_DEFINITIONS = {
         payload_json LONGTEXT NOT NULL DEFAULT ('{}'),
         env_packages_json LONGTEXT NOT NULL DEFAULT ('[]'),
         priority BIGINT NOT NULL DEFAULT 0,
+        manual_run INT NOT NULL DEFAULT 0,
         schedule_type VARCHAR(32) NOT NULL DEFAULT 'immediate',
         schedule_expr LONGTEXT NOT NULL DEFAULT (''),
         next_run_at VARCHAR(64),
@@ -81,6 +82,7 @@ MYSQL_TABLE_DEFINITIONS = {
         description LONGTEXT NOT NULL DEFAULT (''),
         env_packages_json LONGTEXT NOT NULL DEFAULT ('[]'),
         default_payload_json LONGTEXT NOT NULL DEFAULT ('{}'),
+        max_concurrency INT NOT NULL DEFAULT 1,
         enabled BIGINT NOT NULL DEFAULT 1,
         created_at VARCHAR(64) NOT NULL,
         updated_at VARCHAR(64) NOT NULL,
@@ -191,6 +193,18 @@ def init_mysql_schema(conn: "MySQLConnection") -> None:
     # 才能通过 SELECT ... FOR UPDATE 锁定一个确定存在的主键。
     for table, columns in MYSQL_TABLE_DEFINITIONS.items():
         conn.execute(f"CREATE TABLE IF NOT EXISTS `{table}` ({columns}) {_TABLE_OPTIONS}")
+    # 老部署的调度表也需要一次性加急标记，不重写原有任务优先级。
+    if conn.execute(
+        "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "
+        "AND table_name = 'dispatch_tasks' AND column_name = 'manual_run'"
+    ).fetchone() is None:
+        conn.execute("ALTER TABLE dispatch_tasks ADD COLUMN manual_run INT NOT NULL DEFAULT 0")
+    # CREATE IF NOT EXISTS 不会给线上已有的应用表补列，启动时只迁移一次。
+    if conn.execute(
+        "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "
+        "AND table_name = 'apps' AND column_name = 'max_concurrency'"
+    ).fetchone() is None:
+        conn.execute("ALTER TABLE apps ADD COLUMN max_concurrency INT NOT NULL DEFAULT 1")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS taskhub_write_lock "
         f"(id TINYINT NOT NULL PRIMARY KEY CHECK (id = 1)) {_TABLE_OPTIONS}"

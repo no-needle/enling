@@ -353,3 +353,131 @@ def test_product_worker_cannot_ack_without_its_run_id(hub):
     ack = {"task_id": claim["task_id"], "ok": True}
     assert client.post("/tasks/ack", json=ack).status_code == 409
     assert client.post("/tasks/ack", json={**ack, "run_id": claim["run_id"]}).json()["status"] == STATUS_OK
+
+
+def test_device_app_limits_and_publish_exclusion(hub):
+    """同设备跳过已满的应用，其他设备独立计数，降额不强杀在途任务。"""
+    client, _ = hub
+    db = client.app.state.db
+    prep = "feishu_prepare_product"
+    with db.lock:
+        assert store.update_app(db.conn, job_name=prep, max_concurrency=2)["max_concurrency"] == 2
+        for job in [prep, prep, prep, "doudian_publish", "tmall_publish", "pdd_publish"]:
+            store.create_dispatch_task(db.conn, job=job)
+        db.conn.commit()
+    assert [_take_dispatch(client).json()["job"] for _ in range(3)] == [prep, prep, "doudian_publish"]
+    assert _take_dispatch(client).status_code == 204
+    assert _take_dispatch(client, "box-b").json()["job"] == prep
+    assert _take_dispatch(client, "box-b").json()["job"] == "tmall_publish"
+    with db.lock:
+        store.update_app(db.conn, prep, max_concurrency=1)
+        store.create_dispatch_task(db.conn, job=prep)
+        db.conn.commit()
+    assert _take_dispatch(client).status_code == 204
+    assert _take_dispatch(client, "box-b").status_code == 204
+    assert _take_dispatch(client, "box-c").json()["job"] == "pdd_publish"
+
+def test_app_capacity_api(hub):
+    """网页新建、编辑和局部更新都能保留单设备上限。"""
+    client, _ = hub
+    url = "/api/admin/apps"
+    body = {"job_name": "test_parallel", "max_concurrency": 3}
+    assert client.post(url, json=body).json()["max_concurrency"] == 3
+    path = url + "/test_parallel"
+    assert client.put(path, json={"description": "测试"}).json()["max_concurrency"] == 3
+    assert client.put(path, json={"max_concurrency": 2}).json()["max_concurrency"] == 2
+    for bad in (0, 9, 1.5, True):
+        assert client.put(path, json={"max_concurrency": bad}).status_code == 422
+    assert client.put(url + "/doudian_publish", json={"max_concurrency": 3}).json()["max_concurrency"] == 1
+
+
+@pytest.mark.parametrize("completed", [True, False])
+@pytest.mark.parametrize("job", ["doudian_publish", "tmall_publish", "pdd_publish", "ordinary"])
+def test_restart_waits_for_owner_and_never_replays_success(hub, completed, job):
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        tid = store.create_dispatch_task(db.conn, job=job)["task_id"]
+        db.conn.commit()
+    claim = _take_dispatch(client).json()
+    request = {"task_id": tid, "run_id": claim["run_id"]}
+    url = f"/api/admin/dispatch-tasks/{tid}"
+    assert client.post(url + "/requeue").json()["status"] == "重启中"
+    assert not client.post("/dispatch/renew", json=request).json()["renewed"]
+    assert _take_dispatch(client, "box-b").status_code == 204
+    assert client.post("/dispatch/ack", json={**request, "ok": False, "run_id": "old"}).json()["status"] == "重启中"
+    assert _take_dispatch(client).status_code == 204
+    result = client.post("/dispatch/ack", json={**request, "ok": completed}).json()
+    if not completed and job != "ordinary":
+        assert result["status"] == STATUS_FAIL and "待核验" in result["error"]
+        assert _take_dispatch(client).status_code == 204
+        return
+    assert result["status"] == (STATUS_OK if completed else STATUS_QUEUED)
+    if completed:
+        assert _take_dispatch(client).status_code == 204
+    else:
+        assert _take_dispatch(client).json()["run_id"] != claim["run_id"]
+
+
+def test_reserved_browser_slot(hub):
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        for index in range(9):
+            store.create_dispatch_task(db.conn, job=f"ordinary_{index}")
+        store.create_dispatch_task(db.conn, job="tmall_publish")
+        db.conn.commit()
+    for index in range(8):
+        assert _take_dispatch(client).json()["job"] == f"ordinary_{index}"
+    assert _take_dispatch(client).json()["job"] == "tmall_publish"
+    assert _take_dispatch(client).status_code == 204
+    assert _take_dispatch(client, "box-b").json()["job"] == "ordinary_8"
+
+
+def test_restart_without_owner_confirmation_requires_review(hub):
+    client, clock = hub
+    tid = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"}).json()["task_id"]
+    _take_dispatch(client)
+    path = f"/api/admin/dispatch-tasks/{tid}"
+    assert client.post(path + "/requeue").json()["status"] == "重启中"
+    assert client.delete(path).status_code == 409
+    clock[0] += timedelta(seconds=61)
+    assert _take_dispatch(client).status_code == 204
+    stopped = client.get(path).json()
+    assert stopped["status"] == STATUS_FAIL and "未获设备确认" in stopped["error"]
+
+
+def test_manual_priority_and_queue_diagnostics(hub):
+    """手动优先只生效一次，不能抢占正在执行的浏览器或突破设备限制。"""
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        first = store.create_dispatch_task(db.conn, job="tmall_publish", priority=99, device_id="box-a")
+        second = store.create_dispatch_task(db.conn, job="doudian_publish", priority=2, device_id="box-a")
+        db.conn.commit()
+    url = "/api/admin/dispatch-tasks/"
+    assert client.post(url + second["task_id"] + "/run-now").json()["priority"] == 2
+    assert _take_dispatch(client, "box-b").status_code == 204
+    assert _take_dispatch(client).json()["task_id"] == second["task_id"]
+    assert _take_dispatch(client).status_code == 204
+    info = client.get(url + first["task_id"] + "/queue-info").json()
+    assert "浏览器" in info["devices"][0]["reason"]
+    assert second["task_id"] in info["devices"][0]["running"]
+    with db.lock:
+        assert not db.conn.execute("SELECT manual_run FROM dispatch_tasks WHERE task_id=?", (second["task_id"],)).fetchone()[0]
+
+
+def test_batch_run_skips_unconfigured_copy(hub):
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        copy = store.create_dispatch_task(db.conn, job="legacy_channel_copy")["task_id"]
+        store.pause_dispatch(db.conn, copy)
+        normal = store.create_dispatch_task(db.conn, job="tmall_publish")["task_id"]
+        db.conn.commit()
+    result = client.post("/api/admin/dispatch-tasks/batch", json={
+        "action": "run_now", "task_ids": [copy, normal],
+    }).json()
+    assert result["fail_ids"] == [copy] and result["ok_ids"] == [normal]
+    assert _take_dispatch(client).json()["task_id"] == normal
+    assert _take_dispatch(client).status_code == 204

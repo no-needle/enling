@@ -135,6 +135,7 @@ class AdminCreateApp(BaseModel):
     description: str = ""
     env_packages: list[str] = Field(default_factory=list)
     default_payload: dict[str, Any] = Field(default_factory=dict)
+    max_concurrency: int = Field(default=1, ge=1, le=8, strict=True)
     enabled: bool = True
 
     @field_validator("job_name")
@@ -151,6 +152,7 @@ class AdminUpdateApp(BaseModel):
     description: str | None = None
     env_packages: list[str] | None = None
     default_payload: dict[str, Any] | None = None
+    max_concurrency: int | None = Field(default=None, ge=1, le=8, strict=True)
     enabled: bool | None = None
 
 

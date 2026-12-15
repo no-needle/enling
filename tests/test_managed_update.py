@@ -103,6 +103,9 @@ def test_idle_workers_update_in_parallel_while_another_worker_runs(tmp_path, mon
         db = client.app.state.db
         with db.lock:
             task = store.create_dispatch_task(db.conn, job="doudian_publish")
+            db.conn.commit()
+            # 已有任务可自然结束，维护开始后不再补领其他并发任务。
+            assert store.take_dispatch_task(db.conn, device_id="worker-b")["task_id"] == task["task_id"]
             batch = update.start(
                 db.conn, None, {
                     "worker-a": {"path": "repo", "service": "restart"},
@@ -115,7 +118,7 @@ def test_idle_workers_update_in_parallel_while_another_worker_runs(tmp_path, mon
             coordinator.tick(db)
             assert update.read(db.conn)["phase"] == "workers"
         url = "/dispatch/next?timeout=0&device_id="
-        assert client.get(url + "worker-b", headers=headers).json()["task_id"] == task["task_id"]
+        assert client.get(url + "worker-b", headers=headers).status_code == 204
 
         with db.lock:
             report = SimpleNamespace(batch="", report="", error="", boot="old", version="", target="a" * 40)
@@ -124,7 +127,7 @@ def test_idle_workers_update_in_parallel_while_another_worker_runs(tmp_path, mon
             assert update.worker_poll(db.conn, "worker-c", report)["action"] == "prepare"
             assert update.paused(db.conn, "worker-a")
             assert update.paused(db.conn, "worker-c")
-            assert not update.paused(db.conn, "worker-b")
+            assert update.paused(db.conn, "worker-b")
             report.batch, report.report = batch, "prepared"
             update.worker_poll(db.conn, "worker-a", report)
             coordinator.tick(db)
@@ -270,3 +273,67 @@ def test_docker_preflight_failure_pauses_and_retries_with_a_new_command(tmp_path
         assert second["command_id"] != first["command_id"]
         assert second["action"] == "prepare"
         assert update.read(db.conn)["phase"] == "server_check"
+
+
+def test_long_drain_does_not_consume_worker_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    with TestClient(create_app(db_path=tmp_path / "hub.db")) as client:
+        db = client.app.state.db
+        with db.lock:
+            coordinator = update.Coordinator()
+            clock = [1000]
+            monkeypatch.setattr(update, "time", SimpleNamespace(time=lambda: clock[0]))
+            task = store.create_dispatch_task(db.conn, job="doudian_publish")
+            db.conn.commit()
+            claim = store.take_dispatch_task(db.conn, device_id="box")
+            update.start(db.conn, None, {"box": {}}, scope="worker")
+            clock[0] += 1800
+            coordinator.tick(db)
+            store.ack_dispatch_task(db.conn, task["task_id"], ok=True, run_id=claim["run_id"])
+            coordinator.tick(db)
+            assert update.read(db.conn)["workers"]["box"]["status"] == "等待"
+            clock[0] += 601
+            coordinator.tick(db)
+            assert update.read(db.conn)["workers"]["box"]["status"] == "失败"
+            assert not update.paused(db.conn, "box")
+
+
+def test_failed_update_only_releases_before_apply(tmp_path, monkeypatch):
+    """已发出安装命令后即使重试预检失败，也不能把版本未核验的设备放回队列。"""
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    with TestClient(create_app(db_path=tmp_path / "hub.db")) as client:
+        db = client.app.state.db
+        with db.lock:
+            state = update.start(db.conn, None, {"a": {}, "b": {}}, scope="worker")
+            body = SimpleNamespace(batch=state["batch"], version="old", boot="first",
+                                   report="", error="", target="a" * 40)
+            for device in ("a", "b"):
+                assert update.worker_poll(db.conn, device, body)["action"] == "prepare"
+            body.report = "prepared"
+            assert update.worker_poll(db.conn, "b", body)["action"] == "apply"
+            body.error = "更新失败"
+            for device in ("a", "b"):
+                update.worker_poll(db.conn, device, body)
+            assert not update.paused(db.conn, "a")
+            assert update.paused(db.conn, "b")
+
+
+def test_server_drain_aborts_on_lost_owner(tmp_path, monkeypatch):
+    """失联不应锁住全局领单，也不能把可能已提交的商品再次发给其他设备。"""
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    with TestClient(create_app(db_path=tmp_path / "hub.db")) as client:
+        db = client.app.state.db
+        with db.lock:
+            task = store.create_dispatch_task(db.conn, job="tmall_publish")
+            db.conn.commit()
+            store.take_dispatch_task(db.conn, device_id="box")
+            update.start(db.conn, None, {}, mode="docker", scope="server")
+            db.conn.execute("UPDATE dispatch_tasks SET leased_until=NULL WHERE task_id=?", (task["task_id"],))
+            db.conn.commit()
+        update.Coordinator().tick(db)
+        with db.lock:
+            state = update.read(db.conn)
+            assert state["phase"] == "aborted" and not update.paused(db.conn)
+            assert "box" in state["error"] and task["task_id"] in state["error"]
+            store.reclaim_expired_leases(db.conn)
+            assert store.get_dispatch_by_id(db.conn, task["task_id"])["status"] == "失败"

@@ -753,7 +753,8 @@ def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
         "leased_until": d.get("leased_until"),
         "shop_key": d.get("shop_key") or "",
         "account_name": d.get("account_name") or "",
-        "status": "取消中" if d["status"] == STATUS_RUNNING and d.get("error") == "cancel_requested" else d["status"],
+        "status": ({"cancel_requested": "取消中", "restart_requested": "重启中"}.get(d.get("error"), STATUS_RUNNING)
+                   if d["status"] == STATUS_RUNNING else d["status"]),
         "error": d.get("error") or "",
         "created_at": d.get("created_at"),
         "updated_at": d.get("updated_at"),
@@ -855,9 +856,10 @@ def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
     cur = conn.execute(
         f"""
         UPDATE dispatch_tasks
-        SET status = CASE WHEN error = 'cancel_requested' THEN '失败' ELSE ? END,
+        SET status = CASE WHEN error IN ('cancel_requested', 'restart_requested') THEN '失败' ELSE ? END,
             consumer = '', leased_until = NULL,
-            error = CASE WHEN error = 'cancel_requested' THEN '取消未获设备确认，请核验执行结果' ELSE '' END,
+            error = CASE WHEN error = 'cancel_requested' THEN '取消未获设备确认，请核验执行结果'
+                         WHEN error = 'restart_requested' THEN '重启未获设备确认，请核验执行结果' ELSE '' END,
             updated_at = ?
         WHERE task_id IN ({placeholders})
           AND status = ?
@@ -901,7 +903,7 @@ def renew_dispatch_lease(
         if (
             row is None
             or row["status"] != STATUS_RUNNING
-            or row["error"] == "cancel_requested"
+            or row["error"] in ("cancel_requested", "restart_requested")
             or not latest
             or latest["id"] != rid
             or not row["leased_until"]
@@ -1012,6 +1014,31 @@ def _json_has_device(conn, column: str, device_sql: str = "?") -> str:
     return f"{device_sql} IN (SELECT value FROM json_each({column}))"
 
 
+# 三个平台可能操作同一个浏览器或素材目录，必须按实际领取设备互斥。
+_BROWSER_JOBS = ("doudian_publish", "tmall_publish", "pdd_publish")
+
+
+def _saturated_jobs(conn, device_id: str) -> tuple[list[str], bool]:
+    """在领取事务内按 consumer 计数，未确认取消的任务仍占用名额。"""
+    rows = conn.execute(
+        """SELECT t.job, COUNT(*) AS active_count, COALESCE(MAX(a.max_concurrency), 1) AS capacity
+           FROM dispatch_tasks t LEFT JOIN apps a ON a.job_name = t.job
+           WHERE t.status = ? AND t.consumer = ? GROUP BY t.job""",
+        (STATUS_RUNNING, device_id),
+    )
+    blocked = set()
+    ordinary = 0
+    for item in rows:
+        if item["job"] in _BROWSER_JOBS:
+            blocked.update(_BROWSER_JOBS)
+        else:
+            ordinary += item["active_count"]
+            if item["active_count"] >= item["capacity"]:
+                blocked.add(item["job"])
+    # 多种普通应用合计也只能用八个位置，最后一个位置保留给浏览器。
+    return sorted(blocked), ordinary >= 8
+
+
 def take_dispatch_task(
     conn: sqlite3.Connection,
     *,
@@ -1037,6 +1064,12 @@ def take_dispatch_task(
         # 领取时读取子账号的设备列表，修改绑定后对尚未领取的任务即时生效。
         # 写事务只保护单条任务的领取，任务实际执行在 Worker 上，不占用数据库锁。
         # 争用时换下一条，最多试若干次
+        # 在排序和 LIMIT 之前跳过满额应用，让排在准备任务后面的上架任务也能被领取。
+        blocked, browser_only = _saturated_jobs(conn, did)
+        available = "AND job NOT IN (" + ",".join("?" for _ in blocked) + ")" if blocked else ""
+        if browser_only:
+            available += " AND job IN (" + ",".join("?" for _ in _BROWSER_JOBS) + ")"
+            blocked.extend(_BROWSER_JOBS)
         route_allowed = _json_has_device(conn, "device_ids_json")
         account_allowed = _json_has_device(conn, "account.login_device_ids_json", "device.device_id")
         array_length = "JSON_LENGTH" if getattr(conn, "dialect", "") == "mysql" else "json_array_length"
@@ -1045,7 +1078,8 @@ def take_dispatch_task(
                 f"""
                 SELECT * FROM dispatch_tasks
                 WHERE status = ?
-                  AND job != 'doudian_prepare_feishu'
+                  AND job NOT IN ('doudian_prepare_feishu', 'legacy_channel_copy')
+                  {available}
                   AND (device_id = '' OR device_id = ?)
                   AND (device_ids_json = '[]' OR {route_allowed})
                   AND (next_run_at IS NULL OR next_run_at <= ?)
@@ -1060,10 +1094,10 @@ def take_dispatch_task(
                             WHERE device.device_id = ? AND device.enabled = 1 AND {account_allowed}
                         )
                   )
-                ORDER BY (device_id = ? OR device_ids_json != '[]') DESC, priority DESC, id ASC
+                ORDER BY manual_run DESC, (device_id = ? OR device_ids_json != '[]') DESC, priority DESC, id ASC
                 LIMIT 1
                 """,
-                (STATUS_QUEUED, did, did, now, did, did),
+                (STATUS_QUEUED, *blocked, did, did, now, did, did),
             ).fetchone()
             if row is None:
                 conn.commit()
@@ -1074,7 +1108,7 @@ def take_dispatch_task(
             cur = conn.execute(
                 """
                 UPDATE dispatch_tasks
-                SET status = ?, consumer = ?,
+                SET status = ?, consumer = ?, manual_run = 0,
                     leased_until = ?, updated_at = ?
                 WHERE task_id = ? AND status = ?
                 """,
@@ -1167,6 +1201,31 @@ def ack_dispatch_task(
             # 只接受当前未到期批次的回报。续租会改变到期时刻，因此不比旧快照。
             conn.commit()
             return get_dispatch_by_id(conn, tid)
+        if row["error"] == "restart_requested" and not ok:
+            # Worker 先等待旧子进程退出再回报。若旧批次已经成功，继续正常成功路径，避免重复上架。
+            if not latest or not run_id:
+                conn.commit()
+                return get_dispatch_by_id(conn, tid)
+            if row["job"] in _BROWSER_JOBS:
+                # 子进程退出只能证明本地停止，平台可能已经收单。保留失败记录供人工核验，避免重放旧商品参数。
+                reason = "上架中断，结果待核验。请核对平台商品和飞书商品 ID，确认未上架后再手动重试"
+                conn.execute(
+                    """UPDATE dispatch_tasks SET status=?, error=?, consumer='', leased_until=NULL,
+                       updated_at=? WHERE task_id=?""", (STATUS_FAIL, reason, now, tid),
+                )
+                task_logs.finish_interrupted(conn, tid, reason)
+                conn.commit()
+                return get_dispatch_by_id(conn, tid)
+            conn.execute(
+                """UPDATE dispatch_tasks SET status=?, error='', consumer='', leased_until=NULL,
+                   next_run_at=?, updated_at=?, payload_json=json_remove(payload_json, '$.downstream_task_id')
+                   WHERE task_id=?""", (STATUS_QUEUED, now, now, tid),
+            )
+            task_logs.finish_interrupted(conn, tid, "已重启")
+            expire_due_dispatch(conn)
+            out = get_dispatch_by_id(conn, tid)
+            conn.commit()
+            return out
         if row["error"] == "cancel_requested":
             # 旧进程退出后才释放领取凭证，且取消的准备任务不能生成下游。
             conn.execute(
@@ -1353,7 +1412,7 @@ def list_dispatch_tasks(
         clauses.append(f"(device_id = ? OR {_json_has_device(conn, 'device_ids_json')})")
         args.extend([device_id.strip(), device_id.strip()])
     if status:
-        clauses.append("(CASE WHEN status = '执行中' AND error = 'cancel_requested' THEN '取消中' ELSE status END) = ?")
+        clauses.append("(CASE WHEN status = '执行中' AND error = 'cancel_requested' THEN '取消中' WHEN status = '执行中' AND error = 'restart_requested' THEN '重启中' ELSE status END) = ?")
         args.append(status.strip())
     if job:
         clauses.append("job = ?")
@@ -1382,7 +1441,19 @@ def requeue_dispatch_by_id(
 ) -> dict[str, Any] | None:
     """重启任务。已成功的上游只有在下游不存在时才能再次排队。"""
     previous = get_dispatch_by_id(conn, task_id)
+    if previous and previous["job"] in ("legacy_channel_copy", "doudian_prepare_feishu"):
+        return previous
     now = _now()
+    if previous and previous["status"] == STATUS_RUNNING:
+        # 保留原 consumer 和租约占位，阻止本机和其他设备抢在旧进程退出前重新领取。
+        child = previous["payload"].get("downstream_task_id")
+        if not child or not get_dispatch_by_id(conn, child):
+            conn.execute(
+                """UPDATE dispatch_tasks SET error='restart_requested', updated_at=?
+                   WHERE task_id=? AND status=? AND error != 'cancel_requested'""",
+                (now, task_id, STATUS_RUNNING),
+            )
+        return get_dispatch_by_id(conn, task_id)
     target = "dispatch_tasks AS task"
     assignments = ""
     downstream_absent = """NOT EXISTS (
@@ -1395,13 +1466,13 @@ def requeue_dispatch_by_id(
             ON downstream.task_id = json_extract(task.payload_json, '$.downstream_task_id')"""
         assignments = "task."
         downstream_absent = "downstream.task_id IS NULL"
-    changed = conn.execute(
+    conn.execute(
         f"""
         UPDATE {target}
-        SET {assignments}status = ?, {assignments}error = '', {assignments}next_run_at = ?,
+        SET {assignments}manual_run = 0, {assignments}status = ?, {assignments}error = '', {assignments}next_run_at = ?,
             {assignments}consumer = '', {assignments}leased_until = NULL, {assignments}updated_at = ?,
             {assignments}payload_json = json_remove(task.payload_json, '$.downstream_task_id')
-        WHERE task.task_id = ? AND task.status IN (?, ?, ?, ?, ?)
+        WHERE task.task_id = ? AND task.status IN (?, ?, ?, ?)
           AND task.error != 'cancel_requested'
           AND {downstream_absent}
           AND (
@@ -1415,16 +1486,12 @@ def requeue_dispatch_by_id(
             now,
             now,
             task_id,
-            STATUS_RUNNING,
             STATUS_FAIL,
             STATUS_SCHEDULED,
             STATUS_PAUSED,
             STATUS_OK,
         ),
     )
-    if changed.rowcount and previous and previous["status"] == STATUS_RUNNING:
-        # 手动结束当前领取，下一次领取将生成独立批次。
-        task_logs.finish_interrupted(conn, task_id, "已重启")
     return get_dispatch_by_id(conn, task_id)
 
 
@@ -1436,13 +1503,18 @@ def run_now_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] |
     会把 next_run_at 置为当前时刻，清空 error/租约，供 scheduler 尽快 take。
     """
     current = get_dispatch_by_id(conn, task_id)
-    if current and current["status"] == STATUS_OK:
-        return requeue_dispatch_by_id(conn, task_id)
+    # 手动执行仅让本次领取提前，仍须遵守账号、设备、并发和上下游约束。
+    if not current or current["job"] in ("legacy_channel_copy", "doudian_prepare_feishu"):
+        return current
+    if current["status"] == STATUS_OK:
+        current = requeue_dispatch_by_id(conn, task_id)
+        if not current or current["status"] != STATUS_QUEUED:
+            return current
     now = _now()
     cur = conn.execute(
         """
         UPDATE dispatch_tasks
-        SET status = ?, error = '', next_run_at = ?,
+        SET status = ?, error = '', next_run_at = ?, manual_run = 1,
             consumer = '', leased_until = NULL, updated_at = ?
         WHERE task_id = ? AND status IN (?, ?, ?, ?, ?)
           AND NOT (job = 'doudian_prepare_feishu' AND status = '成功')
@@ -1471,7 +1543,7 @@ def pause_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | N
     conn.execute(
         """
         UPDATE dispatch_tasks
-        SET status = ?, consumer = '', leased_until = NULL, updated_at = ?
+        SET status = ?, consumer = '', leased_until = NULL, updated_at = ?, manual_run = 0
         WHERE task_id = ? AND status IN (?, ?)
         """,
         (STATUS_PAUSED, now, task_id, STATUS_SCHEDULED, STATUS_QUEUED),
@@ -1481,7 +1553,7 @@ def pause_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | N
 
 def delete_dispatch(conn: sqlite3.Connection, task_id: str) -> bool:
     cur = conn.execute(
-        "DELETE FROM dispatch_tasks WHERE task_id = ?", (task_id,)
+        "DELETE FROM dispatch_tasks WHERE task_id = ? AND status != ?", (task_id, STATUS_RUNNING)
     )
     return int(cur.rowcount or 0) > 0
 
@@ -1490,7 +1562,7 @@ def cancel_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | 
     """待执行任务直接取消，运行中的任务等 Worker 确认退出。"""
     previous = get_dispatch_by_id(conn, task_id)
     now = _now()
-    if previous and previous["status"] in (STATUS_RUNNING, "取消中"):
+    if previous and previous["status"] in (STATUS_RUNNING, "取消中", "重启中"):
         conn.execute(
             "UPDATE dispatch_tasks SET error = 'cancel_requested', updated_at = ? WHERE task_id = ?",
             (now, task_id),
@@ -1499,7 +1571,7 @@ def cancel_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | 
     changed = conn.execute(
         """
         UPDATE dispatch_tasks
-        SET status = ?, error = 'cancelled',
+        SET status = ?, error = 'cancelled', manual_run = 0,
             consumer = '', leased_until = NULL, updated_at = ?
         WHERE task_id = ? AND status IN (?, ?, ?, ?)
         """,
@@ -1541,7 +1613,7 @@ def batch_dispatch(
                 )
             elif act in ("resume", "restart", "requeue", "恢复", "重启"):
                 row = requeue_dispatch_by_id(conn, tid)
-                (ok_ids if row and row.get("status") == STATUS_QUEUED else fail_ids).append(
+                (ok_ids if row and row.get("status") in (STATUS_QUEUED, "重启中") else fail_ids).append(
                     tid
                 )
             elif act in ("run_now", "run-now", "立即执行", "立即"):
@@ -1556,7 +1628,7 @@ def batch_dispatch(
                 (ok_ids if ok else fail_ids).append(tid)
             elif act in ("cancel", "取消"):
                 row = cancel_dispatch(conn, tid)
-                (ok_ids if row and row.get("status") == STATUS_FAIL else fail_ids).append(
+                (ok_ids if row and row.get("status") in (STATUS_FAIL, "取消中") else fail_ids).append(
                     tid
                 )
             elif act in ("delete", "删除"):
@@ -1651,6 +1723,7 @@ def _app_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
         "description": d.get("description") or "",
         "env_packages": pkgs,
         "default_payload": payload,
+        "max_concurrency": int(d.get("max_concurrency") or 1),
         "enabled": bool(d.get("enabled", 1)),
         "created_at": d.get("created_at"),
         "updated_at": d.get("updated_at"),
@@ -1690,6 +1763,7 @@ def create_app(
     description: str = "",
     env_packages: list[str] | None = None,
     default_payload: dict[str, Any] | None = None,
+    max_concurrency: int = 1,
     enabled: bool = True,
 ) -> dict[str, Any]:
     name = (job_name or "").strip()
@@ -1704,9 +1778,9 @@ def create_app(
         """
         INSERT INTO apps(
             job_name, display_name, description,
-            env_packages_json, default_payload_json,
+            env_packages_json, default_payload_json, max_concurrency,
             enabled, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             name,
@@ -1714,6 +1788,7 @@ def create_app(
             (description or "").strip(),
             json.dumps(pkgs, ensure_ascii=False),
             json.dumps(default_payload or {}, ensure_ascii=False),
+            1 if name in _BROWSER_JOBS else max_concurrency,
             1 if enabled else 0,
             now,
             now,
@@ -1730,6 +1805,7 @@ def update_app(
     description: str | None = None,
     env_packages: list[str] | None = None,
     default_payload: dict[str, Any] | None = None,
+    max_concurrency: int | None = None,
     enabled: bool | None = None,
 ) -> dict[str, Any] | None:
     cur = get_app_by_job(conn, job_name)
@@ -1760,7 +1836,7 @@ def update_app(
         """
         UPDATE apps SET
             display_name = ?, description = ?,
-            env_packages_json = ?, default_payload_json = ?,
+            env_packages_json = ?, default_payload_json = ?, max_concurrency = ?,
             enabled = ?, updated_at = ?
         WHERE job_name = ?
         """,
@@ -1769,6 +1845,7 @@ def update_app(
             desc,
             json.dumps(pkgs, ensure_ascii=False),
             json.dumps(payload, ensure_ascii=False),
+            1 if cur["job_name"] in _BROWSER_JOBS else (max_concurrency or cur["max_concurrency"]),
             1 if en else 0,
             now,
             (job_name or "").strip(),

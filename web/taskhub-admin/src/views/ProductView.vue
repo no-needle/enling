@@ -9,10 +9,16 @@
     />
     <el-form :inline="true" class="toolbar">
       <el-form-item label="渠道">
-        <el-input v-model="filter.channel" clearable placeholder="抖音" />
+        <el-select v-model="filter.channel" clearable filterable allow-create default-first-option
+            placeholder="选择或输入渠道后回车" style="width: 210px" @change="filter.shop = ''">
+            <el-option v-for="item in channels" :key="item" :label="item" :value="item" />
+          </el-select>
       </el-form-item>
       <el-form-item label="店铺">
-        <el-input v-model="filter.shop" clearable />
+        <el-select v-model="filter.shop" clearable filterable allow-create default-first-option
+            placeholder="选择或输入店铺后回车" style="width: 250px">
+            <el-option v-for="item in shopNames(filter.channel)" :key="item" :label="item" :value="item" />
+          </el-select>
       </el-form-item>
       <el-form-item label="状态">
         <el-select v-model="filter.status" clearable placeholder="全部状态" style="width: 150px">
@@ -76,10 +82,16 @@
     <el-dialog v-model="showCreate" title="渠道任务入队（兼容）" width="480px">
       <el-form label-width="100px">
         <el-form-item label="渠道" required>
-          <el-input v-model="form.channel" />
+          <el-select v-model="form.channel" clearable filterable
+            placeholder="请选择渠道" style="width: 100%" @change="form.shop = ''">
+            <el-option v-for="item in channels" :key="item" :label="item" :value="item" />
+          </el-select>
         </el-form-item>
         <el-form-item label="店铺" required>
-          <el-input v-model="form.shop" />
+          <el-select v-model="form.shop" clearable filterable allow-create default-first-option :disabled="!form.channel"
+            placeholder="请选择店铺" style="width: 100%">
+            <el-option v-for="item in shopNames(form.channel)" :key="item" :label="item" :value="item" />
+          </el-select>
         </el-form-item>
         <el-form-item label="链接编号">
           <el-input v-model="form.link_no" />
@@ -100,6 +112,7 @@
 defineOptions({ name: 'ProductView' })
 
 import { computed, onActivated, onMounted, reactive, ref, watch } from 'vue'
+import { hasPerm, isLoggedIn } from '../auth'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -108,6 +121,7 @@ import {
   createProduct,
   importProductTasks,
   listProduct,
+  listShops,
   requeueProduct,
 } from '../api'
 
@@ -129,10 +143,29 @@ const filter = reactive({ channel: '', shop: '', status: '' })
 // 旧队列可复制全渠道；后端 LEGACY_CHANNEL_JOBS 决定真正能落地的上架应用。
 const form = reactive({
   channel: '抖音',
-  shop: '示例店铺',
+  shop: '',
   link_no: '',
   record_id: '',
 })
+
+// 店铺目录仅用于补全筛选项，历史队列仍可手动输入已移除的渠道或店铺。
+const directory = ref([])
+const channels = computed(() => [...new Set(['抖音', '拼多多', '天猫',
+  ...directory.value.map(item => item.channel?.trim()).filter(Boolean)])])
+
+function shopNames(channel) {
+  return [...new Set(directory.value.filter(item => !channel || item.channel?.trim() === channel)
+    .map(item => item.name?.trim() || item.shop_key?.trim()).filter(Boolean))]
+}
+
+async function loadDirectory() {
+  if (isLoggedIn() && !hasPerm('shop:read')) return
+  try {
+    directory.value = await listShops()
+  } catch {
+    ElMessage.warning('店铺目录加载失败，查询时可手动输入店铺名')
+  }
+}
 
 async function load() {
   loading.value = true
@@ -140,8 +173,8 @@ async function load() {
   taskTable.value?.clearSelection()
   try {
     const query = {
-      channel: filter.channel.trim() || undefined,
-      shop: filter.shop.trim() || undefined,
+      channel: (filter.channel || '').trim() || undefined,
+      shop: (filter.shop || '').trim() || undefined,
       status: filter.status || undefined,
     }
     const data = await listProduct(query)
@@ -190,6 +223,7 @@ async function joinTasks(tasks) {
 }
 
 async function onCreate() {
+  if (!form.channel || !form.shop) return ElMessage.warning('请选择渠道和店铺')
   creating.value = true
   try {
     await createProduct({ ...form })
@@ -231,12 +265,17 @@ function applyRouteStatus(status) {
   return true
 }
 
+let activated = false
 onMounted(() => {
+  void loadDirectory()
   applyRouteStatus(route.query.status)
   void load()
 })
 
 onActivated(() => {
+  // 从店铺管理返回时刷新目录，首次激活沿用挂载时的请求。
+  if (activated) void loadDirectory()
+  activated = true
   if (applyRouteStatus(route.query.status)) void load()
 })
 

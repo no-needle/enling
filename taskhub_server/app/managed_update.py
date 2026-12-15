@@ -57,11 +57,22 @@ def _active(state):
 
 def paused(conn, device=None):
     """Server 更新暂停全局领取，Worker 更新只隔离选中的设备。"""
-    state = read(conn)
-    return _active(state) and (
-        state.get("scope") != "worker"
-        or state.get("workers", {}).get(device, {}).get("status") in {"检查中", "已检查", "重启中", "失败"}
-    )
+    return _pause_reason(read(conn), device) != ""
+
+
+def _pause_reason(state, device):
+    """诊断和领单共用维护判断。旧批次没有安装记录时保守处理，避免混跑两个版本。"""
+    if not _active(state):
+        return ""
+    if state.get("scope") != "worker":
+        return "Server 维护中，已暂停领单"
+    worker = state.get("workers", {}).get(device, {})
+    status = worker.get("status")
+    if status == "失败" and worker.get("apply_sent") is False:
+        return ""
+    if status in {"等待", "检查中", "已检查", "重启中", "失败"}:
+        return f"设备更新{status}，暂停领单，请在设备管理中查看更新进度"
+    return ""
 
 
 def running(conn):
@@ -112,7 +123,7 @@ def start(conn, server, workers, *, mode="windows", scope="legacy", scheduled_da
         raise ValueError("已有更新批次处于维护状态")
     state = {
         "batch": uuid4().hex, "server": server, "server_mode": mode, "scope": scope,
-        "workers": {key: {"config": config, "status": "等待"} for key, config in workers.items()},
+        "workers": {key: {"config": config, "status": "等待", "apply_sent": False} for key, config in workers.items()},
     }
     if "schedule" in previous:
         state["schedule"] = previous["schedule"]
@@ -188,6 +199,8 @@ def _poll_independent_worker(conn, state, worker, device, body):
             worker.update(status="检查中", update_started=time.time())
         action = "prepare"
     elif worker["status"] == "已检查":
+        # 先持久化下发标记，再返回安装指令。重试时保留此标记，防止丢失安装回执后误放行。
+        worker["apply_sent"] = True
         action = "apply"
     else:
         return {}
@@ -266,9 +279,17 @@ class Coordinator:
                 busy_devices = {task["consumer"] for task in running(db.conn)}
                 changed = False
                 for key, worker in state["workers"].items():
-                    if key in busy_devices or worker["status"] in {"已更新", "失败"}:
+                    if worker["status"] in {"已更新", "失败"}:
                         continue
-                    since = worker.get("update_started", max(state["since"], worker.get("last_seen", 0)))
+                    # 等待在途任务时不消耗预检时间。空闲后另给离线设备十分钟上线。
+                    if key in busy_devices:
+                        if worker.pop("idle_since", None) is not None:
+                            changed = True
+                        continue
+                    if "update_started" not in worker and "idle_since" not in worker:
+                        worker["idle_since"] = now
+                        changed = True
+                    since = worker.get("update_started", worker.get("idle_since"))
                     if now - since >= 600:
                         worker.update(status="失败", error="等待 Worker 更新或重新上线超时")
                         changed = True
@@ -282,7 +303,33 @@ class Coordinator:
                     if changed:
                         save(db.conn, state)
                     return
-            elif current == "drain" and not running(db.conn):
+            elif current == "drain":
+                # Server 同样等待所有有效租约自然结束，排空不占用后续部署超时。
+                active = running(db.conn)
+                # 排空期间常规租约回收暂停。失联时中止尚未开始的部署，避免无人值守更新永久关闭领单。
+                lost = [row for row in active if row["lease_expired"]]
+                if lost:
+                    now = store._now()
+                    reason = "维护排空时设备租约失效，执行结果待核验，请确认后再重跑"
+                    for row in lost:
+                        # 只处理仍已过期的执行记录，与恢复领单一起提交，防止自动回收后重复上架。
+                        table = {"dispatch": "dispatch_tasks", "product": "product_tasks"}[row["queue"]]
+                        changed = db.conn.execute(
+                            f"""UPDATE {table} SET status='失败', error=?, consumer='', leased_until=NULL,
+                                updated_at=? WHERE task_id=? AND status='执行中'
+                                AND (leased_until IS NULL OR leased_until='' OR leased_until<=?)""",
+                            (reason, now, row["task_id"], now),
+                        )
+                        if changed.rowcount and row["queue"] == "dispatch":
+                            task_logs.finish_interrupted(db.conn, row["task_id"], reason)
+                    phase(state, "aborted")
+                    state["error"] = "更新已中止，已恢复领单。" + reason + "：" + "、".join(
+                        f"{row['consumer'] or '未知设备'} / {row['task_id']}" for row in lost
+                    )
+                    save(db.conn, state)
+                    return
+                if active:
+                    return
                 phase(state, "server_check")
                 if docker:
                     state["docker_command_id"] = uuid4().hex

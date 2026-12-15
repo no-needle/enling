@@ -196,6 +196,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             description TEXT NOT NULL DEFAULT '',
             env_packages_json TEXT NOT NULL DEFAULT '[]',
             default_payload_json TEXT NOT NULL DEFAULT '{}',
+            max_concurrency INTEGER NOT NULL DEFAULT 1,
             enabled INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -257,6 +258,9 @@ def init_schema(conn: sqlite3.Connection) -> None:
     _migrate_dispatch_columns(conn)
     _migrate_dispatch_log_runs(conn)
     _migrate_device_columns(conn)
+    # 旧应用升级后每台设备默认只执行一个同类任务，避免突然放大请求量。
+    if not any(row[1] == "max_concurrency" for row in conn.execute("PRAGMA table_info(apps)")):
+        conn.execute("ALTER TABLE apps ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 1")
     # CREATE TABLE IF NOT EXISTS 不会给旧库追加字段，已有账号默认为未绑定 / 无密码。
     account_columns = {row[1] for row in conn.execute("PRAGMA table_info(shop_accounts)")}
     if "login_device_ids_json" not in account_columns:
@@ -337,6 +341,8 @@ def _migrate_dispatch_columns(conn: sqlite3.Connection) -> None:
         return
     alters: list[tuple[str, str]] = [
         ("priority", "INTEGER NOT NULL DEFAULT 0"),
+        # 临时加急独立于长期优先级，老库升级时保持原顺序。
+        ("manual_run", "INTEGER NOT NULL DEFAULT 0"),
         ("schedule_type", "TEXT NOT NULL DEFAULT 'immediate'"),
         ("schedule_expr", "TEXT NOT NULL DEFAULT ''"),
         ("next_run_at", "TEXT"),

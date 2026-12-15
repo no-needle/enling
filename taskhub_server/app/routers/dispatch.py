@@ -60,6 +60,8 @@ async def dispatch_next(
                 # 已准备任务只交付完整业务参数，渠道引用由管理端保留。
                 payload.pop("channel_task", None)
             return {
+                # 新 Worker 连接旧网关时保持串行，只有支持并发互斥的网关才能开启并行。
+                "parallel_dispatch": True,
                 "task_id": task["task_id"],
                 "run_id": task["run_id"],
                 "job": task["job"],

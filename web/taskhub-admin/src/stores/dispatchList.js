@@ -35,6 +35,7 @@ const snapshotFilter = {
 export const rows = ref(snapshot?.items || [])
 export const loading = ref(false)
 export const listError = ref('')
+export const syncError = ref('')
 export const page = ref(Number(snapshot?.page) > 0 ? Number(snapshot.page) : 1)
 export const total = ref(snapshot?.total ?? 0)
 export const pageSize = ref(PAGE_SIZES.includes(snapshot?.page_size) ? snapshot.page_size : DEFAULT_PAGE_SIZE)
@@ -46,7 +47,12 @@ export const appliedFilter = reactive({ ...snapshotFilter })
 
 const activePage = ref(false)
 let loadSequence = 0
-let manualLoadDepth = 0
+// 请求占用与可见遮罩分开，后台补查仍需防止重复请求，但不阻断表格操作。
+let fetching = false
+// 仅记录当前后台请求发出后移除的任务，频繁推送时其他行仍能正常补齐。
+let removedDuringRefresh = null
+let createdDuringRefresh = null
+let retryDelay = 0
 let openedSocket = false
 let ws = null
 let wsRetryTimer = null
@@ -120,33 +126,43 @@ function rowMatchesFilter(row, query = appliedFilter) {
   return true
 }
 
-/**
- * 列表请求可能比「立即执行」等写操作更早发出；若返回时本地已有更新的
- * updated_at，保留本地字段，避免把「排队中/执行中」又盖回「失败」。
- */
-function mergeIncomingRows(incoming) {
+function patchRow(row, incoming) {
+  // 列表接口会重新生成设备数组和参数摘要。内容相同时保留引用，避免整行重新布局。
+  for (const [key, value] of Object.entries(incoming)) {
+    if (row[key] === value) continue
+    if (value && typeof value === 'object' && JSON.stringify(row[key]) === JSON.stringify(value)) continue
+    row[key] = value
+  }
+  return row
+}
+
+// 网关时间统一为 UTC 六位小数。保留微秒，避免同一毫秒内的入队响应覆盖领取推送。
+function isOlder(incoming, current) {
+  return !!current?.updated_at && !!incoming?.updated_at && incoming.updated_at < current.updated_at
+}
+
+function mergeIncomingRows(incoming, keepRows) {
+  // 后台请求可能早于实时消息发出，不能把已执行的任务覆盖回排队中。
   const localById = new Map(rows.value.map((row) => [row.task_id, row]))
   return (incoming || []).map((item) => {
     const local = localById.get(item.task_id)
     if (!local) return item
-    const localTs = Date.parse(local.updated_at) || 0
-    const remoteTs = Date.parse(item.updated_at) || 0
-    if (localTs > remoteTs) return { ...item, ...local }
-    return item
+    if (isOlder(item, local)) return keepRows ? local : { ...item, ...local }
+    return keepRows ? patchRow(local, item) : item
   })
 }
 
-function scheduleSocketRefresh() {
+export function scheduleSocketRefresh() {
   if (!activePage.value && !listLoaded.value) return
   wsRefreshPending = true
-  if (wsRefreshTimer || loading.value || manualLoadDepth) return
+  if (wsRefreshTimer || fetching) return
   // 断线或筛选页可能产生空位时，合并补查当前页。
   wsRefreshTimer = setTimeout(() => {
     wsRefreshTimer = null
-    if (loading.value || manualLoadDepth) return
+    if (fetching) return
     wsRefreshPending = false
     void loadPage(page.value, { ...appliedFilter }, { quiet: true })
-  }, 250)
+  }, retryDelay || 250)
 }
 
 function refreshTaskError(task) {
@@ -154,7 +170,7 @@ function refreshTaskError(task) {
   void fetchDispatch(task.task_id).then((detail) => {
     const idx = rows.value.findIndex((row) => row.task_id === task.task_id)
     if (idx < 0 || rows.value[idx].updated_at !== detail.updated_at) return
-    rows.value[idx] = { ...rows.value[idx], error: detail.error }
+    rows.value[idx].error = detail.error
     writeSnapshot()
   }).catch(() => {
     // 错误正文也可在重连补查时恢复。
@@ -174,7 +190,9 @@ export function applyWsEvent(msg) {
   if (msg.type === 'task_deleted') {
     const tid = msg.task_id || msg.task?.task_id
     if (!tid) return
-    rows.value = rows.value.filter((row) => row.task_id !== tid)
+    removedDuringRefresh?.add(tid)
+    const index = rows.value.findIndex((row) => row.task_id === tid)
+    if (index >= 0) rows.value.splice(index, 1)
     // 删除通知只有任务 ID，需要由服务端核对筛选后的总数和补齐当前页。
     scheduleSocketRefresh()
     writeSnapshot()
@@ -185,6 +203,10 @@ export function applyWsEvent(msg) {
   if (!task?.task_id) return
   const idx = rows.value.findIndex((row) => row.task_id === task.task_id)
   const previous = rows.value[idx]
+  // 接口与实时推送可能乱序到达，在筛选和写缓存之前拦截过期状态。
+  if (isOlder(task, previous)) return
+  const needsError = msg.partial && task.has_error && (idx >= 0 || msg.type === 'task_created')
+    && (!previous?.error || task.updated_at !== previous.updated_at)
   const updated = { ...previous, ...task }
   if (msg.partial) {
     updated.payload = { ...previous?.payload, ...task.payload }
@@ -192,6 +214,7 @@ export function applyWsEvent(msg) {
     if (appliedFilter.q && task.has_error) scheduleSocketRefresh()
   }
   if (!rowMatchesFilter(updated)) {
+    removedDuringRefresh?.add(task.task_id)
     if (idx >= 0) {
       rows.value.splice(idx, 1)
       writeSnapshot()
@@ -200,9 +223,11 @@ export function applyWsEvent(msg) {
     if (idx >= 0 || appliedFilter.status || appliedFilter.q) scheduleSocketRefresh()
     return
   }
+  removedDuringRefresh?.delete(task.task_id)
   if (idx >= 0) {
-    rows.value[idx] = updated
+    patchRow(previous, updated)
   } else if (page.value === 1 && msg.type === 'task_created') {
+    createdDuringRefresh?.add(updated.task_id)
     rows.value.unshift(updated)
     if (rows.value.length > pageSize.value) {
       rows.value.pop()
@@ -212,8 +237,7 @@ export function applyWsEvent(msg) {
     // 新任务和筛选范围变化会影响其他页，需要合并补查总数。
     scheduleSocketRefresh()
   }
-  if (msg.partial && task.has_error && (idx >= 0 || msg.type === 'task_created')
-    && (!previous?.error || task.updated_at !== previous.updated_at)) refreshTaskError(task)
+  if (needsError) refreshTaskError(task)
   writeSnapshot()
 }
 
@@ -276,10 +300,20 @@ export async function ensureApps() {
 }
 
 export async function loadPage(targetPage, query = { ...appliedFilter }, options = {}) {
-  const { quiet = false, manual = false, size = pageSize.value } = options
+  const { quiet = false, size = pageSize.value } = options
   const sequence = ++loadSequence
-  if (manual) manualLoadDepth += 1
-  loading.value = true
+  fetching = true
+  removedDuringRefresh = new Set()
+  createdDuringRefresh = new Set()
+  if (!quiet) {
+    // 手动查询优先，旧筛选的补查和退避计时不应再覆盖用户的选择。
+    clearTimeout(wsRefreshTimer)
+    wsRefreshTimer = null
+    wsRefreshPending = false
+    retryDelay = 0
+    syncError.value = ''
+  }
+  loading.value = !quiet
   if (!quiet) listError.value = ''
   try {
     const data = await listDispatch({
@@ -298,6 +332,8 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
     if (targetPage > lastPage) {
       return await loadPage(lastPage, query, options)
     }
+    const samePage = targetPage === page.value && size === pageSize.value && sameFilter(query, appliedFilter)
+    const keepRows = quiet && samePage
     Object.assign(appliedFilter, {
       q: query.q || '',
       job: query.job || '',
@@ -305,8 +341,21 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
       status: query.status || '',
     })
     page.value = targetPage
-    rows.value = mergeIncomingRows(data.items || [])
-    total.value = data.total
+    let next = mergeIncomingRows((data.items || []).filter(item => !samePage || !removedDuringRefresh?.has(item.task_id)), keepRows)
+    // 请求发出后实时插入的新任务可能不在旧响应里。仅保留仍可见且响应缺失的行，后续补查校准总数。
+    if (samePage && createdDuringRefresh?.size) {
+      const returned = new Set(next.map(row => row.task_id))
+      const fresh = rows.value.filter(row => createdDuringRefresh.has(row.task_id) && !returned.has(row.task_id))
+      next = [...fresh, ...next].slice(0, size)
+    }
+    // Element Plus 换数组会清空选择。仅在成员或顺序改变时原地调整，移出当前页的任务自动取消勾选。
+    if (!keepRows) rows.value = next
+    else if (next.length !== rows.value.length || next.some((item, i) => item !== rows.value[i])) {
+      rows.value.splice(0, rows.value.length, ...next)
+    }
+    total.value = Math.max(data.total, next.length)
+    syncError.value = ''
+    retryDelay = 0
     pageSize.value = size
     listLoaded.value = true
     listError.value = ''
@@ -317,19 +366,29 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
     const detail = error?.response?.data?.detail
     const status = error?.response?.status
     const reason = typeof detail === 'string' ? detail : error.message
-    listError.value = [status ? `任务列表请求失败（HTTP ${status}）` : '任务列表请求失败', reason]
+    const message = [status ? `任务列表请求失败（HTTP ${status}）` : '任务列表请求失败', reason]
       .filter(Boolean)
       .join(' · ')
+    if (quiet && listLoaded.value) {
+      // 后台失败保留表格和勾选，用原状态位提示，复用推送定时器避免叠加请求。
+      syncError.value = message
+      retryDelay = Math.min(30000, retryDelay ? retryDelay * 2 : 1000)
+      wsRefreshPending = true
+    } else listError.value = message
     return null
   } finally {
-    if (manual) manualLoadDepth = Math.max(0, manualLoadDepth - 1)
-    if (sequence === loadSequence) loading.value = false
+    if (sequence === loadSequence) {
+      fetching = false
+      removedDuringRefresh = null
+      createdDuringRefresh = null
+      loading.value = false
+    }
     if (wsRefreshPending) scheduleSocketRefresh()
   }
 }
 
 export function load(query = { ...filter }) {
-  return loadPage(1, { ...query }, { manual: true })
+  return loadPage(1, { ...query })
 }
 
 export function resetFilters() {
@@ -376,7 +435,7 @@ export async function enterPage(routeStatus) {
     if (status || routeChanged || !listLoaded.value || listError.value) {
       await load({ ...filter, status })
     } else {
-      await loadPage(page.value, { ...appliedFilter }, { manual: true })
+      await loadPage(page.value, { ...appliedFilter })
     }
   }
 }
