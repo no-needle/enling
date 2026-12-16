@@ -128,6 +128,9 @@ from .taskparam import looks_like_doudian_task, normalize_doudian_task
 # 素材目录分流：电脑端主图 / 详情页切片 / 规格图 / 白底图（按子目录名认）。
 from .images import AssetImageError, split_asset_images
 
+# 详情图 file_id 并发登记池：上传完成后后台启动，与建壳/白底图登记重叠执行。
+from .file_id_registry import FileIdRegistrationJob, FileIdRegistrationResult
+
 # 运费模板名 → cost_template_id（先按店铺写死，渠道模板接口出来再换在线查）。
 from .freight import resolve_cost_template_id
 
@@ -308,29 +311,28 @@ def _now() -> str:
 
 
 def _step(report: dict[str, Any], name: str, **detail: Any) -> None:
-    """往报告里追加一条步骤记录：批量排查时按 ``steps`` 顺序读即可。
+    """记录一个**刚完成**的步骤，耗时写在当前步骤自己的 ``elapsed_sec``。
 
-    **耗时是自动补的**：每次调用记下当时的 ``time.monotonic()``，把「上一条步骤
-    到这一条」的间隔写进**上一条**的 ``elapsed_sec``。这样调用方不用在每个
-    ``_step`` 前后手工掐表（一条链路二十几个步骤，漏一个统计就废了），而报告里
-    拿到的又是真正「这一步干了多久」。
+    调用约定：先完成业务动作，再调用 ``_step``。耗时 = 本次调用到上一次
+    ``_step`` 的间隔，即刚完成的这个步骤花了多久。报告创建时应写入
+    ``_last_step_mono = time.monotonic()`` 作为第一步起点。
 
-    为什么用 ``monotonic`` 而不是 ``time.time()``：系统对时（NTP 校时）会让
-    ``time.time()`` 跳变，可能出现负数耗时；``monotonic`` 保证只增不减。
+    2026-12-16 修正：旧实现把间隔写到 ``steps[-1]``（上一条），导致每个步骤的
+    ``elapsed_sec`` 实际描述的是下一步的耗时，最后一步还常常缺值。现在写入
+    当前步骤；显式传入 ``elapsed_sec`` 时保留调用方给的值。
 
-    ``at`` 仍保留人类可读的墙钟时间，方便和平台侧日志对齐。
+    用 ``monotonic`` 而不是 ``time.time()``：NTP 校时会让墙钟跳变，monotonic
+    保证只增不减。``at`` 保留人类可读时间，方便和平台侧日志对齐。
     """
     now_mono = time.monotonic()
     previous = report.get("_last_step_mono")
     steps = report.setdefault("steps", [])
-    if previous is not None and steps:
-        # 区间耗时记到上一条上：上一条是「开始」，这一条是「结束」
-        steps[-1]["elapsed_sec"] = round(now_mono - float(previous), 3)
-    report["_last_step_mono"] = now_mono
-
-    entry = {"step": name, "at": _now()}
+    entry: dict[str, Any] = {"step": name, "at": _now()}
+    if previous is not None:
+        entry["elapsed_sec"] = round(now_mono - float(previous), 3)
     entry.update(detail)
     steps.append(entry)
+    report["_last_step_mono"] = now_mono
     logger.info("步骤:%s %s", name, json.dumps(detail, ensure_ascii=False)[:400])
 
 
@@ -1217,6 +1219,7 @@ def build_draft_from_task_params(
     image_urls: list[str] | None = None,
     client: PddClient | None = None,
     options: PublishOptions | None = None,
+    detail_file_ids: dict[str, int] | None = None,
 ) -> GoodsDraft:
     """``task_params``（中文键）→ ``GoodsDraft``。
 
@@ -1227,6 +1230,10 @@ def build_draft_from_task_params(
     :param options: 发布参数。只用到 ``detail_via_decoration``——
         决定详情图是「进 gallery（type=2）」还是「只走 decoration 独立接口」。
         不传按 ``PublishOptions()`` 的默认值（走独立接口）。
+    :param detail_file_ids: 调用方预先拿到的 ``url → file_id`` 映射。主发布链
+        由 ``FileIdRegistrationJob`` 在上传完成后并发登记并传入；传 ``None``
+        时保留旧的串行登记行为（兼容克隆/旧调用/单测）。传空字典表示「已经
+        预登记过且全部失败」，不再重复串行请求。
     """
     opts = options or PublishOptions()
     task = dict(task_params or {})
@@ -1487,30 +1494,37 @@ def build_draft_from_task_params(
 
     # 逐张登记 ``file_id``。这一步失败只是少个 id（服务端按未登记素材处理），
     # 不阻断发布；但成功时审核链路更顺，且与手动抓包一致。
-    galerie = None
-    if client is not None:
-        try:
-            from ..galerie import PddGalerie
+    #
+    # 主发布链在图片上传完成后已经用 ``FileIdRegistrationJob`` 并发登记并传入
+    # 映射（detail_file_ids 非 None），这里直接使用，不再重复发起串行请求；
+    # 只有旧调用/克隆/单测未预登记时才走下面的兼容串行路径。
+    provided_file_ids = detail_file_ids is not None
+    detail_file_ids = dict(detail_file_ids or {})
 
+    if not provided_file_ids and client is not None:
+        try:
             galerie = PddGalerie(client)
         except Exception as exc:  # noqa: BLE001
+            galerie = None
             logger.warning("步骤:构造 galerie 失败（file_id 将留空）%s: %s", type(exc).__name__, exc)
-
-    detail_file_ids: dict[str, int] = {}
-    if galerie is not None:
-        for url in detail_urls:
-            try:
-                fid = galerie.create_file_id(url)
-                if fid:
-                    detail_file_ids[url] = fid
-            except Exception as exc:  # noqa: BLE001 — 单张失败不影响其余
-                logger.warning(
-                    "步骤:详情图登记 file_id 失败（跳过）%s: %s", type(exc).__name__, exc
+        if galerie is not None:
+            for url in detail_urls:
+                try:
+                    fid = galerie.create_file_id(url)
+                    if fid:
+                        detail_file_ids[url] = fid
+                except Exception as exc:  # noqa: BLE001 — 单张失败不影响其余
+                    logger.warning(
+                        "步骤:详情图登记 file_id 失败（跳过）%s: %s", type(exc).__name__, exc
+                    )
+            if detail_file_ids:
+                logger.info(
+                    "步骤:详情图 file_id 已登记 %d/%d 张", len(detail_file_ids), len(detail_urls)
                 )
-        if detail_file_ids:
-            logger.info(
-                "步骤:详情图 file_id 已登记 %d/%d 张", len(detail_file_ids), len(detail_urls)
-            )
+    elif provided_file_ids:
+        logger.info(
+            "步骤:详情图沿用预登记 file_id %d/%d 张", len(detail_file_ids), len(detail_urls)
+        )
 
     for url in detail_urls:
         gallery.append(GalleryImage(url=url, type=2, file_id=detail_file_ids.get(url)))
@@ -2286,7 +2300,13 @@ def publish_by_clone(
     if client is None:
         cli.load_session()
 
-    report: dict[str, Any] = {"ok": False, "mode": "clone", "source_goods_id": int(opts.clone_from)}
+    report: dict[str, Any] = {
+        "ok": False,
+        "mode": "clone",
+        "source_goods_id": int(opts.clone_from),
+        # 第一步 _step 的计时起点；dump_report 落盘前会移除这个内部键。
+        "_last_step_mono": time.monotonic(),
+    }
 
     # ① 克隆
     created = copy_commit(cli, int(opts.clone_from), opts.clone_commit_id)
@@ -2451,6 +2471,8 @@ def publish_from_task_params(
         "goods_commit_id": None,
         "goods_name": str(_first(task, "商品标题", "标题", "goods_name", default="") or ""),
         "steps": [],
+        # 第一步 _step 的计时起点；dump_report 落盘前会移除这个内部键。
+        "_last_step_mono": time.monotonic(),
     }
 
     # auto_persist=False：整条上架流程里会多次发请求，任何一次失败都不该把
@@ -2466,6 +2488,9 @@ def publish_from_task_params(
             )
     gal = galerie or PddGalerie(cli)
     gc = commit or GoodsCommit(cli)
+
+    # 详情图 file_id 后台登记任务；上传完成后启动，与 create_new/白底图登记重叠。
+    file_id_job: FileIdRegistrationJob | None = None
 
     try:
         # ⓪ 抖店准备产物直接复用：字段归一化（链接长标题→商品标题、完整类目→cat_id、
@@ -2810,6 +2835,10 @@ def publish_from_task_params(
             backoff=opts.retry_backoff_sec,
             what="图片上传",
         )
+        # 上传完成立刻记 upload_images，这样它自己的 elapsed_sec 才是真正的上传耗时
+        # （旧实现把它挪到切片之后记录，计时口径会错位）。
+        _step(report, "upload_images", count=len(image_urls), urls=image_urls)
+        report["image_urls"] = image_urls
         # **核对上传输入顺序与输出顺序是否一致**（2026-12-14 加）。
         #
         # 现场问题：日志里 main_order 明确说首图是 01.jpg 1200x1200，但上传完
@@ -2858,8 +2887,24 @@ def publish_from_task_params(
                 white=task.get("白底图"),
             )
 
-        _step(report, "upload_images", count=len(image_urls), urls=image_urls)
-        report["image_urls"] = image_urls
+        # 上传完成后启动详情图 file_id 后台登记池：只依赖已上传的详情图 URL，
+        # 不依赖 goods_id/白底图；与后面的 create_new、白底图登记重叠执行。
+        detail_urls_for_file_id = [
+            str(u).strip()
+            for u in _as_list(task.get("详情图"))
+            if str(u).strip().startswith(("http://", "https://"))
+        ]
+        if detail_urls_for_file_id:
+            try:
+                file_id_job = FileIdRegistrationJob(detail_urls_for_file_id, cli)
+                file_id_job.start()
+            except Exception as exc:  # noqa: BLE001 — 启动失败退回串行登记，不阻断主流程
+                file_id_job = None
+                logger.warning(
+                    "步骤:详情图 file_id 并发登记启动失败（回退串行）%s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
 
         # 传完图到保存之间的缓冲。抖店侧实测「传完立刻提交」容易触发风控，
         # 那边默认等 60–120 秒；pdd 纯接口、风控面小，默认不等待，
@@ -2948,6 +2993,26 @@ def publish_from_task_params(
         else:
             _step(report, "white_material", skipped=True, reason="没有白底图 URL")
 
+        # ②.5 等详情图 file_id 登记池结束（此前已与 create_new/白底图登记重叠），
+        # 单独记一条步骤：duration_sec 是登记池真实总耗时，elapsed_sec 只表示
+        # 主线程从上一埋点到这里的等待间隔。
+        detail_file_ids: dict[str, int] | None = None
+        if file_id_job is not None:
+            file_id_result: FileIdRegistrationResult = file_id_job.wait()
+            detail_file_ids = file_id_result.file_ids
+            _step(
+                report,
+                "file_id_registration",
+                duration_sec=file_id_result.duration_sec,
+                requested=file_id_result.requested,
+                unique=file_id_result.unique,
+                registered=len(file_id_result.file_ids),
+                failed=len(file_id_result.failures),
+                concurrency=file_id_result.concurrency,
+                interval_ms=file_id_result.interval_ms,
+                failure_samples=file_id_result.failures[:3],
+            )
+
         # ③ 组装 157 字段（传 client 后才会尝试多 SKU：需要拉类目规格名）
         draft = build_draft_from_task_params(
             task,
@@ -2956,6 +3021,7 @@ def publish_from_task_params(
             image_urls=image_urls,
             client=cli,
             options=opts,
+            detail_file_ids=detail_file_ids,
         )
         body = build_body(draft)
         _step(
@@ -3145,6 +3211,9 @@ def publish_from_task_params(
         _step(report, "error", error=report["error"], code=code)
         raise
     finally:
+        # 主流程异常退出时取消未开始的登记任务并恢复主客户端原节流策略。
+        if file_id_job is not None:
+            file_id_job.close()
         report["finished_at"] = _now()
         if opts.report_path:
             try:
@@ -3156,26 +3225,12 @@ def publish_from_task_params(
 def dump_report(report: dict[str, Any], path: str | Path) -> Path:
     """把报告写成 JSON（父目录自动建）。
 
-    落盘前做两件收尾：
-
-    1. 把最后一条步骤的耗时补上（否则最后一步永远停在 0，因为要等「下一条」
-       才能算出区间）；
-    2. 删掉 ``_last_step_mono`` 这类以下划线开头的内部记账字段——它们是
-       ``time.monotonic()`` 的瞬时值，对读报告的人没有意义，留着只会让人以为
-       那是业务字段。
+    每个步骤的 ``elapsed_sec`` 已由 ``_step()`` 写在当前步骤上，落盘前只清理
+    ``_last_step_mono`` 这类内部记账字段。旧实现会在最后一步缺耗时的时候用
+    started_at→finished_at 兜底，那会把整单耗时误记成最后一步（例如 verify 恒等于
+    整单时长）；这里不再做这种覆盖，缺值就是缺值。
     """
     report.pop("_last_step_mono", None)
-    steps = report.get("steps") or []
-    if steps and "elapsed_sec" not in steps[-1]:
-        # 最后一步没有「下一条」来收尾，用 started_at→finished_at 兜个底
-        try:
-            started = _parse_at(report.get("started_at"))
-            finished = _parse_at(report.get("finished_at"))
-            if started and finished and finished >= started:
-                steps[-1]["elapsed_sec"] = round((finished - started).total_seconds(), 3)
-        except Exception:  # noqa: BLE001 — 兜底失败就留空，不影响主报告
-            pass
-
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -746,7 +746,16 @@ class PddClient:
 
         第一次请求 ``_last_request_ms`` 还是 0，``elapsed`` 会是个很大的数，
         因此不会白等一轮。
+
+        **可选共享闸门**：详情图 ``file_id`` 并发登记时，多个独立 Session
+        会在启动前挂上 ``_request_gate``。此时所有线程（含主客户端）共享同
+        一个起跑节拍，避免每个客户端各自等 3~5 秒导致平台看到的请求频率
+        成倍上升。未挂载时行为与原来完全一致。
         """
+        gate = getattr(self, "_request_gate", None)
+        if gate is not None:
+            gate.wait()
+            return
         if self.delay_max_ms <= 0:
             return
         target_ms = random.randint(self.delay_min_ms, self.delay_max_ms)
@@ -885,13 +894,15 @@ class PddClient:
         for index, wait_ms in enumerate(waits):
             if wait_ms:
                 time.sleep(wait_ms / 1000)
-            if index > 0:
+            if index > 0 and not getattr(self, "_disable_anti_refresh", False):
                 # 限流有两种成因：**频率太高**，或**手上这份凭证已过期 / 从未拿到**。
                 # 之前这里写成 `if index > 0 and self._anti_content:`——只在已经挂了
                 # 凭证时才刷新。于是「从来没注入过 anti-content」的调用方（比如上架
                 # 编排里的规格名/属性模板查询）每次都拿着 None 去撞 40002，重试再多次
                 # 也过不去（2026-12-05 真机踩到，白等 135 秒）。
                 # 现在改成：首次重试时无论有没有都采一次（已有时强制刷新）。
+                # 详情图 file_id 并发登记的工作线程会设置 _disable_anti_refresh，
+                # 避免多线程同时驱动 CDP 采集 anti-content；它们沿用快照请求头。
                 try:
                     self.ensure_anti(force=bool(self._anti_content))
                 except Exception:  # noqa: BLE001 — 采集失败就用手上这份再试

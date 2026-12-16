@@ -221,6 +221,18 @@ python -m pdd session launch-chrome -A 哇爱-旗舰店 --port 9223 # 拉起带�
 | `submit` 报 610003 | 没先成功 save 一次 |
 | 保存草稿成功但页面没变 | 草稿 vs 提交是两回事，`check_status` 不同 |
 
+### 详情图 `file_id` 并发登记（2026-12-16）
+
+主上架链在图片上传完成后会启动 `pdd.publish.file_id_registry.FileIdRegistrationJob`，与 `create_new`、白底图登记重叠执行，最后把 `url → file_id` 映射传给 `build_draft_from_task_params`。
+
+- 默认并发 **2**：`PDD_FILE_ID_CONCURRENCY`（1~4），测试店确认无 `40002/54001` 后再升到 3。
+- 账号级统一请求启动间隔：`PDD_FILE_ID_MIN_INTERVAL_MS`（默认沿用 `PDD_REQUEST_DELAY_MIN_MS`，否则 3000ms）。登记线程与主线程共享同一闸门；每个线程使用独立 Session，不共享主客户端 CookieJar。
+- 单张失败只记入报告并继续，不影响整单；`file_ids` 按输入 URL 首次出现顺序排列，重复详情 URL 只请求一次。
+- 报告新增步骤 `file_id_registration`，字段包括 `duration_sec`（登记池真实总耗时）、`requested`、`unique`、`registered`、`failed`、`concurrency`、`interval_ms`、`failure_samples`。
+- `_step()` 自 2026-12-16 起把 `elapsed_sec` 记在当前步骤上（旧版错记在上一步，最后一步还可能被整单耗时覆盖）。
+
+测试店验证步骤：设置 `PDD_FILE_ID_CONCURRENCY=3` 与较小的 `PDD_FILE_ID_MIN_INTERVAL_MS` 跑独立测试店铺，检查报告 `file_id_registration.failures` 和日志中是否出现 `40002`/`54001`/`48143`；只有连续成功且无频控后再保留 3 并发。
+
 ## 10. 相关文档
 
 - [拼多多接口手册](README.md)
