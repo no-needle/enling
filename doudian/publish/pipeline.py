@@ -374,6 +374,20 @@ def _category_leaf(row: dict[str, Any]) -> str:
     return ""
 
 
+class _NoAvailableRecommendation(ValueError):
+    """推荐列表已返回但无可用项，区别于网络错误或预测尚未完成。"""
+
+
+def _category_disabled(row):
+    """推荐和申诉共用禁用条件，商品类型 0 表示普通商品。"""
+    types = row.get("support_product_types") or []
+    return bool(
+        row.get("deleted") or row.get("disable_desc")
+        or str(row.get("status", 0)) != "0" or str(row.get("forbidden_status", 0)) != "0"
+        or (types and "0" not in {str(item) for item in types})
+    )
+
+
 def _choose_category(client, data: dict[str, Any], original: dict[str, Any]) -> dict[str, Any]:
     """先保留推荐范围内的飞书类目，否则按平台顺序核对本店类目树。"""
     candidates = data.get("candidate_category_details") or []
@@ -384,12 +398,7 @@ def _choose_category(client, data: dict[str, Any], original: dict[str, Any]) -> 
     if not rows:
         raise ValueError("平台未返回推荐类目，请核对商品标题和首图")
     # 同一类目可能同时出现在两张列表中，任一明确禁用信号都不能忽略。
-    blocked = {
-        _category_leaf(row) for row in [*candidates, *required]
-        if row.get("deleted") or row.get("disable_desc")
-        or str(row.get("status", 0)) != "0" or str(row.get("forbidden_status", 0)) != "0"
-        or (row.get("support_product_types") and 0 not in row["support_product_types"])
-    }
+    blocked = {_category_leaf(row) for row in [*candidates, *required] if _category_disabled(row)}
     target = str(original.get("category_leaf_id") or "")
     cache = {}
     # 稳定排序只把飞书命中项提前，其余仍遵循平台给出的推荐次序。
@@ -419,7 +428,77 @@ def _choose_category(client, data: dict[str, Any], original: dict[str, Any]) -> 
                     return goods_category_from_resolve({"path": path, "category_id": parent})
                 break
     names = "、".join(str(r.get("category_full_name") or _category_leaf(r)) for r in rows[:5])
-    raise ValueError(f"没有可用的推荐类目（{names}），请核对店铺类目资质及开通状态")
+    raise _NoAvailableRecommendation(f"没有可用的推荐类目（{names}），请核对店铺类目资质及开通状态")
+
+
+def _select_publish_category(client, data, original):
+    """推荐优先。仅在平台明确允许申请且飞书类目已匹配时走申诉。"""
+    try:
+        return _choose_category(client, data, original), False
+    except _NoAvailableRecommendation as exc:
+        if data.get("support_category_appeal") is not True:
+            raise ValueError(f"{exc}，平台未开放类目申诉") from None
+        if data.get("is_hit_category_appeal_num_limit") is not False:
+            raise ValueError("类目申诉次数已达上限或额度未确认") from None
+        target = _category_leaf(original)
+        if not target:
+            raise ValueError("无可用推荐类目，飞书类目也未匹配，无法申请") from None
+        # 已被明确禁用的同一个类目不能通过申诉获得经营权限。
+        for key in ("candidate_category_details", "must_use_all_category"):
+            for row in data.get(key) or []:
+                if _category_leaf(row) == target and _category_disabled(row):
+                    raise ValueError("飞书目标类目不可用，请核对经营资质") from None
+        return original, True
+
+
+def _appeal_properties(pub, execute_js, schema, product, leaf_id):
+    """按申请表单解析品牌和产品名称，校验与最终提交共用同一份属性。"""
+    attrs = dict(product.get("上架属性") or {})
+    fields = {item["label"]: item["id"] for item in list_category_property_defs(schema)}
+    # 仅补表单实际要求的字段，其他品类可能没有产品名称输入框。
+    for label, sources in (("品牌", ("品牌",)), ("产品名称", ("产品名称", "产品简称", "产品简称__", "销售产品"))):
+        if label in fields and not attrs.get(label):
+            value = _attr_text(product, *sources)
+            if value:
+                attrs[label] = value
+    props, errors = _resolve_publish_properties(schema, {**product, "上架属性": attrs})
+    if errors:
+        raise ValueError("；".join(errors))
+    name_id = fields.get("产品名称")
+    if not name_id:
+        return props
+    # 抓包中失焦校验仅携带两项的编号和文字，不附带最终提交所需的 diy_type。
+    selected = {}
+    for label in ("产品名称", "品牌"):
+        pid = fields.get(label)
+        if not pid:
+            continue
+        values = props.get(pid) or []
+        if len(values) != 1 or not values[0].get("value_name"):
+            raise ValueError(f"类目申请缺少唯一的{label}")
+        if label == "品牌" and str(values[0].get("value_id") or "0") == "0":
+            raise ValueError("飞书品牌未匹配到当前类目的授权品牌")
+        selected[pid] = [{key: values[0][key] for key in ("value_id", "value_name")}]
+    path = "/product/tproduct/getBadWordHint"
+    params = {"_field": f"category_properties.{name_id}"}
+    payload = {
+        "category_leaf_id": int(leaf_id), "category_properties": selected,
+        "context_str": ProductPublisher._BADWORD_CONTEXT_STR,
+        "key": "category_property_value_validation_blur",
+        "product_type": "0", "property_id": int(name_id), **pub._common_body_fields(),
+    }
+    try:
+        if execute_js is not None:
+            params.update(query_params_without_sign(pub.client))
+            body = signed_json_post(execute_js, path, payload, params)
+        else:
+            body = pub._ensure_ok(pub.client.post(path, params=params, json=payload), path=path)
+    except Exception as exc:
+        raise ValueError(f"类目申请属性校验请求失败（{type(exc).__name__}）") from None
+    result = body.get("data") or {}
+    if result.get("should_reject") is not False:
+        raise ValueError("类目申请属性未通过：" + str(result.get("reject_reason") or "未返回明确校验结果"))
+    return props
 
 
 def _check_category_specs(body, name, values, images):
@@ -1274,17 +1353,25 @@ def publish_product(
             prediction = _soft_ai_recommend_category(
                 pub, title=title, pic_urls=list(first_pic), report=report, execute_js=execute_js,
             )
-            goods_cat = _choose_category(client, prediction, goods_cat)
+            goods_cat, appeal = _select_publish_category(client, prediction, goods_cat)
             leaf_id = goods_cat["category_leaf_id"]
             report["goods_category"] = goods_cat
             original_id = report["feishu_category"].get("category_leaf_id")
-            report["ok"].append(f"选用推荐类目 {leaf_id}，飞书原类目 {original_id}")
-            appeal = False
+            if appeal:
+                # 搜索允许近似匹配，申诉时必须核对完整路径，避免误申请同名或相近类目。
+                actual = [goods_cat.get(f"{level}_cname") for level in ("first", "second", "third", "fourth")]
+                if [name for name in actual if name] != cat_names:
+                    raise ValueError("申请类目与飞书完整类目不一致，请核对路径")
+            mode = "申请飞书类目" if appeal else "选用推荐类目"
+            report["ok"].append(f"{mode} {leaf_id}，飞书原类目 {original_id}")
             _make_image_hook("pic")(first_pic[0], list(first_pic))
             _soft_title_badword(pub, title=title, category_leaf_id=leaf_id, report=report)
             report["goods_category_appeal"] = appeal
             schema_body, schema_ctx = _fetch_schema(list(first_pic))
             _check_category_schema(schema_body, leaf_id, appeal)
+            if appeal:
+                appeal_props = _appeal_properties(pub, execute_js, schema_body, product, leaf_id)
+                report["ok"].append("飞书类目申请表单属性已核对，最终结果以平台审核为准")
             _check_category_specs(
                 schema_body, _spec_name_from_product(product, skus), [str(s["name"]) for s in skus],
                 {str(s["name"]) for s in skus if s.get("_spec_path") and Path(s["_spec_path"]).is_file()},
@@ -1451,9 +1538,12 @@ def publish_product(
     assert schema_body is not None and schema_ctx is not None
 
     # 统一校验飞书属性与调用方预填的 ID 映射，任何冲突都应在提交前暴露。
-    category_properties, property_errors = _resolve_publish_properties(
-        schema_body, product, asset_dir=asset
-    )
+    if appeal:
+        category_properties, property_errors = appeal_props, []
+    else:
+        category_properties, property_errors = _resolve_publish_properties(
+            schema_body, product, asset_dir=asset
+        )
     if property_errors:
         report["block"].extend(property_errors)
         dump_report(report, out_dir)

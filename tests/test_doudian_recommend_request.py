@@ -138,3 +138,42 @@ def test_browser_poll_and_appeal_payload(monkeypatch):
         payload = schema.call_args.args[2]
         assert payload["model"]["goods_category_appeal"] == {"value": appeal}
         assert payload["context"]["feature"]["is_publish_by_pic"] == str(appeal).lower()
+
+
+def test_appeal_only_after_recommendations_unavailable():
+    prediction = {"candidate_category_details": [{"third_cid": 11, "status": 2}],
+                  "support_category_appeal": True, "is_hit_category_appeal_num_limit": False}
+    original = {"category_leaf_id": 22, "third_cname": "其他婴童洗护用品"}
+    assert pipeline._select_publish_category(Mock(), prediction, original) == (original, True)
+    for invalid in ({}, {"category_leaf_id": 11}):
+        with pytest.raises(ValueError):
+            pipeline._select_publish_category(Mock(), prediction, invalid)
+    prediction["is_hit_category_appeal_num_limit"] = True
+    with pytest.raises(ValueError, match="次数"):
+        pipeline._select_publish_category(Mock(), prediction, original)
+    prediction["candidate_category_details"].append({"third_cid": 22, "status": 0})
+    assert pipeline._select_publish_category(Mock(), prediction, original) == (original, False)
+
+
+def test_appeal_properties(monkeypatch):
+    brand = {"value_name": "测试品牌", "value_id": "17"}
+    schema = {"data": {"model": {"category_properties": {"items": [
+        {"id": "1687", "label": "品牌", "options": [brand], "required": True},
+        {"id": "1479", "label": "产品名称", "required": True},
+    ]}}}}
+    pub = Mock()
+    pub._common_body_fields.return_value = {}
+    pub.client.build_common_params.return_value = {}
+    post = Mock(return_value={"data": {"should_reject": False}})
+    monkeypatch.setattr(pipeline, "signed_json_post", post)
+    product = {"品牌": "测试品牌", "销售产品": "电动磨甲器"}
+    props = pipeline._appeal_properties(pub, Mock(), schema, product, "22")
+    assert props["1687"] == [brand]
+    _, path, payload, params = post.call_args.args
+    assert path.endswith("/getBadWordHint") and params["_field"] == "category_properties.1479"
+    assert payload["category_leaf_id"] == 22 and payload["property_id"] == 1479
+    assert payload["category_properties"]["1479"] == [{"value_name": "电动磨甲器", "value_id": "0"}]
+    assert payload["category_properties"]["1687"] == [brand]
+    post.return_value = {"data": {"should_reject": True, "reject_reason": "名称有误"}}
+    with pytest.raises(ValueError, match="名称有误"):
+        pipeline._appeal_properties(pub, Mock(), schema, product, 22)
