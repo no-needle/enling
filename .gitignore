@@ -63,3 +63,4 @@ pdd/.tmp/.anti_content.json
 
 # MeshCentral CLI 离线包（69MB 二进制，本地 docker build 用，不进仓库）
 _meshcentral-*.tgz
+/.superpowers/

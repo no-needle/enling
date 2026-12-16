@@ -76,3 +76,36 @@ def test_closed_tab_can_continue_login_and_switch(flow):
     auto._verify_publish_shop(flow, "目标店", login=True, login_phone="13000000000")
     auto.doudian_switch_shop.assert_called_once_with(new, "目标店")
     auto.doudian_logout.assert_not_called()
+
+
+def test_submit_waits_for_header_to_settle(flow, monkeypatch):
+    # 刷新后第一帧可能还是旧店名，顶栏换行和零宽字符不应导致误判。
+    reader = Mock(side_effect=["旧店", "目标\u200b店\n正常营业", "目标店 正常营业"])
+    monkeypatch.setattr(auto, "read_current_shop_name", reader)
+    auto._verify_publish_shop(flow, "目标店", login=False)
+    auto.doudian_switch_shop.assert_not_called()
+
+
+def test_failed_check_reports_last_sample(flow, monkeypatch):
+    reader = Mock(side_effect=["另一家店"] * 11 + ["目标店"])
+    monkeypatch.setattr(auto, "read_current_shop_name", reader)
+    with pytest.raises(auto.AutoPublishError, match="当前店铺=另一家店"):
+        auto._verify_publish_shop(flow, "目标店", login=False)
+    assert reader.call_count == 11
+
+
+def test_shop_response_during_header_read_takes_priority(flow, monkeypatch):
+    hooks = {}
+    flow.page.on.side_effect = lambda event, callback: hooks.update({event: callback})
+    request = Mock(url="https://fxg.jinritemai.com/center/qualification/shop/info")
+    response = Mock(request=request, ok=True)
+    response.json.return_value = {"code": 0, "data": {"shop_name": "其他店"}}
+
+    def read_header(page):
+        hooks["request"](request)
+        hooks["response"](response)
+        return "目标店"
+
+    monkeypatch.setattr(auto, "read_current_shop_name", read_header)
+    with pytest.raises(auto.AutoPublishError, match="当前店铺=其他店"):
+        auto._verify_publish_shop(flow, "目标店", login=False)

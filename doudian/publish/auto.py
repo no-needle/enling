@@ -163,27 +163,47 @@ def _check_shop_page(
         if isinstance(name, str) and name.strip():
             response_shop = name.strip()
 
-    def current_shop() -> str:
-        if not response_shop and shop_requests:
-            # 只在页面已经发出查询时短暂等待，让 Playwright 派发响应事件。
-            page.wait_for_timeout(800)
-        return response_shop or read_current_shop_name(page)
+    def clean_name(value: str) -> str:
+        # 仅清理排版字符，保留店名内部的词间隔，防止相似店铺被合并。
+        return " ".join(value.replace("\u200b", "").replace("\ufeff", "").split())
 
-    def confirmed() -> bool:
-        # 接口返回纯店名。顶栏可能附带店铺类型和营业状态，只允许已知尾缀，拒绝相似店名。
-        current = current_shop().strip()
-        for _ in range(10):
-            if current or page.is_closed():
-                break
-            page.wait_for_timeout(300)
-            current = current_shop().strip()
-        if response_shop or current == target:
-            return current == target
-        suffix = current[len(target):].split()
-        return current.startswith(target + " ") and bool(suffix) and all(
-            word in {"旗舰店", "专卖店", "专营店", "普通店", "官方旗舰店", "正常营业", "店铺信息"}
-            for word in suffix
-        )
+    target = clean_name(target)
+    if not target:
+        raise AutoPublishError("未提供有效的上架目标店铺，已停止上架")
+
+    def confirmed() -> tuple[bool, str]:
+        # 页面刷新时可能短暂显示旧店名。接口只认完整店名，顶栏须连续两次匹配。
+        previous = ""
+        current = ""
+        for attempt in range(11):
+            if attempt:
+                page.wait_for_timeout(300)
+            if page.is_closed():
+                raise AutoPublishError("抖店页面已关闭，无法核验店铺")
+            header = "" if response_shop else read_current_shop_name(page)
+            # Playwright 读取顶栏期间也会派发响应事件，取样后再决定数据来源。
+            if shop_requests:
+                previous = ""
+                current = ""
+                continue
+            if response_shop:
+                current = clean_name(response_shop)
+                return current == target, current
+            current = clean_name(header)
+            suffix = current[len(target):].split()
+            matches = current == target or (
+                current.startswith(target + " ") and bool(suffix) and all(
+                    word in {"旗舰店", "专卖店", "专营店", "普通店", "官方旗舰店", "正常营业", "店铺信息"}
+                    for word in suffix
+                )
+            )
+            if matches and previous == current:
+                return True, current
+            previous = current
+        # 错误提示使用最后一次判断的快照，禁止重新读取已经发生变化的页面。
+        if shop_requests:
+            raise AutoPublishError(f"店铺信息接口尚未返回，无法确认上架店铺，任务店铺={target}")
+        return False, current
 
     # 必须在导航或登录前挂钩，浏览器自行管理 Cookie 和请求签名。
     page.on("request", remember_shop_request)
@@ -191,11 +211,12 @@ def _check_shop_page(
     try:
         if not login or recovering:
             rpa_action(page.goto, resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
-            if confirmed():
+            matched, current = confirmed()
+            if matched:
                 return
             if not login:
-                raise AutoPublishError(f"无法确认上架店铺，任务店铺={target}，当前店铺={current_shop() or '未识别'}")
-            if progress["sms"] and not current_shop():
+                raise AutoPublishError(f"无法确认上架店铺，任务店铺={target}，当前店铺={current or '未识别'}")
+            if progress["sms"] and not current:
                 raise AutoPublishError("验证码已发送，恢复页面后未确认登录，请先完成登录再重试")
 
         for attempt in range(2):
@@ -209,9 +230,10 @@ def _check_shop_page(
                 )
                 if (summary.get("phone_login") or {}).get("attempted"):
                     progress["sms"] = True
-            if confirmed():
+            matched, current = confirmed()
+            if matched:
                 return
-            previous = current_shop()
+            previous = current
             shop_requests.clear()
             response_shop = ""
             try:
@@ -220,9 +242,10 @@ def _check_shop_page(
                 shop_requests.clear()
                 response_shop = ""
                 rpa_action(page.goto, resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
-                if confirmed():
+                matched, current = confirmed()
+                if matched:
                     return
-                reason = f"切换后店铺为{current_shop() or '未识别'}"
+                reason = f"切换后店铺为{current or '未识别'}"
             except BrowserLoginError as exc:
                 reason = f"未能完成切店或读取列表（{exc}）"
             # 已进行过短信登录、没有明确的任务手机号或未识别当前店时，不退出未知账号。
@@ -236,9 +259,10 @@ def _check_shop_page(
             shop_requests.clear()
             response_shop = ""
             rpa_action(page.goto, resolve_home_url(), wait_until="domcontentloaded", timeout=60_000)
-            if confirmed():
+            matched, current = confirmed()
+            if matched:
                 return
-            if not current_shop():
+            if not current:
                 raise AutoPublishError("刷新后无法识别当前店铺，已停止自动退出和上架")
             progress["logout"] = True
             doudian_logout(page)
