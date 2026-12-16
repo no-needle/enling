@@ -205,12 +205,12 @@ docker compose @taskhubStack exec -T server python -m taskhub_server.check_redis
 
 ## 5. 用「更新并重启」升级 Docker Server
 
-启用后，在「设备管理 → 更新并重启」发起批次。Server 先暂停新领取并等待在跑任务结束。宿主机代理通过 SSH 查出目标分支的提交，选中的 Windows Worker 在目标提交上完成预检、快进和重启。随后宿主机重建 **Server 和 Web 两个容器**，等到健康接口返回目标版本才上报完成。新 Server 从原 MySQL 调度库读取维护状态，重新核验选中 Worker 后开放领单。SQLite 首次切换须按第 7 节在维护窗口手工执行。
+在「设备管理 → 更新并重启」选择「更新 Server」。Server 暂停新领取并等待在跑任务结束。宿主机代理通过 SSH 获取本机发布分支，重建 **Server 和 Web 两个容器**，等健康接口返回本次构建的版本后上报完成。新 Server 从原 MySQL 调度库读取维护状态，解除全局暂停。各 Worker 通过[独立更新入口](TaskHub批次更新.md#发起批次)操作，单机暂停继续生效。SQLite 首次切换须按第 7 节在维护窗口手工执行。
 
 ### 首次启用
 
 1. **宿主机准备部署仓库。** 使用专用于部署的干净工作区，预先配置可免交互访问的 SSH `origin` 和 `known_hosts`。运行代理的用户须能访问这份仓库、配置文件与本机 Docker。代理留在宿主机，应用容器通过有限的轮询接口交接更新动作。
-2. **设置更新密钥、目标分支和 Worker 密钥。** 在部署用的 Compose 环境文件填 `TASKHUB_UPDATE_DOCKER_KEY`（独立强随机密钥，至少 24 字符）、`TASKHUB_UPDATE_BRANCH`（默认 `main`）、`TASKHUB_UPDATE_WORKER_KEYS`（参加更新的各 Worker 的独立密钥 JSON）。每台 Windows Worker 仍要配匹配的 `TASKHUB_UPDATE_WORKER_KEY`、同一目标分支和本机重启计划任务。只更新 Docker Server 时可以不选 Worker。
+2. **设置更新密钥和目标分支。** 在部署用的 Compose 环境文件填 `TASKHUB_UPDATE_DOCKER_KEY`（独立强随机密钥，至少 24 字符）和 `TASKHUB_UPDATE_BRANCH`（默认 `main`）。需要管理 Worker 更新时再填 `TASKHUB_UPDATE_WORKER_KEYS`，内容为各设备独立密钥的 JSON。每台 Windows Worker 配置匹配的 `TASKHUB_UPDATE_WORKER_KEY`、自己的发布分支和本机重启方式。
 3. **先手工部署一版带提交标识的镜像。** 初次启用代理或首次切换 Compose 附加文件前，完成正在进行的更新批次，安排独立维护窗口，暂停新投递和新领取并等待在跑任务结束。使用原项目名，在部署仓库所选的发布提交上执行第 3 节的预检、启动和验收。核对 `/health` 的发布提交和 Redis 检查结果，再按对应参数启动或重启宿主机代理。后续批次沿用这组附加文件和配置。
 
 4. **启动宿主机代理。** 在宿主机用 Python 3.12 或更高版本运行代理，将仓库、环境文件、状态目录和项目名换成实际值。代理按目标提交的干净归档构建镜像，由宿主机服务管理器常驻。代理按 Compose 的 `TASKHUB_HTTP_BIND` 和 `TASKHUB_HTTP_PORT` 访问本机 Web（默认 `http://127.0.0.1:18088`），用于轮询并检查发布后的 `/health`。代理程序本身随宿主机运维版本更新。按第 3 节选择的附加文件设置参数。
@@ -234,12 +234,12 @@ python deploy/docker/update_host.py --repo D:/TaskHubDeploy --env-file $taskhubC
     --project-name $taskhubProject --state-dir D:/TaskHubData/update --with-redis --with-meshcentral
 ```
 
-5. **检查设备页。** 弹窗应显示 Docker 模式、Server 镜像版本和宿主机代理在线状态。Docker Server 的路径由宿主机参数管理，网页填写选中 Worker 的代码目录，重启任务名由 Worker 本机配置。代理离线或者镜像缺提交标识时，Server 拒绝开启更新批次。
+5. **检查设备页。** 弹窗应显示 Docker 模式、Server 镜像版本和宿主机代理在线状态。Docker Server 的路径由宿主机参数管理，网页填写选中 Worker 的代码目录，重启任务名由 Worker 本机配置。代理离线或镜像缺提交标识时，仍可单独更新 Worker。
 
 ### 失败后怎么处理
 
-- **宿主机预检失败。** 先看后台给出的错误阶段，再查代理本机日志、仓库状态、SSH、远端分支及 Compose 项目名。修复后可重试。Worker 尚未更新时也可以结束维护。
-- **Worker 更新失败。** 先查设备在线、重启任务和实际运行版本，一直保留暂停领单，修复后按弹窗重试。仍需要 Worker 达到目标提交，才会重建 Server。
+- **宿主机预检失败。** 先看后台给出的错误阶段，再查代理本机日志、仓库状态、SSH、远端分支及 Compose 项目名。修复后可重试，尚未下发重建命令时也可以结束维护。
+- **Worker 更新失败。** 在对应设备行重试或结束更新。该设备的失败不影响 Server 重建和其他设备更新。[检查重启方式和领单状态](TaskHub批次更新.md#更新失败后能否领单)。
 - **容器构建或启动失败。** 代理会记录失败并保持维护。旧 Server 仍可访问时，在修复后从页面重试。旧 Server 已不可访问时，确认数据库兼容后，用代理状态目录中的 `rollback-<批次>` 恢复应用镜像。
 
 恢复使用第 3 节的项目名、环境文件和原附加文件列表，路径统一改为恢复包目录，最后加载 `images.yaml`。恢复包包含 `extends` 引用的相邻文件。使用 `compose.data.yaml` 时，把配套的 `compose.mysql.yaml` 和 `compose.redis.yaml` 留在同一目录，由 `extends` 读取。使用 MeshCentral 时，保留恢复包中的 `compose.meshcentral.yaml`、原数据目录和 MeshCentral 环境配置。下列命令恢复应用镜像，MeshCentral 自身的备份恢复见第 6 节。将示例的批次 ID 换成实际值，`config -q` 通过后再重建应用容器。
