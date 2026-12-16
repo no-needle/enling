@@ -27,7 +27,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from . import store, task_logs
 from .db import Database, server_config
 from .events import get_event_hub, redis_settings
-from .managed_update import Coordinator, deployment_mode, docker_revision, paused as update_paused
+from . import managed_update as update_state
+from .managed_update import Coordinator, deployment_mode, docker_revision
 from .seed import maybe_seed
 from .server_log import capture_server_log
 from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, settings_api, tasks, ws
@@ -66,6 +67,7 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
             raise
 
         stop_maintenance = asyncio.Event()
+        server_updates = deployment_mode() != "disabled"
 
         async def _promote_loop() -> None:
             next_log_cleanup = 0.0
@@ -73,11 +75,16 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
 
             def maintain(cleanup_due: bool):
                 with db.lock:
+                    # 即使本机不托管 Server 更新，也允许单独升级 Worker。复用队列维护循环
+                    # 给失联的设备计时，避免没有宿主机代理时一直停在等待或重启中。
+                    state = update_state.read(db.conn)
+                    if not server_updates:
+                        update_state._tick_workers(db.conn, state)
                     if cleanup_due:
                         task_logs.cleanup(db.conn)
                         task_logs.cleanup_local()
                     # 排空期间不把可能仍在运行的过期租约当成已结束。
-                    return {} if update_paused(db.conn) else store.maintenance_dispatch(db.conn)
+                    return {} if update_state._server_active(state) else store.maintenance_dispatch(db.conn)
 
             while not stop_maintenance.is_set():
                 try:
@@ -123,7 +130,7 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
 
         update_tick = (
             asyncio.create_task(update_loop())
-            if deployment_mode() != "disabled" else None
+            if server_updates else None
         )
         try:
             yield

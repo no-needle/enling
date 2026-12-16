@@ -6,7 +6,7 @@ from types import SimpleNamespace
 # FastAPI TestClient：通过正常 HTTP 入口验证领取和续租。
 from fastapi.testclient import TestClient
 
-from taskhub_server.app import main as server_main, managed_update as update, store
+from taskhub_server.app import catalog, main as server_main, managed_update as update, store
 from taskhub_server.app.main import create_app
 from taskhub_server.app.routers.managed_update import retry
 
@@ -58,12 +58,14 @@ def test_update_drains_and_verifies_worker_after_server_restart(tmp_path, monkey
         coordinator.tick(db)
         assert update.read(db.conn)["phase"] == "prepare"
         prepared = SimpleNamespace(batch=batch, report="prepared", error="", boot="old", version=previous)
-        update.worker_poll(db.conn, "worker-a", prepared)
+        with db.lock:
+            update.worker_poll(db.conn, "worker-a", prepared)
         coordinator.tick(db)
         assert update.read(db.conn)["phase"] == "workers"
         assert events == []
         restarted = SimpleNamespace(batch="", report="", error="", boot="new", version=target)
-        update.worker_poll(db.conn, "worker-a", restarted)
+        with db.lock:
+            update.worker_poll(db.conn, "worker-a", restarted)
         coordinator.tick(db)
         assert events == [("apply", target), ("restart", "server-restart")]
         assert update.read(db.conn)["phase"] == "server_restart"
@@ -79,16 +81,9 @@ def test_update_drains_and_verifies_worker_after_server_restart(tmp_path, monkey
         body = {"device": "worker-a", "boot": "new", "version": target}
         assert client.post(poll_url, headers=headers, json=body).status_code == 403
         worker_headers = {**headers, "X-Update-Key": "test-worker-key-longer-than-24"}
-        wrong = {**body, "boot": "rolled-back", "version": previous}
-        client.post(poll_url, headers=worker_headers, json=wrong).raise_for_status()
-        coordinator.tick(db)
-        assert update.read(db.conn)["phase"] == "blocked"
-        assert retry(SimpleNamespace(app=client.app))["phase"] == "workers"
-        command = client.post(poll_url, headers=worker_headers, json=wrong).json()
-        assert command["action"] == "apply" and command["target"] == target
-        client.post(poll_url, headers=worker_headers, json=body).raise_for_status()
-        coordinator.tick(db)
-        assert update.read(db.conn)["phase"] == "verify"
+        # 已存在的混合批次仍等重启后的心跳，但各机运行提交不同不能触发再次安装。
+        independent = {**body, "version": previous}
+        assert client.post(poll_url, headers=worker_headers, json=independent).json() == {}
         assert len(events) == 2
         coordinator.tick(db)
         assert update.read(db.conn)["phase"] == "complete"
@@ -152,23 +147,25 @@ def test_daily_server_update_triggers_once_after_agent_is_ready(tmp_path, monkey
         db = client.app.state.db
         with db.lock:
             update.save(db.conn, {"schedule": {"enabled": True, "time": "03:00", "mode": "docker"}})
+            attempt = update.start(db.conn, None, {"busy": {}}, scope="worker")["batch"]
             coordinator = update.Coordinator()
             coordinator.tick(db)
             assert not update.paused(db.conn)
             coordinator.tick(db, docker_ready=True)
             state = update.read(db.conn)
             assert state["scope"] == "server"
-            assert state["workers"] == {}
+            assert state["workers"]["busy"]["batch"] == attempt
             assert update.paused(db.conn)
             assert state["schedule"]["last_started"] == "2026-12-14"
             update.phase(state, "complete")
             update.save(db.conn, state)
             coordinator.tick(db, docker_ready=True)
             assert update.read(db.conn)["phase"] == "complete"
+            assert update.paused(db.conn, "busy") and not update.paused(db.conn, "other")
 
 
 def test_docker_update_waits_for_host_deploy_and_fresh_worker_report(tmp_path, monkeypatch):
-    """网关重启后仍关闭领单，直到宿主机和选中 Worker 均确认目标版本。"""
+    """旧混合批次兼容宿主机部署确认和 Worker 重连。"""
     monkeypatch.setenv("TASKHUB_SEED", "0")
     monkeypatch.setenv("TASKHUB_TOKEN", "test-gateway")
     monkeypatch.setenv("TASKHUB_ADMIN_USER", "docker-test-admin")
@@ -258,7 +255,9 @@ def test_docker_preflight_failure_pauses_and_retries_with_a_new_command(tmp_path
     url = "/api/managed-update/docker/poll"
     with TestClient(create_app(db_path=tmp_path / "docker-failure.db")) as client:
         db = client.app.state.db
-        batch = update.start(db.conn, None, {}, mode="docker")["batch"]
+        # TestClient 有真实的后台队列维护线程。直接模拟路由写库时同样需要持有连接锁。
+        with db.lock:
+            batch = update.start(db.conn, None, {}, mode="docker")["batch"]
         coordinator = update.Coordinator()
         coordinator.tick(db)
         first = client.post(url, headers=host, json={}).json()
@@ -299,7 +298,7 @@ def test_long_drain_does_not_consume_worker_timeout(tmp_path, monkeypatch):
 
 
 def test_failed_update_only_releases_before_apply(tmp_path, monkeypatch):
-    """已发出安装命令后即使重试预检失败，也不能把版本未核验的设备放回队列。"""
+    """已发出安装命令后，等待确认进程重启或管理员主动结束。"""
     monkeypatch.setenv("TASKHUB_SEED", "0")
     with TestClient(create_app(db_path=tmp_path / "hub.db")) as client:
         db = client.app.state.db
@@ -337,3 +336,184 @@ def test_server_drain_aborts_on_lost_owner(tmp_path, monkeypatch):
             assert "box" in state["error"] and task["task_id"] in state["error"]
             store.reclaim_expired_leases(db.conn)
             assert store.get_dispatch_by_id(db.conn, task["task_id"])["status"] == "失败"
+
+
+def test_worker_attempts_use_local_targets_and_fresh_boot(tmp_path, monkeypatch):
+    """同批机器可跟踪不同分支。即使版本没变，也必须等到新进程真实回连。"""
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    with TestClient(create_app(db_path=tmp_path / "isolated.db")) as client:
+        db = client.app.state.db
+        with db.lock:
+            conn = db.conn
+            update.start(conn, None, {"a": {}, "b": {}}, scope="worker")
+            report = SimpleNamespace(batch="", report="", error="", boot="first", version="a" * 40)
+            for name in ("a", "b"):
+                report.batch, report.report = "", ""
+                check = update.worker_poll(conn, name, report)
+                assert check["action"] == "prepare" and not check["target"]
+                report.batch, report.report, report.target = check["batch"], "prepared", name * 40
+                apply = update.worker_poll(conn, name, report)
+                assert apply["action"] == "apply" and apply["target"] == name * 40
+                report.report = "restarting"
+                assert update.worker_poll(conn, name, report) == {}
+                assert update.worker_poll(conn, name, report) == {}
+                assert update.paused(conn, name)
+            report.batch, report.report, report.boot = "", "", "second"
+            for name in ("a", "b"):
+                assert update.worker_poll(conn, name, report) == {}
+                assert not update.paused(conn, name)
+            assert update.read(conn)["phase"] == "complete"
+
+
+def test_worker_admin_controls_are_bound_to_device_attempt(tmp_path, monkeypatch):
+    """失败、重试、取消以及迟到的回报都只能影响操作所指的设备和那一次安装。"""
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    monkeypatch.setenv("TASKHUB_ADMIN_USER", "update-test")
+    monkeypatch.setenv("TASKHUB_ADMIN_PASSWORD", "test-password-for-update")
+    monkeypatch.setenv("TASKHUB_TOKEN", "test-gateway")
+    monkeypatch.setenv("TASKHUB_UPDATE_WORKER_KEYS", '{"worker-test":"test-worker-key-longer-than-24"}')
+    monkeypatch.setattr(update, "deployment_mode", lambda: "disabled")
+    url = "/api/admin/managed-update"
+    with TestClient(create_app(db_path=tmp_path / "admin.db")) as client:
+        db = client.app.state.db
+        with db.lock:
+            catalog.create_device(db.conn, device_id="worker-test")
+            db.conn.commit()
+        login = client.post("/api/auth/login", json={
+            "username": "update-test", "password": "test-password-for-update",
+        }).json()
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        data = {"scope": "worker", "workers": {"worker-test": {"path": "repo"}}}
+        batch = client.post(url, headers=headers, json=data).json()["workers"]["worker-test"]["batch"]
+        assert client.post(url, headers=headers, json=data).status_code == 409
+        # 另一窗口可能刚刚完成 Server 更新。旧的“结束维护”不能落到新 Worker 批次。
+        assert client.post(url + "/abort", headers=headers, json={"batch": "stale"}).status_code == 409
+        body = {"device": "worker-test", "action": "cancel", "batch": batch}
+        action = url + "/worker-action"
+        assert client.post(action, headers={"X-Auth-Token": "test-gateway"}, json=body).status_code == 403
+        report = SimpleNamespace(batch=batch, report="", error="", boot="old", version="", target="a" * 40)
+        with db.lock:
+            update.worker_poll(db.conn, "worker-test", report)
+            report.report = "prepared"
+            assert update.worker_poll(db.conn, "worker-test", report)["action"] == "apply"
+        assert client.post(action, headers=headers, json=body).status_code == 409
+        with db.lock:
+            report.error = "重启任务不可用"
+            update.worker_poll(db.conn, "worker-test", report)
+            assert update.paused(db.conn, "worker-test")
+            update.start(db.conn, None, {"another": {}}, scope="worker")
+        state = client.get(url, headers=headers).json()
+        assert state["worker_active"] and not state["server_active"]
+        assert state["workers"]["worker-test"]["status"] == "失败"
+        retry_data = {**body, "action": "retry"}
+        client.post(action, headers=headers, json=retry_data).raise_for_status()
+        assert client.post(action, headers=headers, json=body).status_code == 409
+        with db.lock:
+            assert update.worker_poll(db.conn, "worker-test", report) == {}
+            report.batch, report.report, report.error = "", "", ""
+            check = update.worker_poll(db.conn, "worker-test", report)
+            assert check["batch"] != batch and not check["target"]
+            body["batch"] = check["batch"]
+        client.post(action, headers=headers, json=body).raise_for_status()
+        assert not update.paused(db.conn, "worker-test") and update.paused(db.conn, "another")
+        with db.lock:
+            report.batch, report.report = body["batch"], "prepared"
+            assert update.worker_poll(db.conn, "worker-test", report) == {}
+            report.report = "restarting"
+            assert update.worker_poll(db.conn, "worker-test", report)["action"] == "discard"
+        # 安装后失败允许单独结束，不能被其他设备的活动状态卡住。
+        new = client.post(url, headers=headers, json=data).json()["workers"]["worker-test"]
+        body["batch"] = report.batch = new["batch"]
+        with db.lock:
+            report.report = ""
+            update.worker_poll(db.conn, "worker-test", report)
+            report.report = "prepared"
+            update.worker_poll(db.conn, "worker-test", report)
+            report.report, report.error = "", "安装失败"
+            update.worker_poll(db.conn, "worker-test", report)
+            assert update.paused(db.conn, "worker-test")
+        client.post(action, headers=headers, json=body).raise_for_status()
+        assert not update.paused(db.conn, "worker-test") and update.paused(db.conn, "another")
+
+
+def test_server_and_workers_can_overlap_and_finish_separately(tmp_path, monkeypatch):
+    """Docker 只检查自己的部署，重建前后的 Worker 进度独立保存。"""
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    monkeypatch.setattr(update, "deployment_mode", lambda: "docker")
+    monkeypatch.setattr(update, "docker_revision", lambda: "a" * 40)
+    with TestClient(create_app(db_path=tmp_path / "overlap.db")) as client:
+        db = client.app.state.db
+        with db.lock:
+            conn = db.conn
+            coordinator = update.Coordinator()
+            first = update.start(conn, None, {"a": {}}, scope="worker")["batch"]
+            server = update.start(conn, None, {}, mode="docker", scope="server")
+            coordinator.tick(db)
+            update.start(conn, None, {"b": {}}, scope="worker")
+            assert update.paused(conn, "other")
+            command = update.docker_poll(conn, SimpleNamespace(batch="", command_id=""))
+            reply = SimpleNamespace(batch=server["batch"], command_id=command["command_id"],
+                                    report="prepared", target="a" * 40, error="")
+            update.docker_poll(conn, reply)
+            coordinator.tick(db)
+            coordinator.tick(db)
+            reply.command_id = update.read(conn)["docker_command_id"]
+            reply.report = "deployed"
+            update.docker_poll(conn, reply)
+            update.Coordinator().tick(db)
+            state = update.read(conn)
+            assert state["phase"] == "complete" and state["workers"]["a"]["batch"] == first
+            assert not update.paused(conn, "other") and update.paused(conn, "b")
+            report = SimpleNamespace(batch="", report="", error="", boot="first", version="")
+            assert update.worker_poll(conn, "b", report)["action"] == "prepare"
+            assert update.read(conn)["workers"]["a"]["status"] == "等待"
+
+
+def test_upgrade_recovers_old_worker_version_failure_after_reconnect(tmp_path, monkeypatch):
+    """沿用老库中的启动标识，已重启的机器不必为了清除历史版本报错再安装一次。"""
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    with TestClient(create_app(db_path=tmp_path / "old.db")) as client:
+        db = client.app.state.db
+        with db.lock:
+            update.save(db.conn, {
+                "scope": "worker", "phase": "blocked", "batch": "old", "target": "a" * 40,
+                "workers": {"box": {"config": {}, "status": "失败", "apply_sent": True,
+                                    "boot": "before", "error": "Worker 重启后的运行版本与目标不一致"}},
+            })
+            assert update.paused(db.conn, "box")
+            report = SimpleNamespace(batch="", report="", error="", boot="after", version="b" * 40)
+            assert update.worker_poll(db.conn, "box", report) == {}
+            state = update.read(db.conn)
+            assert state["phase"] == "complete" and state["workers"]["box"]["status"] == "已更新"
+            assert not update.paused(db.conn, "box")
+
+
+def test_server_failure_and_retry_leave_independent_worker_untouched(tmp_path, monkeypatch):
+    """Server 维护失败、重试、取消期间，已发出安装的 Worker 要保持隔离和独立的重试入口。"""
+    from taskhub_server.app.routers.managed_update import ServerAction, abort
+
+    monkeypatch.setenv("TASKHUB_SEED", "0")
+    with TestClient(create_app(db_path=tmp_path / "retry.db")) as client:
+        db = client.app.state.db
+        request = SimpleNamespace(app=client.app)
+        with db.lock:
+            conn = db.conn
+            batch = update.start(conn, None, {"box": {}}, scope="worker")["batch"]
+            body = SimpleNamespace(batch=batch, report="", error="", boot="before", version="", target="d" * 40)
+            update.worker_poll(conn, "box", body)
+            body.report = "prepared"
+            update.worker_poll(conn, "box", body)
+            body.error = "重启权限不足"
+            update.worker_poll(conn, "box", body)
+            failed = update.read(conn)["workers"]["box"]
+            server = update.start(conn, None, {}, mode="docker", scope="server")
+            coordinator = update.Coordinator()
+            coordinator.tick(db)
+            cmd = update.docker_poll(conn, SimpleNamespace(batch="", command_id=""))
+            update.docker_poll(conn, SimpleNamespace(batch=server["batch"], command_id=cmd["command_id"],
+                                                     error="宿主机预检失败"))
+            assert update.read(conn)["phase"] == "blocked"
+        action = ServerAction(batch=server["batch"])
+        assert retry(request, action)["workers"]["box"] == failed
+        assert abort(request, action)["workers"]["box"] == failed
+        assert update.paused(conn, "box") and not update.paused(conn, "other")

@@ -1,4 +1,4 @@
-<!-- 设备页的托管更新弹窗。按网关部署方式填写目标，通过轮询读取持久化批次进度。 -->
+<!-- 设备页的托管更新弹窗。Server 单独维护，每台 Worker 用自己的批次号跟踪重启和操作。 -->
 <template>
   <el-button @click="open">更新并重启</el-button>
   <el-dialog
@@ -32,7 +32,7 @@
         </header>
         <p class="empty-hint">宿主机更新代理使用本机配置的仓库和 Compose 构建镜像，重建网关和管理端。</p>
         <el-alert
-          v-if="!busy && !deployment.revision"
+          v-if="!serverActive && !deployment.revision"
           type="warning"
           :closable="false"
           show-icon
@@ -42,13 +42,13 @@
       </section>
       <p v-if="restoreConfigOnRefresh && !refreshError" class="empty-hint">正在读取 Server 更新配置…</p>
 
-      <!-- 配置：未在跑维护时展示 -->
-      <el-form v-if="!busy && !restoreConfigOnRefresh"
-        label-position="top" class="update-form" @submit.prevent>
+      <!-- 独立更新期间仍允许选择其他设备。只有旧版整体维护批次需要锁住整张表单。 -->
+      <el-form v-if="!exclusive && !restoreConfigOnRefresh"
+        label-position="top" class="update-form" :disabled="saving" @submit.prevent>
         <el-form-item label="更新对象">
           <el-radio-group v-model="scope">
             <el-radio value="worker">更新 Worker</el-radio>
-            <el-radio value="server">更新 Server</el-radio>
+            <el-radio value="server" :disabled="serverActive || deployment.mode === 'disabled'">更新 Server</el-radio>
           </el-radio-group>
         </el-form-item>
         <section v-if="scope === 'server' && isWindows" class="update-section">
@@ -71,7 +71,7 @@
             <span class="section-hint">填写所选设备的代码目录</span>
           </header>
           <el-form-item label="选择 Worker">
-            <el-button @click="selected = enabledDevices.map((device) => device.device_id)">全选</el-button>
+            <el-button :disabled="!selectableIds.length" @click="selected = [...selectableIds]">全选</el-button>
             <el-button v-if="selected.length" @click="selected = []">清空</el-button>
             <el-select
               v-model="selected"
@@ -85,8 +85,9 @@
               <el-option
                 v-for="device in enabledDevices"
                 :key="device.device_id"
-                :label="device.display_name || device.device_id"
+                :label="(device.display_name || device.device_id) + (workerBusy(device.device_id) ? '（更新中）' : '')"
                 :value="device.device_id"
+                :disabled="workerBusy(device.device_id)"
               />
             </el-select>
           </el-form-item>
@@ -111,8 +112,7 @@
         </section>
       </el-form>
 
-      <!-- 进度：维护进行中或刚结束有阶段信息时展示 -->
-      <section v-if="isWindows || isDocker" class="update-section">
+      <section v-if="!restoreConfigOnRefresh && (isWindows || isDocker)" class="update-section">
         <header class="section-head">
           <span class="section-title">Server 定时更新</span>
           <span class="section-hint">每天按北京时间检查发布分支</span>
@@ -134,15 +134,15 @@
         </el-form>
       </section>
 
-      <section v-if="state.phase" class="update-section progress-section">
-        <header class="section-head">
-          <span class="section-title">进度</span>
+      <section v-if="!restoreConfigOnRefresh && (showPhase || hasWorkers)" class="update-section progress-section">
+        <header v-if="showPhase" class="section-head">
+          <span class="section-title">{{ state.scope === 'server' ? 'Server 更新' : '更新进度' }}</span>
           <el-tag size="small" :type="phaseTagType">{{ progressLabel }}</el-tag>
           <code v-if="state.target" class="target-code">{{ state.target.slice(0, 12) }}</code>
         </header>
 
         <el-alert
-          v-if="state.error"
+          v-if="showPhase && state.error"
           :title="state.error"
           type="error"
           :closable="false"
@@ -153,10 +153,10 @@
           构建镜像和重建服务可能需要几分钟，连接恢复后本页会自动读取进度。
         </p>
 
-        <div v-if="state.running_tasks?.length" class="status-block">
+        <div v-if="waitingTasks.length" class="status-block">
           <div class="status-label">等待结束的任务</div>
           <ul class="status-list">
-            <li v-for="task in state.running_tasks" :key="task.task_id" class="status-item">
+            <li v-for="task in waitingTasks" :key="task.queue + ':' + task.task_id" class="status-item">
               <span class="status-main">
                 {{ task.consumer || '未知设备' }} · {{ task.task_id }}
               </span>
@@ -164,7 +164,7 @@
                 v-if="task.lease_expired && (state.phase === 'drain' || state.phase === 'blocked' && state.resume_phase === 'drain')"
                 link
                 type="warning"
-                :disabled="saving"
+                :disabled="saving || !!refreshError"
                 @click="confirmStopped(task)"
               >
                 确认已停止
@@ -173,17 +173,29 @@
           </ul>
         </div>
 
-        <div v-if="Object.keys(state.workers || {}).length" class="status-block">
+        <div v-if="hasWorkers" class="status-block">
           <div class="status-label">Worker 状态</div>
+          <p v-if="independent" class="empty-hint">各台设备独立更新，版本仅供查看。已下发安装或重启指令的设备需等待回报或超时。</p>
           <ul class="status-list">
             <li v-for="(worker, id) in state.workers" :key="id" class="status-item">
               <span class="status-main">
                 <strong>{{ id }}</strong>
-                · {{ worker.status }}
+                · {{ independent && worker.status === '已检查' && worker.apply_sent ? '安装中' : worker.status }}
                 · {{ worker.online ? '在线' : '离线' }}
-                <code v-if="worker.reported_version"> · {{ worker.reported_version.slice(0, 12) }}</code>
+                <code v-if="worker.target" :title="worker.target"> · 目标 {{ worker.target.slice(0, 12) }}</code>
+                <code v-if="worker.reported_version" :title="worker.reported_version"> · 运行 {{ worker.reported_version.slice(0, 12) }}</code>
+              </span>
+              <span v-if="canActOnWorker(worker)" class="worker-actions">
+                <el-button v-if="worker.status === '失败'" size="small" type="primary" plain
+                  :disabled="saving || !!refreshError" @click="workerAction(id, worker, 'retry')">重试</el-button>
+                <el-button size="small" :disabled="saving || !!refreshError" @click="workerAction(id, worker, 'cancel')">
+                  {{ worker.status === '失败' ? '结束更新' : '取消更新' }}
+                </el-button>
               </span>
               <span v-if="worker.error" class="status-error">{{ worker.error }}</span>
+              <span v-if="independent && worker.status === '失败' && worker.apply_sent !== false" class="status-error">
+                该设备仍暂停领单，请重试或结束更新。
+              </span>
             </li>
           </ul>
         </div>
@@ -201,9 +213,11 @@
 
     <template #footer>
       <div class="dialog-footer">
-        <el-button v-if="canAbort" :disabled="saving" @click="submit('abort')">结束维护</el-button>
-        <el-button v-if="state.phase === 'blocked'" :loading="saving" @click="submit('retry')">重试</el-button>
-        <el-button v-if="!busy" type="primary" :loading="saving" :disabled="!canStart" @click="start">
+        <el-button v-if="canAbort" :disabled="saving || !!refreshError" @click="submit('abort', { batch: state.batch })">结束维护</el-button>
+        <el-button v-if="showPhase && state.phase === 'blocked'" :loading="saving" :disabled="!!refreshError" @click="submit('retry', { batch: state.batch })">
+          {{ state.scope === 'server' ? '重试 Server' : '重试' }}
+        </el-button>
+        <el-button v-if="!exclusive && !restoreConfigOnRefresh" type="primary" :loading="saving" :disabled="!canStart" @click="start">
           {{ scope === 'server' ? '暂停领单并更新 Server' : '更新 Worker' }}
         </el-button>
       </div>
@@ -224,7 +238,7 @@ const props = defineProps({ devices: { type: Array, required: true } })
 /** 部署机统一仓库路径；输入框可清空，空路径提交前仍会校验。 */
 const DEFAULT_CODE_PATH = String.raw`D:\waai_automation`
 
-/** 表单项旁问号与顶部说明共用，避免和业务「计划任务」混淆。 */
+/** 服务端状态与表单草稿分开保存，轮询不覆盖管理员尚未提交的路径。 */
 const visible = ref(false)
 const saving = ref(false)
 const state = ref({})
@@ -241,12 +255,35 @@ let timer
 let statusRequest
 const labels = {
   drain: '等待任务结束', server_check: '检查 Server 仓库', prepare: '检查 Worker 仓库',
-  workers: '更新并重启 Worker', server_restart: '更新并重启 Server', verify: '核验运行版本',
+  workers: '更新并重启 Worker', server_restart: '更新并重启 Server', verify: '确认重启结果',
   complete: '更新完成，已恢复领单', blocked: '更新暂停，领单仍关闭', aborted: '维护已结束',
 }
-const busy = computed(() => Boolean(state.value.phase && !['complete', 'aborted'].includes(state.value.phase)))
+// 旧网关缺少独立维护标识，混合批次仍由原有整批按钮处理。新网关的 Worker 汇总阶段
+// 只描述设备列表，不能拿它锁定 Server 或其他 Worker 的更新入口。
+const phaseActive = computed(() => Boolean(state.value.phase && !['complete', 'aborted'].includes(state.value.phase)))
+const independent = computed(() => typeof state.value.server_active === 'boolean' && ['worker', 'server'].includes(state.value.scope))
+const exclusive = computed(() => !independent.value && phaseActive.value)
+const serverActive = computed(() => independent.value ? state.value.server_active : phaseActive.value)
+const showPhase = computed(() => !restoreConfigOnRefresh.value && Boolean(state.value.phase)
+  && (!independent.value || state.value.scope === 'server'))
+const hasWorkers = computed(() => Object.keys(state.value.workers || {}).length > 0)
+function workerBusy(id) {
+  return independent.value && ['等待', '检查中', '已检查', '重启中'].includes(state.value.workers?.[id]?.status)
+}
+const selectableIds = computed(() => enabledDevices.value.map(device => device.device_id)
+  .filter(id => !workerBusy(id)))
+const waitingTasks = computed(() => (state.value.running_tasks || []).filter(task =>
+  serverActive.value || workerBusy(task.consumer)))
+function canActOnWorker(worker) {
+  return independent.value && worker.batch && ['等待', '检查中', '失败'].includes(worker.status)
+}
 const progressLabel = computed(() => {
   const stage = state.value.phase
+  // 兼容协调器保留的中间阶段，单独更新 Server 时这里不会向 Worker 发送安装命令。
+  if (state.value.scope === 'server') {
+    if (['prepare', 'workers'].includes(stage)) return '准备部署 Server'
+    if (stage === 'complete') return 'Server 更新完成，已解除全局暂停'
+  }
   if (state.value.scope === 'worker' && stage === 'blocked') return 'Worker 更新暂停'
   if (state.value.scope === 'worker' && stage === 'complete') return 'Worker 已重启'
   return labels[stage] || stage
@@ -256,11 +293,12 @@ const isWindows = computed(() => deployment.value.mode === 'windows')
 // 代理执行 Git 或 Docker 时暂停轮询，用阶段提示替代普通的离线状态。
 const hostUpdateRunning = computed(() => isDocker.value && ['server_check', 'server_restart'].includes(state.value.phase))
 // 与发起更新接口的前置检查一致，避免用过期的状态发起维护。
-const canStart = computed(() => !busy.value && !restoreConfigOnRefresh.value && !refreshError.value && (
-  scope.value === 'worker' ? selected.value.length > 0
-    : isWindows.value || isDocker.value && deployment.value.agentOnline && Boolean(deployment.value.revision)
+const canStart = computed(() => !saving.value && !exclusive.value && !restoreConfigOnRefresh.value && !refreshError.value && (
+  scope.value === 'worker' ? selected.value.length > 0 && selected.value.every(id => selectableIds.value.includes(id))
+    : !serverActive.value && (isWindows.value || isDocker.value && deployment.value.agentOnline && Boolean(deployment.value.revision))
 ))
 const canAbort = computed(() => {
+  if (!showPhase.value || !phaseActive.value) return false
   // Docker 预检只检查并拉取仓库引用，宿主机尚未收到重建命令，可以结束维护。
   const stage = state.value.phase === 'blocked' ? state.value.resume_phase : state.value.phase
   return ['drain', 'prepare'].includes(stage) || (state.value.server_mode === 'docker' && stage === 'server_check')
@@ -292,8 +330,8 @@ watch(selected, (ids) => {
   }
 })
 
-async function refresh() {
-  if (statusRequest || saving.value) return
+async function refresh(afterSubmit = false) {
+  if (statusRequest || (saving.value && !afterSubmit)) return
   const request = managedUpdate('status')
   statusRequest = request
   try {
@@ -308,6 +346,7 @@ async function refresh() {
     }
     state.value = result
     refreshError.value = ''
+    if (serverActive.value || deployment.value.mode === 'disabled') scope.value = 'worker'
     // 初次成功读到批次时恢复上次填写的配置，之后轮询保留当前编辑内容。
     if (restoreConfigOnRefresh.value) {
       restoreConfigOnRefresh.value = false
@@ -317,10 +356,15 @@ async function refresh() {
         path: result.schedule?.server?.path || DEFAULT_CODE_PATH,
       })
       if (isWindows.value) Object.assign(server, withDefaultPath(result.server || server))
-      selected.value = Object.keys(result.workers || {})
-      for (const id of selected.value) {
-        Object.assign(configFor(id), withDefaultPath(result.workers[id]?.config || configs[id]))
+      // 历史列表可能包含全部设备。只恢复目录，禁止重新打开时把历史任务全部勾选。
+      selected.value = []
+      for (const [id, worker] of Object.entries(result.workers || {})) {
+        Object.assign(configFor(id), withDefaultPath(worker.config || configs[id]))
       }
+    }
+    // 管理员可在不同浏览器同时操作，另一窗口已启动的设备从当前草稿中移除。
+    if (selected.value.some(id => !selectableIds.value.includes(id))) {
+      selected.value = selected.value.filter(id => selectableIds.value.includes(id))
     }
   } catch {
     if (statusRequest === request) refreshError.value = '暂时无法读取更新进度，页面会自动重试。'
@@ -339,20 +383,48 @@ function open() {
 
 function stopRefresh() {
   clearInterval(timer)
+  statusRequest = null
 }
 
 async function submit(action, body) {
+  if (saving.value) return
   // 提交前发出的状态请求可能晚到，丢弃旧快照以保留最新的批次阶段。
   statusRequest = null
   saving.value = true
   try {
-    state.value = await managedUpdate(action, body)
+    await managedUpdate(action, body)
+    if (action === 'start' && body.scope === 'worker') selected.value = []
   } catch (error) {
-    ElMessage.error(error.response?.data?.detail || '更新操作失败')
+    const detail = error.response?.data?.detail
+    ElMessage.error(typeof detail === 'string' ? detail : '更新操作失败，请检查配置和网络连接')
   } finally {
+    // 写接口可能只返回当前批次，重新读取包含所有设备及 Server 健康信息的完整快照。
+    if (visible.value) await refresh(true)
     saving.value = false
-    if (visible.value) void refresh()
   }
+}
+
+async function workerAction(device, worker, action) {
+  if (saving.value || refreshError.value || !canActOnWorker(worker)) return
+  const { batch, status } = worker
+  // 安装发出后，即使网关超时，远端命令仍可能在执行。明确告知管理员结束跟踪的实际效果。
+  if (action === 'cancel' && (worker.apply_sent || (status === '失败' && worker.apply_sent !== false))) {
+    try {
+      await ElMessageBox.confirm(
+        '结束跟踪将解除这台设备的更新暂停，不会回滚代码，也无法撤回已下发的指令。请先确认设备可以安全领单。',
+        '结束 ' + device + ' 的更新', { type: 'warning', confirmButtonText: '结束更新' },
+      )
+    } catch {
+      return
+    }
+  }
+  // 确认期间可能有人重试了同一设备。带上原批次号，避免把操作意外应用到下一次更新。
+  const current = state.value.workers?.[device]
+  if (refreshError.value || current?.batch !== batch || current.status !== status || !canActOnWorker(current)) {
+    ElMessage.warning('设备更新状态已变化，请重新查看')
+    return
+  }
+  await submit('worker-action', { device, batch, action })
 }
 
 async function saveSchedule() {
@@ -401,7 +473,9 @@ async function start() {
   } catch {
     return
   }
-  if (!canStart.value || deployment.value.mode !== mode || scope.value !== updateScope) {
+  if (!canStart.value || deployment.value.mode !== mode || scope.value !== updateScope
+    || (updateScope === 'worker' && (Object.keys(workers).length !== selected.value.length
+      || selected.value.some(id => !Object.hasOwn(workers, id))))) {
     ElMessage.warning('更新条件已变化，请查看当前状态')
     return
   }
@@ -551,12 +625,18 @@ onUnmounted(stopRefresh)
 
 .status-main {
   color: var(--el-text-color-regular);
+  overflow-wrap: anywhere;
+}
+
+.worker-actions {
+  margin-left: auto;
 }
 
 .status-error {
   width: 100%;
   font-size: 12px;
   color: var(--el-color-danger);
+  overflow-wrap: anywhere;
 }
 
 .dialog-footer {

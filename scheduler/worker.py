@@ -417,6 +417,7 @@ def run_worker(
     processed = 0
     ok_count = 0
     fail_count = 0
+    restart_requested = False
 
     # 双心跳：设备在线 + RPA(scheduler) 进程存活
     hb = HeartbeatReporter(client, did, log=log)
@@ -452,9 +453,17 @@ def run_worker(
                     break
                 if not pending:
                     try:
-                        update_agent.poll()
+                        if update_agent.poll() is True:
+                            # 此时所有任务都已回报，退出循环后依次关闭线程池、心跳和日志。
+                            restart_requested = True
+                            log.info("步骤:更新已安装，正常退出并等待本机常驻管理器拉起")
+                            break
                     except Exception as exc:
                         log.warning("步骤:设备更新检查失败 type=%s", type(exc).__name__)
+                        if update_agent.restart_pending:
+                            # 磁盘已更新但网关尚未确认重启，旧进程不能再领新任务。
+                            time.sleep(2)
+                            continue
 
                 # 不提前领取后排队，保证每份租约从领取起就有独立监护。
                 if pending and (not parallel or len(pending) >= capacity
@@ -492,6 +501,8 @@ def run_worker(
         "fail_count": fail_count,
         "queue_mode": QUEUE_MODE_DISPATCH,
     }
+    if restart_requested:
+        out["restart_requested"] = True
     log.info(
         "步骤:scheduler 结束 processed=%s ok=%s fail=%s mode=%s",
         processed,

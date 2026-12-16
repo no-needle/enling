@@ -61,6 +61,9 @@ def main(argv: list[str] | None = None) -> int:
         f"processed={summary.get('processed')} "
         f"ok={summary.get('ok_count')} fail={summary.get('fail_count')}"
     )
+    # 计划内重启要向常驻管理器报告正常退出，早前任务失败仍保留在统计和任务日志里。
+    if summary.get("restart_requested"):
+        return 0
     return 0 if not summary.get("fail_count") else 1
 
 

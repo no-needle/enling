@@ -1,4 +1,4 @@
-"""管理员更新批次 API 和绑定设备身份的 Worker 控制接口。"""
+"""管理员按设备管理更新。Worker 轮询绑定设备密钥，网页操作绑定当前尝试 ID。"""
 
 # hmac：常量时间比较单设备更新密钥。
 from hmac import compare_digest
@@ -49,6 +49,16 @@ class WorkerPoll(BaseModel):
     error: str = Field(default="", max_length=512)
 
 
+class WorkerAction(BaseModel):
+    device: str = Field(min_length=1, max_length=128)
+    batch: str = Field(min_length=1, max_length=64)
+    action: Literal["cancel", "retry"]
+
+
+class ServerAction(BaseModel):
+    batch: str = Field(min_length=1, max_length=64)
+
+
 class ServerSchedule(BaseModel):
     enabled: bool
     time: str = Field(default="03:00", pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
@@ -83,6 +93,25 @@ def _docker_agent_online(app):
     return seen is not None and time.monotonic() - seen < 30
 
 
+def _validate_devices(conn, selected):
+    """开始和重试走相同的授权检查，停用的设备仍可结束旧记录。"""
+    if not selected:
+        return
+    registered = {key for key, value in _keys().items() if isinstance(value, str) and len(value) >= 24}
+    unregistered = set(selected) - registered
+    if unregistered:
+        raise HTTPException(400, f"设备未配置独立更新密钥：{'、'.join(sorted(unregistered))}")
+    devices = {item["device_id"] for item in catalog.list_devices(conn, enabled_only=True)}
+    if set(selected) - devices:
+        raise HTTPException(400, "更新批次只能包含已启用的 Worker 设备")
+
+
+def _check_server_action(state, body):
+    # 老页面没有请求体。新页面绑定原 Server 批次，防止另一个窗口已结束维护并开始了单机更新。
+    if body and (body.batch != state.get("batch") or state.get("scope") == "worker"):
+        raise HTTPException(409, "Server 更新记录已变化，请刷新进度")
+
+
 @admin.get("")
 def status(request: Request):
     db = request.app.state.db
@@ -90,14 +119,17 @@ def status(request: Request):
         state = update.read(db.conn)
         if state:
             state["running_tasks"] = update.running(db.conn)
-            if state.get("scope") == "worker":
+            if not update._server_active(state):
                 state["running_tasks"] = [
-                    task for task in state["running_tasks"] if task["consumer"] in state["workers"]
+                    task for task in state["running_tasks"]
+                    if state.get("workers", {}).get(task["consumer"], {}).get("status") in update._WORKER_BUSY
                 ]
             devices = {item["device_id"]: item for item in catalog.list_devices(db.conn)}
             for key, item in state.get("workers", {}).items():
                 item["online"] = devices.get(key, {}).get("rpa_online", False)
                 item["agent_online"] = time.time() - item.get("last_seen", 0) < 60
+        state["server_active"] = update._server_active(state)
+        state["worker_active"] = update._worker_active(state)
         state["deployment_mode"] = update.deployment_mode()
         if state["deployment_mode"] == "docker":
             state["server_revision"] = update.docker_revision()
@@ -148,14 +180,9 @@ def start(request: Request, body: UpdateRequest):
         if body.server is None:
             raise HTTPException(400, "请填写 Server 代码目录")
         body.server.service = service
-    unregistered = set(body.workers) - {key for key, value in _keys().items() if isinstance(value, str) and len(value) >= 24}
-    if unregistered:
-        raise HTTPException(400, f"设备未配置独立更新密钥：{'、'.join(sorted(unregistered))}")
     db = request.app.state.db
     with db.lock:
-        devices = {item["device_id"] for item in catalog.list_devices(db.conn, enabled_only=True)}
-        if set(body.workers) - devices:
-            raise HTTPException(400, "更新批次只能包含已启用的 Worker 设备")
+        _validate_devices(db.conn, body.workers)
         try:
             return update.start(
                 db.conn,
@@ -168,30 +195,44 @@ def start(request: Request, body: UpdateRequest):
             raise HTTPException(409, str(exc)) from exc
 
 
-@admin.post("/retry")
-def retry(request: Request):
+@admin.post("/worker-action")
+def worker_action(request: Request, body: WorkerAction):
     db = request.app.state.db
     with db.lock:
         state = update.read(db.conn)
+        if body.action == "retry":
+            _validate_devices(db.conn, [body.device])
+        try:
+            update._worker_action(state, body.device, body.batch, body.action)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        update.save(db.conn, state)
+        return state
+
+
+@admin.post("/retry")
+def retry(request: Request, body: ServerAction | None = None):
+    db = request.app.state.db
+    with db.lock:
+        state = update.read(db.conn)
+        _check_server_action(state, body)
         if state.get("phase") != "blocked":
             raise HTTPException(409, "当前阶段不可重试")
         resume = state.get("resume_phase", "workers")
         if state.get("scope") == "worker":
+            # 兼容旧页面的整批重试，每台失败设备都要重新从本机发布分支预检。
+            failed = {key: row for key, row in state["workers"].items() if row["status"] == "失败"}
+            _validate_devices(db.conn, failed)
+            for key, item in failed.items():
+                update._worker_action(state, key, item["batch"], "retry")
+            update.save(db.conn, state)
+            return state
+        if not update._independent(state):
+            # 仅原混合批次会在重试 Server 时推动关联 Worker。
             for item in state["workers"].values():
-                if item["status"] == "失败":
-                    item.update(status="等待", error="")
-                    item.pop("update_started", None)
-                    item.pop("idle_since", None)
-        elif resume == "verify":
-            for item in state["workers"].values():
-                if item.get("reported_version") and item["reported_version"] != state["target"]:
-                    item.update(status="已检查", boot=item.get("reported_boot"), error="")
-                    resume = "workers"
-                elif item["status"] != "已更新":
+                if resume == "verify" and item["status"] != "已更新":
                     item.update(status="待核验", error="")
-        else:
-            for item in state["workers"].values():
-                if item["status"] in ("失败", "重启中"):
+                elif item["status"] in ("失败", "重启中"):
                     item.update(status="已检查" if resume == "workers" else "等待", error="")
         update.phase(state, "workers" if resume == "server_restart" else resume)
         update.save(db.conn, state)
@@ -211,16 +252,27 @@ def confirm_stopped(request: Request, body: StoppedTask):
 
 
 @admin.post("/abort")
-def abort(request: Request):
+def abort(request: Request, body: ServerAction | None = None):
     db = request.app.state.db
     with db.lock:
         state = update.read(db.conn)
+        _check_server_action(state, body)
+        if state.get("scope") == "worker":
+            # 旧页面只提供整批结束。正在安装的机器不能被整批放行，新页面可分别处理其他设备。
+            items = state["workers"]
+            if any(item["status"] in {"已检查", "重启中"} for item in items.values()):
+                raise HTTPException(409, "存在已下发安装的设备，请单独处理其他设备")
+            for key, item in items.items():
+                if item["status"] in {"等待", "检查中", "失败"}:
+                    update._worker_action(state, key, item["batch"], "cancel")
+            update.save(db.conn, state)
+            return state
         # Docker 预检阶段宿主机尚未收到重建命令，可结束维护。
         cancellable = {"drain", "prepare", "server_check"} if state.get("server_mode") == "docker" else {"drain", "prepare"}
         if state.get("phase") not in cancellable and not (
             state.get("phase") == "blocked" and state.get("resume_phase") in cancellable
         ):
-            raise HTTPException(409, "设备可能已更新，须完成版本核验后才能恢复领单")
+            raise HTTPException(409, "Server 部署可能已经开始，请确认部署结果或重试")
         update.phase(state, "aborted")
         update.save(db.conn, state)
         return state
