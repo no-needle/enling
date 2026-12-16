@@ -304,25 +304,24 @@ def _soft_ai_recommend_category(
     title: str,
     pic_urls: list[str],
     report: dict[str, Any],
-) -> None:
-    """首张主图 + 标题后：AI 推荐类目（``predictCategoryN`` + 轮询）。
-
-    抓包：首次常 ``async_task_status=running``，带 ``async_task_id`` 按
-    ``interval`` 再请求直至 ``success`` / ``candidate_category_details``。
-    只模拟人手触发；**不**用返回值覆盖飞书已选类目。失败记 warn。
-    """
+    execute_js: ExecuteJs | None = None,
+) -> dict[str, Any]:
+    """用当前发布页预测类目，保留完整候选集供飞书类目核对。"""
     text = str(title or "").strip()
-    if not text:
-        report.setdefault("warn", []).append("跳过 AI 推荐类目：标题为空")
-        return
-    if not pic_urls:
-        report.setdefault("warn", []).append("跳过 AI 推荐类目：首图 URL 为空")
-        return
+    if not text or not pic_urls:
+        raise ValueError("类目预测缺少标题或首图")
+    post_json = None
+    if execute_js is not None:
+        # 每次轮询重新获取公共参数，避免复用前一次请求的会话字段。
+        def post_json(path, payload):
+            return signed_json_post(execute_js, path, payload, query_params_without_sign(pub.client))
+
     try:
         body = pub.predict_category_n_until_done(
             title=text,
             pic_urls=list(pic_urls),
             poll=True,
+            post_json=post_json,
         )
         data = body.get("data") if isinstance(body, dict) else None
         data = data if isinstance(data, dict) else {}
@@ -355,10 +354,69 @@ def _soft_ai_recommend_category(
             "category_full_name": full_name or None,
             "select_category_limit": data.get("select_category_limit"),
         }
-    except Exception as exc:  # noqa: BLE001
-        report.setdefault("warn", []).append(
-            f"AI推荐类目 predictCategoryN 失败（可忽略）: {exc}"
-        )
+        if status.lower() not in {"", "success", "succeeded", "done"} or not data:
+            raise ValueError("预测结果未就绪")
+        return data
+    except Exception as exc:
+        # 请求异常可能含完整 URL，只保留业务错误码，避免凭据进入飞书。
+        code = getattr(exc, "code", None)
+        raise ValueError(f"类目预测未完成，请检查发布页后重试（{code or type(exc).__name__}）") from None
+
+
+def _category_leaf(row: dict[str, Any]) -> str:
+    """兼容推荐详情的 schema_value 和强制列表里的多级编号。"""
+    schema = row.get("schema_value") or {}
+    for source in (schema, row):
+        for key in ("category_leaf_id", "leaf_cid", "fourth_cid", "third_cid", "second_cid", "first_cid"):
+            value = str(source.get(key) or "").strip()
+            if value.isdecimal() and int(value) > 0:
+                return value
+    return ""
+
+
+def _category_appeal(data: dict[str, Any], leaf_id: Any) -> bool:
+    """只为强制范围外的目标类目申请审核，不用推荐首项替换商品类目。"""
+    candidates = data.get("candidate_category_details") or []
+    required = data.get("must_use_all_category") or []
+    target = str(leaf_id)
+    for row in [*required, *candidates]:
+        if _category_leaf(row) != target:
+            continue
+        if (row.get("deleted") or str(row.get("forbidden_status", 0)) != "0"
+                or str(row.get("status", 0)) != "0" or row.get("disable_desc")):
+            raise ValueError(f"目标类目 {target} 不可用，请检查店铺资质及类目开通状态")
+    if data.get("select_category_limit") != "not_support_manual_select":
+        return False
+    allowed = {_category_leaf(row) for row in (required or candidates)}
+    if not allowed or "" in allowed:
+        raise ValueError("平台限制手选类目，但没有返回可核对的类目编号")
+    if target in allowed:
+        return False
+    if data.get("support_category_appeal") is not True:
+        raise ValueError(f"目标类目 {target} 不在平台限定范围内，当前不支持申诉")
+    if data.get("is_hit_category_appeal_num_limit") is not False:
+        raise ValueError("类目申诉次数已达上限或剩余次数未确认")
+    return True
+
+
+def _check_category_schema(body: dict[str, Any], leaf_id: Any, appeal: bool) -> None:
+    """getSchema 成功只代表取到表单，仍需确认实际选中类目与申诉开关。"""
+    data = body.get("data") or {}
+    model = data.get("model") or {}
+    field = model.get("goods_category_appeal") or {}
+    category = model.get("goods_category") or {}
+    context_id = (data.get("context") or {}).get("category_id")
+    model_id = _category_leaf(category.get("value") or {})
+    if any(str(cid) != str(leaf_id) for cid in (context_id, model_id) if cid):
+        raise ValueError("平台返回类目与任务目标不一致")
+    if appeal and (not (context_id or model_id) or field.get("value") is not True
+                   or field.get("disabled") or field.get("available") is False):
+        raise ValueError("平台未确认目标类目申诉，请在抖店核对类目及资质")
+    if not appeal and field.get("value") is True:
+        raise ValueError("平台要求额外类目申诉，请核对类目")
+    check = (category.get("additions") or {}).get("category_prefill_check") or {}
+    if str(check.get("block_type", 0)) != "0":
+        raise ValueError("平台类目预检查拦截，请核对类目及资质")
 
 
 def _attr_text(product: dict[str, Any], *keys: str) -> str:
@@ -1133,6 +1191,7 @@ def publish_product(
                 category_leaf_id=leaf_id,
                 title=title,
                 pic_urls=pic_urls,
+                category_appeal=appeal,
             )
             report["ok"].append("getSchema(浏览器现签) OK（首张主图后）")
         else:
@@ -1141,6 +1200,7 @@ def publish_product(
                 category_leaf_id=leaf_id,
                 title=title,
                 pic_urls=pic_urls,
+                category_appeal=appeal,
             )
             report["ok"].append("getSchema(直连) OK（首张主图后）")
         ctx = extract_schema_context(body)
@@ -1174,21 +1234,21 @@ def publish_product(
             category_leaf_id=leaf_id,
             report=report,
         )
-        # 对齐人手：首图 + 填标题后触发 AI 推荐类目（软调用，不改已选类目）
-        _soft_ai_recommend_category(
-            pub,
-            title=title,
-            pic_urls=list(first_pic),
-            report=report,
-        )
+        # 先验证完整推荐范围，申诉只适用于平台明确允许申请的目标类目。
         try:
-            schema_body, schema_ctx = _fetch_schema(list(first_pic))
-        except Exception as exc:  # noqa: BLE001
-            report["block"].append(f"getSchema: {exc}")
-            report["hint"] = (
-                "getSchema 在首张主图后触发；需浏览器现签或当次 a_bogus；"
-                "请确认发布页打开且传入 execute_js，或刷新签后直连"
+            prediction = _soft_ai_recommend_category(
+                pub, title=title, pic_urls=list(first_pic), report=report, execute_js=execute_js,
             )
+            appeal = _category_appeal(prediction, leaf_id)
+            report["goods_category_appeal"] = appeal
+            schema_body, schema_ctx = _fetch_schema(list(first_pic))
+            _check_category_schema(schema_body, leaf_id, appeal)
+        except ValueError as exc:
+            report["block"].append(f"类目核验失败：{exc}")
+            dump_report(report, out_dir)
+            return report
+        except Exception as exc:
+            report["block"].append(f"获取类目表单失败（{type(exc).__name__}），请检查发布页")
             dump_report(report, out_dir)
             return report
 
@@ -1200,6 +1260,8 @@ def publish_product(
                     title=title,
                     pic_urls=list(first_pic),
                 )
+                # 运费刷新也要保留申诉状态，防止中途退回普通发布。
+                freight_model["goods_category_appeal"] = {"value": appeal}
                 if execute_js is not None:
                     freight_body = refetch_schema_via_browser(
                         pub,
@@ -1410,7 +1472,7 @@ def publish_product(
         "alli_promotion_plan_switch": False,
         "reference_price_enable": False,
         "area_stock_switcher": False,
-        "goods_category_appeal": False,
+        "goods_category_appeal": appeal,
     }
     # 飞书已给结构化尺码：直接写入 model，不再调 AI
     if size_info_already_filled(product):

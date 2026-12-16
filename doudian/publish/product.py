@@ -878,6 +878,7 @@ class ProductPublisher:
         async_task_id: str | None = None,
         is_auction_or_mass: bool = False,
         extra: dict[str, Any] | None = None,
+        post_json: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """AI 推荐类目单次请求：``POST /product/tproduct/predictCategoryN``。
 
@@ -922,6 +923,9 @@ class ProductPublisher:
         if extra:
             payload.update(extra)
         path = "/product/tproduct/predictCategoryN"
+        # 首次预测和后续轮询使用同一发布页会话，离线调用方沿用原 HTTP 客户端。
+        if post_json is not None:
+            return post_json(path, payload)
         resp = self.client.post(path, json=payload)
         return self._ensure_ok(resp, path=path)
 
@@ -937,6 +941,7 @@ class ProductPublisher:
         default_interval_ms: int = 1000,
         default_timeout_ms: int = 32000,
         extra: dict[str, Any] | None = None,
+        post_json: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """AI 推荐类目：首次请求 + 按需轮询至 ``success`` / 超时。
 
@@ -952,6 +957,7 @@ class ProductPublisher:
             scene=scene,
             is_auction_or_mass=is_auction_or_mass,
             extra=extra,
+            post_json=post_json,
         )
         if not poll:
             return body
@@ -966,7 +972,7 @@ class ProductPublisher:
             # 已有候选类目或明确 success → 结束
             cands = data.get("candidate_category_details")
             if status in {"success", "succeeded", "done"} or (
-                isinstance(cands, list) and cands
+                not status and isinstance(cands, list) and cands
             ):
                 return body
             if status in {"failed", "fail", "error"}:
@@ -1004,6 +1010,7 @@ class ProductPublisher:
                 async_task_id=task_id,
                 is_auction_or_mass=is_auction_or_mass,
                 extra=extra,
+                post_json=post_json,
             )
 
     def get_schema(
@@ -1016,6 +1023,7 @@ class ProductPublisher:
         title: str | None = None,
         pic_urls: list[str] | None = None,
         operation_type: str = "select_normal,normal",
+        category_appeal: bool = False,
         **extra: Any,
     ) -> dict[str, Any]:
         """拉取发布 schema（**需 msToken/a_bogus**）。
@@ -1058,6 +1066,10 @@ class ProductPublisher:
             feature = {}
             ctx["feature"] = feature
         feature.setdefault("session_publish_id", pid)
+        # 类目申诉抓包来自图片发布入口，普通发布保持原默认值。
+        if category_appeal:
+            feature.update(is_publish_by_pic="true", publish_by_pic="true",
+                           is_in_category_page="true", pub_by_pic_entry_scene="2")
         feature.setdefault("is_publish_by_pic", "false")
         if pic_urls and "image_smart_publish_info" not in feature:
             feature["image_smart_publish_info"] = json.dumps(
@@ -1074,7 +1086,7 @@ class ProductPublisher:
             mdl["title"] = wrap_schema_field(title)
         if pic_urls is not None and "pic" not in mdl:
             mdl["pic"] = wrap_schema_field(build_pic_value(pic_urls))
-        mdl.setdefault("goods_category_appeal", wrap_schema_field(False))
+        mdl.setdefault("goods_category_appeal", wrap_schema_field(category_appeal))
 
         payload: dict[str, Any] = {
             "context": ctx,

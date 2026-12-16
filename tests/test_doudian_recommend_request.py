@@ -3,6 +3,9 @@
 # unittest.mock 模拟登录会话并检查实际传给请求层的参数。
 from unittest.mock import Mock
 
+# pytest 验证平台不允许申诉时会停止提交。
+import pytest
+
 from doudian.publish import pipeline
 from doudian.publish.category import list_category_children
 
@@ -51,3 +54,63 @@ def test_prediction_reports_deepest_valid_category():
             pub, title="飞书标题", pic_urls=["https://example.org/main.jpg"], report=report
         )
         assert report["ai_category_predict"]["category_leaf_id"] == expected
+
+
+def test_category_appeal_only_for_restricted_mismatch():
+    data = {
+        "select_category_limit": "not_support_manual_select",
+        "must_use_all_category": [{"third_cid": 11, "fourth_cid": 0, "status": 2}],
+        "support_category_appeal": True, "is_hit_category_appeal_num_limit": False,
+    }
+    assert pipeline._category_appeal(data, 22) is True
+    with pytest.raises(ValueError, match="资质"):
+        pipeline._category_appeal(data, 11)
+    data["is_hit_category_appeal_num_limit"] = True
+    with pytest.raises(ValueError, match="次数"):
+        pipeline._category_appeal(data, 22)
+    data["must_use_all_category"].append({"third_cid": 11, "fourth_cid": 22, "status": 0})
+    assert pipeline._category_appeal(data, "22") is False
+    data["select_category_limit"] = ""
+    assert pipeline._category_appeal(data, 33) is False
+
+
+def test_schema_must_confirm_appeal():
+    model = {"goods_category_appeal": {"value": True, "available": True, "disabled": False}}
+    body = {"data": {"context": {"category_id": "22"}, "model": model}}
+    pipeline._check_category_schema(body, 22, True)
+    with pytest.raises(ValueError):
+        pipeline._check_category_schema(body, 33, True)
+    model["goods_category_appeal"]["value"] = False
+    with pytest.raises(ValueError):
+        pipeline._check_category_schema(body, 22, True)
+
+
+def test_browser_poll_and_appeal_payload(monkeypatch):
+    # 模拟页面先返回临时候选再完成预测，不能拿临时结果判断是否需要申诉。
+    from doudian.publish import sign
+
+    pub = pipeline.ProductPublisher(Mock())
+    pub.client.build_common_params.return_value = {"appid": "1"}
+    pub.publish_id = "test-publish"
+    post = Mock(side_effect=[
+        {"code": 0, "data": {"async_task_status": "running", "async_task_id": "test",
+                             "candidate_category_details": [{"third_cid": 22}], "interval": 1}},
+        {"code": 0, "data": {"async_task_status": "success",
+                             "candidate_category_details": [{"third_cid": 11}]}},
+    ])
+    monkeypatch.setattr(pipeline, "signed_json_post", post)
+    js = Mock()
+    result = pipeline._soft_ai_recommend_category(
+        pub, title="测试商品", pic_urls=["https://example.org/main.jpg"], report={}, execute_js=js
+    )
+    assert result["candidate_category_details"][0]["third_cid"] == 11
+    assert post.call_args.args[2]["async_task_id"] == "test"
+    assert post.call_args.args[2]["publish_id"] == "test-publish"
+    schema = Mock(return_value={"code": 0})
+    monkeypatch.setattr(sign, "signed_json_post", schema)
+    for appeal in (True, False):
+        sign.get_schema_via_browser(pub, js, category_leaf_id=22, title="测试商品",
+                                    pic_urls=["https://example.org/main.jpg"], category_appeal=appeal)
+        payload = schema.call_args.args[2]
+        assert payload["model"]["goods_category_appeal"] == {"value": appeal}
+        assert payload["context"]["feature"]["is_publish_by_pic"] == str(appeal).lower()

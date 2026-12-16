@@ -159,6 +159,7 @@ def get_schema_via_browser(
     category_leaf_id: Any,
     title: str,
     pic_urls: list[str] | None,
+    category_appeal: bool = False,
 ) -> dict[str, Any]:
     """浏览器现签版 getSchema（对齐 ProductPublisher.get_schema 请求体）。"""
     pid = pub.ensure_publish_id()
@@ -166,6 +167,10 @@ def get_schema_via_browser(
         "session_publish_id": pid,
         "is_publish_by_pic": "false",
     }
+    # 与网页点击申请后的图片发布上下文一致，普通商品无需申诉。
+    if category_appeal:
+        feature.update(is_publish_by_pic="true", publish_by_pic="true",
+                       is_in_category_page="true", pub_by_pic_entry_scene="2")
     if pic_urls:
         feature["image_smart_publish_info"] = json.dumps(
             list(pic_urls), ensure_ascii=False, separators=(",", ":")
@@ -180,7 +185,7 @@ def get_schema_via_browser(
         "model": {
             "title": wrap_schema_field(title),
             "pic": wrap_schema_field(build_pic_value(list(pic_urls or []))),
-            "goods_category_appeal": wrap_schema_field(False),
+            "goods_category_appeal": wrap_schema_field(category_appeal),
         },
     }
     payload.update(pub._common_body_fields())
