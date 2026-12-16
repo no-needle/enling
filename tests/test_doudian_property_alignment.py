@@ -106,3 +106,18 @@ def test_stale_prefill_id_still_blocks_when_name_mismatches_option():
     })
     assert any("选项 ID 与名称" in message for message in errors)
     assert values.get("1") == [{"value_id": "20", "value_name": "原生竹浆"}]
+
+
+def test_explicit_name_beats_short_alias_and_empty_feishu_link():
+    """飞书关联简称可能与展示名不同，空父记录不参与商品属性校验。"""
+    schema = {"data": {"model": {"category_properties": {"items": [
+        {"id": "1479", "label": "产品名称", "required": True},
+    ]}}}}
+    for attrs in (
+        {"产品简称__": [{"text": "储奶袋_感温"}], "产品名称": "感温储奶袋"},
+        {"产品名称": "感温储奶袋", "产品简称": "内部简称"},
+    ):
+        attrs["父记录 4"] = [{"type": "text", "text_arr": []}]
+        values, errors = _resolve_publish_properties(schema, {"上架属性": attrs})
+        assert errors == []
+        assert values["1479"][0]["value_name"] == "感温储奶袋"

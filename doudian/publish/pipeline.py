@@ -645,19 +645,26 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
             )
         return resolve_values(definition, [(name, None) for name in values])
 
+    # 飞书简称可能是内部素材名。先按业务优先级选来源，避免依赖 JSON 字段顺序。
+    name_source = next((
+        key for key in ("产品名称", "产品简称", "产品简称__")
+        if any(v.strip() for v in normalize_attr_value((attrs or {}).get(key)))
+    ), None)
     for key, raw in (attrs or {}).items():
         label = str(key).strip()
         if label in metadata:
+            continue
+        if name_source and label in aliases and label != name_source:
+            continue
+        # 先确认当前表单有该属性，再校验内容，避免空的飞书父记录触发商品错误。
+        matches = by_label.get(aliases.get(label, label), [])
+        if not matches:
             continue
         composition = parse_composition_map(raw)
         values = [value.strip() for value in normalize_attr_value(raw) if value.strip()]
         if not values and composition is None:
             if raw not in (None, "", [], {}) and not (isinstance(raw, str) and not raw.strip()):
                 errors.append(f"属性「{label}」无法从任务参数读取有效值")
-            continue
-        matches = by_label.get(aliases.get(label, label), [])
-        if not matches:
-            # 对齐影刀：本类目表单没有该字段就跳过（产品简称__ → short_product_name）。
             continue
         if len(matches) > 1:
             errors.append(f"属性「{label}」无法唯一匹配当前类目字段")
