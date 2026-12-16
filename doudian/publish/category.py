@@ -99,7 +99,8 @@ def list_category_children(
 ) -> list[dict[str, Any]]:
     """拉取父类目下的子节点（``cid=0`` 为一级）。"""
     path = _CATEGORY_OPTIONS_PATH
-    resp = client.get(path, params={"cid": str(cid)})
+    # 对齐发布页的类目展示范围。逐级查询时仅改变父节点，保留同一过滤条件。
+    resp = client.get(path, params={"cid": str(cid), "display_all": "0"})
     if not resp.content:
         raise ProductApiError(
             f"{path} 空响应",

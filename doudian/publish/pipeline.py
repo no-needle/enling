@@ -53,7 +53,9 @@ from .sign import (
     analyze_size_info_from_image_via_browser,
     get_freight_template_list_via_browser,
     get_schema_via_browser,
+    query_params_without_sign,
     refetch_schema_via_browser,
+    signed_json_post,
 )
 from .anti_risk import (
     AntiRiskConfig,
@@ -267,6 +269,35 @@ def _soft_title_badword(
         report.setdefault("warn", []).append(f"标题敏感词检测失败: {exc}")
 
 
+def _soft_recommend_title(
+    pub: ProductPublisher,
+    image_url: str,
+    execute_js: ExecuteJs | None,
+    report: dict[str, Any],
+) -> None:
+    """首张电脑主图上传后请求标题建议，保留飞书定稿，类目仍由独立流程处理。"""
+    path = "/product/tproduct/getRecommendTitle"
+    if not image_url.strip():
+        report.setdefault("warn", []).append("跳过标题推荐：首图 URL 为空")
+        return
+    try:
+        # 抓包中请求体和查询串各有自己的 _lid，分别由当前会话生成。
+        payload = {"img_url": image_url.strip(), "action_type": "manual", **pub._common_body_fields()}
+        if execute_js is not None:
+            body = signed_json_post(execute_js, path, payload, query_params_without_sign(pub.client))
+        else:
+            body = pub._ensure_ok(pub.client.post(path, json=payload), path=path)
+        # 未确认响应中标题的具体结构，只记录是否返回数据，不将建议当成类目。
+        report["ai_title_recommend"] = {
+            "code": body.get("code", body.get("st")), "has_data": bool(body.get("data")),
+        }
+        if not body.get("data"):
+            report.setdefault("warn", []).append("getRecommendTitle 未返回标题建议")
+    except Exception as exc:
+        # 浏览器异常可能包含带会话参数的完整 URL，避免写入任务报告。
+        report.setdefault("warn", []).append(f"getRecommendTitle 请求失败（{type(exc).__name__}），保留原标题")
+
+
 def _soft_ai_recommend_category(
     pub: ProductPublisher,
     *,
@@ -306,11 +337,9 @@ def _soft_ai_recommend_category(
                 leaf = str(schema_v.get("category_leaf_id") or "")
             full_name = str(cands[0].get("category_full_name") or "")
             if not leaf:
-                leaf = str(
-                    cands[0].get("third_cid")
-                    or cands[0].get("fourth_cid")
-                    or ""
-                )
+                # 四级类目存在时三级只是父节点，字符串 "0" 表示没有四级。
+                fourth = str(cands[0].get("fourth_cid") or "").strip()
+                leaf = fourth if fourth.isdigit() and int(fourth) > 0 else str(cands[0].get("third_cid") or "")
         async_id = str(data.get("async_task_id") or "")
         status = str(data.get("async_task_status") or "")
         report.setdefault("ok", []).append(
@@ -1138,6 +1167,7 @@ def publish_product(
             on_each=_make_image_hook("pic"),
         )
         uploaded["pic"] = list(first_pic)
+        _soft_recommend_title(pub, first_pic[0], execute_js, report)
         _soft_title_badword(
             pub,
             title=title,
