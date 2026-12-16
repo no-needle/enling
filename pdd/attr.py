@@ -52,6 +52,14 @@
 
 from __future__ import annotations
 
+# json：飞书「材质成分」这类表格型属性的值常是一段 JSON 字符串
+# （如 ``'{"棉":"95","其它":"5"}'``），要用标准库 json 把它解析成 dict。
+import json
+
+# Decimal：表格型属性里的「含量」要按 0~100、小数位、总和 100% 校验；
+# 用 Decimal 而不是 float，避免 95 + 5 被浮点误差算成 99.999999。
+from decimal import Decimal, InvalidOperation
+
 from typing import Any, Iterator
 
 from pdd.client import PddClient
@@ -157,6 +165,95 @@ def _as_text(value: Any) -> str:
     return texts[0] if texts else ""
 
 
+def _as_int(value: Any, default: int = 0) -> int:
+    """把模板里的数值字段安全转成 int，转不动就返回 ``default``。"""
+    try:
+        return int(value or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_composition(raw: Any) -> dict[str, str] | None:
+    """把表格型属性（``control_type == 18``）的值解析成 ``{材质名: 含量}``。
+
+    支持两种形态：
+
+    - dict：``{"棉": "95", "其它": "5"}``
+    - JSON 字符串：``'{"棉": "95", "其它": "5"}'``
+
+    只要解析成「名称 → 数值字符串」的映射就返回；不是映射返回 ``None``，
+    让调用方决定报错还是回退到普通单选/多选逻辑。
+    """
+    if isinstance(raw, dict):
+        obj = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text.startswith("{"):
+            return None
+        try:
+            obj = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            return None
+    else:
+        return None
+
+    if not isinstance(obj, dict) or not obj:
+        return None
+
+    out: dict[str, str] = {}
+    for key, value in obj.items():
+        name = str(key or "").strip()
+        if not name:
+            continue
+        out[name] = str(value or "").strip()
+    return out or None
+
+
+def _table_limits(prop: dict[str, Any]) -> tuple[Decimal, Decimal, int]:
+    """表格型属性数值列的限制：``(最小值, 最大值, 小数位)``。
+
+    默认 0~100、0 位小数（与「含量」语义一致）；具体值来自模板的
+    ``table_rule_info_vo``。
+    """
+    info = prop.get("table_rule_info_vo")
+    info = info if isinstance(info, dict) else {}
+    try:
+        min_v = Decimal(str(info.get("table_value_min_value") or "0"))
+    except (InvalidOperation, ValueError):
+        min_v = Decimal("0")
+    try:
+        max_v = Decimal(str(info.get("table_value_max_value") or "100"))
+    except (InvalidOperation, ValueError):
+        max_v = Decimal("100")
+    precision = _as_int(info.get("table_value_precision"), 0)
+    return min_v, max_v, precision
+
+
+def _table_unit(prop: dict[str, Any]) -> str:
+    """表格型属性数值列的单位，优先 ``table_rule_info_vo.table_value_unit``。"""
+    info = prop.get("table_rule_info_vo")
+    if isinstance(info, dict):
+        unit = str(info.get("table_value_unit") or "").strip()
+        if unit:
+            return unit
+    return str(prop.get("value_unit") or "").strip()
+
+
+def _norm_table_value(raw: str, precision: int) -> str:
+    """把含量字符串规范成平台要的文本（保留至多 ``precision`` 位小数）。
+
+    ``"95"`` → ``"95"``；``"95.0"`` → ``"95"``；``"95.50"`` → ``"95.5"``。
+    小数位超出限制的由调用方先校验，这里只做格式化。
+    """
+    value = Decimal(raw)
+    quantum = Decimal(1).scaleb(-precision) if precision > 0 else Decimal(1)
+    value = value.quantize(quantum)
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
 def _normalize_option_text(text: str) -> str:
     """把选项文案归一化后再比对，容忍排版差异。
 
@@ -251,6 +348,110 @@ def build_properties(
         if hit is None:
             continue
         module_id, prop = hit
+
+        # ── 表格型属性（control_type == 18）：选项 + 含量 ────────────────
+        #
+        # 实测（2026-12-15，catId=15004 的「材质成分」）：这类属性的模板里带
+        # ``table_rule_info_vo``（数值列 0~100、1 位小数、单位 %）和
+        # ``choose_max_num``（最多选几项）。飞书存的值是成分映射，例如：
+        #
+        #     {"棉": "95", "其它": "5"}
+        #
+        # 而前端保存时**每个材质生成一条 goods_properties**，含量写进每条
+        # 的 ``table_info_dto``（不是写到 ``value``）：
+        #
+        #     {"template_pid":671445, ..., "vid":10571, "value":"",
+        #      "value_unit":"", "content":"棉",
+        #      "table_info_dto":{"table_value_list":[{"value":"95","unit":"%"}]}}
+        #
+        # 前端校验：选项数 ≤ choose_max_num、每个含量都填、总和 100%。
+        # 这里照做，把这类属性单独拆出来，不跟普通单选/多选混在一起。
+        control_type = _as_int(prop.get("control_type"))
+        if control_type == 18:
+            composition = _as_composition(raw_value)
+            if composition is None:
+                raise AttrError(
+                    "属性「%s」是表格型属性，请给「材质名: 含量」的映射"
+                    "（JSON 或对象），当前值解析失败：%r"
+                    % (name, raw_value)
+                )
+
+            unit = _table_unit(prop)
+            min_v, max_v, precision = _table_limits(prop)
+            max_num = _as_int(prop.get("choose_max_num"))
+            if max_num and len(composition) > max_num:
+                raise AttrError(
+                    "属性「%s」最多可选 %d 项，当前给了 %d 项"
+                    % (name, max_num, len(composition))
+                )
+
+            available = [
+                str(opt.get("value") or "").strip()
+                for opt in value_options(prop)
+                if str(opt.get("value") or "").strip()
+            ]
+
+            total = Decimal("0")
+            rows: list[tuple[int, str, str]] = []
+            for item_name, item_raw in composition.items():
+                try:
+                    amount = Decimal(item_raw)
+                except (InvalidOperation, ValueError):
+                    raise AttrError(
+                        "属性「%s」的 %r 含量不是数字" % (name, item_name)
+                    ) from None
+                if amount < min_v or amount > max_v:
+                    raise AttrError(
+                        "属性「%s」的 %r 含量需在 %s~%s 之间"
+                        % (name, item_name, min_v, max_v)
+                    )
+                # 小数位超出 table_value_precision 就直接拦，避免平台拒单。
+                if amount.as_tuple().exponent < 0 and -amount.as_tuple().exponent > precision:
+                    raise AttrError(
+                        "属性「%s」的 %r 含量最多 %d 位小数"
+                        % (name, item_name, precision)
+                    )
+                vid, content = match_option(prop, item_name)
+                if not vid:
+                    raise AttrError(
+                        "属性「%s」的值 %r 不在平台选项里（匹配不到 vid）。\n"
+                        "可选值（共 %d 个）：%s\n"
+                        "请把飞书表里这个属性的值改成上面任意一个。"
+                        % (
+                            name,
+                            item_name,
+                            len(available),
+                            "、".join(available[:30]) + ("…" if len(available) > 30 else ""),
+                        )
+                    )
+                total += amount
+                rows.append((vid, content, _norm_table_value(item_raw, precision)))
+
+            if total != Decimal("100"):
+                raise AttrError(
+                    "属性「%s」含量总和需为 100%%，当前合计 %s%%"
+                    % (name, format(total, "f").rstrip("0").rstrip("."))
+                )
+
+            for vid, content, amount_text in rows:
+                out.append(
+                    {
+                        "template_pid": int(prop.get("id") or 0),
+                        "template_module_id": int(module_id or 0),
+                        "ref_pid": int(prop.get("ref_pid") or 0),
+                        "pid": int(prop.get("pid") or 0),
+                        "vid": vid,
+                        # 选项类属性：value 留空，选中文本放 content；
+                        # 表格型数值放在 table_info_dto 里，不写 value。
+                        "value": "",
+                        "value_unit": str(prop.get("value_unit") or "").strip(),
+                        "content": content,
+                        "table_info_dto": {
+                            "table_value_list": [{"value": amount_text, "unit": unit}]
+                        },
+                    }
+                )
+            continue
 
         texts = _as_texts(raw_value)
         if not texts:

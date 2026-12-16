@@ -35,7 +35,12 @@ def generate_unique_code(
 
 
 def flatten_spec_leaves(specs: dict[str, Any]) -> dict[str, Any]:
-    """把单层/双层规格树拍平为「展示名 → 叶子 dict」。"""
+    """把单层/双层规格树拍平为「展示名 → 叶子 dict」。
+    
+    如果叶子带 ``_row_order``（来自飞书原始记录顺序），拍平后按它重排。
+    二维规格在嵌套分组时会被整理成「按第一维分组」的顺序，不重排的话，
+    运营在飞书里排好的行序到上架阶段就乱了（2026-12-15 修）。
+    """
     result: dict[str, Any] = {}
     for key, value in (specs or {}).items():
         if key == "参数名" or not isinstance(value, dict):
@@ -52,7 +57,22 @@ def flatten_spec_leaves(specs: dict[str, Any]) -> dict[str, Any]:
             p2 = str(detail.get("规格参数2-选择") or size_key)
             name = f"{p1}-{p2}" if p1 and p2 else (p1 or p2 or str(size_key))
             result[name] = detail
-    return result
+    return _order_leaves_by_row_order(result)
+
+
+def _order_leaves_by_row_order(leaves: dict[str, Any]) -> dict[str, Any]:
+    """按飞书原始行序重排叶子；没有完整 ``_row_order`` 时保持原顺序。"""
+    if not leaves:
+        return leaves
+    ordered: list[tuple[int, str]] = []
+    for key, value in leaves.items():
+        order = value.get("_row_order") if isinstance(value, dict) else None
+        if not isinstance(order, int):
+            # 旧数据没有 _row_order：不猜顺序，直接保持当前顺序。
+            return leaves
+        ordered.append((order, key))
+    ordered.sort(key=lambda item: item[0])
+    return {key: leaves[key] for _order, key in ordered}
 
 
 def process_specs_by_template(
