@@ -56,22 +56,46 @@ def test_prediction_reports_deepest_valid_category():
         assert report["ai_category_predict"]["category_leaf_id"] == expected
 
 
-def test_category_appeal_only_for_restricted_mismatch():
-    data = {
-        "select_category_limit": "not_support_manual_select",
-        "must_use_all_category": [{"third_cid": 11, "fourth_cid": 0, "status": 2}],
-        "support_category_appeal": True, "is_hit_category_appeal_num_limit": False,
-    }
-    assert pipeline._category_appeal(data, 22) is True
+def test_choose_open_recommendation(monkeypatch):
+    first = dict(first_cid=1, second_cid=2, third_cid=3, status=0)
+    second = dict(first, fourth_cid=4)
+    data = {"candidate_category_details": [first, second], "support_category_appeal": True}
+    original = {"category_leaf_id": 4}
+    client = Mock()
+    tree = Mock(side_effect=lambda _, parent: [
+        {"id": n, "name": str(n), "enable": 1, "is_leaf": n == 4}
+        for n in [int(parent) + 1]
+    ])
+    monkeypatch.setattr(pipeline, "list_category_children", tree)
+    assert pipeline._choose_category(client, data, original) == original
+    first["status"] = 2
+    assert pipeline._choose_category(client, data, {"category_leaf_id": 9})["category_leaf_id"] == 4
+    data["must_use_all_category"] = [first]
+    data["select_category_limit"] = "not_support_manual_select"
     with pytest.raises(ValueError, match="资质"):
-        pipeline._category_appeal(data, 11)
-    data["is_hit_category_appeal_num_limit"] = True
-    with pytest.raises(ValueError, match="次数"):
-        pipeline._category_appeal(data, 22)
-    data["must_use_all_category"].append({"third_cid": 11, "fourth_cid": 22, "status": 0})
-    assert pipeline._category_appeal(data, "22") is False
-    data["select_category_limit"] = ""
-    assert pipeline._category_appeal(data, 33) is False
+        pipeline._choose_category(client, data, original)
+    with pytest.raises(ValueError):
+        pipeline._choose_category(client, {}, original)
+    # 即使平台支持申诉，唯一推荐项未开通时也不能再送审飞书原类目。
+    with pytest.raises(ValueError, match="电动修甲刀"):
+        pipeline._choose_category(client, {
+            "candidate_category_details": [dict(first, category_full_name="电动修甲刀")],
+            "support_category_appeal": True,
+        }, original)
+    tree.side_effect = None
+    tree.return_value = []
+    with pytest.raises(ValueError):
+        pipeline._choose_category(client, {"candidate_category_details": [second]}, {})
+
+
+def test_spec_rules_after_category_change():
+    rules = {"all_spec_pic_required": True, "spec_single_limit": 1}
+    schema = {"data": {"model": {"spec_detail": {"additions": rules}}}}
+    with pytest.raises(ValueError, match="规格图"):
+        pipeline._check_category_specs(schema, "规格", ["小"], {})
+    with pytest.raises(ValueError, match="数量"):
+        pipeline._check_category_specs(schema, "规格", ["小", "大"], {})
+    pipeline._check_category_specs(schema, "规格", ["小"], {"小": "url"})
 
 
 def test_schema_must_confirm_appeal():

@@ -45,7 +45,7 @@ from typing import Any, Callable
 
 from ..client import DEFAULT_SESSION_PATH, DoudianClient
 from ..session.import_cookies import import_cookies_any
-from .category import resolve_category_by_names
+from .category import _is_usable, list_category_children, resolve_category_by_names
 from .feishu.assets import AssetError, asset_name_hints, find_asset_root
 from .sign import (
     ExecuteJs,
@@ -374,29 +374,73 @@ def _category_leaf(row: dict[str, Any]) -> str:
     return ""
 
 
-def _category_appeal(data: dict[str, Any], leaf_id: Any) -> bool:
-    """只为强制范围外的目标类目申请审核，不用推荐首项替换商品类目。"""
+def _choose_category(client, data: dict[str, Any], original: dict[str, Any]) -> dict[str, Any]:
+    """先保留推荐范围内的飞书类目，否则按平台顺序核对本店类目树。"""
     candidates = data.get("candidate_category_details") or []
     required = data.get("must_use_all_category") or []
-    target = str(leaf_id)
-    for row in [*required, *candidates]:
-        if _category_leaf(row) != target:
+    restricted = data.get("select_category_limit") == "not_support_manual_select"
+    allowed = {_category_leaf(row) for row in required} if restricted and required else None
+    rows = candidates or required
+    if not rows:
+        raise ValueError("平台未返回推荐类目，请核对商品标题和首图")
+    # 同一类目可能同时出现在两张列表中，任一明确禁用信号都不能忽略。
+    blocked = {
+        _category_leaf(row) for row in [*candidates, *required]
+        if row.get("deleted") or row.get("disable_desc")
+        or str(row.get("status", 0)) != "0" or str(row.get("forbidden_status", 0)) != "0"
+        or (row.get("support_product_types") and 0 not in row["support_product_types"])
+    }
+    target = str(original.get("category_leaf_id") or "")
+    cache = {}
+    # 稳定排序只把飞书命中项提前，其余仍遵循平台给出的推荐次序。
+    for row in sorted(rows, key=lambda item: _category_leaf(item) != target):
+        leaf = _category_leaf(row)
+        if not leaf or leaf in blocked or (allowed is not None and leaf not in allowed):
             continue
-        if (row.get("deleted") or str(row.get("forbidden_status", 0)) != "0"
-                or str(row.get("status", 0)) != "0" or row.get("disable_desc")):
-            raise ValueError(f"目标类目 {target} 不可用，请检查店铺资质及类目开通状态")
-    if data.get("select_category_limit") != "not_support_manual_select":
-        return False
-    allowed = {_category_leaf(row) for row in (required or candidates)}
-    if not allowed or "" in allowed:
-        raise ValueError("平台限制手选类目，但没有返回可核对的类目编号")
-    if target in allowed:
-        return False
-    if data.get("support_category_appeal") is not True:
-        raise ValueError(f"目标类目 {target} 不在平台限定范围内，当前不支持申诉")
-    if data.get("is_hit_category_appeal_num_limit") is not False:
-        raise ValueError("类目申诉次数已达上限或剩余次数未确认")
-    return True
+        if leaf == target:
+            return original
+        # 按编号逐级精确核对，避免同名类目或搜索回退导致跨行业误选。
+        fields = {**row, **(row.get("schema_value") or {})}
+        parent = 0
+        path = []
+        for level, key in enumerate(("first_cid", "second_cid", "third_cid", "fourth_cid"), 1):
+            cid = str(fields.get(key) or "0")
+            if not cid.isdecimal() or int(cid) == 0:
+                break
+            if parent not in cache:
+                cache[parent] = list_category_children(client, parent)
+            node = next((n for n in cache[parent] if str(n.get("id")) == cid and _is_usable(n)), None)
+            if not node:
+                break
+            path.append({**node, "level": level})
+            parent = int(cid)
+            if node.get("is_leaf") in (True, 1, "1"):
+                if cid == leaf and level >= 3:
+                    return goods_category_from_resolve({"path": path, "category_id": parent})
+                break
+    names = "、".join(str(r.get("category_full_name") or _category_leaf(r)) for r in rows[:5])
+    raise ValueError(f"没有可用的推荐类目（{names}），请核对店铺类目资质及开通状态")
+
+
+def _check_category_specs(body, name, values, images):
+    """按实际选中类目的单层自定义规格规则预检，防止更换类目后漏图。"""
+    field = (body["data"].get("model") or {}).get("spec_detail") or {}
+    rules = field.get("additions") or {}
+    if field.get("available") is False or rules.get("support_diy") is False:
+        raise ValueError("当前类目不支持现有自定义规格，请调整规格模板")
+    for key, size, label in (
+        ("spec_single_limit", len(values), "规格数量"),
+        ("spec_value_limit", len(values), "规格值数量"),
+        ("spec_item_len_limit", len(name), "规格名称长度"),
+        ("spec_value_len_limit", max(map(len, values), default=0), "规格值长度"),
+    ):
+        limit = int(rules.get(key) or 0)
+        if 0 < limit < size:
+            raise ValueError(f"{label}超出当前类目上限 {limit}")
+    if rules.get("all_spec_pic_required") is True:
+        missing = [value for value in values if value not in images]
+        if missing:
+            raise ValueError("当前类目要求补齐规格图：" + "、".join(missing))
 
 
 def _check_category_schema(body: dict[str, Any], leaf_id: Any, appeal: bool) -> None:
@@ -963,26 +1007,24 @@ def publish_product(
     # ---- 1) 类目 ----
     # 兼容影刀飞书字段与精简 PRODUCT.category
     cat_names = category_names_from_product(product)
-    if len(cat_names) < 3 and product.get("category"):
+    # 公共解析器只返回前三层，显式四级路径要保留末级，避免错过第二推荐项。
+    full_path = str(product.get("完整类目") or "").strip()
+    for separator in (">", "／", "/"):
+        if separator in full_path:
+            parts = [part.strip() for part in full_path.split(separator)]
+            if len(parts) == 4 and all(parts):
+                cat_names = parts
+            break
+    if len(cat_names) < 3 and isinstance(product.get("category"), (list, tuple)):
         cat_names = [str(x) for x in product["category"]]
-    if len(cat_names) < 3:
-        report["block"].append(
-            f"完整类目无法解析为三级: {product.get('完整类目') or product.get('category')!r}"
-        )
-        dump_report(report, out_dir)
-        return report
-    try:
-        cat = resolve_category_by_names(
-            client, cat_names[0], cat_names[1], cat_names[2]
-        )
-        goods_cat = goods_category_from_resolve(cat)
-        leaf_id = goods_cat.get("category_leaf_id")
-        report["ok"].append(f"类目 leaf={leaf_id} path={'/'.join(cat_names)}")
-        report["goods_category"] = goods_cat
-    except Exception as exc:  # noqa: BLE001
-        report["block"].append(f"类目解析失败: {exc}")
-        dump_report(report, out_dir)
-        return report
+    # 老类目可能未开通，保留推荐选类机会，不能因旧路径失效提前终止。
+    goods_cat = {}
+    if len(cat_names) >= 3:
+        try:
+            goods_cat = goods_category_from_resolve(resolve_category_by_names(client, *cat_names[:4]))
+        except (ProductApiError, ValueError):
+            report["warn"].append("飞书类目无法解析，将核对平台推荐类目")
+    report["feishu_category"] = goods_cat
 
     # ---- 2) 运费：优先 getFreightTemplateList 按名匹配；再本地映射；options 作回退 ----
     expect_freight = str(
@@ -1224,25 +1266,29 @@ def publish_product(
             pub,
             [pc_limit[0]],
             "电脑主图-首张",
-            on_each=_make_image_hook("pic"),
         )
         uploaded["pic"] = list(first_pic)
         _soft_recommend_title(pub, first_pic[0], execute_js, report)
-        _soft_title_badword(
-            pub,
-            title=title,
-            category_leaf_id=leaf_id,
-            report=report,
-        )
-        # 先验证完整推荐范围，申诉只适用于平台明确允许申请的目标类目。
+        # 首图与标题检查依赖最终类目，等选类完成后再执行。
         try:
             prediction = _soft_ai_recommend_category(
                 pub, title=title, pic_urls=list(first_pic), report=report, execute_js=execute_js,
             )
-            appeal = _category_appeal(prediction, leaf_id)
+            goods_cat = _choose_category(client, prediction, goods_cat)
+            leaf_id = goods_cat["category_leaf_id"]
+            report["goods_category"] = goods_cat
+            original_id = report["feishu_category"].get("category_leaf_id")
+            report["ok"].append(f"选用推荐类目 {leaf_id}，飞书原类目 {original_id}")
+            appeal = False
+            _make_image_hook("pic")(first_pic[0], list(first_pic))
+            _soft_title_badword(pub, title=title, category_leaf_id=leaf_id, report=report)
             report["goods_category_appeal"] = appeal
             schema_body, schema_ctx = _fetch_schema(list(first_pic))
             _check_category_schema(schema_body, leaf_id, appeal)
+            _check_category_specs(
+                schema_body, _spec_name_from_product(product, skus), [str(s["name"]) for s in skus],
+                {str(s["name"]) for s in skus if s.get("_spec_path") and Path(s["_spec_path"]).is_file()},
+            )
         except ValueError as exc:
             report["block"].append(f"类目核验失败：{exc}")
             dump_report(report, out_dir)
