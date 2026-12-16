@@ -6,10 +6,11 @@ TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链
 
 ## 从哪里开始
 
+- **生产机日常操作** → [查看当前配置、启动服务、拉取更新](docs/TaskHub环境安装与部署.md#quick-start)
 - **首次部署或增加设备** → [按机器安装与配置](docs/TaskHub环境安装与部署.md) · [直接安装 Worker](docs/TaskHub环境安装与部署.md#worker) · [虚拟内网和 SSH](docs/虚拟内网与Windows-SSH接入.md)
-- **生产上线** → [Docker、数据库、域名与备份](docs/TaskHub-Docker部署.md) · [生产变量模板](deploy/docker/compose.env.example) · [反向代理示例](deploy/nginx/taskhub.waai.space.conf.example)
-- **升级和排障** → [批次更新](docs/TaskHub批次更新.md) · [排队和设备诊断](docs/TaskHub环境安装与部署.md#checks)
-- **本地开发和测试** → [开发 MySQL、Redis 与测试 SQLite](docs/开发与生产环境边界.md) · [网关与鉴权](taskhub_server/README.md)
+- **生产上线** → [Docker、数据库、域名与备份](docs/TaskHub环境安装与部署.md#server) · [生产变量模板](deploy/docker/compose.env.example) · [反向代理示例](deploy/nginx/taskhub.waai.space.conf.example)
+- **升级和排障** → [批次更新](docs/TaskHub环境安装与部署.md#发起批次) · [排队和设备诊断](docs/TaskHub环境安装与部署.md#checks)
+- **本地开发和测试** → [开发 MySQL、Redis 与测试 SQLite](docs/TaskHub环境安装与部署.md#开发环境) · [网关与鉴权](taskhub_server/README.md)
 
 - **运营建任务**见 [飞书工作流创建 TaskHub 任务](docs/飞书工作流创建TaskHub任务.md) 和 [任务节点与上下游协议](docs/任务节点与上下游协议.md)。
 - **开发新任务**见 [RPA 脚本开发配置指南](docs/爬虫与RPA脚本开发配置指南.md) 和 [公共模块使用手册](docs/公共模块使用手册.md)。想先了解各模块职责，可读 [项目模块总览](docs/模块功能与使用手册.md)。
@@ -37,14 +38,14 @@ TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链
 
 ## 开发机本地联调
 
-按[开发环境](docs/开发与生产环境边界.md#开发环境)开三个终端。`python -m apps list` 可以查看任务。抖店和天猫示例可真实提交，试跑前检查最终参数。
+按[开发环境](docs/TaskHub环境安装与部署.md#开发环境)开三个终端。`python -m apps list` 可以查看任务。抖店和天猫示例可真实提交，试跑前检查最终参数。
 
 ## MeshCentral 远程桌面
 
-[生产容器部署](docs/TaskHub-Docker部署.md#可选-meshcentral) · [原生 Windows 联调](docs/TaskHub环境安装与部署.md#原生-windows-联调) · [安装并绑定 Mesh Agent](docs/TaskHub环境安装与部署.md#安装并绑定-mesh-agent)
+[生产容器部署](docs/TaskHub环境安装与部署.md#可选-meshcentral) · [原生 Windows 联调](docs/TaskHub环境安装与部署.md#原生-windows-联调) · [安装并绑定 Mesh Agent](docs/TaskHub环境安装与部署.md#安装并绑定-mesh-agent)
 
 ## 测试与历史资料
 
 本地常用测试入口为 `python -m pytest -q`。数据库、设备和平台的正式验收分别按生产部署和业务指南执行，已有平台命令应先核对是否会写飞书、上传素材或保存商品。
 
-仓库的 [开发约定](AGENTS.md) 涵盖公共模块修改、凭据和 Git 工作流；[风控说明](docs/风控说明.md) 用于理解现有业务调用的限制。`docs/superpowers/specs/` 中的设计稿，以及按日期保存的开发记录，按历史背景查阅。生产运行参数以[当前生产手册](docs/TaskHub-Docker部署.md)和仓库实际配置为准。
+仓库的 [开发约定](AGENTS.md) 涵盖公共模块修改、凭据和 Git 工作流；[风控说明](docs/风控说明.md) 用于理解现有业务调用的限制。`docs/superpowers/specs/` 中的设计稿，以及按日期保存的开发记录，按历史背景查阅。生产运行参数以[当前生产手册](docs/TaskHub环境安装与部署.md#server)和仓库实际配置为准。

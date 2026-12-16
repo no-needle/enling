@@ -1,6 +1,6 @@
 # taskhub — 任务队列网关
 
-HTTP 客户端用于访问 TaskHub 的设备调度队列和旧商品队列。生产的 Server 和 Web 由 Docker Compose 运行，独立 Windows Worker 经公网 Nginx 和内网穿透连接 Docker Web。Server 用专用 MySQL 库保存调度状态，Redis Pub/Sub 用于唤醒领单和广播任务变更。 [Docker 生产部署](../../docs/TaskHub-Docker部署.md)
+HTTP 客户端用于访问 TaskHub 的设备调度队列和旧商品队列。生产的 Server 和 Web 由 Docker Compose 运行，独立 Windows Worker 经公网 Nginx 和内网穿透连接 Docker Web。Server 用专用 MySQL 库保存调度状态，Redis Pub/Sub 用于唤醒领单和广播任务变更。 [Docker 生产部署](../../docs/TaskHub环境安装与部署.md#server)
 
 ## Worker 配置
 

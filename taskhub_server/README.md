@@ -1,10 +1,10 @@
 # TaskHub 双队列调度网关
 
-Docker Compose 运行 FastAPI Server 和 Nginx 管理前端。Server 将任务、租约、权限和更新批次保存到 MySQL 调度库，Redis 负责广播和唤醒领单。Redis 断开后仍可通过数据库领单，恢复时管理端补查当前页。 [TaskHub 生产部署与运维](../docs/TaskHub-Docker部署.md)
+Docker Compose 运行 FastAPI Server 和 Nginx 管理前端。Server 将任务、租约、权限和更新批次保存到 MySQL 调度库，Redis 负责广播和唤醒领单。Redis 断开后仍可通过数据库领单，恢复时管理端补查当前页。 [TaskHub 生产部署与运维](../docs/TaskHub环境安装与部署.md#server)
 
 Server 在中枢同一个 Docker 引擎里时可复用已有 `redis-net`。也可以使用远程 MySQL，在 TaskHub 的 Compose 项目中启动自己的 Redis。容器内运行 `python -m taskhub_server.check_redis` 可核对实际连接和订阅。
 
-本地测试用独立 SQLite，开发网关可复用根 `.env` 中的 MySQL 和旧队列 Redis。 [开发与生产环境边界](../docs/开发与生产环境边界.md)
+本地测试用独立 SQLite，开发网关可复用根 `.env` 中的 MySQL 和旧队列 Redis。 [开发与生产环境边界](../docs/TaskHub环境安装与部署.md#开发环境)
 
 队列和管理接口如下。
 
@@ -26,11 +26,11 @@ Server 在中枢同一个 Docker 引擎里时可复用已有 `redis-net`。也�
 
 生产入口为 `https://taskhub.waai.space/`。公网 Nginx 经内网穿透连到 Docker Web，由 Web 同源提供管理页并转发 API。`common.taskhub` 客户端通过 `TASKHUB_BASE_URL` 选择目标网关，生产 Worker 填 `https://taskhub.waai.space`，同机联调填 `http://127.0.0.1:8088`。飞书工作流向 `https://taskhub.waai.space/api/admin/dispatch-tasks` 提交任务。 [公网 Nginx 配置](../deploy/nginx/taskhub.waai.space.conf.example) · [飞书工作流配置](../docs/飞书工作流创建TaskHub任务.md)
 
-从独立旧网关 `https://hub.waai.space` 查询和复制渠道商品时，在 Server 部署配置中填写 `TASKHUB_LEGACY_BASE_URL` 和 `TASKHUB_LEGACY_TOKEN`。旧网关身份与当前 Worker 的网关身份分别配置。 [Docker 生产部署](../docs/TaskHub-Docker部署.md)
+从独立旧网关 `https://hub.waai.space` 查询和复制渠道商品时，在 Server 部署配置中填写 `TASKHUB_LEGACY_BASE_URL` 和 `TASKHUB_LEGACY_TOKEN`。旧网关身份与当前 Worker 的网关身份分别配置。 [Docker 生产部署](../docs/TaskHub环境安装与部署.md#server)
 
 ## 本地运行后端
 
-按[开发与隔离测试指南](../docs/开发与生产环境边界.md)启动，尤其注意鉴权配置需进入 Server 进程。
+按[开发与隔离测试指南](../docs/TaskHub环境安装与部署.md#开发环境)启动，尤其注意鉴权配置需进入 Server 进程。
 
 后端进程读取以下环境变量。生产编排传入的配置以总手册为准。
 
@@ -70,7 +70,7 @@ SQLite 写事务使用 `BEGIN IMMEDIATE`，MySQL 写事务锁定调度库中的�
 
 ## 本地运行前端
 
-[启动与代理](../docs/开发与生产环境边界.md#窗口二启动管理页面)
+[启动与代理](../docs/TaskHub环境安装与部署.md#窗口二启动管理页面)
 
 页面：登录 → 总览 / 应用 / 设备 / 店铺 / **任务**（WebSocket 实时状态）/ 渠道队列 / 运行日志 / **用户管理** / **角色权限**。菜单按 JWT 权限过滤；顶部仍可填网关 Token 作旁路。
 
@@ -78,7 +78,7 @@ SQLite 写事务使用 `BEGIN IMMEDIATE`，MySQL 写事务锁定调度库中的�
 
 ## 可选的 MeshCentral 远程桌面
 
-[生产配置与验收](../docs/TaskHub-Docker部署.md#可选-meshcentral) · [原生联调](../docs/TaskHub环境安装与部署.md#原生-windows-联调)
+[生产配置与验收](../docs/TaskHub环境安装与部署.md#可选-meshcentral) · [原生联调](../docs/TaskHub环境安装与部署.md#原生-windows-联调)
 
 在管理端「设备管理」填入 MeshCentral 节点 ID 后，拥有设备读取和管理权限的用户可打开远程桌面。Server 调用 MeshCtrl 签发目标设备的 5 分钟桌面分享链接。生产镜像内置远程桌面自动连接和快照脚本，MeshCentral 通过 `allowedFramingOrigins` 仅允许部署配置指定的 TaskHub 来源嵌入。跨站使用时核对会话 Cookie 的 SameSite 设置和浏览器的第三方 Cookie 策略。TaskHub 心跳与 Mesh Agent 在线状态需分别检查。
 

@@ -2,7 +2,7 @@
 
 在飞书工作流中添加「发送 HTTP 请求」节点，可以用多维表格的商品记录创建 TaskHub 任务。Worker 先执行飞书数据准备，成功后再执行对应平台的上架任务。
 
-上线前确认飞书工作流能访问 `https://taskhub.waai.space/`，已登记并启用对应应用，Worker 已在线且配置了读取多维表所需的飞书权限。 [TaskHub 生产部署与运维](TaskHub-Docker部署.md)
+上线前确认飞书工作流能访问 `https://taskhub.waai.space/`，已登记并启用对应应用，Worker 已在线且配置了读取多维表所需的飞书权限。 [TaskHub 生产部署与运维](TaskHub环境安装与部署.md#server)
 
 ## 1. 配置 HTTP 请求节点
 

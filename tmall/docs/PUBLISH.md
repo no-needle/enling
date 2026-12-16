@@ -3,7 +3,7 @@
 对齐影刀 JYD-SJ101 主链业务步骤，**不点 UI 表单**：飞书参数（含关联规格表）→
 类目 API → `publish.htm` schema → 传图 → 组 `formValues` → `submit.htm`。
 
-生产任务由独立 Windows Worker 上的 `python -m scheduler` 执行。Worker 经 TaskHub 生产 HTTPS 入口领单，在本地维护 Chrome 和店铺 Session，并通过业务 MySQL 完成短信回退接码及正式上架结果写入。任务事件由 TaskHub Server 转发。 [生产入口](https://taskhub.waai.space/) · [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)
+生产任务由独立 Windows Worker 上的 `python -m scheduler` 执行。Worker 经 TaskHub 生产 HTTPS 入口领单，在本地维护 Chrome 和店铺 Session，并通过业务 MySQL 完成短信回退接码及正式上架结果写入。任务事件由 TaskHub Server 转发。 [生产入口](https://taskhub.waai.space/) · [TaskHub Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server)
 
 | `submit_mode` | 行为 |
 |---------------|------|

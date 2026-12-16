@@ -61,7 +61,7 @@ python -m apps run --help
 
 ## 调度器
 
-生产在独立 Windows Worker 的仓库根目录 `.env` 中设置 `TASKHUB_BASE_URL=https://taskhub.waai.space`、唯一的 `DEVICE_ID` 和匹配的 `TASKHUB_TOKEN`，按实际业务补充 MySQL、飞书和平台设置。公网 Nginx 经内网穿透转发到 Docker Web。Server 用专用 MySQL 库保存调度状态，Redis Pub/Sub 负责唤醒领单和广播任务变更。 [Docker 生产部署](../docs/TaskHub-Docker部署.md)
+生产在独立 Windows Worker 的仓库根目录 `.env` 中设置 `TASKHUB_BASE_URL=https://taskhub.waai.space`、唯一的 `DEVICE_ID` 和匹配的 `TASKHUB_TOKEN`，按实际业务补充 MySQL、飞书和平台设置。公网 Nginx 经内网穿透转发到 Docker Web。Server 用专用 MySQL 库保存调度状态，Redis Pub/Sub 负责唤醒领单和广播任务变更。 [Docker 生产部署](../docs/TaskHub环境安装与部署.md#server)
 
 Windows Worker 常驻入口为 `python -m scheduler`。同机联调使用 `TASKHUB_BASE_URL=http://127.0.0.1:8088`。单任务参数也会实际领单，验证领取和回报时连接隔离测试网关并使用测试设备。
 

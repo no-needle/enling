@@ -224,6 +224,6 @@ python -m pdd session launch-chrome -A 哇爱-旗舰店 --port 9223 # 拉起带�
 ## 10. 相关文档
 
 - [拼多多接口手册](README.md)
-- [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)
+- [TaskHub Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server)
 - 抓包样本：`_template.py` 的 `BASE_BODY`（157 字段完整结构）
 - 属性样本：`property_map.json` 的 `_meta.evidence`

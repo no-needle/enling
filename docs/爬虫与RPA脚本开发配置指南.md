@@ -1,6 +1,6 @@
 # 爬虫与 RPA 脚本开发配置指南
 
-先在本机用 JSON 跑通一个浏览器任务，再把同一份参数交给测试 Worker 验证调度。生产由 Docker Compose 运行 TaskHub Server 和 Web，独立 Windows Worker 执行业务。 [公共模块使用手册](公共模块使用手册.md) · [Docker 生产部署](TaskHub-Docker部署.md)
+先在本机用 JSON 跑通一个浏览器任务，再把同一份参数交给测试 Worker 验证调度。生产由 Docker Compose 运行 TaskHub Server 和 Web，独立 Windows Worker 执行业务。 [公共模块使用手册](公共模块使用手册.md) · [Docker 生产部署](TaskHub环境安装与部署.md#server)
 
 ## 1. 先把业务步骤走一遍
 
@@ -148,7 +148,7 @@ Windows Worker 仓库根 `.env` 存 `TASKHUB_BASE_URL`、`TASKHUB_TOKEN`、`DEVI
 - 先跑会话探活再决定是否登录。新设备没有 Session 时依赖正确的登录账号配置。手机号登录需要分清**商家登录手机号**和**接码服务自己的账号**。Sms 已发送但查不到时，检查目标号码、触发时间与来源渠道。
 - 回环调试端口连接失败时，先验证运行 Worker 的机器上 `/json/version` 是否响应。已打开 Chrome 窗口仍可能没有启用 CDP。跨机器调试需附着实际启用 CDP 的浏览器，SSH 转发只连接已存在的端点。
 
-[配置示例](../.env.example) · [浏览器公共模块](../common/browser/README.md) · [Server 与 Worker 部署](TaskHub-Docker部署.md)
+[配置示例](../.env.example) · [浏览器公共模块](../common/browser/README.md) · [Server 与 Worker 部署](TaskHub环境安装与部署.md#server)
 
 ## 5. 从试跑到上线
 

@@ -2,7 +2,7 @@
 
 安装仓库依赖后，按需配置根 `.env` 的 `MYSQL_*` / `SMS_*`（仅短信回退需要）以及 `JFBYM_TOKEN`（登录滑块）。运行期附着统一自动化 Chrome 与 CDP。
 
-生产登录在独立 Windows Worker 执行，浏览器和店铺会话保存在本机。TaskHub 与生产数据服务的安装及设备接入见 [TaskHub Docker 部署手册](../../docs/TaskHub-Docker部署.md)。
+生产登录在独立 Windows Worker 执行，浏览器和店铺会话保存在本机。TaskHub 与生产数据服务的安装及设备接入见 [TaskHub Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server)。
 
 ## 两种方式
 
