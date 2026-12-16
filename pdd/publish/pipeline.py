@@ -129,7 +129,11 @@ from .taskparam import looks_like_doudian_task, normalize_doudian_task
 from .images import AssetImageError, split_asset_images
 
 # 详情图 file_id 并发登记池：上传完成后后台启动，与建壳/白底图登记重叠执行。
-from .file_id_registry import FileIdRegistrationJob, FileIdRegistrationResult
+from .file_id_registry import (
+    FileIdRegistrationJob,
+    FileIdRegistrationResult,
+    resolve_file_id_concurrency,
+)
 
 # 运费模板名 → cost_template_id（先按店铺写死，渠道模板接口出来再换在线查）。
 from .freight import resolve_cost_template_id
@@ -2894,7 +2898,7 @@ def publish_from_task_params(
             for u in _as_list(task.get("详情图"))
             if str(u).strip().startswith(("http://", "https://"))
         ]
-        if detail_urls_for_file_id:
+        if detail_urls_for_file_id and resolve_file_id_concurrency() > 1:
             try:
                 file_id_job = FileIdRegistrationJob(detail_urls_for_file_id, cli)
                 file_id_job.start()
@@ -2905,6 +2909,11 @@ def publish_from_task_params(
                     type(exc).__name__,
                     exc,
                 )
+        elif detail_urls_for_file_id:
+            # 默认 1 并发：不启动并发池，沿用 build_draft 内原有的串行登记路径
+            # （该路径在 2026-12-14 的 11 张详情图上实测成功；并发 2 + 3s 在
+            # 2026-12-16 实测全部 40002，必须先保证可用再谈提速）。
+            logger.info("步骤:详情图 file_id 使用串行登记（默认 1 并发）")
 
         # 传完图到保存之间的缓冲。抖店侧实测「传完立刻提交」容易触发风控，
         # 那边默认等 60–120 秒；pdd 纯接口、风控面小，默认不等待，
@@ -3010,6 +3019,8 @@ def publish_from_task_params(
                 failed=len(file_id_result.failures),
                 concurrency=file_id_result.concurrency,
                 interval_ms=file_id_result.interval_ms,
+                aborted=file_id_result.aborted,
+                abort_reason=file_id_result.abort_reason,
                 failure_samples=file_id_result.failures[:3],
             )
 

@@ -63,14 +63,15 @@ def test_dump_report_does_not_overwrite_last_step_elapsed(tmp_path):
 
 def test_file_id_concurrency_defaults_and_env(monkeypatch):
     monkeypatch.delenv("PDD_FILE_ID_CONCURRENCY", raising=False)
-    assert file_id_registry.resolve_file_id_concurrency() == 2
+    # 2026-12-16 生产日志：2 并发 + 3s 全部 40002，默认先退回串行路径。
+    assert file_id_registry.resolve_file_id_concurrency() == 1
     monkeypatch.setenv("PDD_FILE_ID_CONCURRENCY", "3")
     assert file_id_registry.resolve_file_id_concurrency() == 3
     monkeypatch.setenv("PDD_FILE_ID_CONCURRENCY", "99")
     assert file_id_registry.resolve_file_id_concurrency() == 4
     monkeypatch.delenv("PDD_FILE_ID_MIN_INTERVAL_MS", raising=False)
     monkeypatch.delenv("PDD_REQUEST_DELAY_MIN_MS", raising=False)
-    assert file_id_registry.resolve_file_id_interval_ms() == 3000
+    assert file_id_registry.resolve_file_id_interval_ms() == 6000
 
 
 def test_file_id_pool_uses_independent_sessions_and_preserves_order(monkeypatch):
@@ -98,6 +99,7 @@ def test_file_id_pool_uses_independent_sessions_and_preserves_order(monkeypatch)
                     "client_obj": self.client,
                     "cookies": list(self.client.session.cookies),
                     "anti": self.client._anti_content,
+                    "retry_backoff": tuple(self.client.retry_backoff_ms),
                 }
             )
             gate_attached.append(getattr(base, "_request_gate", None) is not None)
@@ -149,9 +151,39 @@ def test_file_id_pool_uses_independent_sessions_and_preserves_order(monkeypatch)
     assert all(item["client_obj"] is not base for item in seen)
     assert all(item["cookies"] for item in seen)
     assert all(item["anti"] == "anti-value" for item in seen)
+    # 工作线程关闭客户端内部 4 次重试，避免 40002 被每个线程各自放大。
+    assert all(item["retry_backoff"] == () for item in seen)
     # 登记期间主客户端挂上同一个节拍闸门；wait 结束后恢复原状。
     assert gate_attached and all(gate_attached)
     assert getattr(base, "_request_gate", None) is None
+
+
+def test_file_id_pool_aborts_after_repeated_rate_limit(monkeypatch):
+    """生产日志 17×40002 的防回归：连续 40002 应快速熔断，不能再耗 4 分钟。"""
+    urls = [f"https://pfs.pinduoduo.com/{i}.jpg" for i in range(6)]
+    calls = []
+    lock = threading.Lock()
+
+    def fake_create_file_id(self, url, **_kwargs):
+        with lock:
+            calls.append(url)
+        time.sleep(0.02)
+        raise GalerieError("操作太过频繁", code=40002, body={})
+
+    monkeypatch.setattr(file_id_registry.PddGalerie, "create_file_id", fake_create_file_id)
+    job = file_id_registry.FileIdRegistrationJob(
+        urls, _base_client(), concurrency=2, min_interval_ms=0
+    )
+    result = job.start().wait()
+
+    assert result.aborted is True
+    assert "40002" in (result.abort_reason or "")
+    # 两路各自的首个请求会并行，之后应立即停止，不能把 6 个 URL 全试一遍。
+    assert 2 <= len(calls) <= 3
+    assert len(result.failures) == 6
+    assert sum(
+        1 for item in result.failures if item["error_code"] == "RATE_LIMIT_ABORTED"
+    ) >= 3
 
 
 def test_pipeline_starts_file_id_pool_before_create_new(monkeypatch):

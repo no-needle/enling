@@ -49,12 +49,17 @@ from ..galerie import GalerieError, PddGalerie
 
 logger = get_logger("pdd.publish.file_id_registry")
 
-DEFAULT_CONCURRENCY = 2
-DEFAULT_MIN_INTERVAL_MS = 3000
+# 2026-12-16 生产日志：2 并发 + 3s 启动间隔时 17 张详情图全部 40002
+# （操作太过频繁），且客户端内部重试把整段拖到 243s。因此默认退回
+# **1 并发**（主流程走原有串行登记路径）；2 并发仅作为验证后的显式开启项，
+# 并且默认启动间隔提高到 6s，仍遇到频控时由熔断器快速停止后续请求。
+DEFAULT_CONCURRENCY = 1
+DEFAULT_MIN_INTERVAL_MS = 6000
 MIN_CONCURRENCY = 1
 MAX_CONCURRENCY = 4
 MIN_INTERVAL_MS = 0
 MAX_INTERVAL_MS = 15000
+RATE_LIMIT_CODES = frozenset({"40002", "54001"})
 
 
 def _env_int(name: str, default: int, *, low: int, high: int) -> int:
@@ -70,7 +75,7 @@ def _env_int(name: str, default: int, *, low: int, high: int) -> int:
 
 
 def resolve_file_id_concurrency() -> int:
-    """登记并发度：默认 2；测试店验证后再通过环境变量升到 3。"""
+    """登记并发度：默认 1（串行兜底）；只有验证过频控阈值后才显式调高。"""
     return _env_int(
         "PDD_FILE_ID_CONCURRENCY",
         DEFAULT_CONCURRENCY,
@@ -83,8 +88,9 @@ def resolve_file_id_interval_ms() -> int:
     """账号级登记节拍（毫秒）。
 
     优先 ``PDD_FILE_ID_MIN_INTERVAL_MS``；未设置时沿用全局请求随机区间的下界
-    ``PDD_REQUEST_DELAY_MIN_MS``；都没有时使用 3000ms。注意这是**所有登记线程
-    和主线程共享**的请求启动间隔，不是每个线程各自 sleep。
+    ``PDD_REQUEST_DELAY_MIN_MS``；都没有时使用 6000ms（2026-12-16 实测 3s 会
+    触发 file/create 的 40002，先把默认值调保守）。这是**所有登记线程和主线程
+    共享**的请求启动间隔，不是每个线程各自 sleep。
     """
     raw = (os.getenv("PDD_FILE_ID_MIN_INTERVAL_MS") or "").strip()
     if raw:
@@ -141,6 +147,8 @@ class FileIdRegistrationResult:
     duration_sec: float = 0.0
     started_at: str = ""
     finished_at: str = ""
+    aborted: bool = False
+    abort_reason: str | None = None
 
 
 class _ClientSnapshot:
@@ -204,6 +212,10 @@ def _build_worker_client(snapshot: _ClientSnapshot, gate: SharedRequestGate) -> 
     # 重试时不从 CDP 重新采集 anti-content：多线程同时驱动同一个浏览器会互相打架，
     # 这里沿用主线程开始时拿到的快照；采集失败也只影响本张的重试。
     cli._disable_anti_refresh = True
+    # 关闭客户端内部 4 次重试（0/2/5/12s）：并发登记时每个失败都各自重试会
+    # 把 40002 放大成 17×4 次请求，日志实测拖了 243s。这里让首轮错误立刻返回，
+    # 由登记池统一做频控熔断；需要重试时由调用方显式降并发/拉间隔后重跑。
+    cli.retry_backoff_ms = ()
     return cli
 
 
@@ -272,6 +284,12 @@ class FileIdRegistrationJob:
         self._result: FileIdRegistrationResult | None = None
         self._start_mono = 0.0
         self._started_at = ""
+        # 频控熔断：一旦本批出现连续 2 次 40002/54001，就停止后续 URL，避免
+        # 把整条上架流程继续耗在必定失败的重试上（file_id 属于可降级项）。
+        self._abort_event = threading.Event()
+        self._rate_lock = threading.Lock()
+        self._rate_limit_streak = 0
+        self._abort_reason: str | None = None
 
     def start(self) -> "FileIdRegistrationJob":
         """启动后台登记（非阻塞）。重复调用无副作用。"""
@@ -327,6 +345,13 @@ class FileIdRegistrationJob:
     def _register_one(self, url: str) -> dict[str, Any]:
         """单个 URL 的登记任务；任何异常都转换成失败记录，不向外抛出。"""
         assert self._snapshot is not None and self.gate is not None
+        if self._abort_event.is_set():
+            return {
+                "url": url,
+                "file_id": None,
+                "error": "已检测到连续频控，停止后续 file_id 登记",
+                "error_code": "RATE_LIMIT_ABORTED",
+            }
         try:
             if self._register_fn is not None:
                 fid = self._register_fn(self._client, url)
@@ -345,6 +370,16 @@ class FileIdRegistrationJob:
                 code,
                 message[:300],
             )
+            if str(code) in RATE_LIMIT_CODES:
+                with self._rate_lock:
+                    self._rate_limit_streak += 1
+                    if self._rate_limit_streak >= 2 and not self._abort_event.is_set():
+                        self._abort_event.set()
+                        self._abort_reason = f"连续频控 code={code}，已停止后续 {len(self._unique_urls)} 张登记"
+                        logger.warning(
+                            "步骤:详情图 file_id 连续频控 code=%s，熔断停止后续登记",
+                            code,
+                        )
             return {"url": url, "file_id": None, "error": message, "error_code": code}
 
     def _restore_main_gate(self) -> None:
@@ -410,16 +445,19 @@ class FileIdRegistrationJob:
             duration_sec=duration,
             started_at=self._started_at,
             finished_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+            aborted=self._abort_event.is_set(),
+            abort_reason=self._abort_reason,
         )
         logger.info(
             "步骤:详情图 file_id 并发登记结束 requested=%s unique=%s registered=%s failed=%s "
-            "concurrency=%s interval_ms=%s 耗时=%.1fs",
+            "concurrency=%s interval_ms=%s aborted=%s 耗时=%.1fs",
             self._result.requested,
             self._result.unique,
             len(file_ids),
             len(failures),
             self.concurrency,
             self.min_interval_ms,
+            self._result.aborted,
             duration,
         )
         return self._result

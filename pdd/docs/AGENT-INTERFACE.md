@@ -225,13 +225,14 @@ python -m pdd session launch-chrome -A 哇爱-旗舰店 --port 9223 # 拉起带�
 
 主上架链在图片上传完成后会启动 `pdd.publish.file_id_registry.FileIdRegistrationJob`，与 `create_new`、白底图登记重叠执行，最后把 `url → file_id` 映射传给 `build_draft_from_task_params`。
 
-- 默认并发 **2**：`PDD_FILE_ID_CONCURRENCY`（1~4），测试店确认无 `40002/54001` 后再升到 3。
-- 账号级统一请求启动间隔：`PDD_FILE_ID_MIN_INTERVAL_MS`（默认沿用 `PDD_REQUEST_DELAY_MIN_MS`，否则 3000ms）。登记线程与主线程共享同一闸门；每个线程使用独立 Session，不共享主客户端 CookieJar。
+- 默认并发 **1**：`PDD_FILE_ID_CONCURRENCY=1` 时不启动并发池，沿用 `build_draft_from_task_params` 原有串行登记；只有显式设为 2~4 才启动并发池。
+- 2026-12-16 生产日志：2 并发 + 3s 启动间隔时 17 张详情图全部 `40002`，耗时 243s；根因是 `file/create` 限流阈值更严，且客户端内部 4 次重试叠加并发。现并发池默认请求间隔提高到 6000ms、关闭客户端内部重试，连续 2 次 `40002/54001` 触发熔断停止后续登记（`aborted=true`）。
+- 账号级统一请求启动间隔：`PDD_FILE_ID_MIN_INTERVAL_MS`（默认沿用 `PDD_REQUEST_DELAY_MIN_MS`，否则 6000ms）。登记线程与主线程共享同一闸门；每个线程使用独立 Session，不共享主客户端 CookieJar。
 - 单张失败只记入报告并继续，不影响整单；`file_ids` 按输入 URL 首次出现顺序排列，重复详情 URL 只请求一次。
-- 报告新增步骤 `file_id_registration`，字段包括 `duration_sec`（登记池真实总耗时）、`requested`、`unique`、`registered`、`failed`、`concurrency`、`interval_ms`、`failure_samples`。
+- 报告新增步骤 `file_id_registration`，字段包括 `duration_sec`（登记池真实总耗时）、`requested`、`unique`、`registered`、`failed`、`concurrency`、`interval_ms`、`aborted`、`abort_reason`、`failure_samples`。
 - `_step()` 自 2026-12-16 起把 `elapsed_sec` 记在当前步骤上（旧版错记在上一步，最后一步还可能被整单耗时覆盖）。
 
-测试店验证步骤：设置 `PDD_FILE_ID_CONCURRENCY=3` 与较小的 `PDD_FILE_ID_MIN_INTERVAL_MS` 跑独立测试店铺，检查报告 `file_id_registration.failures` 和日志中是否出现 `40002`/`54001`/`48143`；只有连续成功且无频控后再保留 3 并发。
+测试店验证步骤（在 2 并发已出现 40002 后，先不要直接上 3）：保持默认串行跑通后，再在独立测试店铺显式设置 `PDD_FILE_ID_CONCURRENCY=2`、`PDD_FILE_ID_MIN_INTERVAL_MS=8000`，检查报告 `file_id_registration` 的 `failures`、`aborted` 和日志中是否出现 `40002`/`54001`/`48143`；连续成功且无频控后再评估是否升到 3。
 
 ## 10. 相关文档
 
