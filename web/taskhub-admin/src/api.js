@@ -123,6 +123,12 @@ export function connectTaskSocket(onEvent) {
   return ws
 }
 
+// 通过管理端已有的鉴权客户端读取服务器采样，保持与总览一致的登录和权限处理。
+export async function fetchServerMemory() {
+  const { data } = await client().get('/api/admin/server-memory')
+  return data
+}
+
 export async function fetchStats() {
   const { data } = await client().get('/api/admin/stats')
   return data

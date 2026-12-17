@@ -42,10 +42,12 @@ from ..models import (
     AdminUpdateShop,
 )
 from .. import catalog, logs_view, managed_update, store, task_logs
+from . import server_memory
 
 router = APIRouter(
     prefix="/api/admin",
     tags=["admin"],
+    lifespan=server_memory.monitor,
     dependencies=[Depends(require_admin)],
 )
 
@@ -123,6 +125,13 @@ def admin_stats(request: Request, response: Response, principal: dict = Depends(
     result["channel_source"] = "legacy" if _legacy_product_url() else "local"
     response.headers["Cache-Control"] = "no-store"
     return result
+
+
+@router.get("/server-memory", dependencies=[Depends(require_perm("dashboard:read"))])
+async def admin_server_memory(request: Request, response: Response):
+    """总览按固定周期读取快照，任务事件触发的高频 stats 请求无需携带一天的曲线。"""
+    response.headers["Cache-Control"] = "no-store"
+    return server_memory.snapshot(request.app)
 
 
 @router.get("/apps", dependencies=[Depends(require_perm("app:read"))])
