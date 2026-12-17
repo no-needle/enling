@@ -21,13 +21,6 @@
 
 from __future__ import annotations
 
-# random 取随机等待时长，time.sleep 在回报前等待，等待期间设备心跳由 Scheduler 线程维持。
-import random
-import time
-
-# os：读 DOUDIAN_POST_PUBLISH_WAIT_* 回报前等待。
-import os
-
 # argparse：独立 CLI。
 import argparse
 
@@ -272,26 +265,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         if ok and not do_submit and not report.get("skipped") and not report.get("商品ID"):
             # 试跑没有商品 ID，网关记为已跳过，避免和正式上架成功混在一起。
             report["dry_run"] = True
-        if ok and do_submit and report.get("商品ID"):
-            # 提交成功→回报完成：本单节奏的一部分；默认 40–60s，配合传图后等待使墙钟约 3 分钟。
-            # 环境变量可覆盖：DOUDIAN_POST_PUBLISH_WAIT_MIN_SEC / MAX_SEC
-            def _f(name: str, default: float) -> float:
-                raw = (os.getenv(name) or "").strip()
-                if not raw:
-                    return default
-                try:
-                    return float(raw)
-                except ValueError:
-                    return default
-
-            lo = max(0.0, _f("DOUDIAN_POST_PUBLISH_WAIT_MIN_SEC", 40.0))
-            hi = max(0.0, _f("DOUDIAN_POST_PUBLISH_WAIT_MAX_SEC", 60.0))
-            if hi < lo:
-                lo, hi = hi, lo
-            delay = random.uniform(lo, hi) if hi > lo else lo
-            if delay > 0:
-                log.info("步骤:商品已上架，等待 %.1f 秒后回报任务完成", delay)
-                time.sleep(delay)
+        # 单次任务已完成平台响应处理和结果回写，直接回报网关，避免空等占用设备。
         log.info(
             "步骤:once结束 ok=%s block=%s 商品ID=%s",
             ok,
