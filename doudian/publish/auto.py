@@ -83,7 +83,7 @@ from .anti_risk import (
     sleep_publish_interval,
     wait_for_human_risk_unblock,
 )
-from .pipeline import publish_product
+from .pipeline import attach_product_identity, build_product_link, publish_product
 from .risk import (
     BrowserRiskError,
     DoudianBrowserRiskSession,
@@ -334,6 +334,40 @@ def _record_id_of(product: dict[str, Any]) -> str:
     ).strip()
 
 
+def _verify_product_page(context: Any, report: dict[str, Any]) -> None:
+    """同一浏览器临时打开买家页，只验证详情可见性，不从失效页推断审核原因。"""
+    pid = str(report["商品ID"])
+    state = "待核验"
+    try:
+        page = context.new_page()
+        try:
+            # 两种页面 HTML 和业务状态码均相同，必须核对动态详情中的原始字符串 ID。
+            with page.expect_response(
+                "https://haohuo.jinritemai.com/aweme/v2/shop/promotion/pack/h5/**",
+                timeout=12000,
+            ) as response:
+                page.goto(build_product_link(pid), wait_until="commit", timeout=10000)
+            body = response.value.json()
+            info = (body.get("promotion_h5") or {}).get("basic_info_data") or {}
+            fallback = (body.get("fallback_page") or {}).get("status")
+            if body.get("status_code") == 0:
+                if fallback == 1:
+                    state = "商品已失效"
+                elif (not fallback and str(info.get("product_id")) == pid
+                      and (info.get("title_info") or {}).get("title")):
+                    state = "详情可见"
+        finally:
+            page.close()
+    except Exception as exc:
+        # 防止异常 URL 中的会话参数进入飞书，网络故障保留待核验状态。
+        report.setdefault("warn", []).append(f"详情查询异常：{type(exc).__name__}")
+    report["商品核验"] = state
+    if state != "详情可见":
+        report.setdefault("block", []).append(
+            f"商品 {pid} 已提交，买家页{state}，请核对审核状态，勿重复发布"
+        )
+
+
 def _writeback_feishu(
     report: dict[str, Any],
     *,
@@ -363,6 +397,9 @@ def _writeback_feishu(
                 feishu.update_publish_status(
                     record_id,
                     status="数据异常",
+                    # 保留已提交的商品标识，后续重试只复查，不再次创建商品。
+                    **({"product_id": report["商品ID"], "product_link": report["商品链接"]}
+                       if report.get("商品核验") else {}),
                     remark=remark,
                 )
                 log.info("步骤:飞书回写 数据异常")
@@ -463,27 +500,12 @@ def publish_from_task_params(
             "published_specs": [],
         }
     existing_id = str(product.get("商品ID") or "").strip()
-    if existing_id.isdigit() and int(existing_id) > 0 and not product.get("_force_republish"):
-        # 平台上可能已经有这件商品。没有在售查询接口时也不再 addWithSchema。
-        log.info("步骤:已有商品ID=%s，未重新提交", existing_id)
-        report = {
-            "ok": [],
-            "warn": [],
-            "block": ["已有商品ID但未确认在售，未重新提交"],
-            "skipped": True,
-            "reconciled": True,
-            "商品ID": existing_id,
-            "记录id": record_id,
-            "published_specs": [],
-        }
-        return _writeback_feishu(
-            report,
-            loader=loader,
-            record_id=record_id,
-            do_submit=False,
-            update_feishu=update_feishu,
-            log=log,
-        )
+    # 调度重试可能沿用创建任务时的旧快照，先读取飞书最新 ID 防止重复送审。
+    if do_submit and update_feishu and record_id and not existing_id and not product.get("_force_republish"):
+        loader = loader or DoudianFeishuLoader()
+        fields = loader.get_product_record(record_id).get("fields") or {}
+        existing_id = str(fields.get("商品ID") or "").strip()
+    reconcile = existing_id.isdigit() and int(existing_id) > 0 and not product.get("_force_republish")
 
     cdp = resolve_cdp_url(cdp_url, _env("DOUDIAN_CHROME_CDP"))
     _ = cdp  # 兼容旧入参；主路径已改走日常 Chrome profile
@@ -510,6 +532,12 @@ def publish_from_task_params(
             _verify_publish_shop(publish_browser, target_shop, login=ensure_login, login_phone=login_phone)
         except BrowserLoginError as exc:
             raise AutoPublishError(str(exc)) from exc
+
+        if reconcile:
+            report["reconciled"] = True
+            attach_product_identity(report, existing_id)
+            _verify_product_page(publish_browser.context, report)
+            return _finish_publish(report, product, loader, record_id, do_submit, update_feishu, write_db, log)
 
         need_specs = not (
             isinstance(product.get("规格模板_list"), dict)
@@ -612,12 +640,21 @@ def publish_from_task_params(
                 anti_risk=risk_cfg,
                 config=freight_cfg,
             )
+        if do_submit and report.get("商品ID") and not report.get("block"):
+            _verify_product_page(publish_browser.context, report)
     finally:
         if close_browser and publish_browser is not None:
             publish_browser.close()
 
-    report["记录id"] = record_id
     report["asset_root"] = str(asset_root) if asset_root else ""
+    return _finish_publish(report, product, loader, record_id, do_submit, update_feishu, write_db, log)
+
+
+def _finish_publish(report, product, loader, record_id, do_submit, update_feishu, write_db, log):
+    """首次提交与按商品 ID 复查共用回写规则，防止未核验的商品进入成功库。"""
+    report["记录id"] = record_id
+    if report.get("商品核验"):
+        log.info("步骤:买家页核验 %s 商品ID=%s", report["商品核验"], report["商品ID"])
     report["published_specs"] = (
         collect_spec_rows_from_product(product)
         if report.get("商品ID") or (not do_submit and not report.get("block"))
