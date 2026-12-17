@@ -121,3 +121,80 @@ def test_explicit_name_beats_short_alias_and_empty_feishu_link():
         values, errors = _resolve_publish_properties(schema, {"上架属性": attrs})
         assert errors == []
         assert values["1479"][0]["value_name"] == "感温储奶袋"
+
+
+def _fabric_form(*others, **overrides):
+    """推荐类目可以有自己的选项 ID，必须使用终选表单而非飞书原类目的 ID。"""
+    fabric = {"id": "10", "label": "面料材质", "required": True,
+              "options": [{"value_id": "71", "value_name": "聚乙烯"}], **overrides}
+    return {"data": {"model": {"category_properties": {"items": [fabric, *others]}}}}
+
+
+def test_material_fills_only_missing_required_fabric():
+    for raw in ("聚乙烯", ["聚乙烯"], [{"text": "聚乙烯"}]):
+        values, errors = _resolve_publish_properties(_fabric_form(), {"上架属性": {"材质": raw}})
+        assert not errors
+        assert values == {"10": [{"value_id": "71", "value_name": "聚乙烯"}]}
+    form = _fabric_form(options=[], additions={"diy_type": 1})
+    values, errors = _resolve_publish_properties(form, {"上架属性": {"材质": "聚乙烯"}})
+    assert not errors
+    assert values["10"] == [{"value_id": "0", "value_name": "聚乙烯", "diy_type": 1}]
+
+
+def test_fabric_exact_name_or_explicit_id_takes_priority_over_material():
+    for attrs in ({"材质": "棉", "面料材质": "聚乙烯"}, {"面料材质": "聚乙烯", "材质": "棉"}):
+        values, errors = _resolve_publish_properties(_fabric_form(), {"上架属性": attrs})
+        assert not errors and values["10"][0]["value_id"] == "71"
+    rows = [{"value_id": "71", "value_name": "聚乙烯"}]
+    values, errors = _resolve_publish_properties(_fabric_form(), {
+        "上架属性": {"材质": "棉"}, "category_properties": {"10": rows},
+    })
+    assert not errors and values == {"10": rows}
+
+
+def test_no_material_fallback_for_distinct_or_ambiguous_fields():
+    for other in ("材质", "面料材质"):
+        form = _fabric_form({"label": other, "id": "11"})
+        values, errors = _resolve_publish_properties(form, {"上架属性": {"材质": "聚乙烯"}})
+        assert errors and "10" not in values
+    values, errors = _resolve_publish_properties(_fabric_form(), {
+        "上架属性": {"包装材质": "聚乙烯", "面层材质": "聚乙烯"},
+    })
+    assert errors and not values
+    assert _resolve_publish_properties(_fabric_form(required=False), {"上架属性": {"材质": "聚乙烯"}}) == ({}, [])
+
+
+def test_material_alias_cannot_invent_options_or_percentages():
+    for form in (_fabric_form(), _fabric_form(options=[])):
+        values, errors = _resolve_publish_properties(form, {"上架属性": {"材质": "棉"}})
+        assert not values and len(errors) == 1
+        assert "面料材质" in errors[0] and "棉" in errors[0] and "选项" in errors[0]
+    form = _fabric_form(options=[], additions={"ui_type": "measure", "diy_type": 1})
+    values, errors = _resolve_publish_properties(form, {"上架属性": {"材质": "聚乙烯"}})
+    assert not values and len(errors) == 1 and "占比" in errors[0]
+    values, errors = _resolve_publish_properties(form, {"上架属性": {"材质": {"棉": 80, "麻": 20}}})
+    assert not errors
+    assert [row["value_name"] for row in values["10"]] == ["棉80%", "麻20%"]
+    assert all("measure_info" in row for row in values["10"])
+
+
+def test_final_category_measure_ids_survive_all_material_sources():
+    # 商品切换类目后，模板、模块和单位编号均以目标类目为准，不能回退到默认面料模板。
+    template = {"template_id": 42, "modules": [
+        {"module_id": 10}, {"module_id": 11, "units": [{"unit_id": 30, "unit_name": "%"}]},
+    ]}
+    form = _fabric_form(options=[], additions={"measure_templates": [template]})
+    for product in (
+        {"上架属性": {"面料材质": {"棉": 100}}},
+        {"上架属性": {"材质": "棉100%"}},
+        {"category_properties": {"10": [{"value_name": "棉100%"}]}},
+        {"category_properties": {"10": [{"measure_info": {"values": [
+            {"value": "棉"}, {"value": "100", "unit_name": "%"},
+        ]}}]}},
+    ):
+        values, errors = _resolve_publish_properties(form, product)
+        assert not errors
+        measure = values["10"][0]["measure_info"]
+        assert measure["template_id"] == 42
+        assert [part["module_id"] for part in measure["values"]] == [10, 11]
+        assert measure["values"][1]["unit_id"] == 30

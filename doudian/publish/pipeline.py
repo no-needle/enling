@@ -11,8 +11,8 @@
    - 每张上传后：``getBadWordHint`` 图片检测 + ``submitPredictTask``
    - **首张电脑主图后**：标题敏感词 → AI 推荐类目 ``predictCategoryN``（软）
      → **立刻 ``getSchema``**
-4. 其余图继续传完 → 随机等 40–60 秒 → 填属性 / 拼 model → ``addWithSchema``
-5. （``getSchema`` 不再等全部传完；AI 推荐不覆盖飞书类目）
+4. 以最终选定类目的表单区分商品属性和销售规格，可选颜色留空，SKU 仍按原值绑定。
+5. 其余图继续传完 → 随机等 40–60 秒 → 填属性 / 拼 model → ``addWithSchema``
 
 签名策略
 --------
@@ -66,7 +66,6 @@ from .anti_risk import (
 )
 from .measure_attr import (
     build_measure_property_values,
-    extract_measure_template,
     parse_composition_map,
 )
 from .feishu.product import (
@@ -501,11 +500,44 @@ def _appeal_properties(pub, execute_js, schema, product, leaf_id):
     return props
 
 
-def _check_category_specs(body, name, values, images):
-    """按实际选中类目的单层自定义规格规则预检，防止更换类目后漏图。"""
+_COLOR_LABELS = {"颜色", "颜色分类"}
+
+
+def _optional_color_ids(schema_body: dict[str, Any]) -> set[str]:
+    """只省略表单明确标为可选的颜色，避免把缺失的 required 当成 false。"""
+    data = schema_body.get("data") or schema_body
+    props = (data.get("model") or {}).get("category_properties") or {}
+    # 通用属性解析器会把缺失的 required 转成 False，这里需要保留二者的区别。
+    return {
+        str(item["id"]) for item in props.get("items") or []
+        if isinstance(item, dict) and item.get("id") is not None
+        and item.get("required") is False and str(item.get("label") or "").strip() in _COLOR_LABELS
+    }
+
+
+def _check_category_specs(body, name, values, images) -> str:
+    """校验最终类目的单层规格，返回组包必须沿用的规格名。"""
     field = (body["data"].get("model") or {}).get("spec_detail") or {}
     rules = field.get("additions") or {}
-    if field.get("available") is False or rules.get("support_diy") is False:
+    # getSchema 的“商品规格”整体必填不代表其中的颜色必填。只有明确要求
+    # 标准颜色的子项才拦截；现有构造器只能生成自定义规格，不能伪造标准选项 ID。
+    groups = [field]
+    for key in ("items", "value"):
+        if isinstance(field.get(key), list):
+            groups.extend(field[key])
+    for group in groups:
+        if not isinstance(group, dict) or not group.get("required"):
+            continue
+        label = str(group.get("label") or group.get("name") or "").strip()
+        if label in _COLOR_LABELS:
+            raise ValueError(f"当前类目必填销售规格「{label}」，请在抖店选择标准颜色值")
+    if name.strip() in _COLOR_LABELS:
+        # 飞书常把“洗护瓶”“1盒”等包装选项挂在颜色分类下。只换组名，
+        # 保留规格值、顺序及图片索引，避免以自定义颜色提交触发 10013。
+        if field.get("available") is False or field.get("disabled") or rules.get("support_diy") is not True:
+            raise ValueError(f"当前类目未明确允许用自定义规格替代「{name}」，请核对抖店标准规格")
+        name = "规格"
+    elif field.get("available") is False or rules.get("support_diy") is False:
         raise ValueError("当前类目不支持现有自定义规格，请调整规格模板")
     for key, size, label in (
         ("spec_single_limit", len(values), "规格数量"),
@@ -520,6 +552,7 @@ def _check_category_specs(body, name, values, images):
         missing = [value for value in values if value not in images]
         if missing:
             raise ValueError("当前类目要求补齐规格图：" + "、".join(missing))
+    return name
 
 
 def _check_category_schema(body: dict[str, Any], leaf_id: Any, appeal: bool) -> None:
@@ -560,6 +593,30 @@ def _attr_text(product: dict[str, Any], *keys: str) -> str:
     return ""
 
 
+def _check_material_alias(definition, values, composition):
+    """跨类目借用“材质”前，核实目标字段实际接受的格式，禁止猜测成分及占比。"""
+    additions = definition.get("additions") or {}
+    # 度量工具本身带默认模板，不能凭它能生成模板就断言某个类目要求百分比。
+    measure = definition["ui_type"].lower() == "measure" or any(
+        additions.get(key) for key in ("measure_templates", "measureTemplates", "measure_template", "templates", "template_id")
+    )
+    if measure and not composition:
+        raise ValueError("当前类目「面料材质」要求成分占比，请在飞书补充真实占比，不能只填「材质」")
+    if composition:
+        if not measure:
+            raise ValueError("当前类目未声明「面料材质」成分模板，请按抖店选项填写「面料材质」")
+        if any(not 0 < float(pct.strip().rstrip("%")) <= 100 for pct in composition.values()):
+            raise ValueError("「面料材质」成分占比无效，请核对飞书材质数据")
+        return
+    # 直接同名属性沿用原有的影刀新建策略。借用另一个字段时，只有目标类目
+    # 明确允许自定义或能匹配到标准选项，才能把飞书值交给后面的统一组包逻辑。
+    if definition.get("diy_type") in (None, "", 0, "0", False):
+        allowed = {option["value_name"].strip() for option in definition["options"]}
+        unknown = [value for value in values if value not in allowed]
+        if unknown:
+            raise ValueError(f"飞书「材质」的值「{'、'.join(unknown)}」未匹配「面料材质」的标准选项，请核对后填写")
+
+
 def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
     """按当前类目校验属性标签和枚举，拒绝过期 ID、模糊命中及冲突预填。
 
@@ -569,7 +626,9 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
     ``asset_dir`` 保留给调用方，当前不参与改写飞书材质。
     """
     definitions = list_category_property_defs(schema_body)
-    by_id = {item["id"]: item for item in definitions if item["id"]}
+    omitted = _optional_color_ids(schema_body)
+    # 名称映射与直接给出的属性 ID 都可能携带颜色，跳过时也无需检查两者是否冲突。
+    by_id = {item["id"]: item for item in definitions if item["id"] and item["id"] not in omitted}
     # 飞书模板里「产品简称__」在有「产品名称」的类目里才进 category_properties。
     aliases = {"产品简称": "产品名称", "产品简称__": "产品名称"}
     metadata = {"属性模版名称", "属性模板名称", "渠道类目", "销售渠道", "自动编号"}
@@ -633,16 +692,16 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
             )
         return resolved
 
-    def _fill_measure_or_values(definition, raw, values):
+    def _fill_measure_or_values(definition, raw, values, *, material_alias=False):
         """成分映射优先拼 measure_info；否则走枚举/DIY。"""
         composition = parse_composition_map(raw)
         if composition is None and len(values) == 1:
             composition = parse_composition_map(values[0])
+        if material_alias:
+            _check_material_alias(definition, values, composition)
         if composition:
-            return build_measure_property_values(
-                composition,
-                template=extract_measure_template(definition),
-            )
+            # 构造器内部会解析一次原始下发的模板，提前展开会导致再次解析时丢失模块 ID。
+            return build_measure_property_values(composition, template=definition)
         return resolve_values(definition, [(name, None) for name in values])
 
     # 飞书简称可能是内部素材名。先按业务优先级选来源，避免依赖 JSON 字段顺序。
@@ -684,6 +743,8 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
 
     for key, values in (explicit or {}).items():
         pid = str(key)
+        if pid in omitted:
+            continue
         if pid not in by_id or not isinstance(values, list) or not values or any(not isinstance(value, dict) for value in values):
             errors.append(f"类目属性 ID {pid} 在当前 schema 中无有效定义或取值")
             continue
@@ -705,10 +766,7 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
                 if fiber and pct:
                     composition[fiber] = pct
             filled = (
-                build_measure_property_values(
-                    composition,
-                    template=extract_measure_template(by_id[pid]),
-                )
+                build_measure_property_values(composition, template=by_id[pid])
                 if composition
                 else list(values)
             )
@@ -717,10 +775,7 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
             if len(values) == 1:
                 composition = parse_composition_map(values[0].get("value_name"))
             if composition:
-                filled = build_measure_property_values(
-                    composition,
-                    template=extract_measure_template(by_id[pid]),
-                )
+                filled = build_measure_property_values(composition, template=by_id[pid])
             else:
                 filled = resolve_values(by_id[pid], [
                     (str(value.get("value_name") or "").strip(), str(value.get("value_id") or ""))
@@ -736,9 +791,25 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
         elif filled:
             result[pid] = filled
 
+    # 飞书模板与最终推荐类目可能不同。先处理全部同名项和显式 ID，再单向补缺，
+    # 防止“材质”覆盖“面料材质”，也不把包装材质、面层材质等近似名称混用。
     for pid, definition in by_id.items():
-        if definition.get("required") and pid not in result:
-            errors.append(f"必填属性「{definition['label']}」缺少可提交的值")
+        if not definition.get("required") or pid in result:
+            continue
+        if (definition["label"].strip() == "面料材质" and "材质" not in by_label
+                and len(by_label["面料材质"]) == 1):
+            raw = (attrs or {}).get("材质")
+            values = [value.strip() for value in normalize_attr_value(raw) if value.strip()]
+            if values or parse_composition_map(raw):
+                try:
+                    filled = _fill_measure_or_values(definition, raw, values, material_alias=True)
+                except ValueError as exc:
+                    errors.append(str(exc))
+                    continue
+                if filled:
+                    result[pid] = filled
+                    continue
+        errors.append(f"必填属性「{definition['label']}」缺少可提交的值")
     return result, errors
 
 
@@ -846,7 +917,7 @@ def _check_model_vs_yingdao(model: dict[str, Any], *, report: dict[str, Any]) ->
 
 
 def _check_property_coverage(
-    schema_body: dict[str, Any],
+    definitions: list[dict[str, Any]],
     category_properties: dict[str, Any] | None,
     *,
     report: dict[str, Any],
@@ -859,7 +930,7 @@ def _check_property_coverage(
     filled = set((category_properties or {}).keys())
     blank = [
         item["label"]
-        for item in list_category_property_defs(schema_body)
+        for item in definitions
         if item.get("id") and item["label"] and item["id"] not in filled
     ]
     report["properties_blank"] = blank
@@ -1379,10 +1450,13 @@ def publish_product(
             if appeal:
                 appeal_props = _appeal_properties(pub, execute_js, schema_body, product, leaf_id)
                 report["ok"].append("飞书类目申请表单属性已核对，最终结果以平台审核为准")
-            _check_category_specs(
-                schema_body, _spec_name_from_product(product, skus), [str(s["name"]) for s in skus],
+            original_spec_name = _spec_name_from_product(product, skus)
+            spec_name = _check_category_specs(
+                schema_body, original_spec_name, [str(s["name"]) for s in skus],
                 {str(s["name"]) for s in skus if s.get("_spec_path") and Path(s["_spec_path"]).is_file()},
             )
+            if spec_name != original_spec_name:
+                report["ok"].append(f"已留空「{original_spec_name}」，用「{spec_name}」保留原 SKU 及图片关联")
         except ValueError as exc:
             report["block"].append(f"类目核验失败：{exc}")
             dump_report(report, out_dir)
@@ -1563,7 +1637,10 @@ def publish_product(
     # 我们若只发飞书映射出来的子集，审核侧会按“重点属性缺失”判数据异常。
     # 冲突时以飞书/调用方显式值为准，预填只补空白位。
     prefilled = schema_prefilled_properties(schema_body)
-    schema_pids = {item["id"] for item in list_category_property_defs(schema_body)}
+    # 与飞书映射使用同一排除规则，避免平台预填把可选颜色补回或报告误报漏填。
+    omitted = _optional_color_ids(schema_body)
+    definitions = [item for item in list_category_property_defs(schema_body) if item["id"] not in omitted]
+    schema_pids = {item["id"] for item in definitions}
     adopted: dict[str, Any] = {}
     for pid, rows in prefilled.items():
         if pid in category_properties or pid not in schema_pids:
@@ -1575,7 +1652,7 @@ def publish_product(
         report["ok"].append(
             f"已补平台预填属性 {len(adopted)} 项: " + "、".join(sorted(adopted))
         )
-    _check_property_coverage(schema_body, category_properties, report=report)
+    _check_property_coverage(definitions, category_properties, report=report)
 
     # ---- 5) model ----
     if not skus:
@@ -1586,7 +1663,7 @@ def publish_product(
     # 规格图写 spec_values.img_url（影刀成功包即如此）；sku_pic 默认不写（防 10013）。
     sku_images = uploaded.get("spec_pics", {}) or {}
     spec_detail, value_ids = build_spec_detail(
-        spec_name=_spec_name_from_product(product, skus),
+        spec_name=spec_name,
         values=[str(s["name"]) for s in skus],
         value_images=sku_images,
     )
