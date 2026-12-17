@@ -37,6 +37,9 @@ services:
       # 同一 Compose 项目保留旧 SQLite 卷，临时迁移容器也复用这个挂载点。
       - taskhub_data:/var/lib/taskhub
       - taskhub_logs:/var/log/taskhub
+      # Docker Desktop 可选挂载 Windows 采样目录。只读整个目录才能看到原子替换后的新文件。
+      # 未配置时使用空卷，不挂载宿主机配置目录，也不向容器提供 Docker 管理权限。
+      - "${TASKHUB_HOST_MEMORY_DIR:-taskhub_host_memory}:/run/taskhub-host:ro"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=3).close()"]
       interval: 15s
@@ -68,3 +71,4 @@ services:
 volumes:
   taskhub_data:
   taskhub_logs:
+  taskhub_host_memory:

@@ -2,7 +2,7 @@
 
 先选要做的事。Windows 命令都在 PowerShell 里执行，每次复制一个完整代码块。
 
-- **已有生产机** → [启动或更新](#quick-start) · [查看实际配置](#当前-server-用的配置)
+- **已有生产机** → [启动或更新](#quick-start) · [查看实际配置](#当前-server-用的配置) · [接入整机内存](#host-memory)
 - **新机器上线** → [部署 Server](#server) · [安装 Worker](#worker) · [检查是否能领单](#checks)
 - **本地写代码** → [开发环境](#开发环境) · [隔离测试](#测试环境)
 - **网页更新** → [更新 Server 或 Worker](#发起批次) · [定时更新](#server-定时更新) · [失败处理](#更新失败后能否领单)
@@ -62,6 +62,35 @@ Invoke-RestMethod http://127.0.0.1:18088/health
 ```
 
 看到 `ok` 为 `True` 后，更新时再对照 `revision` 与 `git rev-parse HEAD`，应为同一串字符。打开[公网健康检查](https://taskhub.waai.space/health)确认外网也已生效。若构建报 Docker Hub 连接失败，先检查网络，保留原容器，不要执行 `docker compose down`。
+
+<a id="host-memory"></a>
+### Windows Docker Desktop 如何显示整机内存
+
+在运行 Docker Desktop 的 Windows 电脑上设置一次，Worker 无需安装。先拉取含本功能的代码，再用平时登录这台电脑的账号在仓库根目录运行。
+
+```powershell
+powershell.exe -NoProfile -File .\deploy\docker\install_host_memory.ps1
+```
+
+脚本会先试采一次，再创建并启动计划任务 `TaskHub Host Memory`。它在该账号登录时自动启动，用 `pythonw.exe` 在后台运行，每 10 秒更新一次 `memory.json`。不需要开新端口，也不需要配置网关密钥。
+
+在 `D:\TaskHubConfig\compose.env` 添加或更新下面这一行，然后按上方的「想更新代码」重建 Server 和 Web。只改配置时也需要重建 Server。挂载目录只能放内存采样文件，不能填存有密码的上级目录。
+
+```dotenv
+TASKHUB_HOST_MEMORY_DIR=D:/TaskHubConfig/host-memory
+```
+
+总览每 30 秒刷新一次。点击「Windows 整机」或「Server 容器」可分别查看近 24 小时记录。整机读数可对照 Windows 任务管理器。容器用量可对照 `docker stats --no-stream taskhub-server-1`。「Docker 共享」表示多个容器共用的环境容量。两边的占用有重叠，不能相加。
+
+整机超过 60 秒没有新数据时，网页会提示上报超时，容器读数仍能查看。可先检查计划任务和文件修改时间，再核对上面的目录是否已挂载到 Server。升级前记录的是虚拟机内存，新曲线从接入后开始累计。
+
+```powershell
+Get-ScheduledTask -TaskName 'TaskHub Host Memory' | Select-Object State
+Get-Item D:\TaskHubConfig\host-memory\memory.json | Select-Object LastWriteTime
+docker exec taskhub-server-1 cat /run/taskhub-host/memory.json
+```
+
+直接在 Windows 或原生 Linux 上运行 Server 时，程序自行读取整机内存，无需安装计划任务。原生 Linux Docker 可直接读取宿主机内存和容器用量。
 
 ### 当前 Server 用的配置
 
