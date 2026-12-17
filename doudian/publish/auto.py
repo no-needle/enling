@@ -83,6 +83,8 @@ from .anti_risk import (
     sleep_publish_interval,
     wait_for_human_risk_unblock,
 )
+from ..client import DoudianClient
+from .sign import query_params_without_sign
 from .pipeline import attach_product_identity, build_product_link, publish_product
 from .risk import (
     BrowserRiskError,
@@ -334,8 +336,37 @@ def _record_id_of(product: dict[str, Any]) -> str:
     ).strip()
 
 
-def _verify_product_page(context: Any, report: dict[str, Any]) -> None:
-    """同一浏览器临时打开买家页，只验证详情可见性，不从失效页推断审核原因。"""
+def _pending_review(page, client, pid: str) -> bool:
+    """按抓包从第零页查询审核中列表。只认目标商品，缺席不能证明审核失败。"""
+    # 按首次返回的总数分页，避免仅查前 100 条导致漏判，也不追逐新增记录。
+    index = 0
+    total = None
+    while True:
+        params = query_params_without_sign(client)
+        params.update(page=index, pageSize=20, publish_status=0)
+        body = page.evaluate("""async params => {
+            if (location.origin !== "https://fxg.jinritemai.com") return null;
+            const response = await fetch("/product/tproduct/publishList?" + new URLSearchParams(params),
+                {signal: AbortSignal.timeout(4000), cache: "no-store"});
+            return response.ok ? await response.json() : null;
+        }""", params)
+        if not isinstance(body, dict) or str(body.get("code", body.get("st"))) != "0":
+            raise ValueError("发布记录查询失败")
+        rows = body.get("data")
+        if not isinstance(rows, list):
+            raise ValueError("发布记录格式异常")
+        if any(str(row.get("product_id")) == pid and str(row.get("publish_status")) == "0"
+               for row in rows):
+            return True
+        if total is None:
+            total = int(body.get("total", len(rows)))
+        index += 1
+        if not rows or index * 20 >= total:
+            return False
+
+
+def _verify_product_page(context: Any, report: dict[str, Any], seller_page=None) -> None:
+    """买家可见或商家审核中都算提交成功，仅在详情不可见时查发布列表。"""
     pid = str(report["商品ID"])
     state = "待核验"
     try:
@@ -361,11 +392,23 @@ def _verify_product_page(context: Any, report: dict[str, Any]) -> None:
     except Exception as exc:
         # 防止异常 URL 中的会话参数进入飞书，网络故障保留待核验状态。
         report.setdefault("warn", []).append(f"详情查询异常：{type(exc).__name__}")
-    report["商品核验"] = state
-    if state != "详情可见":
-        report.setdefault("block", []).append(
-            f"商品 {pid} 已提交，买家页{state}，请核对审核状态，勿重复发布"
-        )
+    report["买家页状态"] = state
+    if state == "详情可见":
+        report["商品核验"] = state
+        return
+    try:
+        client = DoudianClient()
+        client.load_session()
+        if _pending_review(seller_page, client, pid):
+            report["商品核验"] = "审核中"
+            report.setdefault("ok", []).append("平台审核中，按提交成功处理")
+            return
+        reason = "买家页不可见，审核中列表未找到该商品"
+    except Exception as exc:
+        # 查询失败与平台驳回分开表述，保留 ID 供下一次只复查、不重复送审。
+        reason = f"买家页不可见，审核列表查询失败（{type(exc).__name__}）"
+    report["商品核验"] = "核验失败"
+    report.setdefault("block", []).append(f"商品 {pid} {reason}，请核对原商品，勿重复发布")
 
 
 def _writeback_feishu(
@@ -419,6 +462,7 @@ def _writeback_feishu(
                 feishu.update_publish_status(
                     record_id,
                     status="已上架",
+                    remark="已提交，平台审核中" if report.get("商品核验") == "审核中" else "",
                     product_id=str(report.get("商品ID")),
                     product_link=str(report.get("商品链接") or ""),
                     publish_time_ms=int(time.time() * 1000),
@@ -536,7 +580,7 @@ def publish_from_task_params(
         if reconcile:
             report["reconciled"] = True
             attach_product_identity(report, existing_id)
-            _verify_product_page(publish_browser.context, report)
+            _verify_product_page(publish_browser.context, report, publish_browser.page)
             return _finish_publish(report, product, loader, record_id, do_submit, update_feishu, write_db, log)
 
         need_specs = not (
@@ -641,7 +685,7 @@ def publish_from_task_params(
                 config=freight_cfg,
             )
         if do_submit and report.get("商品ID") and not report.get("block"):
-            _verify_product_page(publish_browser.context, report)
+            _verify_product_page(publish_browser.context, report, publish_browser.page)
     finally:
         if close_browser and publish_browser is not None:
             publish_browser.close()
