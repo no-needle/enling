@@ -207,6 +207,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS devices (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             device_id TEXT NOT NULL UNIQUE,
+            max_concurrency INTEGER NOT NULL DEFAULT 3,
             ip_address TEXT NOT NULL DEFAULT '',
             mesh_node_id TEXT NOT NULL DEFAULT '',
             display_name TEXT NOT NULL DEFAULT '',
@@ -257,6 +258,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
     )
     _migrate_dispatch_columns(conn)
     _migrate_dispatch_log_runs(conn)
+    # 旧库先补 finished_at 列，再给总览最近一天的执行结果建立覆盖索引。
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_finished_status ON dispatch_log_runs(finished_at, status)")
     _migrate_device_columns(conn)
     # 旧应用升级后每台设备默认只执行一个同类任务，避免突然放大请求量。
     if not any(row[1] == "max_concurrency" for row in conn.execute("PRAGMA table_info(apps)")):
@@ -372,6 +375,7 @@ def _migrate_device_columns(conn: sqlite3.Connection) -> None:
     if not cols:
         return
     alters: list[tuple[str, str]] = [
+        ("max_concurrency", "INTEGER NOT NULL DEFAULT 3"),
         ("ip_address", "TEXT NOT NULL DEFAULT ''"),
         ("mesh_node_id", "TEXT NOT NULL DEFAULT ''"),
         ("device_heartbeat_at", "TEXT"),

@@ -144,12 +144,40 @@ body,
   background: #f5f7fa;
 }
 .layout {
-  min-height: 100%;
+  /* 固定外框后由主区滚动。四个管理页只让表体滚动，工具栏和分页不依赖固定像素偏移。 */
+  height: 100vh;
+  height: 100dvh;
+}
+.layout > .el-container {
+  min-width: 0;
+  min-height: 0;
+}
+.layout .el-main {
+  min-width: 0;
+  min-height: 0;
+}
+.management-page {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.management-page > .grid-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.management-page > .grid-body > .el-table {
+  --el-scrollbar-opacity: .55;
+}
+.management-page > .grid-body > .el-table > .el-table__inner-wrapper > .el-table__body-wrapper > .el-scrollbar > .el-scrollbar__bar.is-horizontal {
+  height: 9px;
+  z-index: 5;
 }
 .aside {
   background: #1f2d3d;
   color: #fff;
-  min-height: 100vh;
+  overflow: auto;
 }
 .brand {
   padding: 20px 16px;
@@ -184,6 +212,22 @@ body,
   display: flex;
   gap: 8px;
   align-items: center;
+  min-width: 0;
+}
+.cfg > .el-input { flex-shrink: 1; min-width: 68px; }
+.header .title { white-space: nowrap; margin-right: 12px; }
+@media (max-width: 1050px) {
+  .layout > .aside { width: 154px; }
+  .layout .el-main { padding: 12px; }
+  .header .cfg { gap: 5px; }
+  .header .cfg .user { display: none; }
+}
+@media (max-width: 760px) {
+  .layout > .aside { width: 116px; }
+  .aside .el-menu-item { padding-inline: 8px; font-size: 12px; }
+  .header { padding-inline: 10px; height: auto; min-height: 55px; flex-wrap: wrap; gap: 4px; padding-block: 6px; }
+  .header .cfg { flex: 1 1 290px; flex-wrap: wrap; }
+  .cfg > .el-input { flex: 1 1 84px; }
 }
 .user {
   font-size: 13px;

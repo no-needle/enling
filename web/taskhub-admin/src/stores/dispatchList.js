@@ -1,10 +1,10 @@
 /**
  * 任务列表后台缓存。
  *
- * 离开任务页后仍保留列表与 WebSocket；再进入时优先用缓存，
- * 仅在筛选变化、空表、出错或断线重连时补查当前页。
+ * 离开任务页后保留列表与 WebSocket，推送能直接更新的字段仍写入缓存。
+ * 参数摘要无法确认的新命中和断线期间的变化，等用户返回后合并补查。
  */
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue' // Vue 的响应式状态让表格只更新变化的行。
 import { connectTaskSocket, fetchDispatch, listApps, listDispatch } from '../api'
 
 const SNAPSHOT_KEY = 'taskhub_dispatch_list_snapshot'
@@ -12,7 +12,17 @@ const PAGE_SIZES = [20, 50, 100, 200]
 const DEFAULT_PAGE_SIZE = 50
 export const pageSizes = PAGE_SIZES
 
-const emptyFilter = () => ({ q: '', job: '', device_id: '', status: '' })
+const multiKeys = ['job', 'device_id', 'status']
+
+// 旧缓存和路由单选值是字符串。每次查询都复制成独立数组，避免编辑表单影响已发出的请求。
+function normalizeFilter(query = {}) {
+  const result = { q: String(query.q || '').trim() }
+  for (const key of multiKeys) {
+    const values = Array.isArray(query[key]) ? query[key] : [query[key]]
+    result[key] = [...new Set(values.map(value => String(value || '').trim()).filter(Boolean))]
+  }
+  return result
+}
 
 function readSnapshot() {
   try {
@@ -27,10 +37,7 @@ function readSnapshot() {
 }
 
 const snapshot = readSnapshot()
-const snapshotFilter = {
-  ...emptyFilter(),
-  ...(snapshot?.filter && typeof snapshot.filter === 'object' ? snapshot.filter : {}),
-}
+const snapshotFilter = snapshot?.filter || {}
 
 export const rows = ref(snapshot?.items || [])
 export const loading = ref(false)
@@ -42,8 +49,8 @@ export const pageSize = ref(PAGE_SIZES.includes(snapshot?.page_size) ? snapshot.
 export const listLoaded = ref(Number.isInteger(snapshot?.total))
 export const wsOk = ref(false)
 export const allApps = ref([])
-export const filter = reactive({ ...snapshotFilter })
-export const appliedFilter = reactive({ ...snapshotFilter })
+export const filter = reactive(normalizeFilter(snapshotFilter))
+export const appliedFilter = reactive(normalizeFilter(snapshotFilter))
 
 const activePage = ref(false)
 let loadSequence = 0
@@ -60,16 +67,15 @@ let wsRefreshTimer = null
 let wsRefreshPending = false
 let appsLoading = null
 let started = false
+let linkedFilter = null
 
 function filterActive(query = appliedFilter) {
-  return Object.values(query).some(Boolean)
+  return Boolean(query.q) || multiKeys.some(key => query[key].length > 0)
 }
 
 function sameFilter(a, b) {
-  return a.q === b.q
-    && a.job === b.job
-    && a.device_id === b.device_id
-    && a.status === b.status
+  return a.q === b.q && multiKeys.every(key =>
+    a[key].length === b[key].length && a[key].every(value => b[key].includes(value)))
 }
 
 function slimRow(row) {
@@ -78,6 +84,7 @@ function slimRow(row) {
     status: row.status,
     job: row.job,
     device_id: row.device_id || '',
+    executed_device_id: row.executed_device_id || '',
     device_ids: Array.isArray(row.device_ids) ? row.device_ids : [],
     priority: row.priority,
     schedule_type: row.schedule_type,
@@ -114,15 +121,11 @@ function writeSnapshot() {
 }
 
 function rowMatchesFilter(row, query = appliedFilter) {
-  if (query.job && row.job !== query.job) return false
-  if (query.device_id && row.device_id !== query.device_id
-    && !row.device_ids?.includes(query.device_id)) return false
-  if (query.status && row.status !== query.status) return false
-  if (query.q) {
-    const q = query.q.toLowerCase()
-    const blob = `${row.task_id} ${row.job} ${row.device_id || ''} ${row.error || ''}`.toLowerCase()
-    if (!blob.includes(q)) return false
-  }
+  // 同一条件任选其一即可，不同条件须同时满足。候选设备和最后实际执行设备均可命中。
+  if (query.job.length && !query.job.includes(row.job)) return false
+  if (query.status.length && !query.status.includes(row.status)) return false
+  if (query.device_id.length && !query.device_id.some(id => row.device_id === id
+    || row.executed_device_id === id || row.device_ids?.includes(id))) return false
   return true
 }
 
@@ -153,13 +156,13 @@ function mergeIncomingRows(incoming, keepRows) {
 }
 
 export function scheduleSocketRefresh() {
-  if (!activePage.value && !listLoaded.value) return
+  // 页面停用时只保留一次补查标记。即使收到大量推送，也无需让网关重复扫描完整参数。
   wsRefreshPending = true
-  if (wsRefreshTimer || fetching) return
+  if (!activePage.value || wsRefreshTimer || fetching) return
   // 断线或筛选页可能产生空位时，合并补查当前页。
   wsRefreshTimer = setTimeout(() => {
     wsRefreshTimer = null
-    if (fetching) return
+    if (!activePage.value || fetching) return
     wsRefreshPending = false
     void loadPage(page.value, { ...appliedFilter }, { quiet: true })
   }, retryDelay || 250)
@@ -205,13 +208,20 @@ export function applyWsEvent(msg) {
   const previous = rows.value[idx]
   // 接口与实时推送可能乱序到达，在筛选和写缓存之前拦截过期状态。
   if (isOlder(task, previous)) return
+  // 任务创建后应用不变，可在触发关键词补查前排除其他应用。手动切换筛选时，
+  // 已生效的条件仍属于旧页面，不能据此忽略即将返回的新结果中的变化。
+  if (!previous && !loading.value && task.job && appliedFilter.job.length && !appliedFilter.job.includes(task.job)) return
   const needsError = msg.partial && task.has_error && (idx >= 0 || msg.type === 'task_created')
     && (!previous?.error || task.updated_at !== previous.updated_at)
   const updated = { ...previous, ...task }
   if (msg.partial) {
     updated.payload = { ...previous?.payload, ...task.payload }
     if (!task.has_error) updated.error = ''
-    if (appliedFilter.q && task.has_error) scheduleSocketRefresh()
+  }
+  // 推送和缓存只有参数摘要。保留已命中的行并更新状态，新行等服务端确认后再展示。
+  if (appliedFilter.q) {
+    scheduleSocketRefresh()
+    if (idx < 0) return
   }
   if (!rowMatchesFilter(updated)) {
     removedDuringRefresh?.add(task.task_id)
@@ -220,7 +230,7 @@ export function applyWsEvent(msg) {
       writeSnapshot()
     }
     // 其他页的任务也可能移出状态或关键词筛选，合并刷新服务端总数。
-    if (idx >= 0 || appliedFilter.status || appliedFilter.q) scheduleSocketRefresh()
+    if (idx >= 0 || appliedFilter.status.length || appliedFilter.device_id.length) scheduleSocketRefresh()
     return
   }
   removedDuringRefresh?.delete(task.task_id)
@@ -233,11 +243,15 @@ export function applyWsEvent(msg) {
       rows.value.pop()
     }
     scheduleSocketRefresh()
-  } else if (msg.type === 'task_created' || appliedFilter.status || appliedFilter.q) {
+  } else if (msg.type === 'task_created' || appliedFilter.status.length || appliedFilter.device_id.length) {
     // 新任务和筛选范围变化会影响其他页，需要合并补查总数。
     scheduleSocketRefresh()
   }
-  if (needsError) refreshTaskError(task)
+  if (needsError) {
+    // 列表离开后也不逐条请求错误详情，回到页面时一次补全。
+    if (activePage.value) refreshTaskError(task)
+    else scheduleSocketRefresh()
+  }
   writeSnapshot()
 }
 
@@ -301,6 +315,7 @@ export async function ensureApps() {
 
 export async function loadPage(targetPage, query = { ...appliedFilter }, options = {}) {
   const { quiet = false, size = pageSize.value } = options
+  query = normalizeFilter(query)
   const sequence = ++loadSequence
   fetching = true
   removedDuringRefresh = new Set()
@@ -316,14 +331,13 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
   loading.value = !quiet
   if (!quiet) listError.value = ''
   try {
-    const data = await listDispatch({
-      q: query.q || undefined,
-      job: query.job || undefined,
-      device_id: query.device_id || undefined,
-      status: query.status || undefined,
-      limit: size,
-      offset: (targetPage - 1) * size,
-    })
+    // FastAPI 接收重复的同名参数。URLSearchParams 可避开 Axios 默认的 job[] 数组写法。
+    const params = new URLSearchParams({ limit: size, offset: (targetPage - 1) * size })
+    if (query.q) params.set('q', query.q)
+    for (const key of multiKeys) {
+      for (const value of query[key]) params.append(key, value)
+    }
+    const data = await listDispatch(params)
     if (sequence !== loadSequence) return null
     if (!Number.isInteger(data.total) || data.total < 0) {
       throw new Error('任务接口未返回分页总数，请同步更新 TaskHub Server')
@@ -334,12 +348,7 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
     }
     const samePage = targetPage === page.value && size === pageSize.value && sameFilter(query, appliedFilter)
     const keepRows = quiet && samePage
-    Object.assign(appliedFilter, {
-      q: query.q || '',
-      job: query.job || '',
-      device_id: query.device_id || '',
-      status: query.status || '',
-    })
+    Object.assign(appliedFilter, query)
     page.value = targetPage
     let next = mergeIncomingRows((data.items || []).filter(item => !samePage || !removedDuringRefresh?.has(item.task_id)), keepRows)
     // 请求发出后实时插入的新任务可能不在旧响应里。仅保留仍可见且响应缺失的行，后续补查校准总数。
@@ -392,8 +401,8 @@ export function load(query = { ...filter }) {
 }
 
 export function resetFilters() {
-  Object.assign(filter, emptyFilter())
-  return load(emptyFilter())
+  Object.assign(filter, normalizeFilter())
+  return load()
 }
 
 /**
@@ -406,50 +415,41 @@ export function applyTaskResponse(_previousRow, task) {
   applyWsEvent({ type: 'task_updated', task })
 }
 
-/**
- * 进入任务页：对齐路由 status，决定用缓存还是重新查询。
- * routeStatus 为 null/undefined 表示路由没有 status 参数，应清掉总览遗留筛选。
- */
-export async function enterPage(routeStatus) {
+/** 总览链接独立查询，普通菜单切换复用已确认的筛选和页码。 */
+export async function enterPage(routeQuery = {}) {
   activePage.value = true
   ensureStarted()
-  void ensureApps()
-
-  const status = String(routeStatus || '').trim()
-  const routeChanged = status !== filter.status || status !== appliedFilter.status
-  if (status) {
-    filter.status = status
-  } else if (filter.status || appliedFilter.status) {
-    // 无 ?status= 的入口要清掉总览点进来的状态筛选。
-    filter.status = ''
+  const query = typeof routeQuery === 'string' ? { status: routeQuery } : routeQuery || {}
+  const incoming = normalizeFilter(query)
+  if (query.from === 'overview' || filterActive(incoming)) {
+    linkedFilter = incoming
+    Object.assign(filter, normalizeFilter(incoming))
+    return load()
   }
-
-  const needReload = !listLoaded.value
-    || Boolean(listError.value)
-    || routeChanged
-    || (!rows.value.length && !filterActive(appliedFilter))
-    || (!rows.value.length && status)
-    || (!status && filterActive({ ...appliedFilter, status: appliedFilter.status }) && appliedFilter.status)
-
-  if (needReload && !loading.value) {
-    if (status || routeChanged || !listLoaded.value || listError.value) {
-      await load({ ...filter, status })
-    } else {
-      await loadPage(page.value, { ...appliedFilter })
-    }
+  // 仅清除上次从总览带入的条件，用户后来自己改过的多选条件应保留。
+  const clearLink = linkedFilter && filterActive(linkedFilter) && sameFilter(filter, linkedFilter)
+  linkedFilter = null
+  if (clearLink) return resetFilters()
+  if (!loading.value && (!listLoaded.value || listError.value || (!rows.value.length && !filterActive(appliedFilter)))) {
+    return loadPage(page.value, appliedFilter)
+  }
+  if (wsRefreshPending && !fetching && !wsRefreshTimer) {
+    wsRefreshPending = false
+    return loadPage(page.value, appliedFilter, { quiet: true })
   }
 }
 
 export function leavePage() {
   activePage.value = false
-  // 不断开 WebSocket，后台继续收事件并维护缓存。
+  // 清除离开前已排定的补查与失败重试。保留连接和待更新标记，返回时沿用原页码。
+  clearTimeout(wsRefreshTimer)
+  wsRefreshTimer = null
 }
 
 export function ensureStarted() {
   if (started) return
   started = true
   startWs()
-  void ensureApps()
 }
 
 export function resetConnection() {
@@ -460,5 +460,5 @@ export function resetConnection() {
 export const hasActiveFilter = computed(() => filterActive(appliedFilter))
 
 export function filtersEqual(a, b) {
-  return sameFilter(a, b)
+  return sameFilter(normalizeFilter(a), normalizeFilter(b))
 }

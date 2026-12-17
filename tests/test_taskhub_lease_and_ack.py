@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from common.taskhub.lease import LeaseLost
 from scheduler import worker
-from taskhub_server.app import schedule_util, store, task_logs
+from taskhub_server.app import catalog, schedule_util, store, task_logs
 from taskhub_server.app.db import STATUS_FAIL, STATUS_OK, STATUS_QUEUED, STATUS_RUNNING
 from taskhub_server.app.main import create_app
 
@@ -32,6 +32,68 @@ def hub(tmp_path, monkeypatch):
 
 def _take_dispatch(client, device="box-a"):
     return client.get("/dispatch/next", params={"device_id": device, "timeout": 0})
+
+
+def test_dispatch_repeated_filters_and_paging(hub):
+    """一个条件内取并集，应用、设备、状态和关键词之间取交集，分页不改变总数。"""
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        for job, devices in [("alpha", ["d1", "d3"]), ("beta", ["d2"]), ("beta", ["d4"]), ("gamma", ["d1"])]:
+            store.create_dispatch_task(db.conn, job=job, device_ids=devices, payload={"source": {"record_id": "recTest"}})
+        db.conn.commit()
+    running = _take_dispatch(client, "d1").json()
+    url = "/api/admin/dispatch-tasks"
+    client.post(f"{url}/{running['task_id']}/cancel")
+    params = {"job": ["alpha", "beta"], "device_id": ["d2", "d3"], "status": ["取消中", "排队中"],
+              "q": "recTest", "limit": 1}
+    first = client.get(url, params=params).json()
+    last = client.get(url, params={**params, "offset": 1}).json()
+    assert first["total"] == last["total"] == 2
+    assert first["has_more"] and not last["has_more"]
+    assert [page["items"][0]["status"] for page in (first, last)] == ["排队中", "取消中"]
+    assert client.get(url, params={**params, "status": "执行中"}).json()["total"] == 0
+    assert client.get(url, params={"job": ["", "beta", "beta"]}).json()["total"] == 2
+
+
+def test_overview_distinguishes_attempts_from_current_tasks(hub, monkeypatch):
+    """同一个任务两次完成计入两次趋势，当前队列只计一行，未结束的任务仍占名额。"""
+    client, clock = hub
+    monkeypatch.setenv("TASKHUB_LEGACY_BASE_URL", "https://gateway.invalid")
+    db = client.app.state.db
+    with db.lock:
+        store.create_app(db.conn, job_name="overview_test", max_concurrency=3)
+        # 初始化会登记示例设备，用初始数量作基准，避免把示例设备算作本用例新增的节点。
+        initial_enabled = len(catalog.list_devices(db.conn, enabled_only=True))
+        # 在线但被停用的设备与没有心跳的设备都不能贡献可用的并发名额。
+        catalog.create_device(db.conn, device_id="box-a", max_concurrency=2)
+        catalog.create_device(db.conn, device_id="offline")
+        catalog.create_device(db.conn, device_id="disabled", enabled=False)
+        for device in ("box-a", "idle", "disabled"):
+            catalog.heartbeat_device(db.conn, device)
+        for _ in range(2):
+            store.create_dispatch_task(db.conn, job="overview_test")
+        db.conn.commit()
+    task = _take_dispatch(client).json()
+    client.post("/api/admin/dispatch-tasks/" + task["task_id"] + "/cancel")
+    with db.lock:
+        now = clock[0].timestamp()
+        for i, (seconds, status) in enumerate([(3600, "失败"), (3601, "成功"), (86400, "成功")]):
+            db.conn.execute(
+                "INSERT INTO dispatch_log_runs(id, task_id, started_at, finished_at, status) VALUES (?, ?, ?, ?, ?)",
+                (f"old-{i}", task["task_id"], now-seconds-10, now-seconds, status),
+            )
+        db.conn.commit()
+    data = client.get("/api/admin/stats").json()
+    assert data["dispatch"]["total"] == 2 and data["dispatch"]["执行中"] == 0
+    assert data["dispatch"]["取消中"] == 1 and data["dispatch"]["排队中"] == 1
+    assert len(data["hourly"]) == 24
+    assert data["hourly"][-2]["failed"] == data["hourly"][-3]["succeeded"] == 1
+    assert sum(item["succeeded"] for item in data["hourly"]) == 1
+    app = next(item for item in data["applications"] if item["job"] == "overview_test")
+    assert (app["running"], app["queued"], app["limit"]) == (1, 1, 3)
+    assert "default_payload" not in app and data["channel_source"] == "legacy"
+    assert data["devices"] == {"enabled": initial_enabled + 3, "online": 2, "busy": 1, "used": 1, "capacity": 5}
 
 
 def _create_product(client, channel, *, record_id, link_no=""):
@@ -77,14 +139,21 @@ def test_cancel_holds_task_until_worker_acknowledges_exit(hub):
         "task_id": task_id, "run_id": claim["run_id"], "ok": True,
     })
     assert ack.json()["status"] == STATUS_FAIL
+    # 失败后仍能按实际设备找到任务，重新执行不应绑定到上一台机器。
+    listing = client.get("/api/admin/dispatch-tasks", params={"device_id": "box-a"}).json()
+    assert listing["total"] == 1 and listing["items"][0]["executed_device_id"] == "box-a"
+    assert not listing["items"][0]["device_ids"]
     assert client.post(f"{endpoint}/run-now").json()["status"] == STATUS_QUEUED
     assert _take_dispatch(client, "box-b").json()["run_id"] != claim["run_id"]
+    assert client.get("/api/admin/dispatch-tasks").json()["items"][0]["executed_device_id"] == "box-b"
 
 
 def test_feishu_retry_can_run_alongside_another_device(hub):
     client, _ = hub
     db = client.app.state.db
     with db.lock:
+        # 一台正在查询时，另一台重试需要第二个全局名额。
+        store.update_app(db.conn, "feishu_prepare_product", max_concurrency=2)
         first = store.create_dispatch_task(
             db.conn, job="feishu_prepare_product", device_id="box-a",
         )
@@ -356,7 +425,7 @@ def test_product_worker_cannot_ack_without_its_run_id(hub):
 
 
 def test_device_app_limits_and_publish_exclusion(hub):
-    """同设备跳过已满的应用，其他设备独立计数，降额不强杀在途任务。"""
+    """同设备跳过已满的应用，所有设备共享额度，降额不强杀在途任务。"""
     client, _ = hub
     db = client.app.state.db
     prep = "feishu_prepare_product"
@@ -367,7 +436,6 @@ def test_device_app_limits_and_publish_exclusion(hub):
         db.conn.commit()
     assert [_take_dispatch(client).json()["job"] for _ in range(3)] == [prep, prep, "doudian_publish"]
     assert _take_dispatch(client).status_code == 204
-    assert _take_dispatch(client, "box-b").json()["job"] == prep
     assert _take_dispatch(client, "box-b").json()["job"] == "tmall_publish"
     with db.lock:
         store.update_app(db.conn, prep, max_concurrency=1)
@@ -378,7 +446,7 @@ def test_device_app_limits_and_publish_exclusion(hub):
     assert _take_dispatch(client, "box-c").json()["job"] == "pdd_publish"
 
 def test_app_capacity_api(hub):
-    """网页新建、编辑和局部更新都能保留单设备上限。"""
+    """网页新建、编辑和局部更新都能保留应用全局上限。"""
     client, _ = hub
     url = "/api/admin/apps"
     body = {"job_name": "test_parallel", "max_concurrency": 3}
@@ -388,7 +456,7 @@ def test_app_capacity_api(hub):
     assert client.put(path, json={"max_concurrency": 2}).json()["max_concurrency"] == 2
     for bad in (0, 9, 1.5, True):
         assert client.put(path, json={"max_concurrency": bad}).status_code == 422
-    assert client.put(url + "/doudian_publish", json={"max_concurrency": 3}).json()["max_concurrency"] == 1
+    assert client.put(url + "/doudian_publish", json={"max_concurrency": 3}).json()["max_concurrency"] == 3
 
 
 @pytest.mark.parametrize("completed", [True, False])
@@ -421,6 +489,7 @@ def test_restart_waits_for_owner_and_never_replays_success(hub, completed, job):
 
 def test_reserved_browser_slot(hub):
     client, _ = hub
+    client.post("/api/admin/devices", json={"device_id": "box-a", "max_concurrency": 9})
     db = client.app.state.db
     with db.lock:
         for index in range(9):
@@ -481,3 +550,43 @@ def test_batch_run_skips_unconfigured_copy(hub):
     assert result["fail_ids"] == [copy] and result["ok_ids"] == [normal]
     assert _take_dispatch(client).json()["task_id"] == normal
     assert _take_dispatch(client).status_code == 204
+
+def test_device_capacity_across_jobs(hub):
+    client, _ = hub
+    url = "/api/admin/devices"
+    assert client.post(url, json={"device_id": "box-a", "display_name": "测试"}).json()["max_concurrency"] == 3
+    path = url + "/box-a"
+    for bad in (0, 10, True):
+        assert client.put(path, json={"max_concurrency": bad}).status_code == 422
+    db = client.app.state.db
+    with db.lock:
+        for job in ("demo_a", "demo_b", "tmall_publish", "demo_c"):
+            store.create_dispatch_task(db.conn, job=job)
+        db.conn.commit()
+    for _ in range(3):
+        assert _take_dispatch(client).status_code == 200
+    assert _take_dispatch(client).status_code == 204
+    assert client.put(path, json={"max_concurrency": 1}).json()["max_concurrency"] == 1
+    assert _take_dispatch(client).status_code == 204
+    row = client.get(url).json()["items"][0]
+    assert row["active_count"] == len(row["running_tasks"]) == 3
+    client.put(path, json={"max_concurrency": 4})
+    assert _take_dispatch(client).status_code == 200
+
+@pytest.mark.parametrize("owners", [("a", "a", "a"), ("a", "b", "c")])
+def test_global_capacity_release(hub, owners):
+    """同机或跨机共用三个名额，结束一个后第四台机器才能接单。"""
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        store.create_app(db.conn, job_name="shared_query", max_concurrency=3)
+        for _ in range(4):
+            store.create_dispatch_task(db.conn, job="shared_query")
+        db.conn.commit()
+    claims = [_take_dispatch(client, device).json() for device in owners]
+    assert _take_dispatch(client, "d").status_code == 204
+    first = claims[0]
+    with db.lock:
+        store.ack_dispatch_task(db.conn, first["task_id"], ok=True, run_id=first["run_id"],
+                                leased_until=first["leased_until"], result={})
+    assert _take_dispatch(client, "d").json()["job"] == "shared_query"

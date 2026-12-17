@@ -83,6 +83,7 @@ def _device_public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     return {
         "id": d["id"],
         "device_id": d["device_id"],
+        "max_concurrency": int(d.get("max_concurrency") or 3),
         "ip_address": d.get("ip_address") or "",
         "mesh_node_id": d.get("mesh_node_id") or "",
         "display_name": d.get("display_name") or d["device_id"],
@@ -128,6 +129,7 @@ def create_device(
     *,
     device_id: str,
     display_name: str = "",
+    max_concurrency: int = 3,
     ip_address: str = "",
     mesh_node_id: str = "",
     note: str = "",
@@ -141,12 +143,13 @@ def create_device(
     now = _now()
     conn.execute(
         """
-        INSERT INTO devices(device_id, display_name, ip_address, mesh_node_id, note, enabled, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO devices(device_id, display_name, max_concurrency, ip_address, mesh_node_id, note, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             did,
             (display_name or "").strip() or did,
+            max_concurrency,
             ip_address,
             mesh_node_id.strip(),
             (note or "").strip(),
@@ -163,6 +166,7 @@ def update_device(
     device_id: str,
     *,
     display_name: str | None = None,
+    max_concurrency: int | None = None,
     ip_address: str | None = None,
     mesh_node_id: str | None = None,
     note: str | None = None,
@@ -174,11 +178,12 @@ def update_device(
     now = _now()
     conn.execute(
         """
-        UPDATE devices SET display_name = ?, ip_address = ?, mesh_node_id = ?, note = ?, enabled = ?, updated_at = ?
+        UPDATE devices SET display_name = ?, max_concurrency = ?, ip_address = ?, mesh_node_id = ?, note = ?, enabled = ?, updated_at = ?
         WHERE device_id = ?
         """,
         (
             (display_name if display_name is not None else cur["display_name"]),
+            max_concurrency if max_concurrency is not None else cur["max_concurrency"],
             ip_address if ip_address is not None else cur["ip_address"],
             mesh_node_id.strip() if mesh_node_id is not None else cur["mesh_node_id"],
             (note if note is not None else cur["note"]),

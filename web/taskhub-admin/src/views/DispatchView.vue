@@ -1,35 +1,34 @@
 <template>
-  <div>
-    <el-form :inline="true" class="toolbar">
+  <div class="management-page">
+    <el-form :inline="true" class="toolbar" @submit.prevent="load()">
       <el-form-item label="关键词">
         <el-input
           v-model="filter.q"
           clearable
-          placeholder="task_id / job / 设备 / error"
-          style="width: 200px"
-          @keyup.enter="load()"
+          placeholder="任务 ID、错误、任务参数等"
         />
       </el-form-item>
       <el-form-item label="应用">
-        <el-select v-model="filter.job" clearable filterable placeholder="全部" style="width: 160px">
-          <el-option
-            v-for="a in allApps"
-            :key="a.job_name"
-            :label="a.display_name || a.job_name"
-            :value="a.job_name"
-          />
+        <el-select v-model="filter.job" multiple clearable filterable collapse-tags collapse-tags-tooltip
+          :reserve-keyword="false" placeholder="全部应用">
+          <el-option v-for="a in filterApps" :key="a.id" :label="a.label" :value="a.id" />
         </el-select>
       </el-form-item>
-      <el-form-item label="device_id">
-        <el-input v-model="filter.device_id" clearable placeholder="全部" style="width: 120px" />
+      <el-form-item label="设备">
+        <el-select v-model="filter.device_id" multiple clearable filterable collapse-tags collapse-tags-tooltip
+          :reserve-keyword="false" placeholder="选择或输入 ID" allow-create
+          :loading="loadingDevices" @visible-change="loadFilterDevices">
+          <el-option v-for="d in filterDevices" :key="d.id" :label="d.label" :value="d.id" />
+        </el-select>
       </el-form-item>
       <el-form-item label="状态">
-        <el-select v-model="filter.status" clearable placeholder="全部" style="width: 120px">
+        <el-select v-model="filter.status" multiple clearable filterable collapse-tags collapse-tags-tooltip
+          :reserve-keyword="false" placeholder="全部状态">
           <el-option v-for="s in statuses" :key="s" :label="s" :value="s" />
         </el-select>
       </el-form-item>
-      <el-form-item>
-        <el-button type="primary" @click="load()">查询</el-button>
+      <el-form-item class="query-actions">
+        <el-button type="primary" native-type="submit">查询</el-button>
         <el-button @click="resetFilters">清空筛选</el-button>
         <el-button type="success" @click="openCreate">创建任务</el-button>
       </el-form-item>
@@ -59,12 +58,16 @@
     </div>
 
     <el-alert v-if="listError" :title="listError" type="error" :closable="false" />
+    <!-- 只让表体滚动，查询栏、批量操作、表头和分页都留在可视范围内。 -->
+    <div class="grid-body">
     <el-table
       ref="taskTable"
+      height="100%"
+      scrollbar-always-on
       :data="rows"
       row-key="task_id"
       v-loading="loading"
-      :empty-text="Object.values(appliedFilter).some(Boolean) ? '没有符合当前筛选条件的任务' : '暂无任务'"
+      :empty-text="hasActiveFilter ? '没有符合当前筛选条件的任务' : '暂无任务'"
       border
       stripe
       @selection-change="onSel"
@@ -75,8 +78,9 @@
       <el-table-column prop="task_id" label="task_id" min-width="150" />
       <el-table-column label="关联任务" min-width="125">
         <template #default="{ row }">
-          <el-button v-if="row.payload?.upstream_task_id" link type="primary" @click="findRelatedTask(row.payload.upstream_task_id)">查看上游</el-button>
-          <el-button v-if="row.payload?.downstream_task_id" link type="primary" @click="findRelatedTask(row.payload.downstream_task_id)">查看下游</el-button>
+          <!-- 任务参数也会记录关联 ID，用关键词筛选会混入来源任务，直接按目标 ID 查看详情。 -->
+          <el-button v-if="row.payload?.upstream_task_id" link type="primary" @click="viewPayload(row.payload.upstream_task_id)">查看上游</el-button>
+          <el-button v-if="row.payload?.downstream_task_id" link type="primary" @click="viewPayload(row.payload.downstream_task_id)">查看下游</el-button>
         </template>
       </el-table-column>
       <el-table-column label="应用" width="140">
@@ -93,7 +97,7 @@
       </el-table-column>
       <el-table-column label="设备" width="110">
         <template #default="{ row }">
-          {{ (row.device_ids || []).join('、') || row.device_id || '任意' }}
+          <span :title="deviceHint(row)">{{ deviceLabel(row) }}</span>
         </template>
       </el-table-column>
       <el-table-column label="计划" width="150">
@@ -134,7 +138,7 @@
       </el-table-column>
       <el-table-column label="参数" min-width="160">
         <template #default="{ row }">
-          <button type="button" class="json-preview" aria-label="查看任务详情" @click.stop="viewPayload(row)">
+          <button type="button" class="json-preview" aria-label="查看任务详情" @click.stop="viewPayload(row.task_id)">
             <code>{{ shortJson(row.payload) }}</code>
           </button>
         </template>
@@ -175,12 +179,14 @@
         </template>
       </el-table-column>
     </el-table>
+    </div>
     <div class="task-pagination">
       <span>共 {{ Math.max(1, Math.ceil(total / pageSize)) }} 页</span>
       <el-pagination
         :current-page="page"
         :page-size="pageSize"
         :page-sizes="pageSizes"
+        :pager-count="5"
         :total="total"
         layout="total, sizes, prev, pager, next, jumper"
         @update:current-page="goPage"
@@ -188,7 +194,15 @@
       />
     </div>
 
-    <el-dialog v-model="showPayload" title="任务参数 JSON" width="min(760px, 92vw)" destroy-on-close>
+    <el-dialog v-model="showPayload" :title="detailTask ? '任务详情 · ' + detailTask.task_id : '任务详情'"
+      width="min(760px, 92vw)" destroy-on-close>
+      <div v-if="detailTask" class="detail-summary">
+        <strong>{{ appDisplayName(detailTask.job) }}</strong>
+        <span class="task-status" :data-status="detailTask.status">{{ detailTask.status }}</span>
+        <span :title="deviceHint(detailTask)">设备 {{ deviceLabel(detailTask) }}</span>
+        <el-button link type="primary" @click="openTaskRuns(detailTask)">执行记录</el-button>
+      </div>
+      <el-alert v-if="detailTask?.error" type="warning" :title="detailTask.error" :closable="false" />
       <el-input
         v-if="editingPayload"
         v-model="payloadDraft"
@@ -268,7 +282,7 @@
             <el-option
               v-for="a in apps"
               :key="a.job_name"
-              :label="`${a.display_name || a.job_name} (${a.job_name})`"
+              :label="optionLabel(a.display_name, a.job_name)"
               :value="a.job_name"
             />
           </el-select>
@@ -320,6 +334,7 @@
           <el-select
             v-model="form.device_ids"
             multiple
+            :reserve-keyword="false"
             clearable
             filterable
             allow-create
@@ -330,7 +345,7 @@
             <el-option
               v-for="d in devices"
               :key="d.device_id"
-              :label="`${d.display_name || d.device_id} (${d.device_id})`"
+              :label="optionLabel(d.display_name, d.device_id)"
               :value="d.device_id"
             />
           </el-select>
@@ -345,7 +360,7 @@
         </el-form-item>
         <el-form-item v-if="form.expire_mode === 'duration'" label="时长" required>
           <el-input-number v-model="form.expire_amount" :min="1" :max="999999" />
-          <el-select v-model="form.expire_unit" style="width: 100px; margin-left: 8px">
+          <el-select v-model="form.expire_unit" filterable style="width: 100px; margin-left: 8px">
             <el-option label="分钟" value="minute" />
             <el-option label="小时" value="hour" />
             <el-option label="天" value="day" />
@@ -377,7 +392,7 @@
         </el-form-item>
         <template v-if="form.schedule_type === 'cron'">
           <el-form-item label="重复规则" required>
-            <el-select v-model="form.cron_mode">
+            <el-select v-model="form.cron_mode" filterable>
               <el-option label="每隔几分钟" value="interval" />
               <el-option label="每天定时" value="daily" />
               <el-option label="每周定时" value="weekly" />
@@ -385,13 +400,13 @@
             </el-select>
           </el-form-item>
           <el-form-item v-if="form.cron_mode === 'interval'" label="执行间隔" required>
-            <el-select v-model="form.cron_interval">
+            <el-select v-model="form.cron_interval" filterable>
               <el-option v-for="minutes in cronIntervals" :key="minutes"
                 :label="`每 ${minutes} 分钟`" :value="minutes" />
             </el-select>
           </el-form-item>
           <el-form-item v-if="form.cron_mode === 'weekly'" label="执行日期" required>
-            <el-select v-model="form.cron_days" multiple placeholder="选择星期">
+            <el-select v-model="form.cron_days" multiple filterable :reserve-keyword="false" placeholder="选择星期">
               <el-option v-for="day in cronWeekdays" :key="day.value"
                 :label="day.label" :value="day.value" />
             </el-select>
@@ -416,14 +431,14 @@
               value="feishu_prepare_product"
             />
             <el-option v-for="app in apps.filter((item) => item.job_name !== 'doudian_prepare_feishu' && item.job_name !== 'feishu_prepare_product')" :key="app.job_name"
-              :label="app.display_name || app.job_name" :value="app.job_name" />
+              :label="optionLabel(app.display_name, app.job_name)" :value="app.job_name" />
           </el-select>
         </el-form-item>
         <template v-if="form.upstream_job && form.upstream_job !== 'feishu_prepare_product'">
           <el-form-item label="上游运行设备">
-            <el-select v-model="form.upstream_device_ids" multiple filterable clearable placeholder="可选，留空由可用 Worker 领取">
+            <el-select v-model="form.upstream_device_ids" multiple filterable clearable :reserve-keyword="false" placeholder="可选，留空由可用 Worker 领取">
               <el-option v-for="device in devices" :key="device.device_id"
-                :label="device.display_name || device.device_id" :value="device.device_id" />
+                :label="optionLabel(device.display_name, device.device_id)" :value="device.device_id" />
             </el-select>
           </el-form-item>
           <el-form-item label="上游参数 JSON">
@@ -439,14 +454,14 @@
         </template>
         <el-form-item v-if="!form.upstream_job" label="下游应用">
           <el-select v-model="form.downstream_job" clearable filterable placeholder="可选，当前任务成功后创建">
-            <el-option v-for="app in apps" :key="app.job_name" :label="app.display_name || app.job_name" :value="app.job_name" />
+            <el-option v-for="app in apps" :key="app.job_name" :label="optionLabel(app.display_name, app.job_name)" :value="app.job_name" />
           </el-select>
         </el-form-item>
         <template v-if="form.downstream_job">
           <el-form-item label="下游运行设备">
-            <el-select v-model="form.downstream_device_ids" multiple filterable clearable placeholder="留空由可用 Worker 领取">
+            <el-select v-model="form.downstream_device_ids" multiple filterable clearable :reserve-keyword="false" placeholder="留空由可用 Worker 领取">
               <el-option v-for="device in devices" :key="device.device_id"
-                :label="device.display_name || device.device_id" :value="device.device_id" />
+                :label="optionLabel(device.display_name, device.device_id)" :value="device.device_id" />
             </el-select>
           </el-form-item>
           <el-form-item label="下游参数 JSON">
@@ -473,11 +488,12 @@
 </template>
 
 <script setup>
+/** 任务列表和关联任务共用详情弹窗，查看单条任务时保留当前筛选、页码和勾选。 */
 defineOptions({ name: 'DispatchView' })
 
-import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue' // Vue 管理表单与缓存页面的生命周期。
+import { useRoute } from 'vue-router' // 读取总览跳转携带的筛选条件。
+import { ElMessage, ElMessageBox } from 'element-plus' // 展示操作结果和确认提示。
 import { hasPerm, isLoggedIn } from '../auth'
 import JsonNode from '../components/JsonNode.vue'
 import {
@@ -486,7 +502,9 @@ import {
   applyWsEvent,
   appliedFilter,
   enterPage,
+  ensureApps,
   filter,
+  hasActiveFilter,
   leavePage,
   listError,
   syncError,
@@ -681,8 +699,45 @@ const selected = ref([])
 const apps = ref([])
 const shops = ref([])
 const devices = ref([])
+const deviceDirectory = ref(null)
+const loadingDevices = ref(false)
 let pageVisible = true
 const route = useRoute()
+
+function optionLabel(name, id) {
+  return name && name !== id ? `${name} (${id})` : id
+}
+
+// Element Plus 默认按选项文字搜索。带上编号既能搜索中文名称，也能搜索设备或应用 ID。
+// 目录里可能已没有历史任务的应用或设备，仍保留列表出现过的值和用户已选值。
+function filterOptions(items, key, extra) {
+  const options = new Map(items.map(item => [item[key], optionLabel(item.display_name, item[key])]))
+  for (const id of extra) {
+    if (id && !options.has(id)) options.set(id, id)
+  }
+  return Array.from(options, ([id, label]) => ({ id, label }))
+}
+
+const filterApps = computed(() => filterOptions(allApps.value, 'job_name', [
+  ...filter.job, ...rows.value.map(row => row.job),
+]))
+const filterDevices = computed(() => filterOptions(deviceDirectory.value || [], 'device_id', [
+  ...filter.device_id,
+  ...rows.value.flatMap(row => [row.device_id, row.executed_device_id, ...(row.device_ids || [])]),
+]))
+
+async function loadFilterDevices(open) {
+  // 筛选要包含已停用设备，和创建时的可用设备目录分开，首次展开再加载。
+  if (!open || deviceDirectory.value || loadingDevices.value || (isLoggedIn() && !hasPerm('device:read'))) return
+  loadingDevices.value = true
+  try {
+    deviceDirectory.value = await listDevices()
+  } catch {
+    ElMessage.warning('设备目录加载失败，仍可输入设备 ID 查询')
+  } finally {
+    loadingDevices.value = false
+  }
+}
 const form = reactive({
   job: '',
   env_packages_text: '',
@@ -907,7 +962,7 @@ function setJsonExpanded(expanded) {
   jsonViewVersion.value += 1
 }
 
-async function viewPayload(row) {
+async function viewPayload(taskId) {
   setJsonExpanded(null)
   editingPayload.value = false
   detailTask.value = null
@@ -917,7 +972,7 @@ async function viewPayload(row) {
   detailLoading.value = true
   try {
     // 会话缓存与实时通知可能只有列表字段。查看和编辑都使用该任务的完整参数。
-    const task = await fetchDispatch(row.task_id)
+    const task = await fetchDispatch(taskId)
     if (request !== detailRequest) return
     detailTask.value = task
     if (task.payload?.legacy_source_id && !task.payload?.shop_info) {
@@ -927,6 +982,7 @@ async function viewPayload(row) {
   } catch (error) {
     if (request === detailRequest) {
       if (!detailTask.value) {
+        showPayload.value = false
         ElMessage.error(error?.response?.status === 404 ? '任务已删除' : '读取任务参数失败')
       } else {
         ElMessage.warning(error?.response?.status === 403 ? '当前账号无权查看店铺登录信息' : '读取店铺账号失败')
@@ -1054,9 +1110,22 @@ function changePageSize(size) {
   return loadPage(1, { ...appliedFilter }, { size })
 }
 
-function findRelatedTask(taskId) {
-  Object.assign(filter, { q: taskId, job: '', device_id: '', status: '' })
-  void load()
+// 周期任务回到计划中时，执行设备属于上个批次，不能让用户误以为下次也锁定这台机器。
+const waitingStatuses = new Set(['计划中', '等待上游', '等待重试', '排队中', '已暂停'])
+
+function candidateDevices(row) {
+  return row.device_ids?.join('、') || row.device_id || '任意'
+}
+
+function deviceLabel(row) {
+  return row.executed_device_id && !waitingStatuses.has(row.status) ? row.executed_device_id : candidateDevices(row)
+}
+
+function deviceHint(row) {
+  const candidates = '候选设备 ' + candidateDevices(row)
+  if (!row.executed_device_id) return candidates
+  const label = waitingStatuses.has(row.status) ? '上次执行设备' : '实际执行设备'
+  return label + ' ' + row.executed_device_id + ' · ' + candidates
 }
 
 async function onCreate() {
@@ -1291,22 +1360,28 @@ onMounted(() => {
   taskLogTimer = setInterval(() => {
     if (pageVisible) void readTaskLog({ quiet: true })
   }, 3000)
-  void enterPage(route.query.status)
 })
 
 onActivated(() => {
   pageVisible = true
-  void enterPage(route.query.status)
+  // KeepAlive 首次挂载也会触发激活，统一在这里读取路由，避免总览跳转查询两次。
+  if (!isLoggedIn() || hasPerm('app:read')) void ensureApps()
+  deviceDirectory.value = null
+  void enterPage(route.query)
 })
 
 watch(
-  () => (route.name === 'dispatch' ? String(route.query.status || '').trim() : null),
-  (status, previous) => {
-    // 首次回调交给 onMounted/onActivated；这里只处理同页 query.status 变化。
-    if (status === null || previous === undefined || status === previous) return
-    void enterPage(status)
+  () => (route.name === 'dispatch' ? route.fullPath : null),
+  (path, previous) => {
+    // 仅处理同页改变筛选参数，例如浏览器前进或后退。
+    if (path && previous) void enterPage(route.query)
   },
 )
+
+// 查询或翻页后从第一行开始看，静默刷新不会改变用户的滚动位置。
+watch(loading, busy => {
+  if (!busy && !listError.value) taskTable.value?.setScrollTop(0)
+}, { flush: 'post' })
 
 onDeactivated(() => {
   pageVisible = false
@@ -1321,17 +1396,20 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.detail-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 12px; }
 .queue-help { cursor: help; }
 .queue-detail { max-height: 320px; overflow: auto; overflow-wrap: anywhere; }
 .queue-device { padding: 6px 0; border-top: 1px solid var(--el-border-color-lighter); }
 .task-pagination {
   display: flex;
-  flex-wrap: wrap;
+  flex: none;
+  overflow-x: auto;
+  white-space: nowrap;
   align-items: center;
-  justify-content: flex-end;
   gap: 12px;
   margin-top: 12px;
 }
+.task-pagination > span { margin-left: auto; }
 /* 只给背景加透明度，状态文字保持清晰。 */
 .task-status {
   --status-background: rgb(100 116 139 / 16%);
@@ -1422,13 +1500,45 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 .toolbar {
-  margin-bottom: 8px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr)) auto;
+  gap: 10px 16px;
+  margin-bottom: 12px;
+}
+.toolbar :deep(.el-form-item) {
+  margin: 0;
+  min-width: 0;
+}
+.toolbar :deep(.el-form-item__content) {
+  min-width: 0;
+}
+.toolbar :deep(.el-button + .el-button) {
+  margin-left: 8px;
 }
 .batch-bar {
   display: flex;
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
+  font-size: 14px;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.toolbar, .batch-bar { flex: none; }
+.batch-bar :deep(.el-button + .el-button) { margin-left: 0; }
+@media (max-width: 1260px) {
+  .toolbar { grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)); }
+  .query-actions { grid-column: 1 / -1; }
+}
+@media (max-width: 940px) {
+  .toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .task-pagination :deep(.el-pagination__jump) { display: none; }
+}
+@media (max-width: 620px) {
+  .toolbar { gap: 8px; }
+  .toolbar :deep(.el-form-item__label) { display: none; }
+  .toolbar :deep(.el-button) { padding-inline: 8px; }
+  .task-pagination > span { display: none; }
 }
 .ws-status {
   font-size: 12px;

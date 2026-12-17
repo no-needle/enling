@@ -91,6 +91,7 @@ MYSQL_TABLE_DEFINITIONS = {
     "devices": """
         id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
         device_id VARCHAR(255) NOT NULL UNIQUE,
+        max_concurrency INT NOT NULL DEFAULT 3,
         ip_address LONGTEXT NOT NULL DEFAULT (''),
         mesh_node_id VARCHAR(256) NOT NULL DEFAULT '',
         display_name LONGTEXT NOT NULL DEFAULT (''),
@@ -193,12 +194,24 @@ def init_mysql_schema(conn: "MySQLConnection") -> None:
     # 才能通过 SELECT ... FOR UPDATE 锁定一个确定存在的主键。
     for table, columns in MYSQL_TABLE_DEFINITIONS.items():
         conn.execute(f"CREATE TABLE IF NOT EXISTS `{table}` ({columns}) {_TABLE_OPTIONS}")
+    # 生产历史批次较多，总览只扫描有结束时间的最近一天，避免反复读取整张日志批次表。
+    if conn.execute(
+        "SELECT 1 FROM information_schema.statistics WHERE table_schema = DATABASE() "
+        "AND table_name = 'dispatch_log_runs' AND index_name = 'idx_runs_finished_status'"
+    ).fetchone() is None:
+        conn.execute("CREATE INDEX idx_runs_finished_status ON dispatch_log_runs(finished_at, status)")
     # 老部署的调度表也需要一次性加急标记，不重写原有任务优先级。
     if conn.execute(
         "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "
         "AND table_name = 'dispatch_tasks' AND column_name = 'manual_run'"
     ).fetchone() is None:
         conn.execute("ALTER TABLE dispatch_tasks ADD COLUMN manual_run INT NOT NULL DEFAULT 0")
+    # 旧设备随迁移获得默认总上限，不改动运行中的任务。
+    if conn.execute(
+        "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "
+        "AND table_name = 'devices' AND column_name = 'max_concurrency'"
+    ).fetchone() is None:
+        conn.execute("ALTER TABLE devices ADD COLUMN max_concurrency INT NOT NULL DEFAULT 3")
     # CREATE IF NOT EXISTS 不会给线上已有的应用表补列，启动时只迁移一次。
     if conn.execute(
         "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "

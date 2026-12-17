@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from common.taskhub import TaskHubClient, TaskHubError
 
-from ..auth import require_admin, require_perm
+from ..auth import _is_super_admin, require_admin, require_perm
 from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_IMPORTED, STATUS_PAUSED, STATUS_QUEUED, STATUS_RUNNING, STATUS_SCHEDULED
 from ..events import get_event_hub, publish_task_event
 from ..mesh_desktop import desktop_url
@@ -54,11 +54,75 @@ def _db(request: Request):
     return request.app.state.db
 
 
-@router.get("/stats", dependencies=[Depends(require_perm("dashboard:read"))])
-def admin_stats(request: Request):
+def _hourly_results(conn):
+    """总览按结束时间统计最近 24 个整点时段。一次重跑是一次执行，未结束的批次不提前计入。"""
+    now = store.utc_now().timestamp()
+    first = int(now // 3600) - 23
+    hours = [{"start": hour * 3600, "succeeded": 0, "failed": 0} for hour in range(first, first + 24)]
+    # 先用时间索引限定范围，再分组。避免数据库时区干扰，浏览器负责把时间戳转为北京时间。
+    bucket = "FLOOR(finished_at / 3600)" if getattr(conn, "dialect", "") == "mysql" else "CAST(finished_at / 3600 AS INTEGER)"
+    for row in conn.execute(
+        f"""SELECT {bucket} AS hour_id, status, COUNT(*) AS n FROM dispatch_log_runs
+            WHERE finished_at BETWEEN ? AND ? AND status IN ('成功', '失败')
+            GROUP BY hour_id, status""", (first * 3600, now),
+    ):
+        key = "succeeded" if row["status"] == "成功" else "failed"
+        hours[int(row["hour_id"]) - first][key] = int(row["n"])
+    return hours
+
+
+def _overview_load(conn, result, principal):
+    """用聚合结果展示应用及在线设备占用，避免总览下载任务参数、设备配置和账号信息。"""
+    permissions = set(principal.get("permissions") or [])
+    admin = _is_super_admin(principal)
+    running, owners = {}, {}
+    counts = result["dispatch"]
+    # 取消和重启尚未确认时仍占并发名额，但状态卡片需与任务列表的筛选口径相同。
+    for row in conn.execute(
+        """SELECT job, consumer, COUNT(*) AS n,
+                  SUM(CASE WHEN error='cancel_requested' THEN 1 ELSE 0 END) AS cancelling,
+                  SUM(CASE WHEN error='restart_requested' THEN 1 ELSE 0 END) AS restarting
+           FROM dispatch_tasks WHERE status=? GROUP BY job, consumer""", (STATUS_RUNNING,),
+    ):
+        job, owner = row["job"], row["consumer"]
+        running[job] = running.get(job, 0) + int(row["n"])
+        owners[owner] = owners.get(owner, 0) + int(row["n"])
+        for status, key in (("取消中", "cancelling"), ("重启中", "restarting")):
+            if row[key]:
+                counts[status] = counts.get(status, 0) + int(row[key])
+                counts[STATUS_RUNNING] -= int(row[key])
+
+    if admin or "app:read" in permissions:
+        waiting = {r["job"]: int(r["n"]) for r in conn.execute(
+            "SELECT job, COUNT(*) AS n FROM dispatch_tasks WHERE status=? GROUP BY job", (STATUS_QUEUED,),
+        )}
+        result["applications"] = [
+            {"job": r["job_name"], "name": r["display_name"] or r["job_name"], "enabled": bool(r["enabled"]),
+             "limit": r["max_concurrency"], "running": running.get(r["job_name"], 0), "queued": waiting.get(r["job_name"], 0)}
+            for r in conn.execute("SELECT job_name, display_name, max_concurrency, enabled FROM apps ORDER BY id")
+        ]
+    if admin or "device:read" in permissions:
+        devices = catalog.list_devices(conn)
+        online = [d for d in devices if d["enabled"] and d["device_online"]]
+        result["devices"] = {
+            "online": len(online), "enabled": sum(d["enabled"] for d in devices),
+            "busy": sum(d["device_id"] in owners for d in online),
+            "used": sum(owners.get(d["device_id"], 0) for d in online),
+            "capacity": sum(d["max_concurrency"] for d in online),
+        }
+
+
+@router.get("/stats")
+def admin_stats(request: Request, response: Response, principal: dict = Depends(require_perm("dashboard:read"))):
     db = _db(request)
     with db.lock:
-        return store.stats(db.conn)
+        result = store.stats(db.conn)
+        result["hourly"] = _hourly_results(db.conn)
+        _overview_load(db.conn, result, principal)
+    # 本地计数不能当作旧网关总数，也不应在每次任务推送时请求远端渠道列表。
+    result["channel_source"] = "legacy" if _legacy_product_url() else "local"
+    response.headers["Cache-Control"] = "no-store"
+    return result
 
 
 @router.get("/apps", dependencies=[Depends(require_perm("app:read"))])
@@ -133,11 +197,23 @@ def admin_list_jobs(request: Request):
     return {"items": [a["job_name"] for a in items]}
 
 
-@router.get("/devices", dependencies=[Depends(require_perm("device:read"))])
-def admin_list_devices(request: Request, enabled_only: bool = Query(False)):
+@router.get("/devices")
+def admin_list_devices(request: Request, enabled_only: bool = Query(False),
+                       principal: dict = Depends(require_perm("device:read"))):
     db = _db(request)
     with db.lock:
-        return {"items": catalog.list_devices(db.conn, enabled_only=bool(enabled_only))}
+        items = catalog.list_devices(db.conn, enabled_only=bool(enabled_only))
+        # 按实际执行设备一次归集占用，只有设备权限时只返回数量。
+        details = principal.get("auth_type") != "jwt" or "dispatch:read" in (principal.get("permissions") or [])
+        active = {}
+        for row in db.conn.execute("SELECT consumer, task_id, job FROM dispatch_tasks WHERE status=?", (STATUS_RUNNING,)):
+            active.setdefault(row["consumer"], []).append({"task_id": row["task_id"], "job": row["job"]})
+        for item in items:
+            runs = active.get(item["device_id"], [])
+            item["active_count"] = len(runs)
+            if details:
+                item["running_tasks"] = runs
+        return {"items": items}
 
 
 @router.post("/devices/{device_id}/remote-desktop")
@@ -183,6 +259,7 @@ def admin_create_device(request: Request, body: AdminCreateDevice):
                 db.conn,
                 device_id=body.device_id,
                 display_name=body.display_name,
+                max_concurrency=body.max_concurrency or 3,
                 ip_address=body.ip_address or "",
                 mesh_node_id=body.mesh_node_id or "",
                 note=body.note,
@@ -204,6 +281,7 @@ def admin_update_device(
             db.conn,
             device_id,
             display_name=body.display_name,
+            max_concurrency=body.max_concurrency,
             ip_address=body.ip_address,
             mesh_node_id=body.mesh_node_id,
             note=body.note,
@@ -358,12 +436,20 @@ def admin_delete_account(request: Request, account_id: int):
         db.conn.commit()
     return {"ok": True, "id": account_id}
 
+def _legacy_product_url():
+    """总览和渠道列表按相同规则识别来源，环境变量显式留空时使用本地队列。"""
+    if "TASKHUB_LEGACY_BASE_URL" in os.environ:
+        return os.environ["TASKHUB_LEGACY_BASE_URL"].strip()
+    config = dotenv_values(Path(__file__).resolve().parents[3] / ".env")
+    return (config.get("TASKHUB_LEGACY_BASE_URL") or "").strip()
+
+
 def _legacy_product_client():
     """读取旧网关专用配置，凭据只用于服务端查询。"""
-    config = dotenv_values(Path(__file__).resolve().parents[3] / ".env")
-    legacy_url = os.getenv("TASKHUB_LEGACY_BASE_URL", config.get("TASKHUB_LEGACY_BASE_URL") or "").strip()
+    legacy_url = _legacy_product_url()
     if not legacy_url:
         return None
+    config = dotenv_values(Path(__file__).resolve().parents[3] / ".env")
     token = os.getenv("TASKHUB_LEGACY_TOKEN", config.get("TASKHUB_LEGACY_TOKEN") or "").strip()
     if not token:
         raise HTTPException(503, "未配置旧队列网关口令，请设置 TASKHUB_LEGACY_TOKEN；Docker 部署也可沿用 GATEWAY_TOKEN")
@@ -459,8 +545,6 @@ def _create_prepare_then_publish(
     payload: dict,
     shop_key: str = "",
     account_name: str = "",
-    device_id: str = "",
-    device_ids: list | None = None,
     priority: int = 0,
 ):
     """创建 ``feishu_prepare_product``，并把上架应用挂进 ``_downstream_config``。
@@ -475,8 +559,8 @@ def _create_prepare_then_publish(
         env_packages=list(app.get("env_packages") or [platform]),
         shop_key=shop_key or "",
         account_name=account_name or "",
-        device_id=device_id or "",
-        device_ids=device_ids,
+        # 渠道复制和导入都没有手选设备。仅传账号，让准备和上架各自在领取时读取绑定。
+        assign_device=False,
         priority=priority,
     )
 
@@ -580,7 +664,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
             enabled_accounts = [
                 account for account in accounts if account["enabled"]
             ]
-            # 只有唯一启用账号带有绑定时才自动指定；多个设备由该账号的领取规则筛选。
+            # 仅固定唯一启用的账号，账号的登录设备可能在排队期间更换。
             account = (
                 enabled_accounts[0]
                 if registered
@@ -588,11 +672,7 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                 and len(enabled_accounts) == 1
                 else None
             )
-            login_devices = account["login_device_ids"] if account else []
-            account_name = (
-                account["account_name"] if account and (login_devices or platform == "pdd") else ""
-            )
-            run_device = login_devices[0] if len(login_devices) == 1 else ""
+            account_name = account["account_name"] if account else ""
             shop_info = {
                 "shop_key": registered["shop_key"] if registered else None,
                 "name": shop,
@@ -650,7 +730,6 @@ def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
                         else ""
                     ),
                     account_name=account_name,
-                    device_id=run_device,
                 )
             else:
                 payload = {
@@ -784,11 +863,7 @@ def admin_import_product(request: Request, body: AdminImportProduct):
                 and len(enabled_accounts) == 1
                 else None
             )
-            login_devices = account["login_device_ids"] if account else []
-            account_name = (
-                account["account_name"] if account and (login_devices or platform == "pdd") else ""
-            )
-            run_device = login_devices[0] if len(login_devices) == 1 else ""
+            account_name = account["account_name"] if account else ""
             shop_info = {
                 "shop_key": registered["shop_key"] if registered else None,
                 "name": item_shop,
@@ -831,7 +906,6 @@ def admin_import_product(request: Request, body: AdminImportProduct):
                     else ""
                 ),
                 account_name=account_name,
-                device_id=run_device,
             )
             # 在同一事务标记来源，创建失败时两边一并回滚。
             conn.execute(
@@ -885,9 +959,10 @@ def admin_requeue_product(request: Request, task_id: str):
 def admin_list_dispatch(
     request: Request,
     response: Response,
-    device_id: str | None = None,
-    status: str | None = None,
-    job: str | None = None,
+    # FastAPI 通过 Query 读取同名参数，旧版单值 URL 仍按一个选项处理。
+    device_id: list[str] | None = Query(None),
+    status: list[str] | None = Query(None),
+    job: list[str] | None = Query(None),
     q: str | None = None,
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
@@ -1212,16 +1287,18 @@ def admin_queue_info(request: Request, task_id: str, response: Response):
         state = managed_update.read(conn)
         app = conn.execute("SELECT max_concurrency FROM apps WHERE job_name=?", (task["job"],)).fetchone()
         browser = task["job"] in store._BROWSER_JOBS
-        limit = 1 if browser or not app else app["max_concurrency"]
+        limit = app["max_concurrency"] if app else 1
+        # 全局额度不能按设备重新计算，否则其他机器占满时诊断仍显示可领。
+        used = sum(r["job"] == task["job"] for group in active.values() for r in group)
         now = store._now()
         result = []
         for did in candidates:
             device = devices.get(did)
             runs = active.get(did, [])
             browsers = [r for r in runs if r["job"] in store._BROWSER_JOBS]
-            used = len(browsers) if browser else sum(r["job"] == task["job"] for r in runs)
             # 浏览器共用一个位置，普通应用同时受各自上限和整机八个普通位置限制。
-            free = max(0, min(limit - used, 1 if browser else 8 - len(runs) + len(browsers)))
+            remaining = (device["max_concurrency"] if device else 3) - len(runs)
+            free = max(0, min(remaining, limit - used, 1 - len(browsers) if browser else 8 - len(runs) + len(browsers)))
             pause_reason = managed_update._pause_reason(state, did)
             if task["job"] in ("legacy_channel_copy", "doudian_prepare_feishu"):
                 reason = "旧任务不可领取，请补齐配置后重新创建"
@@ -1231,8 +1308,14 @@ def admin_queue_info(request: Request, task_id: str, response: Response):
                 reason = pause_reason
             elif allowed and (not device or not device["enabled"]):
                 reason = "账号绑定的设备未登记或已禁用"
+            elif remaining <= 0:
+                reason = "设备并发已满"
+            elif browser and browsers:
+                reason = "浏览器被占用"
+            elif used >= limit:
+                reason = f"应用全局并发已满（{used}/{limit}）"
             elif not free:
-                reason = "浏览器被占用" if browser else ("应用并发已满" if used >= limit else "普通任务名额已满")
+                reason = "普通任务名额已满"
             elif not device or not device["device_online"]:
                 reason = "未收到近期设备心跳，请检查 Worker"
             else:

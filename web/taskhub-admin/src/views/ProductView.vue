@@ -111,7 +111,7 @@
 <script setup>
 defineOptions({ name: 'ProductView' })
 
-import { computed, onActivated, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, reactive, ref, watch } from 'vue'
 import { hasPerm, isLoggedIn } from '../auth'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -257,34 +257,29 @@ async function onRequeue(row) {
   }
 }
 
-function applyRouteStatus(status) {
-  const next = String(status || '').trim()
-  // 仅在有 ?status= 时对齐筛选；无 query 不强制清空用户自己的筛选。
-  if (!next || next === filter.status) return false
-  filter.status = next
+function applyRouteFilters() {
+  const { from, channel, shop, status } = route.query
+  if (from === 'overview') {
+    // 总览带过来的条件是完整的，不能再叠加上次缓存的店铺或渠道。
+    Object.assign(filter, { channel: String(channel || ''), shop: String(shop || ''), status: String(status || '') })
+    return true
+  }
+  if (!status || status === filter.status) return false
+  filter.status = String(status)
   return true
 }
 
 let activated = false
-onMounted(() => {
-  void loadDirectory()
-  applyRouteStatus(route.query.status)
-  void load()
-})
-
 onActivated(() => {
-  // 从店铺管理返回时刷新目录，首次激活沿用挂载时的请求。
-  if (activated) void loadDirectory()
+  void loadDirectory()
+  if (applyRouteFilters() || !activated) void load()
   activated = true
-  if (applyRouteStatus(route.query.status)) void load()
 })
 
 watch(
-  () => (route.name === 'product' ? String(route.query.status || '').trim() : null),
-  (status, previous) => {
-    // 首次回调交给 onMounted/onActivated；这里只处理同页 query.status 变化。
-    if (status === null || previous === undefined || status === previous) return
-    if (applyRouteStatus(status)) void load()
+  () => (route.name === 'product' ? route.fullPath : null),
+  (path, previous) => {
+    if (path && previous && applyRouteFilters()) void load()
   },
 )
 </script>

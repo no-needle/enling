@@ -468,15 +468,26 @@ def _enrich_payload_shop_credentials(
             if key not in src:
                 continue
             new_val = src[key]
-            # 密码：库里有明文则覆盖空快照；其它字段仅缺省时补齐。
+            # 账号改绑或解绑后，Worker 也必须收到最新设备列表，空数组表示已解除限制。
+            # 密码只覆盖空快照，避免改变本次任务明确提供的登录信息。
             if key == "password":
                 if str(new_val or "").strip() and not str(acc.get("password") or "").strip():
                     acc["password"] = new_val
                     changed = True
+            elif key == "login_device_ids" and acc.get(key) != new_val:
+                acc[key] = new_val
+                changed = True
             elif key not in acc or acc.get(key) in (None, ""):
                 acc[key] = new_val
                 changed = True
     return changed
+
+
+def _publish_account_name(payload, shop):
+    """优先按任务指定的账号分配设备，仅在启用账号唯一时自动选择。"""
+    name = str(payload.get("account_name") or payload.get("子账号") or "").strip()
+    enabled = [a["account_name"] for a in (shop or {}).get("accounts") or [] if a.get("enabled")]
+    return name or (enabled[0] if len(enabled) == 1 else "")
 
 
 def create_dispatch_task(
@@ -499,7 +510,7 @@ def create_dispatch_task(
 ) -> dict[str, Any]:
     """创建调度任务。
 
-    :param assign_device: True 必须指定 device_id；False/空 device 表示任意设备可领。
+    :param assign_device: True 必须指定设备；False 表示不手动指定，仍继承账号绑定。
     :param shop_key / account_name: 可选，写入任务并注入 payload 店铺字段。
     :param priority: 越大越先被 take。
     :param schedule_type: immediate | once_at | cron
@@ -516,8 +527,6 @@ def create_dispatch_task(
         candidates = []
     if assign_device is True and not candidates:
         raise ValueError("请至少指定一台运行设备")
-    did = candidates[0] if len(candidates) == 1 else ""
-    multi_devices = candidates if len(candidates) > 1 else []
     sk = (shop_key or "").strip()
     an = (account_name or "").strip()
     expire_iso = resolve_expires_at(
@@ -536,8 +545,6 @@ def create_dispatch_task(
             registered = _match_channel_shop(catalog.list_shops(conn), name, "天猫")
             if registered and registered["enabled"]:
                 sk = registered["shop_key"]
-    # 未指定时保存空数组，领取后由消费者信息补齐。
-    body["run_device_id"] = candidates
     if sk:
         # 注入任务时带上平台密码，供 Worker 账号密码登录；管理端列表仍脱敏。
         shop = catalog.get_shop_by_key(conn, sk, include_account_password=True)
@@ -547,6 +554,9 @@ def create_dispatch_task(
         body.setdefault("销售店铺", shop["name"])
         if shop.get("channel"):
             body.setdefault("销售渠道", shop["channel"])
+        # 只选店铺时，单一启用账号可确定登录身份。多账号不能随意挑第一条。
+        if not an and job in {"doudian_publish", "tmall_publish", "pdd_publish"}:
+            an = _publish_account_name(body, shop)
         if an:
             names = {a["account_name"] for a in shop.get("accounts") or []}
             enabled = {
@@ -570,6 +580,10 @@ def create_dispatch_task(
     elif an:
         raise ValueError("指定账号时必须同时选择店铺")
 
+    # 这里仅保存手动约束。账号设备由列表和领取查询实时读取，避免改绑时新旧名单互相排斥。
+    did = candidates[0] if len(candidates) == 1 else ""
+    multi_devices = candidates if len(candidates) > 1 else []
+    body["run_device_id"] = candidates
     status, next_run = resolve_initial_schedule(schedule_type, schedule_expr)
     kind = (schedule_type or "immediate").strip().lower()
     if kind in ("immediate", "now", "立即"):
@@ -645,6 +659,15 @@ def create_feishu_preparation(
         for key in ("schedule_type", "schedule_expr", "expires_at", "expire_in_sec", "expire_preset")
         if key in downstream
     }
+    # 准备节点只接收商品引用，需提前从原始参数确定账号并留给下游。
+    # 固定身份但不复制设备快照，让下游创建时重新检查最新绑定。
+    if downstream.get("shop_key") and not str(downstream.get("account_name") or "").strip():
+        from . import catalog
+
+        shop = catalog.get_shop_by_key(conn, downstream["shop_key"].strip())
+        account = _publish_account_name(payload, shop)
+        if account:
+            downstream["account_name"] = account
     routing = {
         key: downstream[key]
         for key in ("device_id", "device_ids", "assign_device", "shop_key", "account_name")
@@ -678,11 +701,20 @@ def create_feishu_preparation(
     )
 
 
-# 任务保存调度状态，批次保存实际执行时间。用任务 ID 找最新一次领取，避免把等待时间算进耗时。
+# 任务只保存手动约束。店铺键、店内账号名都有唯一索引，关联当前绑定不会重复计算任务条数。
+# 运行批次单独记录实际执行者，后续改绑不会改写历史执行设备。
 _DISPATCH_WITH_TIMING = f"""
     SELECT t.*, run.started_at AS started_at, run.finished_at AS finished_at,
+           COALESCE(route_account.login_device_ids_json, t.device_ids_json) AS route_ids_json,
+           CASE WHEN t.status = '执行中' THEN t.consumer
+                WHEN t.status IN ('成功', '失败', '已跳过', '计划中', '等待重试') THEN COALESCE(run.device_id, '')
+                ELSE '' END AS executed_device_id,
            MAX(0, run.finished_at - run.started_at) AS duration_sec
     FROM dispatch_tasks AS t
+    LEFT JOIN shops AS route_shop ON t.device_id = '' AND t.device_ids_json = '[]'
+        AND t.account_name != '' AND route_shop.shop_key = t.shop_key
+    LEFT JOIN shop_accounts AS route_account ON route_account.shop_id = route_shop.id
+        AND route_account.account_name = t.account_name
     LEFT JOIN dispatch_log_runs AS run ON run.id = (
         SELECT id FROM dispatch_log_runs
         WHERE task_id = t.task_id
@@ -717,7 +749,10 @@ def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
         pkgs = []
     did = (d.get("device_id") or "").strip()
     # 旧任务也统一展示运行设备。租约回收会清空 consumer，避免留下过期路由。
-    devices = json.loads(d.get("device_ids_json") or "[]") or ([did] if did else [])
+    devices = json.loads(d.get("route_ids_json") or "[]") or ([did] if did else [])
+    # 兼容只读 device_id 的旧客户端，单台候选设备仍按原格式返回，不写回调度约束。
+    if len(devices) == 1:
+        did = devices[0]
     consumer = (d.get("consumer") or "").strip()
     payload["run_device_id"] = devices or ([consumer] if consumer else [])
     if payload.get("prepared_upstream_task_id"):
@@ -737,6 +772,8 @@ def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
         "task_id": d["task_id"],
         "device_id": did,
         "device_ids": devices,
+        # 实际执行设备来自运行记录，不回填调度约束，重跑时仍可由其他设备领取。
+        "executed_device_id": d.get("executed_device_id") or "",
         "assign_device": bool(devices),
         "job": d["job"],
         "payload": payload,
@@ -1018,25 +1055,31 @@ def _json_has_device(conn, column: str, device_sql: str = "?") -> str:
 _BROWSER_JOBS = ("doudian_publish", "tmall_publish", "pdd_publish")
 
 
-def _saturated_jobs(conn, device_id: str) -> tuple[list[str], bool]:
-    """在领取事务内按 consumer 计数，未确认取消的任务仍占用名额。"""
+def _saturated_jobs(conn, device_id: str) -> tuple[list[str], bool, bool]:
+    """在同一个领单事务内分别统计全局应用占用和当前设备占用，取消未完成仍计数。"""
     rows = conn.execute(
-        """SELECT t.job, COUNT(*) AS active_count, COALESCE(MAX(a.max_concurrency), 1) AS capacity
+        """SELECT t.job, COUNT(*) AS active_count, COALESCE(MAX(a.max_concurrency), 1) AS capacity,
+                  SUM(CASE WHEN t.consumer = ? THEN 1 ELSE 0 END) AS local_count
            FROM dispatch_tasks t LEFT JOIN apps a ON a.job_name = t.job
-           WHERE t.status = ? AND t.consumer = ? GROUP BY t.job""",
-        (STATUS_RUNNING, device_id),
-    )
+           WHERE t.status = ? GROUP BY t.job""",
+        (device_id, STATUS_RUNNING),
+    ).fetchall()
     blocked = set()
     ordinary = 0
     for item in rows:
+        # 同一应用的名额由所有设备共享，浏览器互斥只影响正在使用它的机器。
+        if item["active_count"] >= item["capacity"]:
+            blocked.add(item["job"])
         if item["job"] in _BROWSER_JOBS:
-            blocked.update(_BROWSER_JOBS)
+            if item["local_count"]:
+                blocked.update(_BROWSER_JOBS)
         else:
-            ordinary += item["active_count"]
-            if item["active_count"] >= item["capacity"]:
-                blocked.add(item["job"])
+            ordinary += item["local_count"]
     # 多种普通应用合计也只能用八个位置，最后一个位置保留给浏览器。
-    return sorted(blocked), ordinary >= 8
+    # 在领单事务内统计所有应用，调低上限只暂停新领取，不影响正在续租的任务。
+    device = conn.execute("SELECT max_concurrency FROM devices WHERE device_id=?", (device_id,)).fetchone()
+    capacity = device["max_concurrency"] if device else 3
+    return sorted(blocked), ordinary >= 8, sum(row["local_count"] for row in rows) >= capacity
 
 
 def take_dispatch_task(
@@ -1065,7 +1108,10 @@ def take_dispatch_task(
         # 写事务只保护单条任务的领取，任务实际执行在 Worker 上，不占用数据库锁。
         # 争用时换下一条，最多试若干次
         # 在排序和 LIMIT 之前跳过满额应用，让排在准备任务后面的上架任务也能被领取。
-        blocked, browser_only = _saturated_jobs(conn, did)
+        blocked, browser_only, full = _saturated_jobs(conn, did)
+        if full:
+            conn.commit()
+            return None
         available = "AND job NOT IN (" + ",".join("?" for _ in blocked) + ")" if blocked else ""
         if browser_only:
             available += " AND job IN (" + ",".join("?" for _ in _BROWSER_JOBS) + ")"
@@ -1396,38 +1442,57 @@ def ack_dispatch_task(
         raise
 
 
+def _filter_values(value: str | list[str] | None) -> list[str]:
+    """旧调用传单个值，多选框用重复的查询参数，清空选择后不限制该列。"""
+    values = [value] if isinstance(value, str) else value or []
+    return list(dict.fromkeys(item.strip() for item in values if item.strip()))
+
+
 def list_dispatch_tasks(
     conn: sqlite3.Connection,
     *,
-    device_id: str | None = None,
-    status: str | None = None,
-    job: str | None = None,
+    device_id: str | list[str] | None = None,
+    status: str | list[str] | None = None,
+    job: str | list[str] | None = None,
     q: str | None = None,
     limit: int = 200,
     offset: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     clauses: list[str] = []
     args: list[Any] = []
-    if device_id:
-        clauses.append(f"(device_id = ? OR {_json_has_device(conn, 'device_ids_json')})")
-        args.extend([device_id.strip(), device_id.strip()])
-    if status:
-        clauses.append("(CASE WHEN status = '执行中' AND error = 'cancel_requested' THEN '取消中' WHEN status = '执行中' AND error = 'restart_requested' THEN '重启中' ELSE status END) = ?")
-        args.append(status.strip())
-    if job:
-        clauses.append("job = ?")
-        args.append(job.strip())
+    devices = _filter_values(device_id)
+    if devices:
+        # 设备可能是单个指定值、候选列表或实际领取设备。判断交集而不展开主表，避免重复计数。
+        marks = ",".join("?" for _ in devices)
+        if getattr(conn, "dialect", "") == "mysql":
+            overlap = "JSON_OVERLAPS(route_ids_json, ?)"
+            args.append(json.dumps(devices, ensure_ascii=False))
+        else:
+            overlap = f"EXISTS (SELECT 1 FROM json_each(route_ids_json) WHERE value IN ({marks}))"
+            args.extend(devices)
+        clauses.append(f"({overlap} OR device_id IN ({marks}) OR executed_device_id IN ({marks}))")
+        args.extend(devices * 2)
+    # 同列的选项用 IN 取并集，不同列通过下面的 AND 一起生效。
+    state = ("CASE WHEN status = '执行中' AND error = 'cancel_requested' THEN '取消中' "
+             "WHEN status = '执行中' AND error = 'restart_requested' THEN '重启中' ELSE status END")
+    for column, values in ((state, _filter_values(status)), ("job", _filter_values(job))):
+        if values:
+            marks = ",".join("?" for _ in values)
+            clauses.append(f"({column}) IN ({marks})")
+            args.extend(values)
     if q and q.strip():
-        like = f"%{q.strip()}%"
-        clauses.append(
-            "(LOWER(task_id) LIKE LOWER(?) OR LOWER(job) LIKE LOWER(?) "
-            "OR LOWER(device_id) LIKE LOWER(?) OR LOWER(error) LIKE LOWER(?))"
-        )
-        args.extend([like, like, like, like])
+        # 准备任务的记录 ID 在 source，下游可能在 task_param 或更深层。
+        # SQLite 和 MySQL 都支持 INSTR，直接查完整参数，并将 % 和下划线视为普通字符。
+        fields = ("task_id", "job", "device_id", "executed_device_id", "error", "payload_json")
+        clauses.append("(" + " OR ".join(
+            f"INSTR(LOWER({field}), LOWER(?)) > 0" for field in fields
+        ) + ")")
+        args.extend([q.strip()] * len(fields))
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    # 总数和分页复用同一组筛选条件。计数不需要查询任务运行计时。
+    # 只有按设备或关键词查找时，计数才需要关联最近一次执行记录。
+    source = f"({_DISPATCH_WITH_TIMING}) AS task_rows" if devices or (q and q.strip()) else "dispatch_tasks"
     total = conn.execute(
-        f"SELECT COUNT(*) AS total FROM dispatch_tasks{where}", args
+        f"SELECT COUNT(*) AS total FROM {source}{where}", args
     ).fetchone()["total"]
     rows = conn.execute(
         f"SELECT * FROM ({_DISPATCH_WITH_TIMING}) AS task_rows{where} ORDER BY id DESC LIMIT ? OFFSET ?",
@@ -1788,7 +1853,7 @@ def create_app(
             (description or "").strip(),
             json.dumps(pkgs, ensure_ascii=False),
             json.dumps(default_payload or {}, ensure_ascii=False),
-            1 if name in _BROWSER_JOBS else max_concurrency,
+            max_concurrency,
             1 if enabled else 0,
             now,
             now,
@@ -1845,7 +1910,7 @@ def update_app(
             desc,
             json.dumps(pkgs, ensure_ascii=False),
             json.dumps(payload, ensure_ascii=False),
-            1 if cur["job_name"] in _BROWSER_JOBS else (max_concurrency or cur["max_concurrency"]),
+            max_concurrency or cur["max_concurrency"],
             1 if en else 0,
             now,
             (job_name or "").strip(),

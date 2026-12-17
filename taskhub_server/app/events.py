@@ -41,7 +41,7 @@ _TASK_CHANGE_TYPES = {"task_created", "task_updated", "task_deleted"}
 _REDIS_TYPES = _TASK_CHANGE_TYPES | {"task_batch", "task_resync", "queue_changed"}
 # 对齐管理端任务表的状态字段。业务参数、错误正文和日志可包含账号密码或令牌。
 _WS_TASK_FIELDS = (
-    "task_id", "status", "job", "device_id", "device_ids", "assign_device", "consumer", "priority",
+    "task_id", "status", "job", "device_id", "device_ids", "executed_device_id", "assign_device", "consumer", "priority",
     "schedule_type", "schedule_expr", "next_run_at", "expires_at",
     "started_at", "finished_at", "duration_sec", "created_at", "updated_at",
 )

@@ -80,7 +80,7 @@ class AdminCreateDispatch(BaseModel):
     - ``job``：须对应已启用的「应用」``job_name``
     - ``schedule_type``：immediate / once_at / cron
     - ``schedule_expr``：once_at 为 ISO 时间；cron 为 5 段表达式
-    - ``assign_device``：是否指定设备；False 时任意 Worker 可领
+    - ``assign_device``：是否手动指定设备；False 时仍遵守账号的登录设备限制
     - ``priority``：越大越优先
     - ``payload``：任务参数（原样交给 run_job）
     """
@@ -173,6 +173,8 @@ class AdminBatchDispatch(BaseModel):
 class _DeviceAddressBody(BaseModel):
     """统一校验新增和编辑设备时提交的地址。"""
 
+    # 本机监护池最多容纳八个普通任务和一个浏览器任务。
+    max_concurrency: int | None = Field(default=None, ge=1, le=9, strict=True)
     ip_address: str | None = None
     mesh_node_id: str | None = Field(default=None, max_length=256)
 

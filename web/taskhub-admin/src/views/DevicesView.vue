@@ -1,34 +1,43 @@
 <template>
-  <div>
-    <!-- 工具栏用 div，避免「更新并重启」弹层挂在 el-form 里被当成表单项布局 -->
-    <div class="toolbar">
-      <el-button type="success" @click="openCreate">添加设备</el-button>
-      <el-button @click="load">刷新</el-button>
-      <el-input v-model="search" clearable class="list-search"
-        aria-label="搜索设备" placeholder="搜索设备编号、名称、IP 或备注" />
-      <ManagedUpdateDialog v-if="hasPerm('user:admin') && hasPerm('role:admin')" :devices="rows" />
-    </div>
-
-    <el-radio-group v-model="deviceView" @change="refreshSnapshots">
-      <el-radio-button value="list">列表</el-radio-button>
-      <el-radio-button value="cards">卡片</el-radio-button>
-    </el-radio-group>
-    <div v-if="deviceView === 'cards'" class="device-cards">
-      <el-empty v-if="!pageRows.length && !loading" description="没有符合条件的设备" />
-      <el-card v-for="row in pageRows" :key="row.device_id">
-        <button class="device-snapshot" type="button" :disabled="!canPreview(row)" @click="openDesktop(row)">
-          <img v-if="snapshots[row.device_id]" :src="snapshots[row.device_id]" alt="远程桌面快照">
-          <span v-else>{{ canPreview(row) ? '等待桌面快照' : '远程桌面不可用' }}</span>
-        </button>
-        <p>{{ row.display_name || row.device_id }} · {{ row.device_online ? '在线' : '离线' }}</p>
-        <el-button size="small" @click="openEdit(row)">编辑</el-button>
-      </el-card>
-    </div>
-    <iframe v-if="snapshotUrl" ref="snapshotFrame" :src="snapshotUrl" class="snapshot-capture"
-      title="获取设备快照" tabindex="-1" aria-hidden="true" referrerpolicy="no-referrer" @load="requestSnapshot" />
-    <el-table v-if="deviceView === 'list'" :data="pageRows" v-loading="loading" border stripe>
-      <el-table-column type="index" :index="offset + 1" label="序号" width="70" align="center" />
+  <div class="management-page">
+    <CatalogGrid title="设备" :rows="rows" :loading="loading" row-key="device_id"
+      :search-fields="['device_id', 'display_name', 'ip_address', 'note']"
+      :selectors="deviceFilters" placeholder="搜索设备编号、名称、IP 或备注"
+      @page-rows="pageRows = $event">
+      <template #actions>
+        <el-radio-group v-model="deviceView" @change="refreshSnapshots">
+          <el-radio-button value="list">列表</el-radio-button>
+          <el-radio-button value="cards">卡片</el-radio-button>
+        </el-radio-group>
+        <el-button type="success" @click="openCreate">添加设备</el-button>
+        <el-button @click="load">刷新</el-button>
+        <ManagedUpdateDialog v-if="hasPerm('user:admin') && hasPerm('role:admin')" :devices="rows" />
+      </template>
+      <template v-if="deviceView === 'cards'" #cards="{ rows: cards }">
+        <div class="device-cards" v-loading="loading">
+          <el-empty v-if="!cards.length && !loading" description="没有符合条件的设备" />
+          <el-card v-for="row in cards" :key="row.device_id">
+            <button class="device-snapshot" type="button" :disabled="!canPreview(row)" @click="openDesktop(row)">
+              <img v-if="snapshots[row.device_id]" :src="snapshots[row.device_id]" alt="远程桌面快照">
+              <span v-else>{{ canPreview(row) ? '等待桌面快照' : '远程桌面不可用' }}</span>
+            </button>
+            <p>{{ row.display_name || row.device_id }} · {{ row.device_online ? '在线' : '离线' }}</p>
+            <el-button link type="primary" :disabled="!row.running_tasks" @click="activeDevice = row.device_id">
+              并发占用 {{ row.active_count ?? 0 }}/{{ row.max_concurrency ?? 3 }}
+            </el-button>
+            <el-button size="small" @click="openEdit(row)">编辑</el-button>
+          </el-card>
+        </div>
+      </template>
       <el-table-column prop="device_id" label="device_id" min-width="120" />
+      <el-table-column label="并发占用" width="100" align="center">
+        <template #default="{ row }">
+          <el-button link :type="row.active_count >= row.max_concurrency ? 'warning' : 'primary'"
+            :disabled="!row.running_tasks" @click="activeDevice = row.device_id">
+            {{ row.active_count ?? 0 }}/{{ row.max_concurrency ?? 3 }}
+          </el-button>
+        </template>
+      </el-table-column>
       <el-table-column prop="display_name" label="显示名" width="140" />
       <el-table-column label="设备 IP" min-width="150" show-overflow-tooltip>
         <template #default="{ row }">{{ row.ip_address || '—' }}</template>
@@ -72,9 +81,9 @@
           <el-button size="small" type="danger" @click="onDelete(row)">删除</el-button>
         </template>
       </el-table-column>
-    </el-table>
-    <el-pagination class="list-pagination" v-model:current-page="page" v-model:page-size="pageSize"
-      :total="filteredRows.length" :page-sizes="[10, 20, 50, 100]" layout="total, sizes, prev, pager, next" />
+    </CatalogGrid>
+    <iframe v-if="snapshotUrl" ref="snapshotFrame" :src="snapshotUrl" class="snapshot-capture"
+      title="获取设备快照" tabindex="-1" aria-hidden="true" referrerpolicy="no-referrer" @load="requestSnapshot" />
 
     <el-dialog v-model="desktopVisible" :title="desktopTitle" :width="desktopLayout.width" top="3vh" destroy-on-close
       @close="closeDesktop">
@@ -98,8 +107,18 @@
       </div>
     </el-dialog>
 
+    <el-dialog :model-value="!!activeDevice" @close="activeDevice = ''" :title="activeDevice + ' · 正在执行的任务'" width="520px">
+      <el-table :data="runningTasks" empty-text="当前没有运行中的任务">
+        <el-table-column prop="task_id" label="任务 ID" />
+        <el-table-column prop="job" label="应用" />
+      </el-table>
+    </el-dialog>
     <el-dialog v-model="show" :title="editing ? '编辑设备' : '添加设备'" width="480px" destroy-on-close>
       <el-form label-width="100px">
+        <el-form-item label="最大并发数" required>
+          <el-input-number v-model="form.max_concurrency" :min="1" :max="9" :precision="0" />
+          <small>所有应用合计，调低后不打断已领取的任务。</small>
+        </el-form-item>
         <el-form-item label="device_id" required>
           <el-input v-model="form.device_id" :disabled="editing" placeholder="waai004" />
         </el-form-item>
@@ -136,6 +155,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { createDevice, deleteDevice, listDevices, openDeviceDesktop, updateDevice } from '../api'
 import { formatDateTime } from '../utils/datetime'
 import { hasPerm } from '../auth'
+import CatalogGrid from '../components/CatalogGrid.vue'
 import ManagedUpdateDialog from './ManagedUpdateDialog.vue'
 
 const loading = ref(false)
@@ -143,22 +163,15 @@ const saving = ref(false)
 const show = ref(false)
 const editing = ref(false)
 const rows = ref([])
-const search = ref('')
-const page = ref(1)
-const pageSize = ref(20)
-const filteredRows = computed(() => {
-  const keyword = search.value.trim().toLowerCase()
-  return rows.value.filter((row) =>
-    [row.device_id, row.display_name, row.ip_address, row.note]
-      .some((value) => String(value ?? '').toLowerCase().includes(keyword)))
-})
-const offset = computed(() => (page.value - 1) * pageSize.value)
-const pageRows = computed(() => filteredRows.value.slice(offset.value, offset.value + pageSize.value))
-// 搜索和切换每页条数时回到第一页，删除末页数据后回到有效页。
-watch([search, pageSize], () => { page.value = 1 })
-watch(() => filteredRows.value.length, (total) => {
-  page.value = Math.min(page.value, Math.max(1, Math.ceil(total / pageSize.value)))
-})
+// 只保留设备编号，静默刷新列表后弹窗也能同步显示最新占用。
+const activeDevice = ref('')
+const runningTasks = computed(() => rows.value.find(row => row.device_id === activeDevice.value)?.running_tasks || [])
+const deviceFilters = [
+  { key: 'device_id', name: 'display_name', label: '设备' },
+  { key: 'device_online', label: '在线状态', options: [{ value: true, label: '在线' }, { value: false, label: '离线' }] },
+]
+const pageRows = ref([])
+const visibleIds = computed(() => JSON.stringify(pageRows.value.map(row => row.device_id)))
 const deviceView = ref('list')
 const snapshots = reactive(Object.create(null))
 const snapshotUrl = ref('')
@@ -195,12 +208,13 @@ async function refreshSnapshots() {
   }
   if (snapshotRunning) return
   snapshotRunning = true
+  const requestedIds = visibleIds.value
   try {
     for (const row of pageRows.value.filter(canPreview)) {
-      if (!shouldCapture()) break
+      if (!shouldCapture() || requestedIds !== visibleIds.value) break
       try {
         const url = await openDeviceDesktop(row.device_id, { preview: true })
-        if (!shouldCapture()) break
+        if (!shouldCapture() || requestedIds !== visibleIds.value) break
         const image = await new Promise((resolve) => {
           const timer = setTimeout(() => finishSnapshot?.(), 10000)
           finishSnapshot = (value) => {
@@ -218,8 +232,14 @@ async function refreshSnapshots() {
     }
   } finally {
     snapshotRunning = false
+    if (requestedIds !== visibleIds.value) void refreshSnapshots()
   }
 }
+// 只在当前页的设备集合变化时换一批快照，心跳刷新不重复签发桌面会话。
+watch(visibleIds, () => {
+  finishSnapshot?.()
+  void refreshSnapshots()
+})
 const desktopVisible = ref(false)
 const desktopLoading = ref(false)
 const desktopTitle = ref('')
@@ -249,6 +269,7 @@ let desktopRequest = 0
 let pollTimer = null
 const form = reactive({
   device_id: '',
+  max_concurrency: 3,
   display_name: '',
   ip_address: '',
   mesh_node_id: '',
@@ -259,6 +280,7 @@ const form = reactive({
 function openCreate() {
   editing.value = false
   form.device_id = ''
+  form.max_concurrency = 3
   form.display_name = ''
   form.ip_address = ''
   form.mesh_node_id = ''
@@ -270,6 +292,7 @@ function openCreate() {
 function openEdit(row) {
   editing.value = true
   form.device_id = row.device_id
+  form.max_concurrency = row.max_concurrency ?? 3
   form.display_name = row.display_name || ''
   form.ip_address = row.ip_address || ''
   form.mesh_node_id = row.mesh_node_id || ''
@@ -362,6 +385,10 @@ function updateViewport() {
 }
 
 async function onSave() {
+  if (!Number.isInteger(form.max_concurrency)) {
+    ElMessage.error('请填写最大并发数')
+    return
+  }
   if (!form.device_id.trim()) {
     ElMessage.error('请填写 device_id')
     return
@@ -371,6 +398,7 @@ async function onSave() {
     if (editing.value) {
       await updateDevice(form.device_id, {
         display_name: form.display_name,
+        max_concurrency: form.max_concurrency,
         ip_address: form.ip_address,
         mesh_node_id: form.mesh_node_id,
         note: form.note,
@@ -458,13 +486,12 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.list-search { width: min(100%, 280px); }
-.list-pagination { justify-content: flex-end; margin-top: 12px; flex-wrap: wrap; }
 .device-cards {
   display: grid;
+  min-height: 100%;
+  align-content: start;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
   gap: 12px;
-  margin-top: 12px;
 }
 .device-snapshot {
   display: grid;
@@ -514,13 +541,6 @@ onUnmounted(() => {
   display: block;
   width: 100%;
   border: 0;
-}
-.toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
 }
 .muted {
   font-size: 12px;

@@ -1,14 +1,13 @@
 <template>
-  <div>
-    <el-form :inline="true" class="toolbar">
-      <el-form-item>
+  <div class="management-page">
+    <CatalogGrid title="应用" :rows="rows" :loading="loading" row-key="job_name"
+      :search-fields="['job_name', 'display_name', 'description', 'env_packages']"
+      :selectors="[{ key: 'job_name', name: 'display_name', label: '应用' }]"
+      placeholder="搜索脚本、显示名、说明或环境包">
+      <template #actions>
         <el-button type="success" @click="openCreate">添加应用</el-button>
         <el-button @click="load">刷新</el-button>
-      </el-form-item>
-    </el-form>
-
-    <el-table :data="rows" v-loading="loading" border stripe>
-      <el-table-column type="index" label="序号" width="70" align="center" />
+      </template>
       <el-table-column prop="job_name" label="job_name（脚本）" min-width="140" />
       <el-table-column prop="display_name" label="显示名" width="140" />
       <el-table-column prop="description" label="说明" min-width="180" show-overflow-tooltip />
@@ -17,7 +16,7 @@
           {{ (row.env_packages || []).join(', ') }}
         </template>
       </el-table-column>
-      <el-table-column prop="max_concurrency" label="单设备并发上限" width="145" align="center" />
+      <el-table-column prop="max_concurrency" label="全局并发上限" width="145" align="center" />
       <el-table-column label="启用" width="80">
         <template #default="{ row }">
           <el-tag :type="row.enabled ? 'success' : 'info'" size="small">
@@ -31,7 +30,7 @@
           <el-button size="small" type="danger" @click="onDelete(row)">删除</el-button>
         </template>
       </el-table-column>
-    </el-table>
+    </CatalogGrid>
 
     <el-dialog
       v-model="showDialog"
@@ -62,12 +61,11 @@
         <el-form-item label="默认参数 JSON">
           <el-input v-model="form.payload_text" type="textarea" :rows="8" />
         </el-form-item>
-        <el-form-item label="单设备并发上限">
-          <el-input-number v-model="form.max_concurrency" :min="1" :max="8" :precision="0"
-            :disabled="browserJob" />
+        <el-form-item label="全局并发上限">
+          <el-input-number v-model="form.max_concurrency" :min="1" :max="8" :precision="0" />
           <div class="limit-help">{{ browserJob
-            ? '抖店、天猫、拼多多共用浏览器，同一设备最多运行一个上架任务。'
-            : '每台设备独立计数，范围 1–8。飞书准备可与上架同时运行，调低上限不会中断已领取的任务。' }}</div>
+            ? '所有设备共享该应用的名额。同一设备上三个平台合计最多执行一个上架任务。'
+            : '所有设备合计，范围 1–8。飞书准备可与上架同时运行，调低上限不会中断已领取的任务。' }}</div>
         </el-form-item>
         <el-form-item label="启用">
           <el-switch v-model="form.enabled" />
@@ -84,9 +82,10 @@
 <script setup>
 defineOptions({ name: 'AppsView' })
 
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { createApp, deleteApp, listApps, updateApp } from '../api'
+import CatalogGrid from '../components/CatalogGrid.vue'
 
 const loading = ref(false)
 const saving = ref(false)
@@ -105,7 +104,7 @@ const form = reactive({
 
 const browserJob = computed(() =>
   ['doudian_publish', 'tmall_publish', 'pdd_publish'].includes(form.job_name.trim()))
-watch(browserJob, (locked) => { if (locked) form.max_concurrency = 1 })
+
 
 function resetForm() {
   form.job_name = ''
@@ -166,7 +165,7 @@ async function onSave() {
       .map((x) => x.trim())
       .filter(Boolean),
     default_payload: payload,
-    max_concurrency: browserJob.value ? 1 : (form.max_concurrency || 1),
+    max_concurrency: form.max_concurrency || 1,
     enabled: !!form.enabled,
   }
   saving.value = true
@@ -205,10 +204,4 @@ onMounted(load)
 
 <style scoped>
 .limit-help { color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.6; margin-top: 6px; width: 100%; }
-</style>
-
-<style scoped>
-.toolbar {
-  margin-bottom: 8px;
-}
 </style>

@@ -4,11 +4,11 @@ import assert from 'node:assert/strict' // 严格比较行引用和任务顺序�
 import { registerHooks } from 'node:module' // 仅替换任务接口，保留真实 Vue 响应式行为。
 
 const pending = []
-globalThis.listForTest = () => new Promise((resolve, reject) => pending.push({ resolve, reject }))
+globalThis.listForTest = params => new Promise((resolve, reject) => pending.push({ params, resolve, reject }))
 const hooks = registerHooks({
   resolve(name, context, next) {
     if (name !== '../api') return next(name, context)
-    const source = 'export const listDispatch=globalThis.listForTest, connectTaskSocket=null, fetchDispatch=null, listApps=null'
+    const source = 'export const listDispatch=globalThis.listForTest, connectTaskSocket=()=>({}), fetchDispatch=null, listApps=async()=>[]'
     return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(source) }
   },
 })
@@ -16,10 +16,25 @@ const store = await import('../src/stores/dispatchList.js')
 hooks.deregister()
 delete globalThis.listForTest
 
+test('兼容旧的单值筛选，清空时不发送空参数，空数组不视为筛选条件', async () => {
+  const initial = store.loadPage(1, { job: 'alpha', device_id: 'A', status: '成功' })
+  const req = pending.shift()
+  req.resolve({ items: [], total: 0 })
+  await initial
+  assert.deepEqual(store.appliedFilter.job, ['alpha'])
+  assert.deepEqual(store.appliedFilter.status, ['成功'])
+  const cleared = store.resetFilters()
+  const reset = pending.shift()
+  reset.resolve({ items: [], total: 0 })
+  await cleared
+  assert.equal(store.hasActiveFilter.value, false)
+  assert.deepEqual([...reset.params.keys()], ['limit', 'offset'])
+})
+
 test('静默补查保留实时新增行，失败退避且恢复后清除提示', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const old = { task_id: 'a' }
-  const initial = store.loadPage(1)
+  const initial = store.enterPage({ from: 'overview' })
   pending.shift().resolve({ items: [old], total: 1 })
   await initial
   const original = store.rows.value[0]
@@ -58,4 +73,112 @@ test('领取推送先到时，迟到的入队响应不能覆盖同一毫秒内�
   pending.shift().resolve({ items: [stale], total: 1 })
   await refresh
   assert.equal(store.rows.value[0].status, '执行中')
+})
+
+test('按参数搜索时，简略推送保留命中行并由服务端确认新增行', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const initial = store.enterPage({ from: 'overview', q: 'recExample' })
+  pending.shift().resolve({ items: [{ task_id: 'a', payload: { source: { record_id: 'recExample' } } }], total: 1 })
+  await initial
+  store.applyWsEvent({ type: 'task_updated', partial: true, task: { task_id: 'a', status: '执行中' } })
+  store.applyWsEvent({ type: 'task_created', partial: true, task: { task_id: 'b' } })
+  assert.deepEqual(store.rows.value.map(row => row.task_id), ['a'])
+  assert.equal(store.rows.value[0].status, '执行中')
+  t.mock.timers.tick(250)
+  pending.shift().resolve({ items: [{ task_id: 'b' }, { task_id: 'a' }], total: 2 })
+  await Promise.resolve()
+  assert.equal(store.rows.value.length, 2)
+})
+
+test('关键词筛选忽略无关应用，离开页面后多次变更只在返回时补查一次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const initial = store.enterPage({ from: 'overview' })
+  pending.shift().resolve({ items: [], total: 0 })
+  await initial
+  Object.assign(store.filter, { q: 'recExample', job: ['alpha', 'beta'] })
+  const row = { task_id: 'a', job: 'alpha', status: '排队中' }
+  const search = store.loadPage(2, store.filter)
+  pending.shift().resolve({ items: [row], total: 51 })
+  await search
+  const unrelated = { type: 'task_updated', task: { task_id: 'c', job: 'other' } }
+  store.applyWsEvent(unrelated)
+  t.mock.timers.tick(300)
+  assert.equal(pending.length, 0)
+  store.leavePage()
+  store.applyWsEvent(unrelated)
+  const unmodified = store.enterPage()
+  t.mock.timers.tick(300)
+  assert.equal(pending.length, 0)
+  await unmodified
+
+  // 先安排一次刷新，再切走，验证已挂起的计时器也会收回。
+  store.applyWsEvent({ type: 'task_created', task: { task_id: 'b', job: 'beta' } })
+  store.leavePage()
+  for (const status of ['执行中', '失败']) {
+    store.applyWsEvent({ type: 'task_updated', partial: true, task: { ...row, status, has_error: status === '失败' } })
+    t.mock.timers.tick(300)
+  }
+  store.applyWsEvent({ type: 'task_resync' })
+  t.mock.timers.tick(5000)
+  assert.equal(pending.length, 0)
+  assert.equal(store.rows.value[0].status, '失败')
+  const resumed = store.enterPage()
+  assert.equal(store.loading.value, false)
+  assert.equal(pending.length, 1)
+  const req = pending.shift()
+  assert.equal(req.params.get('q'), 'recExample')
+  assert.deepEqual(req.params.getAll('job'), ['alpha', 'beta'])
+  assert.equal(req.params.get('offset'), '50')
+  req.resolve({ items: [{ ...row, status: '失败', error: '失败详情' }], total: 51 })
+  await resumed
+  assert.equal(store.rows.value[0].error, '失败详情')
+  t.mock.timers.tick(5000)
+  assert.equal(pending.length, 0)
+})
+
+test('多选使用重复参数，未提交的选择不会改变翻页和推送过滤', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const selection = { job: ['demo', 'a&b'], device_id: ['A', 'B'], status: ['排队中', '执行中'] }
+  const initial = store.loadPage(1, selection)
+  const first = pending.shift()
+  selection.job.pop()
+  first.resolve({ items: [], total: 75 })
+  await initial
+  const next = store.loadPage(2)
+  const req = pending.shift()
+  const row = { task_id: 'multi', job: 'a&b', device_ids: ['C', 'A'], status: '排队中' }
+  req.resolve({ items: [row], total: 75 })
+  await next
+  assert.equal(req.params.get('offset'), '50')
+  assert.deepEqual(req.params.getAll('job'), ['demo', 'a&b'])
+  assert.deepEqual(req.params.getAll('device_id'), ['A', 'B'])
+  assert.deepEqual(req.params.getAll('status'), ['排队中', '执行中'])
+  store.applyWsEvent({ type: 'task_updated', task: { ...row, status: '执行中', device_ids: [], executed_device_id: 'B' } })
+  assert.equal(store.rows.value[0].status, '执行中')
+  store.applyWsEvent({ type: 'task_updated', task: { ...row, status: '失败' } })
+  assert.deepEqual(store.rows.value, [])
+  // 主动查询覆盖刚触发的静默补查，避免本轮虚拟时钟关闭后留下未处理回调。
+  const reset = store.resetFilters()
+  pending.shift().resolve({ items: [], total: 0 })
+  await reset
+})
+
+test('总览入口只应用链接条件并从第一页查询，返回普通菜单保留用户多选', async () => {
+  const old = store.loadPage(2, { q: '旧关键词', device_id: ['X'] })
+  pending.shift().resolve({ items: [{ task_id: 'old' }], total: 70 })
+  await old
+  const overview = store.enterPage({ from: 'overview', job: 'demo', status: '失败' })
+  const req = pending.shift()
+  req.resolve({ items: [{ task_id: 'new' }], total: 1 })
+  await overview
+  assert.equal(req.params.get('offset'), '0')
+  assert.deepEqual({ ...store.filter }, { q: '', job: ['demo'], device_id: [], status: ['失败'] })
+  Object.assign(store.filter, { status: ['成功', '执行中'] })
+  const changed = store.load()
+  pending.shift().resolve({ items: [{ task_id: 'now' }], total: 1 })
+  await changed
+  store.leavePage()
+  await store.enterPage({})
+  assert.equal(pending.length, 0)
+  assert.deepEqual(store.filter.status, ['成功', '执行中'])
 })
