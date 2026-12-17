@@ -135,7 +135,8 @@ class AdminCreateApp(BaseModel):
     description: str = ""
     env_packages: list[str] = Field(default_factory=list)
     default_payload: dict[str, Any] = Field(default_factory=dict)
-    max_concurrency: int = Field(default=1, ge=1, le=8, strict=True)
+    # 全局名额由多台 Worker 共享，单台机器的八个普通任务位置不能用作应用上限。
+    max_concurrency: int = Field(default=1, ge=1, strict=True)
     enabled: bool = True
 
     @field_validator("job_name")
@@ -152,7 +153,7 @@ class AdminUpdateApp(BaseModel):
     description: str | None = None
     env_packages: list[str] | None = None
     default_payload: dict[str, Any] | None = None
-    max_concurrency: int | None = Field(default=None, ge=1, le=8, strict=True)
+    max_concurrency: int | None = Field(default=None, ge=1, strict=True)
     enabled: bool | None = None
 
 

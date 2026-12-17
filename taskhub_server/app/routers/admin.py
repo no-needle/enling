@@ -136,9 +136,19 @@ def admin_list_apps(
         return {"items": store.list_apps(db.conn, enabled_only=bool(enabled_only))}
 
 
+def _check_app_capacity_storage(db, value: int | None) -> None:
+    """仅检查数据库能否原样保存输入值，避免整数溢出导致创建或编辑返回 500。"""
+    # 生产库 apps.max_concurrency 是有符号 INT，测试库 SQLite INTEGER 是有符号 64 位。
+    # 保留一位符号位，具体能同时运行多少任务由设备和应用配置决定。
+    bits = 32 if db.backend == "mysql" else 64
+    if value is not None and value.bit_length() >= bits:
+        raise HTTPException(422, "全局并发上限超出当前数据库的整数存储范围")
+
+
 @router.post("/apps", dependencies=[Depends(require_perm("app:write"))])
 def admin_create_app(request: Request, body: AdminCreateApp):
     db = _db(request)
+    _check_app_capacity_storage(db, body.max_concurrency)
     with db.lock:
         try:
             row = store.create_app(
@@ -160,6 +170,7 @@ def admin_create_app(request: Request, body: AdminCreateApp):
 @router.put("/apps/{job_name}", dependencies=[Depends(require_perm("app:write"))])
 def admin_update_app(request: Request, job_name: str, body: AdminUpdateApp):
     db = _db(request)
+    _check_app_capacity_storage(db, body.max_concurrency)
     with db.lock:
         row = store.update_app(
             db.conn,

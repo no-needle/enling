@@ -61,11 +61,12 @@
         <el-form-item label="默认参数 JSON">
           <el-input v-model="form.payload_text" type="textarea" :rows="8" />
         </el-form-item>
-        <el-form-item label="全局并发上限">
-          <el-input-number v-model="form.max_concurrency" :min="1" :max="8" :precision="0" />
+        <el-form-item label="全局并发上限" required>
+          <!-- 此处填写所有设备共享的名额，单机并发数由设备管理独立控制。 -->
+          <el-input-number v-model="form.max_concurrency" :min="1" :precision="0" />
           <div class="limit-help">{{ browserJob
             ? '所有设备共享该应用的名额。同一设备上三个平台合计最多执行一个上架任务。'
-            : '所有设备合计，范围 1–8。飞书准备可与上架同时运行，调低上限不会中断已领取的任务。' }}</div>
+            : '填写正整数。例如填 30，所有设备合计最多同时执行 30 个该应用的任务。调低上限不会中断已领取的任务。' }}</div>
         </el-form-item>
         <el-form-item label="启用">
           <el-switch v-model="form.enabled" />
@@ -157,6 +158,11 @@ async function onSave() {
     ElMessage.error('请填写 job_name')
     return
   }
+  // 清空输入框时明确提示，避免保存其他字段时意外将原有并发数重置为 1。
+  if (!Number.isSafeInteger(form.max_concurrency) || form.max_concurrency < 1) {
+    ElMessage.error('全局并发上限请填写正整数')
+    return
+  }
   const body = {
     display_name: form.display_name,
     description: form.description,
@@ -165,7 +171,7 @@ async function onSave() {
       .map((x) => x.trim())
       .filter(Boolean),
     default_payload: payload,
-    max_concurrency: form.max_concurrency || 1,
+    max_concurrency: form.max_concurrency,
     enabled: !!form.enabled,
   }
   saving.value = true

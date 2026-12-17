@@ -449,13 +449,15 @@ def test_app_capacity_api(hub):
     """网页新建、编辑和局部更新都能保留应用全局上限。"""
     client, _ = hub
     url = "/api/admin/apps"
-    body = {"job_name": "test_parallel", "max_concurrency": 3}
-    assert client.post(url, json=body).json()["max_concurrency"] == 3
+    body = {"job_name": "test_parallel", "max_concurrency": 30}
+    assert client.post(url, json=body).json()["max_concurrency"] == 30
     path = url + "/test_parallel"
-    assert client.put(path, json={"description": "测试"}).json()["max_concurrency"] == 3
-    assert client.put(path, json={"max_concurrency": 2}).json()["max_concurrency"] == 2
-    for bad in (0, 9, 1.5, True):
+    assert client.put(path, json={"max_concurrency": 100}).json()["max_concurrency"] == 100
+    # SQLite 的有符号整数无法保存 2**63。错误请求应当被拒绝，且不改动之前的并发配置。
+    for bad in (0, -1, 1.5, True, "9", 2**63):
+        assert client.post(url, json={"job_name": "invalid_limit", "max_concurrency": bad}).status_code == 422
         assert client.put(path, json={"max_concurrency": bad}).status_code == 422
+    assert client.put(path, json={"description": "测试"}).json()["max_concurrency"] == 100
     assert client.put(url + "/doudian_publish", json={"max_concurrency": 3}).json()["max_concurrency"] == 3
 
 
@@ -573,17 +575,18 @@ def test_device_capacity_across_jobs(hub):
     client.put(path, json={"max_concurrency": 4})
     assert _take_dispatch(client).status_code == 200
 
-@pytest.mark.parametrize("owners", [("a", "a", "a"), ("a", "b", "c")])
+@pytest.mark.parametrize("owners", [("a", "a", "a"), ("a", "b", "c"), ("a", "b", "c") * 3])
 def test_global_capacity_release(hub, owners):
-    """同机或跨机共用三个名额，结束一个后第四台机器才能接单。"""
+    """三台设备各领三单能突破旧的八单限制，达到配置值后空闲设备仍要等待名额释放。"""
     client, _ = hub
     db = client.app.state.db
     with db.lock:
-        store.create_app(db.conn, job_name="shared_query", max_concurrency=3)
-        for _ in range(4):
+        store.create_app(db.conn, job_name="shared_query", max_concurrency=len(owners))
+        for _ in range(len(owners) + 1):
             store.create_dispatch_task(db.conn, job="shared_query")
         db.conn.commit()
     claims = [_take_dispatch(client, device).json() for device in owners]
+    assert len({claim["task_id"] for claim in claims}) == len(owners)
     assert _take_dispatch(client, "d").status_code == 204
     first = claims[0]
     with db.lock:
