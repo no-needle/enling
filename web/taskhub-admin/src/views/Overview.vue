@@ -67,32 +67,7 @@
           </div>
         </section>
 
-        <section v-if="can('product:read')" class="panel channel">
-          <header>
-            <h2>渠道队列 <small>{{ legacy ? '旧网关' : '本地' }}</small></h2>
-            <button @click="goChannel()">查看队列 <el-icon><ArrowRight /></el-icon></button>
-          </header>
-          <div class="channel-links">
-            <button v-for="s in channelStatuses" :key="s" @click="goChannel(s)">
-              {{ s }}<b v-if="!legacy">{{ number(stats.product[s]) }}</b>
-            </button>
-          </div>
-          <el-form v-if="canSelect" @submit.prevent="takeTasks" label-width="44px" :disabled="importing">
-            <el-form-item label="渠道">
-              <el-select v-model="source.channel" filterable clearable placeholder="选择渠道" :loading="shopsLoading" @change="source.shop = ''">
-                <el-option v-for="name in channels" :key="name" :label="name" :value="name" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="店铺">
-              <el-select v-model="source.shop" filterable clearable placeholder="选择店铺" :disabled="!source.channel" :loading="shopsLoading">
-                <el-option v-for="name in shopNames" :key="name" :label="name" :value="name" />
-              </el-select>
-            </el-form-item>
-            <el-button type="primary" native-type="submit" :loading="importing" :disabled="!source.channel || !source.shop">
-              {{ legacy ? '查看并选择待取任务' : '取任务' }}
-            </el-button>
-          </el-form>
-        </section>
+        <ServerMemory class="panel" :data="memory" :failed="memoryFailed" />
       </div>
     </template>
   </div>
@@ -102,16 +77,16 @@
 defineOptions({ name: 'Overview' })
 
 // Vue 的激活钩子配合后台页面缓存，离开总览后不再持续查询统计。
-import { computed, onActivated, onDeactivated, onUnmounted, reactive, ref } from 'vue'
+import { computed, onActivated, onDeactivated, onUnmounted, ref, shallowRef } from 'vue'
 // 路由负责把状态和应用筛选传给对应的管理页。
 import { useRouter } from 'vue-router'
-// Element Plus 提供操作反馈，图标组件按需打包，状态同时保留文字描述。
-import { ElMessage } from 'element-plus'
+// Element Plus 的图标组件按需打包，状态同时保留文字描述。
 import { ArrowRight, CircleCheck, CircleClose, Clock, Refresh, Right, VideoPlay } from '@element-plus/icons-vue'
-import { connectTaskSocket, fetchStats, importProductTasks, listShops } from '../api'
+import { connectTaskSocket, fetchStats, fetchServerMemory } from '../api'
 import { hasPerm as can } from '../auth'
 import { formatDateTime } from '../utils/datetime'
 import ExecutionTrend from '../components/ExecutionTrend.vue'
+import ServerMemory from '../components/ServerMemory.vue'
 
 const router = useRouter()
 const stats = ref(null)
@@ -155,53 +130,22 @@ function goDispatch(status, job) {
   router.push({ path: '/dispatch', query: { from: 'overview', status: status || undefined, job } })
 }
 
-const shops = ref([])
-const shopsLoading = ref(false)
-const importing = ref(false)
-const source = reactive({ channel: '', shop: '' })
-const legacy = computed(() => stats.value?.channel_source === 'legacy')
-const canSelect = computed(() => can('product:read') && can('shop:read') &&
-  (legacy.value || (can('product:write') && can('dispatch:write'))))
-const channelStatuses = computed(() => legacy.value ? ['排队中', '执行中', '处理完成', '异常', '超时']
-  : Object.keys(stats.value?.product || {}).filter(s => s !== 'total'))
-const channels = computed(() => [...new Set(shops.value.map(s => s.channel?.trim()).filter(Boolean))].sort())
-const shopNames = computed(() => [...new Set(shops.value.filter(s => s.channel?.trim() === source.channel)
-  .map(s => s.name?.trim() || s.shop_key?.trim()).filter(Boolean))])
-
-function goChannel(status, criteria = {}) {
-  router.push({ path: '/product', query: { from: 'overview', status, ...criteria } })
-}
-
-async function takeTasks() {
-  if (importing.value || !source.channel || !source.shop) return
-  // 旧网关只允许复制明确勾选的 ID，先带上筛选进入队列，不能默默批量提交。
-  if (legacy.value) return goChannel('排队中', source)
-  importing.value = true
-  try {
-    const { imported, skipped } = await importProductTasks({ ...source })
-    if (skipped) ElMessage.warning('已加入 ' + imported + ' 条，跳过 ' + skipped + ' 条不可用任务')
-    else if (imported) ElMessage.success('已加入任务队列 ' + imported + ' 条')
-    else ElMessage.info('当前渠道和店铺没有待取任务')
-    await loadStats()
-  } catch (e) {
-    ElMessage.error(e?.response?.data?.detail || e.message || '取任务失败')
-  } finally {
-    importing.value = false
+// 复用总览的可见性检查与 30 秒定时器。任务推送只刷新任务统计，避免重复下载历史。
+const memory = shallowRef(null)
+const memoryFailed = ref(false)
+let memoryRequest
+function loadMemory() {
+  if (!memoryRequest) {
+    memoryRequest = fetchServerMemory().then(data => {
+      if (!Array.isArray(data?.samples)) throw new Error('内存响应格式错误')
+      memory.value = data
+      memoryFailed.value = false
+    }).catch(() => {
+      // 兼容先升级管理页的部署顺序。旧 Server 缺少接口时其他面板照常工作。
+      memoryFailed.value = true
+    }).finally(() => { memoryRequest = null })
   }
-}
-
-async function loadShops() {
-  if (!can('shop:read') || !can('product:read') || shopsLoading.value) return
-  shopsLoading.value = true
-  try {
-    shops.value = await listShops({ enabled_only: true })
-    if (!channels.value.includes(source.channel)) source.channel = ''
-    if (!shopNames.value.includes(source.shop)) source.shop = ''
-  } catch {
-    ElMessage.warning('店铺目录加载失败，请刷新重试')
-  } finally {
-    shopsLoading.value = false
-  }
+  return memoryRequest
 }
 
 let socket, poll, timer, request
@@ -245,7 +189,7 @@ async function updateStats() {
 async function refresh() {
   manual.value = true
   try {
-    await Promise.all([loadStats(), loadShops()])
+    await Promise.all([loadStats(), loadMemory()])
   } finally {
     manual.value = false
   }
@@ -261,6 +205,7 @@ function sync() {
     } catch { /* 连接不可用时由 30 秒轮询兜底。 */ }
   }
   void loadStats()
+  void loadMemory()
 }
 function stop() {
   active = false
@@ -274,7 +219,6 @@ function stop() {
 onActivated(() => {
   active = true
   sync()
-  void loadShops()
   poll = setInterval(sync, 30000)
   document.addEventListener('visibilitychange', sync)
 })
@@ -294,7 +238,7 @@ onUnmounted(stop)
   margin-inline: auto;
   container-type: inline-size;
 }
-header, .heading, .actions, .metric, .other, .app-load, .usage, .states > div, .device-chart, .updated, a, header button {
+header, .heading, .actions, .metric, .other, .app-load, .usage, .states > div, .device-chart, .updated, a {
   display: flex;
   align-items: center;
 }
@@ -311,7 +255,7 @@ i:not(.el-icon) { display: inline-block; width: 8px; height: 8px; border-radius:
 .overview :deep(.el-alert) { margin-bottom: 12px; }
 button:not(.el-button), a { font: inherit; color: inherit; background: none; border: none; padding: 0; text-decoration: none; }
 button:enabled, a { cursor: pointer; }
-header a, header button:not(.el-button) { color: var(--accent); font-size: 13px; gap: 4px; }
+header a { color: var(--accent); font-size: 13px; gap: 4px; }
 .actions .el-icon { margin-left: 6px; }
 .metrics, .panels { display: grid; gap: 16px; }
 .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -364,12 +308,6 @@ button.metric:enabled:hover { border-color: var(--tone); box-shadow: 0 3px 10px 
 .app-list { max-height: 215px; overflow: auto; }
 .legend { background: #f6f8fb; color: #64748b; margin-top: 12px; min-height: 34px; font-size: 12px; }
 .app-row > :first-child { margin-left: 8px; }
-.channel-links { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
-.channel-links button:not(.el-button) { background: #f2f5fa; padding: 5px 8px; border-radius: 5px; color: #556781; font-size: 12px; }
-.channel-links b { margin-left: 6px; }
-.channel-links button:enabled:hover { background: #e9f1ff; color: var(--accent); }
-.channel .el-form-item { margin-bottom: 12px; }
-.channel .el-button { width: 100%; }
 .empty { padding: 28px 0; text-align: center; color: var(--muted); }
 .panels > :only-child, .panels > :first-child:not(:has(+ .devices)) { grid-column: 1 / -1; }
 @container (max-width: 890px) {
