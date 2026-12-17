@@ -20,6 +20,8 @@
         </el-button>
       </el-form>
       <p class="sub">首次部署默认管理员见环境变量 TASKHUB_ADMIN_USER / TASKHUB_ADMIN_PASSWORD</p>
+      <!-- 地址填写错误导致登录不可用时，也能从这里恢复同源连接。 -->
+      <el-button link type="primary" @click="$emit('connection-settings')">高级设置</el-button>
     </div>
   </div>
 </template>
@@ -30,6 +32,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { login } from '../api'
 
+defineEmits(['connection-settings'])
 const router = useRouter()
 const route = useRoute()
 const username = ref('')
