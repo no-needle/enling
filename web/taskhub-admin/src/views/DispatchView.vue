@@ -494,7 +494,7 @@ defineOptions({ name: 'DispatchView' })
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue' // Vue 管理表单与缓存页面的生命周期。
 import { useRoute } from 'vue-router' // 读取总览跳转携带的筛选条件。
 import { ElMessage, ElMessageBox } from 'element-plus' // 展示操作结果和确认提示。
-import { hasPerm, isLoggedIn } from '../auth'
+import { hasPerm } from '../auth'
 import JsonNode from '../components/JsonNode.vue'
 import {
   allApps,
@@ -563,7 +563,7 @@ let taskLogFirst = 0
 let taskLogRequest = 0
 let taskLogPending = false
 let taskLogTimer
-const canReadTaskLogs = computed(() => !isLoggedIn() || (hasPerm('dispatch:read') && hasPerm('log:read')))
+const canReadTaskLogs = computed(() => hasPerm('dispatch:read') && hasPerm('log:read'))
 
 function formatRunTime(value) {
   // started_at / finished_at 是 Unix 秒；统一按北京时间展示
@@ -728,7 +728,7 @@ const filterDevices = computed(() => filterOptions(deviceDirectory.value || [], 
 
 async function loadFilterDevices(open) {
   // 筛选要包含已停用设备，和创建时的可用设备目录分开，首次展开再加载。
-  if (!open || deviceDirectory.value || loadingDevices.value || (isLoggedIn() && !hasPerm('device:read'))) return
+  if (!open || deviceDirectory.value || loadingDevices.value || !hasPerm('device:read')) return
   loadingDevices.value = true
   try {
     deviceDirectory.value = await listDevices()
@@ -1365,7 +1365,7 @@ onMounted(() => {
 onActivated(() => {
   pageVisible = true
   // KeepAlive 首次挂载也会触发激活，统一在这里读取路由，避免总览跳转查询两次。
-  if (!isLoggedIn() || hasPerm('app:read')) void ensureApps()
+  if (hasPerm('app:read')) void ensureApps()
   deviceDirectory.value = null
   void enterPage(route.query)
 })

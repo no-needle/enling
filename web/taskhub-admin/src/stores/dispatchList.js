@@ -452,11 +452,6 @@ export function ensureStarted() {
   startWs()
 }
 
-export function resetConnection() {
-  openedSocket = false
-  startWs()
-}
-
 export const hasActiveFilter = computed(() => filterActive(appliedFilter))
 
 export function filtersEqual(a, b) {

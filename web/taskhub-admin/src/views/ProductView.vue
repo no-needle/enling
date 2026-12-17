@@ -112,7 +112,7 @@
 defineOptions({ name: 'ProductView' })
 
 import { computed, onActivated, reactive, ref, watch } from 'vue'
-import { hasPerm, isLoggedIn } from '../auth'
+import { hasPerm } from '../auth'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -159,7 +159,7 @@ function shopNames(channel) {
 }
 
 async function loadDirectory() {
-  if (isLoggedIn() && !hasPerm('shop:read')) return
+  if (!hasPerm('shop:read')) return
   try {
     directory.value = await listShops()
   } catch {

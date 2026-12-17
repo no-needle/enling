@@ -1,30 +1,11 @@
-import axios from 'axios'
+// 浏览器只访问当前网站的 /api，由开发代理或生产 Nginx 转发到同一台 TaskHub Server。
+import axios from 'axios' // 每次请求读取当前账号的登录凭据，统一处理超时和登录失效。
 import { clearSession, getJwt, setSession } from './auth'
 
-const KEY_BASE = 'taskhub_api_base'
-const KEY_TOKEN = 'taskhub_token'
-
-export function getConfig() {
-  return {
-    baseURL: localStorage.getItem(KEY_BASE) || '',
-    token: localStorage.getItem(KEY_TOKEN) || '',
-  }
-}
-
-export function saveConfig({ baseURL, token }) {
-  localStorage.setItem(KEY_BASE, baseURL ?? '')
-  localStorage.setItem(KEY_TOKEN, token ?? '')
-}
-
 function client() {
-  const { baseURL, token } = getConfig()
-  const headers = {}
   const jwt = getJwt()
-  if (jwt) headers.Authorization = `Bearer ${jwt}`
-  else if (token) headers['X-Auth-Token'] = token
   const c = axios.create({
-    baseURL: baseURL || '',
-    headers,
+    headers: jwt ? { Authorization: `Bearer ${jwt}` } : {},
     timeout: 30000,
   })
   c.interceptors.response.use(
@@ -93,20 +74,10 @@ export async function deleteIamUser(userId) {
   return data
 }
 
-/** 任务状态 WebSocket；token 优先 JWT */
+/** 推送与页面共用主机和端口，HTTPS 页面必须使用加密的 WebSocket 连接。 */
 export function connectTaskSocket(onEvent) {
-  const { baseURL } = getConfig()
-  const jwt = getJwt()
-  const gateway = getConfig().token
-  const token = jwt || gateway || ''
-  let wsBase = baseURL
-  if (!wsBase) {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
-    wsBase = `${proto}//${location.host}`
-  } else {
-    wsBase = wsBase.replace(/^http/, 'ws')
-  }
-  const url = `${wsBase.replace(/\/$/, '')}/api/ws?token=${encodeURIComponent(token)}`
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const url = `${proto}//${location.host}/api/ws?token=${encodeURIComponent(getJwt())}`
   const ws = new WebSocket(url)
   ws.onmessage = (ev) => {
     try {

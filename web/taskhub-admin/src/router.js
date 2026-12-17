@@ -1,5 +1,6 @@
-import { createRouter, createWebHistory } from 'vue-router'
-import { getJwt, hasPerm, isLoggedIn } from './auth'
+// 管理页面统一使用本站登录会话，路由跳转前按当前账号的权限检查目标页面。
+import { createRouter, createWebHistory } from 'vue-router' // 使用浏览器路径记录页面，登录后可返回原地址。
+import { hasPerm, isLoggedIn } from './auth'
 import Overview from './views/Overview.vue'
 import AppsView from './views/AppsView.vue'
 import DevicesView from './views/DevicesView.vue'
@@ -33,12 +34,8 @@ router.beforeEach((to) => {
     if (isLoggedIn() && to.path === '/login') return '/'
     return true
   }
-  const gatewayToken = localStorage.getItem('taskhub_token') || ''
-  if (!getJwt() && !gatewayToken) {
+  if (!isLoggedIn()) {
     return { path: '/login', query: { redirect: to.fullPath } }
-  }
-  if (!getJwt()) {
-    return true
   }
   const need = to.meta?.perm
   if (need && !hasPerm(need)) {

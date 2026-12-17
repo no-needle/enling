@@ -20,19 +20,17 @@
         </el-button>
       </el-form>
       <p class="sub">首次部署默认管理员见环境变量 TASKHUB_ADMIN_USER / TASKHUB_ADMIN_PASSWORD</p>
-      <!-- 地址填写错误导致登录不可用时，也能从这里恢复同源连接。 -->
-      <el-button link type="primary" @click="$emit('connection-settings')">高级设置</el-button>
     </div>
   </div>
 </template>
 
 <script setup>
-import { ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+// 登录页只收集本站账号和密码，登录成功后回到原来请求的页面。
+import { ref } from 'vue' // 管理账号输入和提交状态，防止重复点击。
+import { useRoute, useRouter } from 'vue-router' // 读取登录前的页面路径并在登录后跳转。
+import { ElMessage } from 'element-plus' // 显示登录结果，避免在提示里回显密码。
 import { login } from '../api'
 
-defineEmits(['connection-settings'])
 const router = useRouter()
 const route = useRoute()
 const username = ref('')
