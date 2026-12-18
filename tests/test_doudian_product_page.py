@@ -109,6 +109,41 @@ def submitted_product(tmp_path, monkeypatch):
     return product, loader
 
 
+@pytest.mark.parametrize("reason", [
+    "类目核验失败：必填属性「材质」缺少可提交的值",
+    "类目核验失败：销售规格「颜色分类」未匹配标准值",
+])
+def test_preflight_error_survives_feishu_timeout(submitted_product, reason):
+    # 失败回写只更新原记录，网络重试不能再次执行发布，更不能写入已上架商品库。
+    product, loader = submitted_product
+    auto.publish_product.return_value = {"block": [reason]}
+    loader.update_publish_status.side_effect = [auto.RequestException("模拟超时"), None]
+    result = auto.publish_from_task_params(product, loader=loader, browser=MagicMock())
+    assert result["block"] == [reason]
+    assert loader.update_publish_status.call_count == 2
+    loader.update_publish_status.assert_called_with("recTest", status="数据异常", remark=reason)
+    auto.publish_product.assert_called_once()
+    loader.client.update_record.assert_not_called()
+    auto.write_one_published_to_db.assert_not_called()
+
+
+@pytest.mark.parametrize("nested", [None, "recExisting"])
+def test_prepared_task_keeps_record_id_for_preflight_writeback(monkeypatch, nested):
+    from apps import doudian_publish
+
+    publish = MagicMock(return_value={"block": ["类目核验失败"]})
+    monkeypatch.setattr(doudian_publish, "ensure_run_log", MagicMock())
+    monkeypatch.setattr(doudian_publish, "publish_from_task_params", publish)
+    product = {"上架属性": {"品牌": "测试"}}
+    if nested:
+        product["记录id"] = nested
+    result = doudian_publish.run({"prepared_upstream_task_id": "test", "record_id": "recTop",
+                                  "task_param": product, "ensure_login": False, "do_submit": False})
+    assert result["ok"] is False
+    assert auto._record_id_of(publish.call_args.args[0]) == (nested or "recTop")
+    assert product.get("记录id") == nested
+
+
 def test_interrupted_review_recovers_same_product_from_feishu(submitted_product, monkeypatch):
     product, loader = submitted_product
 

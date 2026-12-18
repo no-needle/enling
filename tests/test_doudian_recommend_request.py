@@ -155,6 +155,45 @@ def test_appeal_only_after_recommendations_unavailable():
     assert pipeline._select_publish_category(Mock(), prediction, original) == (original, False)
 
 
+def test_other_usable_category_cannot_replace_feishu_without_appeal():
+    original = {"category_leaf_id": 22}
+    prediction = {"candidate_category_details": [{"third_cid": 11, "status": 0}],
+                  "support_category_appeal": True, "is_hit_category_appeal_num_limit": False}
+    assert pipeline._select_publish_category(Mock(), prediction, original) == (original, True)
+    prediction["support_category_appeal"] = False
+    with pytest.raises(ValueError, match="未开放"):
+        pipeline._select_publish_category(Mock(), prediction, original)
+    prediction["candidate_category_details"].append({"third_cid": 22})
+    assert pipeline._select_publish_category(Mock(), prediction, original) == (original, False)
+
+
+def test_browser_switch_preserves_old_values_and_uses_target_context(monkeypatch):
+    # 类目切换必须携带旧页面的值，包括空数组和 false，但不能把 items 规则传成用户输入。
+    pub = Mock()
+    pub._common_body_fields.return_value = {"appid": 1}
+    pub.client.build_common_params.return_value = {"appid": "1"}
+    source = {"data": {"context": {"category_id": "11", "feature": {"session_publish_id": "test"}},
+                       "model": {"goods_category": {"value": {"category_leaf_id": 11}},
+                                 "sku_detail": {"value": []}, "area_stock_switcher": {"value": False},
+                                 "spec_detail": {"value": [{"name": "颜色分类"}], "items": [{"id": "test"}]},
+                                 "goods_category_appeal": {"value": False}}}}
+    post = Mock(return_value={"data": {"context": {"category_id": "22"}}})
+    monkeypatch.setattr(pipeline, "signed_json_post", post)
+    pipeline._switch_category_schema(pub, Mock(), source, 22, "测试", ["https://example.invalid/a.jpg"])
+    _, path, body, _ = post.call_args.args
+    assert path.endswith("/getSchema")
+    assert body["context"]["operation_type"] == "select_normal,category_switch"
+    assert body["context"]["category_id"] == "22"
+    assert body["context"]["feature"]["session_publish_id"] == "test"
+    assert body["model"]["goods_category"]["value"]["category_leaf_id"] == 11
+    assert body["model"]["goods_category_appeal"] == {"value": True}
+    assert body["model"]["spec_detail"] == {"value": [{"name": "颜色分类"}]}
+    assert body["model"]["sku_detail"] == {"value": []}
+    assert body["model"]["area_stock_switcher"] == {"value": False}
+    assert source["data"]["context"] == {"category_id": "11", "feature": {"session_publish_id": "test"}}
+    assert source["data"]["model"]["goods_category_appeal"]["value"] is False
+
+
 def test_appeal_properties(monkeypatch):
     brand = {"value_name": "测试品牌", "value_id": "17"}
     schema = {"data": {"model": {"category_properties": {"items": [

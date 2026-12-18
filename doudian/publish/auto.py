@@ -536,6 +536,8 @@ def _writeback_feishu(
         remark = "; ".join(str(x) for x in report["block"])[:500]
         last_exc: Exception | None = None
         for _ in range(3):
+            # 重试只写同一条错误备注。若任务在网络超时期间被取消，不再继续写飞书。
+            ensure_lease()
             try:
                 feishu.update_publish_status(
                     record_id,
@@ -548,11 +550,12 @@ def _writeback_feishu(
                 log.info("步骤:飞书回写 数据异常")
                 last_exc = None
                 break
-            except FeishuLoadError as exc:
+            except (FeishuLoadError, FeishuApiError, RequestException) as exc:
                 last_exc = exc
         if last_exc is not None:
-            report.setdefault("warn", []).append(f"飞书回写数据异常失败: {last_exc}")
-            log.warning("步骤:飞书回写数据异常失败 %s", last_exc)
+            # HTTP 异常可能含完整地址和凭据，保留原始类目失败原因，仅记录回写异常类型。
+            report.setdefault("warn", []).append(f"飞书回写数据异常失败: {type(last_exc).__name__}")
+            log.warning("步骤:飞书回写数据异常失败 %s", type(last_exc).__name__)
         return report
 
     if do_submit and report.get("商品ID"):

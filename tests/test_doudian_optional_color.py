@@ -24,9 +24,16 @@ def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names
             {"id": "10", "label": "颜色", "required": False},
             {"id": "11", "label": "颜色分类", "required": False,
              "value": [{"value_name": "预填颜色", "value_id": "7"}]},
+            # 两项都是选填。平台和旧任务的预填不能覆盖飞书的明确选择，也不能补回省略项。
+            {"id": "13", "label": "是否为特殊用途化妆品", "required": False,
+             "options": [{"value_name": "是", "value_id": "8"}],
+             "value": [{"value_name": "是", "value_id": "8"}]},
+            {"id": "14", "label": "是否为化妆品", "required": False,
+             "options": [{"value_name": "是", "value_id": "9"}]},
             {"id": "12", "label": "材质", "required": False},
         ],
         "value": {"10": [{"value_id": "1", "value_name": "白色"}],
+                  "14": [{"value_id": "7", "value_name": "否"}],
                   "12": [{"value_id": "2", "value_name": "棉"}]},
     }
     pub = Mock()
@@ -51,8 +58,9 @@ def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names
         "链接长标题": "测试商品", "freight_id": 1, "规格参数名": ["颜色分类"],
         "规格模板_list": {name: {"规格参数1-名称": "颜色分类", "价格": i + 0.5,
                                 "现货库存": i + 10, "聚水潭_编码": f"sku-{i}"} for i, name in enumerate(names)},
-        "上架属性": {"颜色": "红色"},
-        "category_properties": {"10": [{"value_id": "0", "value_name": "蓝色"}]},
+        "上架属性": {"颜色": "红色", "是否为化妆品": "是", "是否为特殊用途化妆品": "否"},
+        "category_properties": {"10": [{"value_id": "0", "value_name": "蓝色"}],
+                                "13": [{"value_id": "8", "value_name": "是"}]},
     }
     if len(names) > 1:
         # 护垫任务只有规格组沿用了飞书的“颜色分类”，普通商品属性里没有颜色字段。
@@ -66,7 +74,10 @@ def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names
     assert not report["block"], report["block"]
     assert report["properties_blank"] == []
     model = json.loads((tmp_path / "publish_model_yingdao.json").read_text(encoding="utf-8"))
-    assert set(model["category_properties"]["value"]) == {"12"}
+    properties = model["category_properties"]["value"]
+    assert set(properties) == ({"12", "14"} if len(names) == 1 else {"12"})
+    if len(names) == 1:
+        assert properties["14"] == [{"value_id": "9", "value_name": "是"}]
     groups = [group for group in model["spec_detail"]["value"] if not group.get("is_default")]
     assert [group["name"] for group in groups] == ["规格"]
     rows = model["sku_detail"]["value"]
@@ -104,7 +115,7 @@ def test_required_color_property_and_other_spec_names_are_preserved():
     assert pipeline._resolve_publish_properties(schema, {})[1] == ["必填属性「颜色」缺少可提交的值"]
     props, errors = pipeline._resolve_publish_properties(schema, {"上架属性": {"颜色": "白色"}})
     assert not errors and props["10"] == color["options"]
-    assert pipeline._check_category_specs(schema, "包装数量", ["一盒"], {}) == "包装数量"
+    assert pipeline._check_category_specs(schema, "包装数量", ["一盒"], {}).name == "包装数量"
 
 
 def test_only_skip_explicit_optional_colors_in_appeal_form():
@@ -125,3 +136,112 @@ def test_generic_spec_still_checks_images():
     }}}}}
     with pytest.raises(ValueError, match="规格图.*两盒"):
         pipeline._check_category_specs(schema, "颜色", ["一盒", "两盒"], {"一盒"})
+
+
+def _sales_schema(*, diy=True, required=False):
+    """脱敏还原切换后的表单。颜色组的临时 id 会变化，业务编号在子项 additions 内。"""
+    color = {
+        "id": "30000", "label": "", "required": required, "available": True, "disabled": False,
+        "additions": {
+            "cp_id": 2752, "name": "颜色分类", "support_diy": diy,
+            "property_values": [
+                {"value": "白色系", "cp_id": 4471, "cpv_id": 7054, "is_leaf": False,
+                 "children": [{"value": "白色", "cp_id": 2752, "cpv_id": 35497, "is_leaf": True}]}
+            ],
+        },
+    }
+    field = {
+        "required": True, "available": True, "label": "商品规格",
+        "additions": {"all_spec_pic_required": True, "support_default": True},
+        "items": [{"additions": {"name": "版本", "cp_id": 326, "support_diy": True}}, color],
+        "value": [{"name": "颜色分类", "cp_id": 2752, "id": "30000", "spec_values": []}],
+    }
+    return {"data": {"model": {"spec_detail": field}}}
+
+
+def test_color_leaf_precedes_custom_and_missing_pictures_still_block():
+    schema = _sales_schema()
+    names = ["洗护瓶", "白色"]
+    plan = pipeline._check_category_specs(schema, "颜色分类", names, set(names))
+    assert (plan.name, plan.cp_id) == ("颜色分类", 2752)
+    assert plan.values[0] == {"type_name": "自定义", "cpv_id": 0}
+    assert plan.values[1] == {"type_name": "白色系", "cpv_id": 35497}
+    with pytest.raises(ValueError, match="规格图.*白色"):
+        pipeline._check_category_specs(schema, "颜色分类", names, {"洗护瓶"})
+
+
+def test_required_color_and_standard_only_group_obey_their_own_flags():
+    schema = _sales_schema(diy=False, required=True)
+    field = schema["data"]["model"]["spec_detail"]
+    field["additions"]["support_diy"] = True
+    plan = pipeline._check_category_specs(schema, "颜色分类", ["白色"], {"白色"})
+    assert plan.values[0]["cpv_id"] == 35497
+    for name in ("白色系", "洗护瓶"):
+        with pytest.raises(ValueError, match="颜色分类.*标准"):
+            pipeline._check_category_specs(schema, "颜色分类", [name], {name})
+    with pytest.raises(ValueError, match="必填.*颜色分类"):
+        pipeline._check_category_specs(schema, "版本", ["常规"], {"常规"})
+    field["items"][1]["disabled"] = True
+    with pytest.raises(ValueError, match="颜色分类"):
+        pipeline._check_category_specs(schema, "颜色分类", ["白色"], {"白色"})
+
+
+def test_standard_values_must_be_unambiguous_and_belong_to_current_group():
+    schema = _sales_schema(diy=False)
+    opts = schema["data"]["model"]["spec_detail"]["items"][1]["additions"]["property_values"]
+    opts[0]["children"].append({"value": "白色", "cp_id": 2752, "cpv_id": 12, "is_leaf": True})
+    with pytest.raises(ValueError, match="白色.*重名"):
+        pipeline._check_category_specs(schema, "颜色分类", ["白色"], {"白色"})
+    opts[0]["children"][1]["cp_id"] = 999
+    assert pipeline._check_category_specs(schema, "颜色分类", ["白色"], {"白色"}).values[0]["cpv_id"] == 35497
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (None, "否"), ("", "否"), ([], "否"), ("否", "否"), ("不是", "否"),
+    (" 是 ", "是"), (["是"], "是"), ([{"text": "是"}], "是"), ({"text_arr": ["是"]}, "是"),
+])
+def test_cosmetic_defaults_to_no_unless_feishu_explicitly_says_yes(raw, expected):
+    no = {"value_name": "否", "value_id": "7310"}
+    yes = {"value_name": "是", "value_id": "23964"}
+    schema = {"data": {"model": {"category_properties": {"items": [
+        {"id": "5943", "label": "是否为化妆品", "required": True, "options": [yes, no]},
+        {"id": "1542", "label": "是否为特殊用途化妆品", "required": False, "options": [yes, no]},
+    ]}}}}
+    # 即使旧预填值与本次飞书选择相反，也只能按飞书重新匹配当前表单。
+    product = {"上架属性": {"是否为特殊用途化妆品": "否"},
+               "category_properties": {"5943": [yes if expected == "否" else no]}}
+    if raw is not None:
+        product["上架属性"]["是否为化妆品"] = raw
+    before = json.dumps(product)
+    result = {"5943": [yes if expected == "是" else no]}
+    assert pipeline._appeal_properties(Mock(), None, schema, product, 22) == result
+    assert pipeline._resolve_publish_properties(schema, product) == (result, [])
+    assert json.dumps(product) == before
+
+
+def test_cosmetic_default_follows_actual_schema_and_never_injects_unknown_fields():
+    no = {"value_name": "否", "value_id": "77"}
+    props = {"items": [{"id": "88", "label": "是否为化妆品", "required": True, "options": [no]}]}
+    schema = {"data": {"model": {"category_properties": props}}}
+    assert pipeline._resolve_publish_properties(schema, {}) == ({"88": [no]}, [])
+    props["items"].clear()
+    assert pipeline._resolve_publish_properties(schema, {"上架属性": {"是否为化妆品": "是"}}) == ({}, [])
+
+
+@pytest.mark.parametrize("label", ["是否为化妆品", "是否为特殊用途化妆品"])
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize("raw,expected", [
+    (None, "否"), (" ", "否"), ([], "否"), ("否", "否"), ("不是", "否"),
+    (["是", "否"], "否"), ("是", "是"), ([{"text": "是"}], "是"),
+])
+def test_cosmetic_fields_submit_yes_or_apply_required_default(label, required, raw, expected):
+    # 两项各自判断，只有飞书明确填“是”才提交肯定值，否则必填补“否”、选填省略。
+    yes = {"value_name": "是", "value_id": "11"}
+    no = {"value_name": "否", "value_id": "12"}
+    field = {"id": "91", "label": label, "required": required, "options": [yes, no]}
+    schema = {"data": {"model": {"category_properties": {"items": [field]}}}}
+    product = {"上架属性": {} if raw is None else {label: raw},
+               "category_properties": {"91": [no if expected == "是" else yes]}}
+    result = {"91": [yes if expected == "是" else no]} if required or expected == "是" else {}
+    assert pipeline._resolve_publish_properties(schema, product) == (result, [])
+    assert pipeline._appeal_properties(Mock(), None, schema, product, 22) == result

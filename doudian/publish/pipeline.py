@@ -11,7 +11,7 @@
    - 每张上传后：``getBadWordHint`` 图片检测 + ``submitPredictTask``
    - **首张电脑主图后**：标题敏感词 → AI 推荐类目 ``predictCategoryN``（软）
      → **立刻 ``getSchema``**
-4. 以最终选定类目的表单区分商品属性和销售规格，可选颜色留空，SKU 仍按原值绑定。
+4. 按飞书完整路径核对推荐类目，必要时申请切换。只用最终表单匹配规格类型和每个 SKU 的值。
 5. 其余图继续传完 → 随机等 40–60 秒 → 填属性 / 拼 model → ``addWithSchema``
 
 签名策略
@@ -33,6 +33,9 @@ from __future__ import annotations
 
 # json：报告 / model 落盘。
 import json
+
+# dataclass 将预检确定的规格类型和各值的提交字段一起交给组包阶段，避免传图后再猜一次。
+from dataclasses import dataclass
 
 # unquote：影刀 URL 里 a_bogus 常被百分号编码。
 from urllib.parse import unquote
@@ -89,6 +92,7 @@ from .feishu.product import (
 from .product import (
     ProductApiError,
     ProductPublisher,
+    build_pic_value,
     build_publish_model,
     build_sku_detail,
     build_spec_detail,
@@ -97,6 +101,7 @@ from .product import (
     list_category_property_defs,
     schema_default_values,
     schema_prefilled_properties,
+    wrap_schema_field,
 )
 from .size_ai import (
     analyze_size_info_from_image,
@@ -387,8 +392,8 @@ def _category_disabled(row):
     )
 
 
-def _choose_category(client, data: dict[str, Any], original: dict[str, Any]) -> dict[str, Any]:
-    """先保留推荐范围内的飞书类目，否则按平台顺序核对本店类目树。"""
+def _usable_recommendations(data):
+    """普通选类与申请前的起始表单必须遵守相同的经营资质、禁用项和强制列表。"""
     candidates = data.get("candidate_category_details") or []
     required = data.get("must_use_all_category") or []
     restricted = data.get("select_category_limit") == "not_support_manual_select"
@@ -398,13 +403,18 @@ def _choose_category(client, data: dict[str, Any], original: dict[str, Any]) -> 
         raise ValueError("平台未返回推荐类目，请核对商品标题和首图")
     # 同一类目可能同时出现在两张列表中，任一明确禁用信号都不能忽略。
     blocked = {_category_leaf(row) for row in [*candidates, *required] if _category_disabled(row)}
+    return [row for row in rows if (leaf := _category_leaf(row)) and leaf not in blocked
+            and (allowed is None or leaf in allowed)]
+
+
+def _choose_category(client, data: dict[str, Any], original: dict[str, Any]) -> dict[str, Any]:
+    """找到可用的推荐表单。与飞书目标不同的表单只用于发起切换。"""
+    rows = _usable_recommendations(data)
     target = str(original.get("category_leaf_id") or "")
     cache = {}
     # 稳定排序只把飞书命中项提前，其余仍遵循平台给出的推荐次序。
     for row in sorted(rows, key=lambda item: _category_leaf(item) != target):
         leaf = _category_leaf(row)
-        if not leaf or leaf in blocked or (allowed is not None and leaf not in allowed):
-            continue
         if leaf == target:
             return original
         # 按编号逐级精确核对，避免同名类目或搜索回退导致跨行业误选。
@@ -426,28 +436,63 @@ def _choose_category(client, data: dict[str, Any], original: dict[str, Any]) -> 
                 if cid == leaf and level >= 3:
                     return goods_category_from_resolve({"path": path, "category_id": parent})
                 break
-    names = "、".join(str(r.get("category_full_name") or _category_leaf(r)) for r in rows[:5])
+    candidates = data.get("candidate_category_details") or data.get("must_use_all_category") or []
+    names = "、".join(str(r.get("category_full_name") or _category_leaf(r)) for r in candidates[:5])
     raise _NoAvailableRecommendation(f"没有可用的推荐类目（{names}），请核对店铺类目资质及开通状态")
 
 
 def _select_publish_category(client, data, original):
-    """推荐优先。仅在平台明确允许申请且飞书类目已匹配时走申诉。"""
-    try:
+    """影刀 process25/56 先找飞书原类目，其他推荐可用也不能替代指定的目标。"""
+    target = _category_leaf(original)
+    if not target:
+        # 兼容未提供类目路径的精简商品。传了完整路径却解析失败时由入口提前阻断。
         return _choose_category(client, data, original), False
-    except _NoAvailableRecommendation as exc:
-        if data.get("support_category_appeal") is not True:
-            raise ValueError(f"{exc}，平台未开放类目申诉") from None
-        if data.get("is_hit_category_appeal_num_limit") is not False:
-            raise ValueError("类目申诉次数已达上限或额度未确认") from None
-        target = _category_leaf(original)
-        if not target:
-            raise ValueError("无可用推荐类目，飞书类目也未匹配，无法申请") from None
-        # 已被明确禁用的同一个类目不能通过申诉获得经营权限。
-        for key in ("candidate_category_details", "must_use_all_category"):
-            for row in data.get(key) or []:
-                if _category_leaf(row) == target and _category_disabled(row):
-                    raise ValueError("飞书目标类目不可用，请核对经营资质") from None
-        return original, True
+    if any(_category_leaf(row) == target for row in _usable_recommendations(data)):
+        return original, False
+    for key in ("candidate_category_details", "must_use_all_category"):
+        for row in data.get(key) or []:
+            if _category_leaf(row) == target and _category_disabled(row):
+                raise ValueError("飞书目标类目不可用，请核对经营资质")
+    if data.get("support_category_appeal") is not True:
+        raise ValueError("推荐中没有可选的飞书目标类目，平台未开放类目申诉")
+    if data.get("is_hit_category_appeal_num_limit") is not False:
+        raise ValueError("类目申诉次数已达上限或额度未确认")
+    return original, True
+
+
+def _switch_category_schema(pub, execute_js, source, target_id, title, pic_urls):
+    """复用首张表单的发布会话，在同一发布流程内向平台申请切换类目。"""
+    # 影刀 getSchema 抓包中 context 指向新类目，model.goods_category 仍是旧类目。
+    # 保留空数组和 false 等真实表单值，只去掉展示规则，防止把旧规则当新类目的输入。
+    model = {
+        key: {"value": field["value"]}
+        for key, field in source["data"]["model"].items()
+        if isinstance(field, dict) and "value" in field
+    }
+    if not _category_leaf(model.get("goods_category", {}).get("value") or {}):
+        raise ValueError("推荐表单缺少原类目，无法发起类目切换")
+    model.update(
+        title=wrap_schema_field(title),
+        pic=wrap_schema_field(build_pic_value(pic_urls)),
+        goods_category_appeal=wrap_schema_field(True),
+    )
+    context = extract_schema_context(source)
+    feature = dict(context.get("feature") or {})
+    if not feature.get("session_publish_id"):
+        feature["session_publish_id"] = pub.ensure_publish_id()
+    feature.update(
+        is_publish_by_pic="true", publish_by_pic="true", is_in_category_page="true",
+        pub_by_pic_entry_scene="2", image_smart_publish_info=json.dumps(pic_urls, ensure_ascii=False),
+    )
+    context.update(category_id=str(target_id), operation_type="select_normal,category_switch", feature=feature)
+    if execute_js is not None:
+        return signed_json_post(
+            execute_js, "/product/tproduct/getSchema",
+            {"context": context, "model": model, **pub._common_body_fields()},
+            query_params_without_sign(pub.client),
+        )
+    return pub.get_schema(category_leaf_id=target_id, context=context, model=model,
+                          operation_type=context["operation_type"], category_appeal=True)
 
 
 def _appeal_properties(pub, execute_js, schema, product, leaf_id):
@@ -501,48 +546,145 @@ def _appeal_properties(pub, execute_js, schema, product, leaf_id):
 
 
 _COLOR_LABELS = {"颜色", "颜色分类"}
+_COSMETIC_LABELS = ("是否为化妆品", "是否为特殊用途化妆品")
 
 
-def _optional_color_ids(schema_body: dict[str, Any]) -> set[str]:
-    """只省略表单明确标为可选的颜色，避免把缺失的 required 当成 false。"""
+def _affirmed_cosmetics(product: dict[str, Any]) -> set[str]:
+    """只认飞书明确且无冲突的“是”。两个属性独立取值，上架属性优先于商品顶层同名字段。"""
+    attrs = product.get("上架属性") or {}
+    affirmed = set()
+    for label in _COSMETIC_LABELS:
+        # 兼容单选、富文本和关联记录。汇总同名字段，避免“是、否”混填时取到最后一项。
+        sources = [value for key, value in attrs.items() if str(key).strip() == label]
+        answers = set()
+        for raw in sources or [product.get(label)]:
+            choices = normalize_attr_value([raw] if isinstance(raw, dict) else raw)
+            answers.update(text.strip() for text in choices if text.strip())
+        if answers == {"是"}:
+            affirmed.add(label)
+    return affirmed
+
+
+def _omitted_property_ids(schema_body: dict[str, Any], affirmed: set[str]) -> set[str]:
+    """按最终类目决定哪些属性必须留空，飞书映射和平台预填共用这一判断。"""
     data = schema_body.get("data") or schema_body
     props = (data.get("model") or {}).get("category_properties") or {}
-    # 通用属性解析器会把缺失的 required 转成 False，这里需要保留二者的区别。
-    return {
-        str(item["id"]) for item in props.get("items") or []
-        if isinstance(item, dict) and item.get("id") is not None
-        and item.get("required") is False and str(item.get("label") or "").strip() in _COLOR_LABELS
-    }
+    omitted = set()
+    for item in props.get("items") or []:
+        if not isinstance(item, dict) or item.get("id") is None:
+            continue
+        label = str(item.get("label") or "").strip()
+        required = item.get("required")
+        # 颜色沿用原规则。化妆品选填项只有飞书明确填“是”才保留，必填项留给后续匹配“是/否”。
+        # 直接读原始标记，避免将非空字符串 "false" 或 "0" 转为布尔真。
+        if label in _COLOR_LABELS and required is False:
+            omitted.add(str(item["id"]))
+        elif (label in _COSMETIC_LABELS and label not in affirmed
+              and str(required).strip().lower() not in {"true", "1"}):
+            omitted.add(str(item["id"]))
+    return omitted
 
 
-def _check_category_specs(body, name, values, images) -> str:
-    """校验最终类目的单层规格，返回组包必须沿用的规格名。"""
+@dataclass(frozen=True)
+class _SpecPlan:
+    """保留最终表单的销售属性编号和值，顺序与输入 SKU 一致。旧版自由规格没有 cp_id。"""
+
+    name: str
+    cp_id: int | None = None
+    values: tuple[dict[str, Any], ...] = ()
+
+
+def _standard_spec_options(nodes, cp_id, parent=""):
+    """逐层遍历联动下拉列表。色系只作分组，只有对应销售属性的叶选项能用作 SKU。"""
+    for node in nodes or []:
+        if not isinstance(node, dict) or node.get("disabled") or node.get("available") is False:
+            continue
+        name = str(node.get("value") or "").strip()
+        if node.get("children"):
+            yield from _standard_spec_options(node["children"], cp_id, name)
+            continue
+        if node.get("is_leaf") is False or str(node.get("cp_id", cp_id)) != str(cp_id):
+            continue
+        value_id = str(node.get("cpv_id") or "")
+        if name and value_id.isdecimal() and int(value_id) > 0:
+            yield name, int(value_id), parent
+
+
+def _resolve_spec_values(group, values):
+    """按名称精确匹配标准值，只有该规格本身允许自定义时才创建新值。"""
+    rule = group["additions"]
+    name = rule["name"].strip()
+    if group.get("available") is False or group.get("disabled") or group.get("hidden"):
+        raise ValueError(f"当前类目销售规格「{name}」不可用，请核对规格模板")
+    raw_id = str(rule.get("cp_id") or "")
+    if not raw_id.isdecimal() or int(raw_id) <= 0:
+        raise ValueError(f"当前类目销售规格「{name}」缺少有效的 cp_id")
+    cp_id = int(raw_id)
+    options = {}
+    for label, value_id, parent in _standard_spec_options(rule.get("property_values"), cp_id):
+        options.setdefault(label, set()).add((value_id, parent))
+    fields = []
+    for value in values:
+        matches = options.get(value.strip())
+        if matches:
+            if len(matches) > 1:
+                raise ValueError(f"销售规格「{name}」的「{value}」命中重名标准值，请核对抖店选项")
+            value_id, parent = next(iter(matches))
+            item = {"cpv_id": value_id}
+            if parent:
+                item["type_name"] = parent
+        elif rule.get("support_diy") is True:
+            # 影刀在已存在的规格类型下创建选项，cpv_id=0 与标准值的正整数编号不同。
+            item = {"cpv_id": 0, "type_name": "自定义"}
+        else:
+            raise ValueError(f"销售规格「{name}」未匹配标准值「{value}」，且该项未明确允许自定义")
+        fields.append(item)
+    return _SpecPlan(name, cp_id, tuple(fields))
+
+
+def _check_category_specs(body, name, values, images) -> _SpecPlan:
+    """先认最终类目的规格项，再校验整组数量、长度和图片。"""
     field = (body["data"].get("model") or {}).get("spec_detail") or {}
     rules = field.get("additions") or {}
-    # getSchema 的“商品规格”整体必填不代表其中的颜色必填。只有明确要求
-    # 标准颜色的子项才拦截；现有构造器只能生成自定义规格，不能伪造标准选项 ID。
-    groups = [field]
-    for key in ("items", "value"):
-        if isinstance(field.get(key), list):
-            groups.extend(field[key])
-    for group in groups:
+    name = name.strip()
+    if field.get("available") is False or field.get("disabled") or field.get("hidden"):
+        raise ValueError(f"当前类目商品规格不可编辑，无法填写「{name}」")
+    # 切换后临时 id 和顺序都可能改变。items[].additions 记录每一项的权限；
+    # value 中空的 spec_values 仅为占位，不能据此判断支持自定义。
+    items = [g for g in field.get("items") or [] if isinstance(g, dict)]
+    groups = {}
+    for item in items:
+        label = str((item.get("additions") or {}).get("name") or "").strip()
+        if label:
+            groups.setdefault(label, []).append(item)
+    if name in _COLOR_LABELS and name not in groups:
+        # 部分类目把相同销售属性显示为“颜色”，仅在另一名称唯一命中时对齐。
+        name = next((label for label in groups if label in _COLOR_LABELS), name)
+    for group in [field, *items, *(field.get("value") or [])]:
         if not isinstance(group, dict) or not group.get("required"):
             continue
-        label = str(group.get("label") or group.get("name") or "").strip()
-        if label in _COLOR_LABELS:
+        label = str((group.get("additions") or {}).get("name") or group.get("label") or group.get("name") or "").strip()
+        if label in _COLOR_LABELS and (label != name or label not in groups):
             raise ValueError(f"当前类目必填销售规格「{label}」，请在抖店选择标准颜色值")
-    if name.strip() in _COLOR_LABELS:
-        # 飞书常把“洗护瓶”“1盒”等包装选项挂在颜色分类下。只换组名，
-        # 保留规格值、顺序及图片索引，避免以自定义颜色提交触发 10013。
-        if field.get("available") is False or field.get("disabled") or rules.get("support_diy") is not True:
+        if label in groups and label != name:
+            raise ValueError(f"当前类目必填销售规格「{label}」，请核对飞书规格模板")
+    if groups:
+        if name not in groups:
+            raise ValueError(f"当前类目没有销售规格「{name}」，可选规格：{'、'.join(groups)}")
+        if len(groups[name]) != 1:
+            raise ValueError(f"当前类目销售规格「{name}」重名，无法唯一匹配")
+        plan = _resolve_spec_values(groups[name][0], values)
+    else:
+        # 老表单无分组定义，只有组件明确允许 DIY 时才能把可选颜色改为自由规格。
+        if name in _COLOR_LABELS and rules.get("support_diy") is not True:
             raise ValueError(f"当前类目未明确允许用自定义规格替代「{name}」，请核对抖店标准规格")
-        name = "规格"
-    elif field.get("available") is False or rules.get("support_diy") is False:
-        raise ValueError("当前类目不支持现有自定义规格，请调整规格模板")
+        if rules.get("support_diy") is False:
+            raise ValueError("当前类目不支持现有自定义规格，请调整规格模板")
+        plan = _SpecPlan("规格" if name in _COLOR_LABELS else name)
     for key, size, label in (
         ("spec_single_limit", len(values), "规格数量"),
         ("spec_value_limit", len(values), "规格值数量"),
-        ("spec_item_len_limit", len(name), "规格名称长度"),
+        ("spec_item_len_limit", len(plan.name), "规格名称长度"),
         ("spec_value_len_limit", max(map(len, values), default=0), "规格值长度"),
     ):
         limit = int(rules.get(key) or 0)
@@ -552,7 +694,7 @@ def _check_category_specs(body, name, values, images) -> str:
         missing = [value for value in values if value not in images]
         if missing:
             raise ValueError("当前类目要求补齐规格图：" + "、".join(missing))
-    return name
+    return plan
 
 
 def _check_category_schema(body: dict[str, Any], leaf_id: Any, appeal: bool) -> None:
@@ -625,9 +767,17 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
     「产品简称__」）跳过，不阻断；简称另写入 ``short_product_name``。
     ``asset_dir`` 保留给调用方，当前不参与改写飞书材质。
     """
+    attrs = product.get("上架属性")
+    explicit = product.get("category_properties")
+    if attrs is not None and not isinstance(attrs, dict):
+        return {}, ["上架属性必须是字段名和值组成的对象"]
+    if explicit is not None and not isinstance(explicit, dict):
+        return {}, ["category_properties 必须是属性 ID 和值组成的对象"]
+
     definitions = list_category_property_defs(schema_body)
-    omitted = _optional_color_ids(schema_body)
-    # 名称映射与直接给出的属性 ID 都可能携带颜色，跳过时也无需检查两者是否冲突。
+    affirmed = _affirmed_cosmetics(product)
+    omitted = _omitted_property_ids(schema_body, affirmed)
+    # 先过滤要留空的字段，避免飞书名称或旧任务里的属性 ID 将它们带回提交包。
     by_id = {item["id"]: item for item in definitions if item["id"] and item["id"] not in omitted}
     # 飞书模板里「产品简称__」在有「产品名称」的类目里才进 category_properties。
     aliases = {"产品简称": "产品名称", "产品简称__": "产品名称"}
@@ -636,12 +786,20 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
     for definition in by_id.values():
         by_label.setdefault(definition["label"].strip(), []).append(definition)
 
-    attrs = product.get("上架属性")
-    explicit = product.get("category_properties")
-    if attrs is not None and not isinstance(attrs, dict):
-        return {}, ["上架属性必须是字段名和值组成的对象"]
-    if explicit is not None and not isinstance(explicit, dict):
-        return {}, ["category_properties 必须是属性 ID 和值组成的对象"]
+    # 只改本次组包副本，移除已解析的原始值，避免旧任务预填或空白键名覆盖本次判断。
+    attrs = {key: value for key, value in (attrs or {}).items() if str(key).strip() not in _COSMETIC_LABELS}
+    for cosmetic in _COSMETIC_LABELS:
+        if cosmetic not in by_label:
+            continue
+        if len(by_label[cosmetic]) != 1:
+            return {}, [f"属性「{cosmetic}」无法唯一匹配当前类目字段"]
+        definition = by_label[cosmetic][0]
+        explicit = {key: value for key, value in (explicit or {}).items() if str(key) != definition["id"]}
+        # 没有肯定回答的选填项已被排除，只有必填项会走“否”。
+        choice = "是" if cosmetic in affirmed else "否"
+        if not any(opt["value_name"].strip() == choice for opt in definition["options"]):
+            return {}, [f"当前类目「{cosmetic}」没有标准选项「{choice}」，请核对抖店表单"]
+        attrs[cosmetic] = choice
 
     result = {}
     errors = []
@@ -1050,7 +1208,7 @@ def publish_product(
 
     :param product: 飞书/影刀「当前商品」或精简 PRODUCT 字典
     :param execute_js: 非空则 getSchema/提交走浏览器现签（推荐）
-    :param include_sku_pic: True 才把规格图写入 sku_pic（易 10013，默认关）
+    :param include_sku_pic: 旧版自由规格可额外写 sku_pic，平台规格只写 spec_values.img_url。
     :param do_submit: False 只拼 model 不提交
     :param anti_risk: 防风控配置；None 则读环境变量默认
     """
@@ -1164,23 +1322,33 @@ def publish_product(
     # ---- 1) 类目 ----
     # 兼容影刀飞书字段与精简 PRODUCT.category
     cat_names = category_names_from_product(product)
-    # 公共解析器只返回前三层，显式四级路径要保留末级，避免错过第二推荐项。
+    # 影刀完整路径优先使用“>”。类目名本身也可能带斜杠，不能把它误拆成额外一级。
     full_path = str(product.get("完整类目") or "").strip()
     for separator in (">", "／", "/"):
         if separator in full_path:
             parts = [part.strip() for part in full_path.split(separator)]
-            if len(parts) == 4 and all(parts):
+            if len(parts) in (3, 4) and all(parts):
                 cat_names = parts
             break
     if len(cat_names) < 3 and isinstance(product.get("category"), (list, tuple)):
         cat_names = [str(x) for x in product["category"]]
-    # 老类目可能未开通，保留推荐选类机会，不能因旧路径失效提前终止。
+    # 飞书已指定完整路径时，搜索的近似结果也不能用来申请或直接发布。
     goods_cat = {}
     if len(cat_names) >= 3:
         try:
-            goods_cat = goods_category_from_resolve(resolve_category_by_names(client, *cat_names[:4]))
+            resolved = resolve_category_by_names(client, *cat_names[:4])
+            # 店铺类目树可能省略 level，解析器返回的 path 已按父子顺序排列。
+            path = [{**node, "level": level} for level, node in enumerate(resolved["path"], 1)]
+            goods_cat = goods_category_from_resolve({**resolved, "path": path})
         except (ProductApiError, ValueError):
-            report["warn"].append("飞书类目无法解析，将核对平台推荐类目")
+            report["block"].append("飞书完整类目无法解析，请核对类目路径和店铺资质")
+        else:
+            actual = [goods_cat.get(f"{level}_cname") for level in ("first", "second", "third", "fourth")]
+            if [name for name in actual if name] != cat_names:
+                report["block"].append("店铺可选类目与飞书完整类目不一致，请核对路径")
+        if report["block"]:
+            dump_report(report, out_dir)
+            return report
     report["feishu_category"] = goods_cat
 
     # ---- 2) 运费：优先 getFreightTemplateList 按名匹配；再本地映射；options 作回退 ----
@@ -1330,7 +1498,7 @@ def publish_product(
     else:
         skus = build_skus_from_product(product, asset / folders["spec"])
 
-    if include_sku_pic:
+    if skus:
         names = [str(sku["name"]) for sku in skus]
         pictured_names = {str(sku["name"]) for sku in skus if sku.get("_spec_path")}
         duplicates = sorted(name for name in pictured_names if names.count(name) > 1)
@@ -1381,34 +1549,28 @@ def publish_product(
 
         return _hook
 
-    def _fetch_schema(pic_urls: list[str]) -> tuple[dict[str, Any], dict[str, Any]]:
-        """首张主图就绪后拉 getSchema（对齐人手选首图后的请求时机）。"""
+    def _fetch_schema(pic_urls: list[str], category_id, request_appeal: bool) -> dict[str, Any]:
+        """首次打开表单时显式传类目，防止把目标编号提前写进切换前的表单。"""
         if execute_js is not None:
             body = get_schema_via_browser(
                 pub,
                 execute_js,
-                category_leaf_id=leaf_id,
+                category_leaf_id=category_id,
                 title=title,
                 pic_urls=pic_urls,
-                category_appeal=appeal,
+                category_appeal=request_appeal,
             )
             report["ok"].append("getSchema(浏览器现签) OK（首张主图后）")
         else:
             _maybe_refresh("getSchema")
             body = pub.get_schema(
-                category_leaf_id=leaf_id,
+                category_leaf_id=category_id,
                 title=title,
                 pic_urls=pic_urls,
-                category_appeal=appeal,
+                category_appeal=request_appeal,
             )
             report["ok"].append("getSchema(直连) OK（首张主图后）")
-        ctx = extract_schema_context(body)
-        report["schema_context"] = {
-            k: ctx[k]
-            for k in ("token", "n_token", "category_id", "shop_id", "version")
-            if k in ctx
-        }
-        return body, ctx
+        return body
 
     uploaded: dict[str, Any] = {}
     schema_body: dict[str, Any] | None = None
@@ -1435,28 +1597,50 @@ def publish_product(
             leaf_id = goods_cat["category_leaf_id"]
             report["goods_category"] = goods_cat
             original_id = report["feishu_category"].get("category_leaf_id")
-            if appeal:
-                # 搜索允许近似匹配，申诉时必须核对完整路径，避免误申请同名或相近类目。
-                actual = [goods_cat.get(f"{level}_cname") for level in ("first", "second", "third", "fourth")]
-                if [name for name in actual if name] != cat_names:
-                    raise ValueError("申请类目与飞书完整类目不一致，请核对路径")
             mode = "申请飞书类目" if appeal else "选用推荐类目"
             report["ok"].append(f"{mode} {leaf_id}，飞书原类目 {original_id}")
             _make_image_hook("pic")(first_pic[0], list(first_pic))
             _soft_title_badword(pub, title=title, category_leaf_id=leaf_id, report=report)
             report["goods_category_appeal"] = appeal
-            schema_body, schema_ctx = _fetch_schema(list(first_pic))
+            source = None
+            if appeal:
+                try:
+                    source = _choose_category(client, prediction, goods_cat)
+                except _NoAvailableRecommendation:
+                    # 全部推荐项未开通时没有可切换的旧表单，沿用直接申请目标类目的路径。
+                    report["ok"].append("无可用推荐表单，直接申请飞书类目")
+            if source:
+                source_id = source["category_leaf_id"]
+                old = _fetch_schema(list(first_pic), source_id, False)
+                _check_category_schema(old, source_id, False)
+                if execute_js is None:
+                    _maybe_refresh("category_switch")
+                schema_body = _switch_category_schema(pub, execute_js, old, leaf_id, title, list(first_pic))
+                report["ok"].append(f"已请求类目切换 {source_id} → {leaf_id}")
+            else:
+                schema_body = _fetch_schema(list(first_pic), leaf_id, appeal)
             _check_category_schema(schema_body, leaf_id, appeal)
+            # 切换会轮换表单凭据，提交只使用最终响应。报告中仅保留可用于排查的非凭据字段。
+            schema_ctx = extract_schema_context(schema_body)
+            report["schema_context"] = {
+                k: schema_ctx[k] for k in ("category_id", "shop_id", "version") if k in schema_ctx
+            }
             if appeal:
                 appeal_props = _appeal_properties(pub, execute_js, schema_body, product, leaf_id)
                 report["ok"].append("飞书类目申请表单属性已核对，最终结果以平台审核为准")
             original_spec_name = _spec_name_from_product(product, skus)
-            spec_name = _check_category_specs(
+            spec_plan = _check_category_specs(
                 schema_body, original_spec_name, [str(s["name"]) for s in skus],
                 {str(s["name"]) for s in skus if s.get("_spec_path") and Path(s["_spec_path"]).is_file()},
             )
-            if spec_name != original_spec_name:
-                report["ok"].append(f"已留空「{original_spec_name}」，用「{spec_name}」保留原 SKU 及图片关联")
+            if spec_plan.cp_id is not None:
+                custom = sum(value["cpv_id"] == 0 for value in spec_plan.values)
+                report["ok"].append(
+                    f"规格「{spec_plan.name}」cp_id={spec_plan.cp_id}，"
+                    f"标准值 {len(spec_plan.values) - custom} 个，自定义值 {custom} 个"
+                )
+            elif spec_plan.name != original_spec_name:
+                report["ok"].append(f"已留空「{original_spec_name}」，用「{spec_plan.name}」保留原 SKU 及图片关联")
         except ValueError as exc:
             report["block"].append(f"类目核验失败：{exc}")
             dump_report(report, out_dir)
@@ -1576,7 +1760,7 @@ def publish_product(
         uploaded["spec_pics"] = spec_urls
         if spec_urls:
             report["ok"].append(f"规格图已上传 {len(spec_urls)}")
-            if not include_sku_pic:
+            if not include_sku_pic and spec_plan.cp_id is None:
                 report["warn"].append(
                     "默认不写入 sku_pic（避免部分类目 code=10013）；"
                     "需要时传 include_sku_pic=True"
@@ -1637,8 +1821,8 @@ def publish_product(
     # 我们若只发飞书映射出来的子集，审核侧会按“重点属性缺失”判数据异常。
     # 冲突时以飞书/调用方显式值为准，预填只补空白位。
     prefilled = schema_prefilled_properties(schema_body)
-    # 与飞书映射使用同一排除规则，避免平台预填把可选颜色补回或报告误报漏填。
-    omitted = _optional_color_ids(schema_body)
+    # 业务要求省略的选填项既不采纳平台预填，也不记作漏填。
+    omitted = _omitted_property_ids(schema_body, _affirmed_cosmetics(product))
     definitions = [item for item in list_category_property_defs(schema_body) if item["id"] not in omitted]
     schema_pids = {item["id"] for item in definitions}
     adopted: dict[str, Any] = {}
@@ -1663,12 +1847,20 @@ def publish_product(
     # 规格图写 spec_values.img_url（影刀成功包即如此）；sku_pic 默认不写（防 10013）。
     sku_images = uploaded.get("spec_pics", {}) or {}
     spec_detail, value_ids = build_spec_detail(
-        spec_name=spec_name,
+        spec_name=spec_plan.name,
         values=[str(s["name"]) for s in skus],
         value_images=sku_images,
     )
+    if spec_plan.cp_id is not None:
+        # cp_id/cpv_id 是平台属性编号，不能替换 SKU 引用的临时 id。影刀保留默认组但标为无效。
+        group, default = spec_detail
+        group["cp_id"] = spec_plan.cp_id
+        for value, fields in zip(group["spec_values"], spec_plan.values, strict=True):
+            value.update(fields)
+        default["invalid"] = True
+    # 有平台规格类型时，抓包只在规格值上写图。兼容旧表单原有的额外 SKU 图开关。
     sku_rows = _build_publish_sku_rows(
-        skus, value_ids, sku_images if include_sku_pic else {}
+        skus, value_ids, sku_images if include_sku_pic and spec_plan.cp_id is None else {}
     )
     if sku_images:
         report["ok"].append(f"已按规格绑定 {len(sku_images)} 张规格图（spec_values.img_url）")

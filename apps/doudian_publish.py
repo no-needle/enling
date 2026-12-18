@@ -42,6 +42,7 @@ from common.runlog import ensure_run_log, get_logger
 
 from doudian.publish.auto import (
     AutoPublishError,
+    _record_id_of,
     dump_reports,
     publish_from_task_params,
     publish_one_record,
@@ -216,6 +217,9 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         # 使用账号名进入原短信登录流程，跳过登录时只执行现有店铺核对。
         login_phone = _task_login_phone(data, shop_info) if ensure_login else None
         if isinstance(task_params, dict) and task_params:
+            # 手工下发的完整商品可能只在任务顶层带飞书记录 ID。补进副本，确保校验失败也能回写原行。
+            if record_id and not _record_id_of(task_params):
+                task_params = {**task_params, "记录id": record_id}
             if force_republish and task_params.get("上架状态") == "已上架":
                 # 仅调整本次运行传给上架入口的副本，飞书原始状态由现有提交回写流程维护。
                 log.info("步骤:重复上架测试，继续执行已上架商品 do_submit=%s", do_submit)
