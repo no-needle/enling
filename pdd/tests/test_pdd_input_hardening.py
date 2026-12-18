@@ -8,15 +8,18 @@
 
 2. **多选属性被静默截断成第一个值**
    ``attr._as_text`` 对列表只取 ``value[0]``，于是「室内 / 户外」只剩「室内」。
-   平台多选编码形式还没用真实报文确认，所以现在**遇到多值明确报错**。
+   对照 attr.py 中 2026-12-14 的抓包，合法多选应按同一属性拆成多条，
+   任一值找不到选项时仍须明确报错。属性名校验不能改变这个约定。
 
 3. **外链图片临时目录从不清理**
    ``resolve_image_urls`` 用 ``mkdtemp`` 建目录后不管成功失败都不删，常驻 worker
    会把系统 temp 攒满。现在整次调用包在 ``TemporaryDirectory`` 里。
 """
 
+# 延迟求值类型标注，保持与业务模块的类型声明一致。
 from __future__ import annotations
 
+# pytest 通过参数化覆盖危险附件名，用 raises 检查属性错误是否上报。
 import pytest
 
 from pdd.attr import AttrError, build_properties
@@ -95,13 +98,24 @@ def _multi_choice_template() -> dict:
     }
 
 
-def test_multi_value_attribute_raises_instead_of_truncating():
+def test_multi_value_attribute_preserves_each_option():
+    """只有已知属性名和有效选项才能通过，且每个选择应保留自己的 vid。"""
+    template = _multi_choice_template()
+    attrs = {"适用场景": ["室内", "户外"]}
+    pipeline._check_platform_names(list(attrs), template, 123)
+    props = build_properties(template, attrs)
+    assert [(p["template_pid"], p["vid"], p["content"]) for p in props] == [
+        (654789, 13489, "室内"), (654789, 13490, "户外"),
+    ]
+
+
+def test_multi_value_attribute_rejects_unknown_option():
     with pytest.raises(AttrError) as excinfo:
-        build_properties(_multi_choice_template(), {"适用场景": ["室内", "户外"]})
+        build_properties(_multi_choice_template(), {"适用场景": ["室内", "无效选项"]})
 
     message = str(excinfo.value)
     assert "适用场景" in message
-    assert "2 个值" in message
+    assert "无效选项" in message
     assert "室内、户外" in message
 
 
@@ -117,7 +131,7 @@ def test_pipeline_turns_attr_error_into_publish_error():
     """attr 层的 AttrError 必须翻成编排层 PublishError，不能被兜底路径吞掉。"""
     task = {
         "商品属性模板": _multi_choice_template(),
-        "上架属性": {"适用场景": ["室内", "户外"]},
+        "上架属性": {"适用场景": ["室内", "无效选项"]},
     }
 
     with pytest.raises(pipeline.PublishError) as excinfo:

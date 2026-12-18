@@ -88,7 +88,10 @@ from ..category_online import clear_cache as clear_category_cache
 from ..category_online import resolve_online
 from ..client import PddClient
 from .images import AssetImageError, split_asset_images
-from .pipeline import PublishError, PublishOptions, publish_from_task_params
+from .pipeline import (
+    PublishError, PublishOptions, _PreflightError, _check_feishu_template,
+    _select_spec_images, publish_from_task_params,
+)
 from .taskparam import normalize_doudian_task
 
 __all__ = ["AutoRunOptions", "auto_run", "main"]
@@ -772,8 +775,9 @@ def _prepare_assets(
     work: Path | None = None
     if opts.asset_dir:
         work = Path(opts.asset_dir)
-    elif str(task.get("图片目录") or "").strip():
-        work = Path(str(task["图片目录"]))
+    elif folder := str(task.get("图片目录") or task.get("资料文件夹地址") or task.get("asset_root") or "").strip():
+        # 与正式流水线使用相同的目录别名，预览也能读到飞书解压后回填的路径。
+        work = Path(folder)
     elif task.get("素材附件") or task.get("选择素材"):
         from .feishu import prepare_images
 
@@ -797,6 +801,8 @@ def _prepare_assets(
     except AssetImageError as exc:
         logger.warning("步骤:素材分流失败，退回全目录扫描 %s", exc)
         task["图片目录"] = str(work)
+        # 散图兜底没有识别出规格图目录。预览不能拿任务里残留的旧清单补图。
+        task["规格图"] = []
         return
 
     task["图片目录"] = str(work)
@@ -961,7 +967,7 @@ def auto_run(opts: AutoRunOptions) -> dict[str, Any]:
                 "必须给店铺名（opts.shop / payload.shop_info.name / task['销售店铺']）"
             )
 
-        record_id = str(opts.record_id or payload.get("record_id") or task.get("记录id") or "").strip()
+        record_id = str(opts.record_id or payload.get("record_id") or task.get("记录id") or task.get("record_id") or "").strip()
 
         # ── ② 取数（task_param 为空时走抖店准备流程）──────────────────
         if not task:
@@ -1037,6 +1043,11 @@ def auto_run(opts: AutoRunOptions) -> dict[str, Any]:
 
         # ── ⑧ dry-run：只出 body ──────────────────────────────────
         if opts.dry_run:
+            # 预览不走正式流水线。复用相同的文件名和飞书校验，保留路径以便按名绑定占位图。
+            # 没有编辑 ID 时不为预览创建空商品，实时类目校验留到正式运行。
+            task["规格图"] = _select_spec_images(task)
+            task["_规格图本地"] = list(task["规格图"])
+            _check_feishu_template(task, app_token=opts.app_token, table_id=opts.table_id, record_id=record_id)
             body = _dump_body(task, cli, opts)
             out = Path(opts.report_path or "pdd/.tmp/dry-run-body.json")
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -1075,6 +1086,8 @@ def auto_run(opts: AutoRunOptions) -> dict[str, Any]:
             options=popts,
             client=cli,
             record_id=record_id or None,
+            app_token=opts.app_token,
+            table_id=opts.table_id,
         )
         report.update({k: v for k, v in result.items() if k != "steps"})
         report["steps"].extend(result.get("steps") or [])
@@ -1082,6 +1095,10 @@ def auto_run(opts: AutoRunOptions) -> dict[str, Any]:
         return report
 
     except Exception as exc:  # noqa: BLE001 — 报告必须带错误返回
+        # apps 在这里收到失败报告后统一回写一次。备注只传面向运营的原因，
+        # 不将为了查询类目而申请的空草稿 ID 写到飞书「商品ID」。
+        if isinstance(exc, _PreflightError):
+            report["validation_error"] = str(exc)
         err = f"{type(exc).__name__}: {exc}"
         code = getattr(exc, "code", None)
         report["error"] = err

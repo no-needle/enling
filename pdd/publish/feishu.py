@@ -813,7 +813,9 @@ def write_publish_result(
     from ._lease import _check_lease
 
     loader = loader or build_loader(app_token=app_token, table_id=table_id, client=client)
-    goods_id = report.get("goods_id")
+    # 预检可能申请过空草稿。此时写商品 ID 会让重跑误入「核验已发商品」分支。
+    validation_error = report.get("validation_error")
+    goods_id = None if validation_error else report.get("goods_id")
     verification = report.get("verify") or {}
     state = str(verification.get("state") or "")
     # 飞书「上架状态」这个单选只有「已上架」和「数据异常」两个值，中间态一律
@@ -869,7 +871,8 @@ def write_publish_result(
                 status=status,
                 product_id=str(goods_id) if goods_id else None,
                 product_link=link,
-                remark=detail[:190],
+                # 缺图和未知属性可能有多项，直接写完整清单，避免被通用状态前缀挤掉。
+                remark=validation_error or detail[:190],
                 publish_time_ms=int(time.time() * 1000) if status == "已上架" else None,
             )
             return {"ok": True, "status": status, "fields": ["上架状态", "商品ID", "商品链接", "备注"]}

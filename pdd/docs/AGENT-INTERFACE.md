@@ -16,14 +16,18 @@ scheduler → apps.pdd_publish → auto_run → publish_from_task_params → Goo
 常规新建或复用草稿时的保存顺序如下。
 
 ```
-① 传图        → gallery[] 主图和详情图；sku 的 thumb_url 规格图
-② create_new  → 拿 goods_commit_id / goods_id，或复用已有草稿 ID
-③ goodsCommit/action/edit  → 保存草稿（宽松校验）
-④ decoration/commit/save  → 默认保存详情楼层（有楼层时）
-⑤ submit      → 按 do_submit 正式提交（严格校验，要求先 save 过）
+① 素材分流 → 按实际 SKU 核对规格图，忽略多图，缺图停止
+② 飞书商品 → 重新查询属性模版表，核对属性模版名称
+③ 有上架属性 → 创建或复用草稿，按拼多多实时类目模板核对属性名
+④ 传图 → 没有待查属性的手工任务在传图后创建或复用草稿
+⑤ goodsCommit/action/edit → 保存草稿（宽松校验）
+⑥ decoration/commit/save → 默认保存详情楼层（有楼层时）
+⑦ submit → 按 do_submit 正式提交（严格校验，要求先 save 过）
 ```
 
-应用入口 `--dry-run` 生成请求体预览，`--no-submit` 会保存草稿。包内 `pdd publish run --dry-run` 会保存草稿。详见 [预览请求和保存草稿](README.md#预览请求和保存草稿)。
+预检不通过返回 `ok=false`，具体原因在 `validation_error` 和 `block`。应用有记录 ID 且启用回写时，将「上架状态」写为「数据异常」，备注列出缺失项。不会把空草稿 ID 写到商品表。
+
+应用入口 `--dry-run` 生成请求体预览，不回写飞书，也不为查属性创建草稿。没有草稿 ID 时无法验证拼多多实时模板。`--no-submit` 会保存草稿。包内 `pdd publish run --dry-run` 会保存草稿。详见 [预览请求和保存草稿](README.md#预览请求和保存草稿)。
 
 ## 1. 模块地图
 

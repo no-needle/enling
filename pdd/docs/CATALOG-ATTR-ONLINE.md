@@ -322,16 +322,9 @@ if client is not None and not _first(task, "cat_id", "类目ID", default=0):
 4. 品牌 + 品牌属性pid                 # 老兜底
 ```
 
-**模板在哪儿拉**：`build_draft_from_task_params` 里、`cat_id`/`gid`/`commit_id` 都就绪之后：
+**上传前校验**。常规上架先核对飞书「属性模版名称」在关联表中存在，再使用当前类目和草稿的两个 ID 请求 `template/mall`。对照 `modules[].propertys[].name_alias` 逐项核对有值的业务列。跳过属性模版名称、渠道类目、销售渠道和自动编号等管理列。
 
-```python
-if client and cat_id and gid and commit_id and not task.get("商品属性模板"):
-    try:
-        task["商品属性模板"] = fetch_template(client, cat_id=cat_id,
-                                              goods_commit_id=commit_id, goods_id=gid)
-    except Exception:
-        task["商品属性模板"] = {}     # 拉不到就走兜底，不阻断发布
-```
+存在待核对属性时，模板不可用或缺少属性名都会停止，不能用本地映射表代替校验。`build_draft_from_task_params` 组装时复用同一份模板。校验失败可能留下空草稿，可在报告的 `create_new` 步骤找到两个 ID。
 
 ---
 

@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""拼多多上架编排：取数 → 传图 → 建壳 → 保存 → 提交 → 校验 → 出报告。
+"""拼多多上架编排：素材分流 → 规格与属性校验 → 传图 → 保存 → 提交 → 核验。
+
+有中文属性时先取得草稿 ID 查询当前类目的属性表，避免传完图才发现字段缺失。
+没有属性待检查的任务仍在传图后建壳，保留详情图登记与建壳并行的流程。
 
 这一层只做「串流程 + 容错」，具体协议都在别的模块里：
 
@@ -23,8 +26,8 @@
   ``售价`` / ``主图`` …），业务侧不用先翻译成英文字段。
 - **可注入**：``client`` / ``galerie`` / ``commit`` / ``verify`` 都可传入替身，
   单测不需要网络（见 ``tests/test_pdd_pipeline.py``）。
-- **不静默吞错**：每一步失败都写到 ``report["steps"]``，并把异常原样抛给调用方；
-  报告仍然落盘，方便批量场景定位「是哪个商品的哪一步挂了」。
+- **失败可追踪**：预检不通过返回带原因的失败报告，让单笔和队列入口都能回写；
+  其它异常记录后原样抛给调用方。
 - **建壳幂等**：``task_params`` 里已经带 ``goods_id`` + ``goods_commit_id`` 时
   跳过 create_new，直接走保存/提交（重试不会重复建商品）。
 
@@ -72,11 +75,6 @@ import os
 # 随机区间更接近人工；多台设备同跑时也不会同一秒打出相同请求。
 import random
 
-# re：规格名归一化（去空格/分隔符）时做字符替换，见 _norm_spec_text。
-# 标准库，无第三方依赖。
-import re
-
-
 # tempfile：远程图先落临时目录再上传。
 import tempfile
 
@@ -95,8 +93,8 @@ from pathlib import Path
 # typing：标注。
 from typing import Any, Callable, Sequence
 
-# urllib.parse：解析图片 URL 的 host。
-from urllib.parse import urlparse
+# urllib.parse：urlparse 分离图床地址与查询参数，unquote 还原 URL 编码的中文文件名。
+from urllib.parse import unquote, urlparse
 
 # requests：下载远程图片（不带登录态的公开 URL 也能拉）。
 import requests
@@ -184,6 +182,10 @@ DEFAULT_STOCK = 2000
 
 class PublishError(Exception):
     """编排层失败（入参不全 / 图片处理失败 / 建壳失败等）。"""
+
+
+class _PreflightError(PublishError):
+    """只携带可写入飞书的业务原因，避免把请求地址、凭据或本地路径写入备注。"""
 
 
 # 编排层错误码：**直接复用** commit.py 的权威表，只补编排层专属的几条。
@@ -832,63 +834,132 @@ def _to_float(value: Any, default: float) -> float:
         return default
 
 
-def _norm_spec_text(text: str) -> str:
-    """规格名归一化，用于「文件名 ↔ SKU 名」比对。
+def _spec_image_indices(names: list[str], paths: Sequence[str]) -> list[int]:
+    """只按规格参数值和不含扩展名的文件名精确匹配，保留原始下标用于取回上传结果。"""
+    by_name: dict[str, int] = {}
+    for index, path in enumerate(paths):
+        # URL 先去掉签名参数并还原中文。不能删掉名称内部的空格、括号或连字符，
+        # 否则「1-4片」和「14片」会使用同一张图。重复文件名只保留首张。
+        filename = unquote(urlparse(path).path) if path.startswith(("http://", "https://")) else path
+        by_name.setdefault(Path(filename).stem, index)
 
-    运营给规格图命名时，和飞书表里的写法常有排版差异：
-
-        飞书 SKU 名「加厚款/14片」     文件名「加厚款-14片.jpg」
-        飞书 SKU 名「1包装（体验装）」  文件名「1包装(体验装).jpg」
-
-    归一化：全角括号转半角、去掉空格和各种分隔符（``-`` ``_`` ``/`` ``、``），
-    统一小写。**不改文字本身** —— 「14片」和「21片」归一化后仍不同。
-    """
-    s = str(text or "")
-    s = s.replace("（", "(").replace("）", ")")
-    s = s.replace("【", "[").replace("】", "]")
-    # 括号本身不参与比对（内容保留）：
-    #   「纸巾250g4包【2包】」↔「纸巾250g4包/2包」要能对上
-    # 两边都去掉括号后都变成「纸巾250g4包2包」。
-    # 注意只去括号，不去内容 —— 「（含）」和「（不含）」仍然不同。
-    s = s.replace("(", "").replace(")", "").replace("[", "").replace("]", "")
-    s = re.sub(r"[\s\-_/、,，]+", "", s)
-    return s.lower()
+    selected, missing = [], []
+    for name in names:
+        index = by_name.pop(name, None)
+        if index is None:
+            missing.append(name)
+        else:
+            selected.append(index)
+    if missing:
+        raise _PreflightError("缺少同名规格图：" + "、".join(missing) + "。请核对规格图文件名。")
+    return selected
 
 
-def _match_spec_image(sku_name: str, spec_locals: Sequence[str]) -> int | None:
-    """在规格图本地路径里找出与 ``sku_name`` 对应的那张，返回下标。
+def _select_spec_images(
+    task: dict[str, Any], paths: list[str] | None = None, *, asset_dir: Path | None = None,
+) -> list[str]:
+    """预览和正式上架共用。目录传分流结果，直接清单从任务取，只给尚未绑定的行配图。"""
+    rows = task.get("规格模板_list")
+    used_urls: set[str] = set()
+    names: list[str] = []
+    if isinstance(rows, dict) and rows:
+        # 与 _build_multi_skus 使用相同的参数值。飞书的行键可能是记录编号，
+        # 多维规格按上游 spec_process.flatten_spec_leaves 的顺序用短横线连接。
+        index = _spec_row_index(task, 3)
+        if len(index) != len(rows):
+            raise _PreflightError("规格参数选择值为空或重复，请核对规格明细。")
+        for values, row in index.items():
+            name = "-".join(v for v in values if v)
+            url = str(row.get("规格图") or "").strip()
+            if url.startswith(("http://", "https://")):
+                if url in used_urls:
+                    raise _PreflightError(f"规格「{name}」与其他规格重复绑定同一张图，请核对规格图。")
+                used_urls.add(url)
+            else:
+                names.append(name)
+    else:
+        # 手工任务只给顶层规格时，沿用发布时的参数解析，避免为检查文件名请求平台。
+        from ..spec import SpecName, build_spec_combinations, parse_spec_selections
 
-    三级匹配，越靠前越可信：
+        selections = parse_spec_selections(task, [SpecName(0, "本地校验", is_recommended=True)])
+        if not selections:
+            return paths if paths is not None else _as_list(task.get("规格图"))
+        names = ["-".join(v.spec_name for v in combo) for combo in build_spec_combinations(selections)]
 
-    1. **精确相等**：归一化后文件名 stem == 归一化后 SKU 名
-    2. **包含**：文件名 stem 包含 SKU 名（或反过来）—— 运营有时会在文件名
-       前后加店铺前缀/序号，比如「哇爱_加厚款-14片.jpg」
-    3. 都找不到返回 ``None``，调用方按下标兜底
+    if paths is None:
+        paths = [str(p).strip() for p in _as_list(task.get("规格图"))]
+    # 对照上传器解析相对路径。重复路径、已绑定的 URL 和不存在的文件不能再占一个图位。
+    candidates = []
+    seen: set[Path] = set()
+    for path in paths:
+        if path.startswith(("http://", "https://")):
+            if path in used_urls:
+                continue
+            used_urls.add(path)
+        else:
+            local = (Path(asset_dir or ".") / path).resolve()
+            if local in seen or not local.is_file():
+                continue
+            seen.add(local)
+        candidates.append(path)
+    return [candidates[i] for i in _spec_image_indices(names, candidates)]
 
-    为什么不直接用一个「包含」了事：包含关系会误配 —— SKU 名「14片」会同时
-    匹配「加厚款-14片.jpg」和「超薄款-14片.jpg」。所以精确优先，包含只作兜底。
-    """
-    target = _norm_spec_text(sku_name)
-    if not target:
-        return None
-    stems = [Path(str(p)).stem for p in spec_locals]
 
-    # ① 精确
-    for i, stem in enumerate(stems):
-        if _norm_spec_text(stem) == target:
-            return i
-    # ② 包含（长的更可信，避免短名乱命中）
-    best: tuple[int, int] | None = None
-    for i, stem in enumerate(stems):
-        norm_stem = _norm_spec_text(stem)
-        if not norm_stem:
-            continue
-        if target in norm_stem or norm_stem in target:
-            # 用「重叠长度」挑最像的那条
-            overlap = len(target) if target in norm_stem else len(norm_stem)
-            if best is None or overlap > best[0]:
-                best = (overlap, i)
-    return best[1] if best else None
+def _check_feishu_template(
+    task: dict[str, Any], *, app_token: str | None, table_id: str | None, record_id: str | None,
+) -> None:
+    """上游准备完成后模版仍可能被改名或删除。重新查询关联表，不凭已缓存的属性判成功。"""
+    from .feishu import build_loader, flatten_field
+
+    name_field = _first(task, "属性模版名称", "属性模板名称")
+    link = _first(task, "属性模版表", "属性模板表")
+    if not (record_id or task.get("记录id") or task.get("record_id") or name_field or link):
+        # 没有关联飞书商品的手工参数只检查拼多多类目，不需要飞书凭据。
+        return
+    name = str(flatten_field(name_field) or "").strip()
+    if not name:
+        raise _PreflightError("飞书「属性模版名称」为空，请填写后重试。")
+    if not link:
+        raise _PreflightError(f"飞书「属性模版表」链接为空，无法核对「{name}」。")
+    try:
+        loader = build_loader(app_token=app_token, table_id=table_id)
+        templates = loader.load_attr_template({**task, "属性模版表": link})
+    except Exception as exc:
+        # 飞书的解析异常可能包含完整表链接，只保留错误类型供运营定位。
+        raise _PreflightError(
+            f"飞书属性模版表读取失败（{type(exc).__name__}），请检查「{name}」的表链接和权限。"
+        ) from exc
+    if name not in templates:
+        raise _PreflightError(f"飞书属性模版表中找不到「{name}」，请核对属性模版名称。")
+    if not (task.get("上架属性") or task.get("attributes")):
+        task["上架属性"] = templates[name]
+    if not _attribute_names(task):
+        raise _PreflightError(f"飞书属性模版「{name}」没有可核对的上架属性，请补齐属性值。")
+
+
+def _attribute_names(task: dict[str, Any]) -> list[str]:
+    """飞书整行含管理列，沿用上游 feishu/product.py 的排除规则，只核对有值的业务列。"""
+    attrs = task.get("上架属性") or task.get("attributes") or {}
+    if not isinstance(attrs, dict):
+        raise _PreflightError("上架属性格式错误，应为属性名与属性值组成的对象。")
+    metadata = {"属性模版名称", "属性模板名称", "渠道类目", "销售渠道", "自动编号"}
+    return [
+        str(key).strip() for key, value in attrs.items()
+        if str(key).strip() not in metadata and value not in (None, "", [], {}) and str(value).strip()
+    ]
+
+
+def _check_platform_names(names: list[str], template: dict[str, Any], cat_id: int) -> None:
+    """与 attr.build_properties 使用相同的 name_alias，防止未知字段被组装器静默跳过。"""
+    from ..attr import iter_properties
+
+    available = {str(prop.get("name_alias") or "").strip() for _, prop in iter_properties(template)}
+    available.discard("")
+    if not available:
+        raise _PreflightError(f"拼多多类目 {cat_id} 的属性模板为空，无法核对：" + "、".join(names))
+    missing = [name for name in names if name not in available]
+    if missing:
+        raise _PreflightError(f"拼多多类目 {cat_id} 的属性表中找不到：" + "、".join(missing))
 
 
 def _limit_combos_to_rows(
@@ -1215,6 +1286,84 @@ def _propertys_tid(task: dict[str, Any]) -> int:
     return 0
 
 
+def _draft_category(task: dict[str, Any], client: PddClient | None) -> tuple[int, list[int]]:
+    """校验和组装草稿共用类目解析，确保两次使用同一末级类目。"""
+    # 类目：优先显式 ID；没有就按类目文本**线上实时解析**（不再查本地映射表）。
+    # 飞书商品表带「完整类目」= A>B>C，逐级匹配只要 3 次请求；本地表已经废弃，
+    # 因为新增类目永远补不上（实测 927 件里 685 件卡在这）。
+    if client is not None and not _first(task, "cat_id", "类目ID", "cat_id_int", default=0):
+        path_text = _first(
+            task, "完整类目", "类目路径", "cat_path", "full_cat_path", default=""
+        )
+        lv1 = _first(task, "1级类目", "一级类目", "cat1", default="")
+        lv2 = _first(task, "2级类目", "二级类目", "cat2", default="")
+        lv3 = _first(task, "3级类目", "三级类目", "cat3", default="")
+        if path_text or (lv1 and lv2):
+            try:
+                from ..category_online import cat_payload_online
+
+                resolved = cat_payload_online(
+                    client, full_path=path_text, level1=lv1, level2=lv2, level3=lv3
+                )
+                task["cat_id"] = resolved["cat_id"]
+                task["cat_ids"] = resolved["cat_ids"]
+                # cats 是平台展示用的层级名，末位必须 None（与抓包结构一致）
+                task["cats"] = resolved["cats"]
+            except Exception:  # noqa: BLE001 — 解析不了就往下走原有兜底逻辑
+                pass
+
+    # 类目：优先显式 ID 数组；只给 cat_id 时构造成四级结构（最后一级补 0）
+    cat_ids = [_as_int(v, key="cat_ids") for v in _as_list(_first(task, "cat_ids", default=[]))]
+    cat_id = _as_int(_first(task, "cat_id", "类目ID", "cat_id_int", default=0), key="cat_id")
+    if not cat_id and cat_ids:
+        cat_id = next((value for value in reversed(cat_ids) if value), 0)
+    if not cat_ids and cat_id:
+        cat_ids = [cat_id]
+    return cat_id, cat_ids
+
+
+def _fetch_draft_template(
+    client: PddClient, cat_id: int, gid: int | str, commit_id: int | str, *, required: bool,
+) -> dict[str, Any]:
+    """复用原有模板请求和重试策略。有待核对的字段时，读取失败必须终止。"""
+    # 属性模板（``propertys_tid`` 的来源）。撞频控时必须重试：
+    # ``propertys_tid=0`` 会被平台判成「没选类目属性模板」，保存直接失败。
+    # 2026-12-05 真机就是因为这里静默吞了 40002，带着 tid=0 去保存被拒。
+    from ..attr import fetch_template
+
+    cooldown = float(os.getenv("PDD_RATE_COOLDOWN_SEC") or "45")
+    for attempt in range(1, 4):
+        try:
+            return fetch_template(
+                client,
+                cat_id=cat_id,
+                goods_commit_id=commit_id,
+                goods_id=gid,
+            )
+        except PddRateLimited as exc:
+            if attempt >= 3:
+                logger.warning("步骤:属性模板持续频控，放弃 %s", exc)
+                if required:
+                    raise _PreflightError(f"拼多多类目 {cat_id} 的属性模板查询持续受限，请稍后重试。") from exc
+                raise
+            logger.warning(
+                "步骤:属性模板频控，刷新 anti-content 后重试（第 %d 次）", attempt
+            )
+            _refresh_anti(client)
+            time.sleep(max(0.0, cooldown))
+        except Exception as exc:  # noqa: BLE001 — 类目真没属性模板时允许空
+            if required:
+                raise _PreflightError(
+                    f"拼多多属性模板读取失败（类目 {cat_id}，{type(exc).__name__}），请检查类目或稍后重试。"
+                ) from exc
+            logger.warning(
+                "步骤:属性模板拉取失败（按无属性模板继续）%s: %s",
+                type(exc).__name__,
+                exc,
+            )
+            return {}
+
+
 def build_draft_from_task_params(
     task_params: dict[str, Any],
     *,
@@ -1249,79 +1398,13 @@ def build_draft_from_task_params(
         else _first(task, "goods_commit_id", "commit_id", default=None)
     )
 
-    # 类目：优先显式 ID；没有就按类目文本**线上实时解析**（不再查本地映射表）。
-    # 飞书商品表带「完整类目」= A>B>C，逐级匹配只要 3 次请求；本地表已经废弃，
-    # 因为新增类目永远补不上（实测 927 件里 685 件卡在这）。
-    if client is not None and not _first(task, "cat_id", "类目ID", "cat_id_int", default=0):
-        path_text = _first(
-            task, "完整类目", "类目路径", "cat_path", "full_cat_path", default=""
-        )
-        lv1 = _first(task, "1级类目", "一级类目", "cat1", default="")
-        lv2 = _first(task, "2级类目", "二级类目", "cat2", default="")
-        lv3 = _first(task, "3级类目", "三级类目", "cat3", default="")
-        if path_text or (lv1 and lv2):
-            try:
-                from ..category_online import cat_payload_online
-
-                resolved = cat_payload_online(
-                    client, full_path=path_text, level1=lv1, level2=lv2, level3=lv3
-                )
-                task["cat_id"] = resolved["cat_id"]
-                task["cat_ids"] = resolved["cat_ids"]
-                # cats 是平台展示用的层级名，末位必须 None（与抓包结构一致）
-                task["cats"] = resolved["cats"]
-            except Exception:  # noqa: BLE001 — 解析不了就往下走原有兜底逻辑
-                pass
-
-    # 类目：优先显式 ID 数组；只给 cat_id 时构造成四级结构（最后一级补 0）
-    cat_ids = [_as_int(v, key="cat_ids") for v in _as_list(_first(task, "cat_ids", default=[]))]
-    cat_id = _as_int(_first(task, "cat_id", "类目ID", default=0), key="cat_id")
-    if not cat_id and cat_ids:
-        cat_id = cat_ids[-1] if cat_ids[-1] else (cat_ids[-2] if len(cat_ids) > 1 else 0)
-    if not cat_ids and cat_id:
-        cat_ids = [cat_id]
-
-    # 属性模板：实时拉类目模板，供 _build_properties 把飞书中文属性名映射成 ID。
-    # 拉不到就什么都不做，_build_properties 会退回本地映射表 / 品牌兜底，不阻断发布。
-    if (
-        client is not None
-        and cat_id
-        and gid
-        and commit_id
-        and not task.get("商品属性模板")
-    ):
-        # 属性模板（``propertys_tid`` 的来源）。撞频控时必须重试：
-        # ``propertys_tid=0`` 会被平台判成「没选类目属性模板」，保存直接失败。
-        # 2026-12-05 真机就是因为这里静默吞了 40002，带着 tid=0 去保存被拒。
-        from ..attr import fetch_template
-
-        cooldown = float(os.getenv("PDD_RATE_COOLDOWN_SEC") or "45")
-        for attempt in range(1, 4):
-            try:
-                task["商品属性模板"] = fetch_template(
-                    client,
-                    cat_id=cat_id,
-                    goods_commit_id=commit_id,
-                    goods_id=gid,
-                )
-                break
-            except PddRateLimited as exc:
-                if attempt >= 3:
-                    logger.warning("步骤:属性模板持续频控，放弃 %s", exc)
-                    raise
-                logger.warning(
-                    "步骤:属性模板频控，刷新 anti-content 后重试（第 %d 次）", attempt
-                )
-                _refresh_anti(client)
-                time.sleep(max(0.0, cooldown))
-            except Exception as exc:  # noqa: BLE001 — 类目真没属性模板时允许空
-                logger.warning(
-                    "步骤:属性模板拉取失败（按无属性模板继续）%s: %s",
-                    type(exc).__name__,
-                    exc,
-                )
-                task["商品属性模板"] = {}
-                break
+    cat_id, cat_ids = _draft_category(task, client)
+    # 主流程预检已取得本次草稿的模板。直接组装草稿的调用方仍可凭两个 ID 拉取。
+    names = _attribute_names(task)
+    if client is not None and cat_id and gid and commit_id and not task.get("商品属性模板"):
+        task["商品属性模板"] = _fetch_draft_template(client, cat_id, gid, commit_id, required=bool(names))
+    if names and "商品属性模板" in task:
+        _check_platform_names(names, task["商品属性模板"] or {}, cat_id)
 
     # 类目名称：``完整类目`` / ``类目`` 用 > 切，与 cat_ids 对齐；缺的补 None
     raw_cats = _first(task, "cats", default=None)
@@ -1560,62 +1643,23 @@ def build_draft_from_task_params(
         except Exception as exc:  # noqa: BLE001 — 单层失败不拖垮整条
             logger.warning("步骤:详情图楼层异常 %s: %s", type(exc).__name__, exc)
 
-    # 规格图挂到 ``thumb_url``：**按 SKU 名称匹配**，不是按下标（2026-12-14 改）。
-    #
-    # 为什么不能按下标
-    # ----------------
-    # 规格图在素材包里是**用 SKU 名称命名的**，例如「加厚款-14片.jpg」
-    # 「加厚款-21片.jpg」「加厚款-7片.jpg」。而 ``image_set.specs`` 的顺序来自
-    # ``_natural_key``：按文件名里的**第一个数字**排序 —— 上面三张会排成
-    # 7片 → 14片 → 21片。
-    #
-    # ``skus`` 的顺序则是笛卡尔积（= 规格参数里值的顺序），跟文件名数字顺序
-    # 毫无关系。两者一旦不一致，预览图就挂到别的 SKU 上。
-    #
-    # 现在：先按文件名 stem 与 SKU 名归一化比对，匹配上的直接用；剩下没匹配上
-    # 的才按位置兜底（并打 warning），这样至少不会把已匹配的也带错。
+    # 图床 URL 会丢失文件名。沿用上传前的本地路径，按最终 SKU 名再次绑定，
+    # 防止平台调整维度或行序后串图。逐行提供的图床地址已经绑定，不再从公共清单取图。
     spec_urls = [str(u) for u in _as_list(task.get("规格图")) if str(u).startswith("http")]
     spec_locals = [str(p) for p in _as_list(task.get("_规格图本地"))]
-    used_index: set[int] = set()
-
-    if spec_locals and spec_urls:
+    if spec_locals and any(sku.spec for sku in skus):
+        pending = [sku for sku in skus if not sku.thumb_url.startswith(("http://", "https://"))]
+        names = ["-".join(str(v.spec_name) for v in sku.spec) for sku in pending]
+        for sku, index in zip(pending, _spec_image_indices(names, spec_locals)):
+            if index >= len(spec_urls):
+                raise _PreflightError(f"规格图「{Path(spec_locals[index]).name}」缺少上传结果。")
+            sku.thumb_url = spec_urls[index]
+    else:
+        # 兼容直接提供图床 URL 的历史任务，这类任务没有可核对的原始文件名。
+        remaining = iter(spec_urls)
         for sku in skus:
-            if sku.thumb_url:
-                continue
-            sku_name = "-".join(str(s.spec_name) for s in sku.spec)
-            hit = _match_spec_image(sku_name, spec_locals)
-            if hit is not None and hit < len(spec_urls) and hit not in used_index:
-                sku.thumb_url = spec_urls[hit]
-                used_index.add(hit)
-                logger.info(
-                    "步骤:规格图按名称匹配「%s」<- %s",
-                    sku_name, Path(spec_locals[hit]).name,
-                )
-
-    # 剩下的按下标兜底（老行为）。打了 warning 便于发现「没按名字匹配上」。
-    leftover = [i for i in range(len(spec_urls)) if i not in used_index]
-    cursor = 0
-    for sku_index, sku in enumerate(skus):
-        if sku.thumb_url:
-            continue
-        if cursor < len(leftover):
-            idx = leftover[cursor]
-            sku.thumb_url = spec_urls[idx]
-            cursor += 1
-            logger.warning(
-                "步骤:规格图按下标兜底 sku#%d %s <- %s",
-                sku_index,
-                "/".join(str(s.spec_name) for s in sku.spec) or "(无规格)",
-                Path(spec_locals[idx]).name if idx < len(spec_locals) else spec_urls[idx][-24:],
-            )
-        else:
-            break
-
-    if spec_urls and len(spec_urls) != len(skus):
-        logger.warning(
-            "步骤:规格图数与 SKU 数不一致 specs=%d skus=%d（多出的图忽略，少的位置留空）",
-            len(spec_urls), len(skus),
-        )
+            if not sku.thumb_url:
+                sku.thumb_url = next(remaining, "")
 
     # ``goods_desc`` 是**纯文本**商品描述（在售商品的真实形态就是这样），不是详情图容器
     goods_desc = str(_first(task, "商品描述", "详情描述", "goods_desc", default="") or "")
@@ -2415,8 +2459,8 @@ def publish_from_task_params(
     两条路径：
     - ``options.clone_from`` 有值 → 走 :func:`publish_by_clone`
       （克隆 → 部分更新 → 最小 body 提交，**能带上详情图**，真机已打通）；
-    - 否则走「建壳 → 传图 → 整包 edit → submit → 校验」的经典路径
-      （纯接口下会被「详情图」校验拦住，见文档待办 17）。
+    - 常规商品先核对规格图和属性。预检失败返回 ok=False 和 validation_error，
+      由持有飞书回写权限和任务租约的调用方处理，校验通过后才上传、保存和提交。
 
     **取数 + 登录在这里（可选）**：``task_params`` 为空时按 ``record_id`` /
     ``feishu_filter`` 从飞书拉（含素材解压）；``ensure_login=True`` 时先起
@@ -2493,7 +2537,35 @@ def publish_from_task_params(
     gal = galerie or PddGalerie(cli)
     gc = commit or GoodsCommit(cli)
 
-    # 详情图 file_id 后台登记任务；上传完成后启动，与 create_new/白底图登记重叠。
+    def ensure_draft():
+        """按需取一次编辑上下文。仅有中文属性要预检时才提前建壳。"""
+        if report["goods_id"] and report["goods_commit_id"]:
+            return report["goods_id"], report["goods_commit_id"]
+        goods_id = _first(task, "goods_id", default=None)
+        commit_id = _first(task, "goods_commit_id", "commit_id", default=None)
+        if not goods_id or not commit_id:
+            creator = create_fn or create_goods
+            created = _with_retry(
+                lambda: creator(cli),
+                retries=opts.retries,
+                backoff=opts.retry_backoff_sec,
+                what="create_new",
+            )
+            goods_id, commit_id = created.goods_id, created.goods_commit_id
+            _step(
+                report,
+                "create_new",
+                goods_id=goods_id,
+                goods_commit_id=commit_id,
+            )
+        else:
+            _step(report, "create_new", skipped=True, goods_id=goods_id, goods_commit_id=commit_id)
+
+        report["goods_id"] = int(goods_id)
+        report["goods_commit_id"] = str(commit_id)
+        return report["goods_id"], report["goods_commit_id"]
+
+    # 详情图登记等待上传完成，仍可与白底图登记并行。
     file_id_job: FileIdRegistrationJob | None = None
 
     try:
@@ -2522,7 +2594,12 @@ def publish_from_task_params(
         #
         # ``_reconcile_recorded_goods`` 返回 None 表示「没有已记录商品，或调用方
         # 显式要求重发（``_force_republish``）」，那就继续往下走正常上架。
-        held = _reconcile_recorded_goods(task, cli, verify_fn)
+        # 明确传入的编辑 ID 对用于复用草稿。飞书「商品ID」仍优先走核验，防止重复提交。
+        editing = task.get("goods_id") and _first(task, "goods_commit_id", "commit_id")
+        if editing and not (task.get("商品ID") or task.get("product_id")):
+            held = None
+        else:
+            held = _reconcile_recorded_goods(task, cli, verify_fn)
         if held is not None:
             if record_id:
                 held["record_id"] = record_id
@@ -2555,13 +2632,15 @@ def publish_from_task_params(
                 cover = image_set.mains[:1]
                 detail_paths = cover + [path for path in image_set.details if path not in cover]
                 task["详情图"] = [str(path) for path in detail_paths]
-                task["规格图"] = [str(p) for p in image_set.specs]
+                task["规格图"] = _select_spec_images(task, [str(p) for p in image_set.specs])
+                _step(report, "check_spec_images", matched=len(task["规格图"]),
+                      ignored=len(image_set.specs) - len(task["规格图"]))
                 # 规格图的**本地路径**要留一份（2026-12-14 加）：
                 # 上传之后 ``task["规格图"]`` 会被图床 URL 覆盖，而图床 URL 的
                 # 结尾是随机串（``.../L90kF299...jpeg``），拿不到原文件名。
                 # 但 SKU 预览图必须**按文件名里的 SKU 名称**匹配，不能按下标
                 # （下标来自笛卡尔积/表格顺序，和文件名的数字顺序无关）。
-                task["_规格图本地"] = [str(p) for p in image_set.specs]
+                task["_规格图本地"] = list(task["规格图"])
                 if image_set.white is not None:
                     task["白底图"] = str(image_set.white)
                 counts = {
@@ -2576,6 +2655,8 @@ def publish_from_task_params(
                 )
                 _step(report, "split_images", **counts, ignored=image_set.ignored)
             else:
+                # 散图回退没有识别出规格图目录，不能把主图或详情图当作 SKU 图。
+                _select_spec_images(task, [])
                 for path in sorted(folder.rglob("*")):
                     if path.suffix.lower() in _IMAGE_SUFFIXES and path.is_file():
                         raw_images.append(str(path))
@@ -2586,6 +2667,30 @@ def publish_from_task_params(
                     raw_images.append(text)
         if not raw_images:
             raise PublishError("task_params 里没有主图/详情图（主图、主图路径、详情图…）")
+
+        # 直接提供图片清单时没有目录分流。逐行绑定的 URL 有确定归属，其余规格
+        # 仍需在清单中找到同名文件。保留原始名称，上传后按相同顺序切回规格图。
+        direct_specs = []
+        if not image_dir and (task.get("规格模板_list") or task.get("规格参数1-名称") or task.get("specs")):
+            direct_specs = _select_spec_images(task, asset_dir=opts.asset_dir)
+            task["_规格图本地"] = direct_specs
+            raw_images.extend(direct_specs)
+
+        # 上游准备与执行可能跨天。先复查飞书再申请编辑 ID，失败不产生空草稿。
+        _check_feishu_template(task, app_token=app_token, table_id=table_id, record_id=record_id)
+        names_to_check = _attribute_names(task)
+        if names_to_check:
+            # template/mall 需要两个编辑 ID。只读一次实时模板，后续组装也用本次结果，
+            # 防止旧任务携带的模板或本地映射表掩盖当前类目找不到的属性。
+            cat_id, cat_ids = _draft_category(task, cli)
+            if not cat_id:
+                raise _PreflightError("无法确定拼多多类目，不能核对属性：" + "、".join(names_to_check))
+            task["cat_id"], task["cat_ids"] = cat_id, cat_ids
+            goods_id, commit_id = ensure_draft()
+            template = _fetch_draft_template(cli, cat_id, goods_id, commit_id, required=True)
+            _check_platform_names(names_to_check, template, cat_id)
+            task["商品属性模板"] = template
+            _step(report, "check_attribute_names", cat_id=cat_id, count=len(names_to_check))
 
         # ── ① 轮播图（主图）规范化：先于详情图处理 ──────────────────
         #
@@ -2843,6 +2948,10 @@ def publish_from_task_params(
         # （旧实现把它挪到切片之后记录，计时口径会错位）。
         _step(report, "upload_images", count=len(image_urls), urls=image_urls)
         report["image_urls"] = image_urls
+        if direct_specs:
+            # 直接清单没有 counts 分段，避免规格图被草稿组装器算成详情图。
+            task["规格图"] = image_urls[-len(direct_specs):]
+            image_urls = image_urls[:-len(direct_specs)]
         # **核对上传输入顺序与输出顺序是否一致**（2026-12-14 加）。
         #
         # 现场问题：日志里 main_order 明确说首图是 01.jpg 1200x1200，但上传完
@@ -2925,29 +3034,8 @@ def publish_from_task_params(
             _step(report, "post_upload_wait", seconds=round(pause, 1))
             time.sleep(pause)
 
-        # ② 建壳（幂等）：已有 goods_id 就不重复 create_new
-        goods_id = _first(task, "goods_id", default=None)
-        commit_id = _first(task, "goods_commit_id", "commit_id", default=None)
-        if not goods_id or not commit_id:
-            creator = create_fn or create_goods
-            created = _with_retry(
-                lambda: creator(cli),
-                retries=opts.retries,
-                backoff=opts.retry_backoff_sec,
-                what="create_new",
-            )
-            goods_id, commit_id = created.goods_id, created.goods_commit_id
-            _step(
-                report,
-                "create_new",
-                goods_id=goods_id,
-                goods_commit_id=commit_id,
-            )
-        else:
-            _step(report, "create_new", skipped=True, goods_id=goods_id, goods_commit_id=commit_id)
-
-        report["goods_id"] = int(goods_id)
-        report["goods_commit_id"] = str(commit_id)
+        # 有属性的任务已在校验阶段申请过编辑 ID，复用同一对 ID 保存。
+        goods_id, commit_id = ensure_draft()
 
         # ②.5 白底图登记到素材中心（``material/createDraft``）
         #
@@ -3211,6 +3299,14 @@ def publish_from_task_params(
         report["ok"] = True
         return report
 
+    except _PreflightError as exc:
+        # 旧队列只对正常返回的报告执行飞书回写。显式返回失败，让两个入口都在
+        # 现有租约内回写一次。空草稿 ID 仅保留在 create_new 步骤，不能当作已发布商品。
+        reason = str(exc)
+        report.update(ok=False, error=reason, block=[reason], validation_error=reason,
+                      goods_id=None, goods_commit_id=None)
+        _step(report, "error", error=reason)
+        return report
     except Exception as exc:  # noqa: BLE001 — 报告必须带错误落盘再抛
         report["error"] = f"{type(exc).__name__}: {exc}"
         code = getattr(exc, "code", None)
