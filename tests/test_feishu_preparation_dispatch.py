@@ -1,4 +1,4 @@
-"""用临时 SQLite 验证飞书准备的创建、领取、回报与过期行为。"""
+"""用临时 SQLite 验证飞书准备、上架和审核任务的创建、领取、回报与过期行为。"""
 
 # datetime 和 timedelta 提供可控的调度时钟，无需等待真实到点。
 from datetime import datetime, timedelta, timezone
@@ -153,3 +153,138 @@ def test_publish_success_after_deadline_before_cleanup(hub):
     done = _ack(client, claim, ok=True, result={})
     assert done["status"] == "成功"
     assert done["finished_at"] is not None
+
+
+def test_doudian_review_follows_actual_worker_and_reuses_one_task(hub):
+    """从飞书准备跑完整条链路，使用可控时钟核对等待期间释放设备和重复回报幂等。"""
+    client, clock = hub
+    response = client.post(ENDPOINT, json={
+        "job": "doudian_publish", "prepare_feishu": True,
+        "payload": {"record_id": "rec-test", "update_feishu": False, "write_db": False, "ensure_login": False},
+        "assign_device": True, "device_ids": ["box-a", "box-b"],
+    })
+    assert response.status_code == 200, response.text
+    prepare = _take(client, "box-a").json()
+    product = {"记录id": "rec-test", "链接编号": "link-test"}
+    _ack(client, prepare, ok=True, result={"task_param": product})
+    publish = _take(client, "box-b").json()
+    assert publish["defer_doudian_review"] and publish["report_result"]
+    receipt = {
+        "product_id": "123", "product_url": "https://example.com/item/123", "record_id": "rec-test",
+        "product": product, "shop": "测试店铺",
+        "progress": {"attempt": 1, "seen_pending": True, "errors": 0, "missing": 0},
+    }
+    submitted = _ack(client, publish, ok=True, result={"pending_review": receipt})
+    assert submitted["status"] == "成功"
+    child_id = submitted["payload"]["downstream_task_id"]
+    duplicate = _ack(client, publish, ok=True, result={"pending_review": receipt})
+    assert duplicate["payload"]["downstream_task_id"] == child_id
+    child = client.get(f"{ENDPOINT}/{child_id}").json()
+    assert child["job"] == "doudian_publish_check"
+    assert child["status"] == "计划中" and child["device_ids"] == ["box-b"]
+    assert child["next_run_at"] == schedule_util.format_iso(clock[0] + timedelta(seconds=30))
+    assert child["payload"]["upstream_task_id"] == publish["task_id"]
+    assert child["payload"]["pending_review"] == receipt
+    assert "task_param" not in child["payload"]
+    assert all(child["payload"][key] is False for key in ("update_feishu", "write_db", "ensure_login"))
+    assert _take(client, "box-b").status_code == 204
+    clock[0] += timedelta(seconds=30)
+    assert _take(client, "box-a").status_code == 204
+    check = _take(client, "box-b").json()
+    assert check["report_result"] and check["task_id"] == child_id
+    assert check["payload"]["review_retry"] == receipt["progress"]
+    assert check["env_packages"] == ["doudian"]
+    # 审核查询也会操作同一个浏览器。查询结束后，即使还在等审核，也要立即允许下一商品上架。
+    client.post(ENDPOINT, json={"job": "doudian_publish", "assign_device": True, "device_id": "box-b"})
+    assert _take(client, "box-b").status_code == 204
+    retry = {"attempt": 2, "seen_pending": True, "errors": 0, "missing": 0}
+    waiting = _ack(client, check, ok=True, result={"review_retry": retry})
+    assert waiting["status"] == "计划中" and not waiting["consumer"] and waiting["leased_until"] is None
+    assert waiting["next_run_at"] == schedule_util.format_iso(clock[0] + timedelta(seconds=30))
+    other = _take(client, "box-b").json()
+    assert other["job"] == "doudian_publish"
+    _ack(client, other, ok=True, result={})
+    assert _take(client, "box-b").status_code == 204
+    clock[0] += timedelta(seconds=30)
+    again = _take(client, "box-b").json()
+    assert again["task_id"] == child_id and again["run_id"] != check["run_id"]
+    assert again["payload"]["review_retry"] == retry
+    assert again["payload"]["pending_review"] == receipt
+    assert _ack(client, check, ok=True, result={})["status"] == "执行中"
+    assert _ack(client, again, ok=True, result={})["status"] == "成功"
+    assert len(client.get(ENDPOINT).json()["items"]) == 4
+
+
+@pytest.mark.parametrize(("ok", "skipped", "result", "status"), [
+    (True, False, {"report": {"product_id": "123"}}, "成功"),
+    (True, False, None, "成功"),
+    (True, True, {"pending_review": {"product_id": "123"}}, "已跳过"),
+    (False, False, {"pending_review": {"product_id": "123"}}, "失败"),
+    (True, False, {"pending_review": {"product_id": ""}}, "失败"),
+])
+def test_only_pending_submissions_create_a_check(hub, ok, skipped, result, status):
+    """兼容旧 Worker 和买家页已可访问的直接成功，失败和跳过也不生成下游。"""
+    client, _ = hub
+    client.post(ENDPOINT, json={"job": "doudian_publish"})
+    claim = _take(client, "box-a").json()
+    done = _ack(client, claim, ok=ok, skipped=skipped, result=result)
+    assert done["status"] == status
+    assert "downstream_task_id" not in done["payload"]
+    assert len(client.get(ENDPOINT).json()["items"]) == 1
+
+
+@pytest.mark.parametrize("attempt", [0, 60, "invalid"])
+def test_doudian_review_bad_retry_cannot_run_forever(hub, attempt):
+    client, _ = hub
+    response = client.post(ENDPOINT, json={"job": "doudian_publish_check", "payload": {
+        "pending_review": {"product_id": "123"},
+    }})
+    assert response.status_code == 200, response.text
+    claim = _take(client, "box-a").json()
+    done = _ack(client, claim, ok=True, result={"review_retry": {"attempt": attempt}})
+    assert done["status"] == "失败"
+    assert "审核" in done["error"]
+
+
+def test_recurring_publish_creates_one_review_per_pending_run(hub):
+    """每轮上架独立关联自己的商品，重复 ack 不新增审核，直接成功不继承上轮的审核链接。"""
+    client, clock = hub
+    response = client.post(ENDPOINT, json={
+        "job": "doudian_publish", "schedule_type": "cron", "schedule_expr": "*/5 * * * *",
+    })
+    assert response.status_code == 200, response.text
+    children = set()
+    start = clock[0]
+    for index, pid in enumerate(("123", "456", None), start=1):
+        clock[0] = start + timedelta(minutes=5 * index)
+        claim = _take(client, "box-a").json()
+        assert claim["job"] == "doudian_publish" and claim["defer_doudian_review"]
+        result = {"pending_review": {"product_id": pid}} if pid else {}
+        done = _ack(client, claim, ok=True, result=result)
+        assert done["status"] == "计划中"
+        duplicate = _ack(client, claim, ok=True, result=result)
+        assert done["payload"] == duplicate["payload"]
+        if not pid:
+            assert "downstream_task_id" not in done["payload"]
+            continue
+        child_id = done["payload"]["downstream_task_id"]
+        assert child_id not in children
+        children.add(child_id)
+        clock[0] += timedelta(seconds=30)
+        check = _take(client, "box-a").json()
+        assert check["task_id"] == child_id
+        assert check["payload"]["pending_review"]["product_id"] == pid
+        assert "downstream_task_id" not in check["payload"]
+        _ack(client, check, ok=True, result={})
+    assert len(client.get(ENDPOINT).json()["items"]) == 3
+
+
+def test_disabled_review_job_keeps_original_synchronous_verification(hub):
+    """管理员暂时停用审核应用时不应交出尚未核验的回执。"""
+    client, _ = hub
+    path = "/api/admin/apps/doudian_publish_check"
+    response = client.put(path, json={"enabled": False})
+    assert response.status_code == 200, response.text
+    client.post(ENDPOINT, json={"job": "doudian_publish"})
+    claim = _take(client, "box-a").json()
+    assert claim["defer_doudian_review"] is False

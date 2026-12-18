@@ -34,6 +34,9 @@ from __future__ import annotations
 # json：报告 / model 落盘。
 import json
 
+# re 只识别成分表相邻两项之间的换行，避免改写其他飞书文本。
+import re
+
 # dataclass 将预检确定的规格类型和各值的提交字段一起交给组包阶段，避免传图后再猜一次。
 from dataclasses import dataclass
 
@@ -735,13 +738,45 @@ def _attr_text(product: dict[str, Any], *keys: str) -> str:
     return ""
 
 
-def _check_material_alias(definition, values, composition):
-    """跨类目借用“材质”前，核实目标字段实际接受的格式，禁止猜测成分及占比。"""
+def _has_measure_template(definition):
+    """根据目标类目判断度量字段，避免把默认度量模板误当成平台实际下发的要求。"""
     additions = definition.get("additions") or {}
-    # 度量工具本身带默认模板，不能凭它能生成模板就断言某个类目要求百分比。
-    measure = definition["ui_type"].lower() == "measure" or any(
+    return definition["ui_type"].lower() == "measure" or any(
         additions.get(key) for key in ("measure_templates", "measureTemplates", "measure_template", "templates", "template_id")
     )
+
+
+def _property_composition(definition, raw, values):
+    """飞书允许每行填一项。只修复成分表缺失的分隔符，无法确认的内容交给预检报错。"""
+    label = definition["label"].strip()
+    text = values[0] if len(values) == 1 else ""
+    if text.startswith("{") and (label == "面料材质" or _has_measure_template(definition)):
+        # 仅在上一项数字或引号与下一项键名之间补逗号。已有逗号、缩进和普通换行原样保留。
+        text = re.sub(r'(?<=["0-9])[ \t]*[\r\n]\s*(?=")', ",", text)
+        try:
+            # 先保留键值对，避免 json.loads 默认静默覆盖同名成分，导致占比丢失。
+            pairs = json.loads(text, object_pairs_hook=list)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"属性「{label}」成分占比格式错误，请核对成分名称、数字和分隔符") from exc
+        components = {}
+        for name, amount in pairs:
+            name = name.strip()
+            if not name or name in components:
+                raise ValueError(f"属性「{label}」成分占比中有空白或重复的成分名称")
+            components[name] = amount
+        composition = parse_composition_map(components)
+        if not composition or any(not 0 < float(v.rstrip("%")) <= 100 for v in composition.values()):
+            raise ValueError(f"属性「{label}」成分占比无效，请填写大于 0 且不超过 100 的数字")
+        return composition
+    composition = parse_composition_map(raw)
+    if composition is None and text:
+        return parse_composition_map(text)
+    return composition
+
+
+def _check_material_alias(definition, values, composition):
+    """跨类目借用“材质”前，核实目标字段实际接受的格式，禁止猜测成分及占比。"""
+    measure = _has_measure_template(definition)
     if measure and not composition:
         raise ValueError("当前类目「面料材质」要求成分占比，请在飞书补充真实占比，不能只填「材质」")
     if composition:
@@ -850,11 +885,8 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
             )
         return resolved
 
-    def _fill_measure_or_values(definition, raw, values, *, material_alias=False):
+    def _fill_measure_or_values(definition, composition, values, *, material_alias=False):
         """成分映射优先拼 measure_info；否则走枚举/DIY。"""
-        composition = parse_composition_map(raw)
-        if composition is None and len(values) == 1:
-            composition = parse_composition_map(values[0])
         if material_alias:
             _check_material_alias(definition, values, composition)
         if composition:
@@ -877,20 +909,22 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
         matches = by_label.get(aliases.get(label, label), [])
         if not matches:
             continue
-        composition = parse_composition_map(raw)
-        values = [value.strip() for value in normalize_attr_value(raw) if value.strip()]
-        if not values and composition is None:
-            if raw not in (None, "", [], {}) and not (isinstance(raw, str) and not raw.strip()):
-                errors.append(f"属性「{label}」无法从任务参数读取有效值")
-            continue
         if len(matches) > 1:
             errors.append(f"属性「{label}」无法唯一匹配当前类目字段")
             continue
         definition = matches[0]
-        pid = definition["id"]
-        filled = _fill_measure_or_values(definition, raw, values)
-        if not filled and composition is None and not values:
+        values = [value.strip() for value in normalize_attr_value(raw) if value.strip()]
+        try:
+            composition = _property_composition(definition, raw, values)
+        except ValueError as exc:
+            # 明确填写的成分表有误时禁止退回自定义文本或改用“材质”替代。
+            return {}, [*errors, str(exc)]
+        if not values and composition is None:
+            if raw not in (None, "", [], {}) and not (isinstance(raw, str) and not raw.strip()):
+                errors.append(f"属性「{label}」无法从任务参数读取有效值")
             continue
+        pid = definition["id"]
+        filled = _fill_measure_or_values(definition, composition, values)
         if composition and not filled:
             errors.append(f"属性「{label}」的成分映射无法生成度量值")
             continue
@@ -931,7 +965,11 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
         else:
             composition = None
             if len(values) == 1:
-                composition = parse_composition_map(values[0].get("value_name"))
+                raw = str(values[0].get("value_name") or "").strip()
+                try:
+                    composition = _property_composition(by_id[pid], raw, [raw])
+                except ValueError as exc:
+                    return {}, [*errors, str(exc)]
             if composition:
                 filled = build_measure_property_values(composition, template=by_id[pid])
             else:
@@ -960,7 +998,8 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
             values = [value.strip() for value in normalize_attr_value(raw) if value.strip()]
             if values or parse_composition_map(raw):
                 try:
-                    filled = _fill_measure_or_values(definition, raw, values, material_alias=True)
+                    composition = _property_composition(definition, raw, values)
+                    filled = _fill_measure_or_values(definition, composition, values, material_alias=True)
                 except ValueError as exc:
                     errors.append(str(exc))
                     continue

@@ -43,6 +43,7 @@ from common.runlog import ensure_run_log, get_logger
 from doudian.publish.auto import (
     AutoPublishError,
     _record_id_of,
+    _defer_review,
     dump_reports,
     publish_from_task_params,
     publish_one_record,
@@ -120,6 +121,16 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     - ``anti_risk``：防风控（间隔/阻塞/旁路）；也可用 ``doudian/.env`` 的 ``DOUDIAN_ANTI_RISK*``
     - ``freight_id`` / ``运费模版映射``：运费模板（也可用 ``DOUDIAN_FREIGHT_ID``）
     """
+    # 同一进程可能执行多个任务，退出时恢复原上下文，避免 CLI 或旧网关误走下游。
+    single_product = any(payload.get(key) for key in ("record_id", "task_param", "task_params", "channel_task"))
+    token = _defer_review.set(payload.get("_defer_doudian_review") is True and single_product and payload.get("mode") != "loop")
+    try:
+        return _run_publish(payload)
+    finally:
+        _defer_review.reset(token)
+
+
+def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
     ensure_run_log(JOB_NAME)
     log = get_logger(JOB_NAME)
 
@@ -241,6 +252,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
                 enable_spec_code=enable_spec_code,
                 use_spec_db=use_spec_db,
                 update_feishu=update_feishu,
+                write_db=bool(data.get("write_db", True)),
                 ensure_login=ensure_login,
                 login_phone=login_phone,
                 shop=shop,
@@ -276,7 +288,11 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
             len(report.get("block") or []),
             report.get("商品ID") or "-",
         )
+        pending = report.pop("pending_review", None)
+        if pending:
+            pending["shop"] = shop or pending["shop"]
         return {
+            **({"pending_review": pending} if pending else {}),
             "job": JOB_NAME,
             "mode": "once",
             "ok": ok,

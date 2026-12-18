@@ -120,7 +120,7 @@ _local_resources: set[str] = set()
 @contextmanager
 def _local_slot(job, task_id, renew):
     keys = {"task:" + task_id}
-    if job in {"doudian_publish", "tmall_publish", "pdd_publish"}:
+    if job in {"doudian_publish", "doudian_publish_check", "tmall_publish", "pdd_publish"}:
         keys.add("automation_chrome")
     while True:
         with _local_condition:
@@ -203,6 +203,12 @@ def process_one_dispatch(
     consumer = raw.get("consumer") or env.get("device_id")
     if consumer:
         payload = {**payload, "_worker_device_id": consumer}
+    if job == "doudian_publish":
+        # 只接受网关领取信封中的能力标记，防止普通业务参数让旧网关丢失审核结果。
+        payload = dict(payload)
+        payload.pop("_defer_doudian_review", None)
+        if raw.get("defer_doudian_review") and raw.get("report_result"):
+            payload["_defer_doudian_review"] = True
     pkgs = list(env["env_packages"] or [])
     logger.info(
         "步骤:执行调度任务 task_id=%s job=%s device=%s pkgs=%s",
@@ -350,12 +356,17 @@ def process_one_dispatch(
             send_result = bool(
                 raw.get("report_result") or raw.get("has_downstream") or skipped
             )
+            if raw.get("defer_doudian_review") and job == "doudian_publish" and not skipped:
+                # 网关只需要审核交接信息，不上传整份素材、表单和运行日志。
+                ack_result = {"pending_review": result_dict["pending_review"]} if result_dict.get("pending_review") else {}
+            else:
+                ack_result = result
             ack = hub.ack_dispatch_task(
                 task_id,
                 ok=ok,
                 skipped=skipped,
                 error=ack_error,
-                result=result if send_result else None,
+                result=ack_result if send_result else None,
                 leased_until=lease_state.get("until"),
                 run_id=run_id or None,
             )

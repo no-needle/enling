@@ -1051,8 +1051,12 @@ def _json_has_device(conn, column: str, device_sql: str = "?") -> str:
     return f"{device_sql} IN (SELECT value FROM json_each({column}))"
 
 
-# 三个平台可能操作同一个浏览器或素材目录，必须按实际领取设备互斥。
-_BROWSER_JOBS = ("doudian_publish", "tmall_publish", "pdd_publish")
+# 审核查询也会操作同一个浏览器，必须按实际领取设备互斥。
+# 但查询被中断可安全重试，只有真正提交商品的任务需要防止重复上架。
+DOUDIAN_REVIEW_JOB = "doudian_publish_check"
+_REVIEW_INTERVAL = timedelta(seconds=30)
+_PUBLISH_JOBS = ("doudian_publish", "tmall_publish", "pdd_publish")
+_BROWSER_JOBS = (*_PUBLISH_JOBS, DOUDIAN_REVIEW_JOB)
 
 
 def _saturated_jobs(conn, device_id: str) -> tuple[list[str], bool, bool]:
@@ -1178,12 +1182,20 @@ def take_dispatch_task(
                     body = json.loads(row["payload_json"] or "{}")
                 except json.JSONDecodeError:
                     body = {}
-                if isinstance(body, dict) and _enrich_payload_shop_credentials(
+                changed = isinstance(body, dict) and _enrich_payload_shop_credentials(
                     conn,
                     body,
                     shop_key=str(row["shop_key"] or ""),
                     account_name=str(row["account_name"] or ""),
-                ):
+                )
+                # 周期上架的每轮商品独立。清除上一轮审核链接，避免直接成功时仍显示上轮的下游。
+                # 已创建的审核任务保留自己的 upstream_task_id 和商品回执，继续按原计划执行。
+                if (row["job"] == "doudian_publish" and row["schedule_type"] == "cron"
+                        and isinstance(body, dict) and not body.get("_downstream_config")
+                        and "downstream_task_id" in body):
+                    del body["downstream_task_id"]
+                    changed = True
+                if changed:
                     conn.execute(
                         "UPDATE dispatch_tasks SET payload_json = ?, updated_at = ? "
                         "WHERE task_id = ?",
@@ -1198,6 +1210,50 @@ def take_dispatch_task(
     except Exception:
         conn.rollback()
         raise
+
+
+def _review_downstream_config(row, body, receipt, finished):
+    """将实际提交回执映射到原 Worker 的定时审核任务，复用通用下游创建与幂等逻辑。"""
+    # 商品 ID 可能超过 JavaScript 安全整数范围，在服务端始终用十进制字符串核对。
+    product_id = str(receipt.get("product_id") or "").strip() if isinstance(receipt, dict) else ""
+    if not product_id.isascii() or not product_id.isdigit() or not product_id.strip("0"):
+        raise ValueError("抖店提交回执缺少有效商品 ID，无法生成审核任务，请核对原商品")
+    payload = dict(body)
+    # 保留店铺、登录和回写设置。回执已含实际商品时不再复制整份飞书参数，避免使用过期快照。
+    for key in ("task_id", "upstream_task_id", "downstream_task_id", "prepared_upstream_task_id",
+                "channel_task", "do_submit", "force_republish", "review_retry", "_downstream_config"):
+        payload.pop(key, None)
+    if receipt.get("product"):
+        payload.pop("task_param", None)
+        payload.pop("task_params", None)
+    # 上架阶段已查过一次，后续重试从同一进度继续，保留首次确认审核中、首次查询异常等信息。
+    if isinstance(receipt.get("progress"), dict):
+        payload["review_retry"] = receipt["progress"]
+    return {
+        "result_key": "pending_review", "target_key": "pending_review",
+        "task": {
+            "job": DOUDIAN_REVIEW_JOB, "payload": payload, "env_packages": ["doudian"],
+            "assign_device": True, "device_id": row["consumer"], "priority": row["priority"],
+            "shop_key": row["shop_key"], "account_name": row["account_name"],
+            # 平台已经收单，后续审核独立计时，不能沿用上架任务可能即将到期的截止时间。
+            "schedule_type": "once_at", "schedule_expr": format_iso(finished + _REVIEW_INTERVAL),
+        },
+    }
+
+
+def _reschedule_dispatch(conn, tid, body, latest, finished, retry_at, error="", message=None):
+    """同一事务内释放设备、保留进度并结束本轮日志，下次领取仍是原任务 ID。"""
+    conn.execute(
+        """UPDATE dispatch_tasks SET status = ?, error = ?, next_run_at = ?,
+           consumer = '', leased_until = NULL, updated_at = ?, payload_json = ? WHERE task_id = ?""",
+        (STATUS_SCHEDULED, error, format_iso(retry_at), format_iso(finished), json.dumps(body, ensure_ascii=False), tid),
+    )
+    out = get_dispatch_by_id(conn, tid)
+    if latest:
+        task_logs.finish(conn, latest["id"], out, status="等待重试", message=message, finished_at=finished.timestamp())
+        out = get_dispatch_by_id(conn, tid)
+    conn.commit()
+    return out
 
 
 def ack_dispatch_task(
@@ -1252,7 +1308,7 @@ def ack_dispatch_task(
             if not latest or not run_id:
                 conn.commit()
                 return get_dispatch_by_id(conn, tid)
-            if row["job"] in _BROWSER_JOBS:
+            if row["job"] in _PUBLISH_JOBS:
                 # 子进程退出只能证明本地停止，平台可能已经收单。保留失败记录供人工核验，避免重放旧商品参数。
                 reason = "上架中断，结果待核验。请核对平台商品和飞书商品 ID，确认未上架后再手动重试"
                 conn.execute(
@@ -1307,21 +1363,34 @@ def ack_dispatch_task(
                     # 释放设备，使用既有定时队列做有上限的指数退避。
                     attempts = int(body.get("_prepare_attempts") or 0) + 1
                     body["_prepare_attempts"] = attempts
-                    retry_at = format_iso(utc_now() + timedelta(seconds=min(300, 5 * 2 ** min(attempts - 1, 6))))
-                    conn.execute(
-                        """UPDATE dispatch_tasks SET status = ?, error = ?, next_run_at = ?,
-                           consumer = '', leased_until = NULL, updated_at = ?, payload_json = ? WHERE task_id = ?""",
-                        (STATUS_SCHEDULED, error, retry_at, now, json.dumps(body, ensure_ascii=False), tid),
-                    )
-                    out = get_dispatch_by_id(conn, tid)
-                    if latest:
-                        task_logs.finish(conn, latest["id"], out, status="等待重试", finished_at=finished_at)
-                        out = get_dispatch_by_id(conn, tid)
-                    conn.commit()
-                    return out
+                    retry_at = finished + timedelta(seconds=min(300, 5 * 2 ** min(attempts - 1, 6)))
+                    return _reschedule_dispatch(conn, tid, body, latest, finished, retry_at, error)
             elif not config:
                 body["task_param"] = result.get("task_param")
                 conn.execute("UPDATE dispatch_tasks SET payload_json = ? WHERE task_id = ?", (json.dumps(body, ensure_ascii=False), tid))
+        if ok and not skipped and isinstance(result, dict):
+            # 旧 Worker 在上架任务内已完成核验，直接成功也无需派生任何审核任务。
+            if row["job"] == "doudian_publish" and not config and result.get("pending_review") is not None:
+                try:
+                    config = _review_downstream_config(row, body, result["pending_review"], finished)
+                except ValueError as exc:
+                    ok, error = False, str(exc)
+            if row["job"] == DOUDIAN_REVIEW_JOB and result.get("review_retry") is not None:
+                # 只接收审核进度，禁止回报改写设备、店铺或商品回执。轮次必须递增，避免异常 Worker 无限排队。
+                retry = result["review_retry"]
+                previous = body.get("review_retry") or {}
+                attempt = retry.get("attempt") if isinstance(retry, dict) else None
+                prior = previous.get("attempt", 0) if isinstance(previous, dict) else None
+                if type(attempt) is int and type(prior) is int and attempt == prior + 1 and 1 <= attempt < 60:
+                    body["review_retry"] = {
+                        key: retry[key] for key in ("attempt", "seen_pending", "missing", "errors")
+                        if key in retry and isinstance(retry[key], int)
+                    }
+                    return _reschedule_dispatch(
+                        conn, tid, body, latest, finished, finished + _REVIEW_INTERVAL,
+                        message="网关：商品审核结果待确认，30 秒后再次查询",
+                    )
+                ok, error = False, "抖店审核查询轮次异常或已达上限，请核对原商品"
         recurring = row["schedule_type"] == "cron" and bool((row["schedule_expr"] or "").strip())
         if config:
             # 周期任务可为每轮执行生成一条下游。当前租约校验和写事务保证重复回报不重复创建。
@@ -1347,14 +1416,9 @@ def ack_dispatch_task(
                     target_payload[config["target_key"]] = value
                     target_payload["upstream_task_id"] = tid
                     # 飞书准备 → 各平台上架：同步 record_id / 链接编号，去掉陈旧 task_params。
-                    _publish_jobs = {
-                        "doudian_publish",
-                        "pdd_publish",
-                        "tmall_publish",
-                    }
                     if (
                         is_preparation
-                        and target["job"] in _publish_jobs
+                        and target["job"] in _PUBLISH_JOBS
                         and config["target_key"] == "task_param"
                     ):
                         target_payload["prepared_upstream_task_id"] = tid

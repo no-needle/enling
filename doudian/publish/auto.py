@@ -10,7 +10,7 @@
    b. 用 ``record_id`` 查飞书 → 完整上架参数
    c. 复用已开页面，核对顶栏店名。店铺不符时退出并重新登录，再核对店名。
    d. 下素材 → 创建页采签 → ``publish_product`` 接口上架
-   e. 先把商品回执存入飞书，再核验买家页和审核状态。核验通过后才回写成功、写 MySQL 和 ack。
+   e. 本机暂存送审回执。商品退出审核列表且买家详情可见后，才向飞书和 MySQL 写入正式商品信息。
    f. 防风控：传图后等 40–60 秒再上架；命中通道风控阻塞等人 ``continue``；
       单间再等 45–75 秒，下一单上传前随机逛 ``/ffa/g/list`` 或刚上架详情
    g. 单笔异常只记日志/ack「数据异常」，**不退出循环**
@@ -23,6 +23,9 @@ once 模式仍可单独 ``open/close`` 一扇窗；也可注入已有 ``browser`
 """
 
 from __future__ import annotations
+
+# ContextVar 隔离并发任务的调度方式。仅支持审核下游的网关可以让本次上架提前交接。
+from contextvars import ContextVar
 
 # hashlib：对飞书表、记录和店铺组合取摘要，避免把凭据或外部输入直接用于本机文件名。
 import hashlib
@@ -345,33 +348,56 @@ def _record_id_of(product: dict[str, Any]) -> str:
     ).strip()
 
 
-def _pending_review(page, client, pid: str) -> bool:
-    """按抓包从第零页查询审核中列表。只认目标商品，缺席不能证明审核失败。"""
+def _publish_record(page, client, pid: str, status: int) -> dict | None:
+    """按发布记录分页查找指定商品，列表缺席不能证明审核失败。"""
     # 按首次返回的总数分页，避免仅查前 100 条导致漏判，也不追逐新增记录。
     index = 0
     total = None
     while True:
         params = query_params_without_sign(client)
-        params.update(page=index, pageSize=20, publish_status=0)
+        params.update(page=index, pageSize=20, publish_status=status)
         body = page.evaluate("""async params => {
             if (location.origin !== "https://fxg.jinritemai.com") return null;
             const response = await fetch("/product/tproduct/publishList?" + new URLSearchParams(params),
                 {signal: AbortSignal.timeout(4000), cache: "no-store"});
             return response.ok ? await response.json() : null;
         }""", params)
-        if not isinstance(body, dict) or str(body.get("code", body.get("st"))) != "0":
+        if (not isinstance(body, dict) or not ({"code", "st"} & body.keys())
+                or any(str(body[key]) != "0" for key in ("code", "st", "errno") if key in body)):
             raise ValueError("发布记录查询失败")
         rows = body.get("data")
         if not isinstance(rows, list):
             raise ValueError("发布记录格式异常")
-        if any(str(row.get("product_id")) == pid and str(row.get("publish_status")) == "0"
-               for row in rows):
-            return True
+        # 缺失商品标识或状态时无法排除目标商品仍在审核。让上层重查，避免误认查询成功。
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("product_id") or row.get("publish_status") in (None, ""):
+                raise ValueError("发布记录字段不完整")
+            if str(row["product_id"]) == pid and str(row["publish_status"]) == str(status):
+                return row
         if total is None:
+            if "total" not in body and len(rows) >= 20:
+                raise ValueError("审核列表缺少分页总数")
             total = int(body.get("total", len(rows)))
+        if not rows and index * 20 < total:
+            raise ValueError("审核列表分页不完整")
         index += 1
-        if not rows or index * 20 >= total:
-            return False
+        if index * 20 >= total:
+            return None
+
+
+def _pending_review(page, client, pid: str) -> bool:
+    return _publish_record(page, client, pid, 0) is not None
+
+
+def _rejection_reason(page, client, pid: str) -> str:
+    # 仅凭买家页打不开或状态数字不能认定驳回。还要有该商品的实际审核原因。
+    row = _publish_record(page, client, pid, 2)
+    reason = (row or {}).get("audit_reason")
+    if isinstance(reason, dict):
+        reason = reason.get("reason") or reason.get("message") or reason.get("reject_reason")
+    if isinstance(reason, list):
+        reason = "、".join(str(item) for item in reason if item)
+    return reason.strip()[:400] if isinstance(reason, str) else ""
 
 
 def _buyer_detail_state(context, report):
@@ -390,11 +416,11 @@ def _buyer_detail_state(context, report):
             body = response.value.json()
             info = (body.get("promotion_h5") or {}).get("basic_info_data") or {}
             fallback = (body.get("fallback_page") or {}).get("status")
-            if body.get("status_code") == 0:
+            if response.value.ok and body.get("status_code") == 0:
                 if fallback == 1:
                     state = "商品已失效"
                 elif (not fallback and str(info.get("product_id")) == pid
-                      and (info.get("title_info") or {}).get("title")):
+                      and str((info.get("title_info") or {}).get("title") or "").strip()):
                     state = "详情可见"
         finally:
             page.close()
@@ -405,15 +431,71 @@ def _buyer_detail_state(context, report):
     return state
 
 
+_REVIEW_NOTE = "商品已提交，待核验，请勿重复发布"
+
+
+_defer_review = ContextVar("doudian_defer_review", default=False)
+
+
+def _review_once(context, report, seller_page, previous):
+    """只查一轮。返回可序列化的进度，交给网关延迟重排，终态返回 None。"""
+    from common.taskhub.lease import LeaseLost, ensure_lease
+
+    ensure_lease()
+    pid = str(report["商品ID"])
+    attempt = int(previous.get("attempt", 0)) + 1
+    seen = bool(previous.get("seen_pending"))
+    missing = int(previous.get("missing", 0))
+    errors = 0
+    try:
+        client = DoudianClient()
+        client.load_session()
+        if _pending_review(seller_page, client, pid):
+            seen = True
+            missing = 0
+            report["商品核验"] = "审核中"
+            reason = "核验超时，平台仍在审核中"
+        elif _buyer_detail_state(context, report) == "详情可见":
+            attach_product_identity(report, pid)
+            report["商品核验"] = "详情可见"
+            return None
+        else:
+            rejection = _rejection_reason(seller_page, client, pid)
+            if rejection:
+                report["商品核验"] = "审核驳回"
+                report["block"].append(f"审核驳回，{rejection}")
+                return None
+            missing += 1
+            reason = "审核列表未找到该商品，买家页不可见，请核对原商品"
+    except LeaseLost:
+        raise
+    except Exception as exc:
+        # 网络中断或分页异常不能作为审核结果，记录连续失败次数，避免无限重排。
+        errors = int(previous.get("errors", 0)) + 1
+        reason = f"审核列表查询失败（{type(exc).__name__}）"
+    if attempt >= 60 or errors >= 3 or missing >= 3:
+        if errors and seen and not missing:
+            # 网络中断时保留最后一次确认的审核状态，任务本身仍报告查询失败。
+            report["商品核验"] = "审核中"
+        elif report.get("商品核验") != "审核中":
+            report["商品核验"] = "核验失败"
+        report["block"].append(f"{_REVIEW_NOTE}。{reason}")
+        return None
+    return {"attempt": attempt, "seen_pending": seen, "missing": missing, "errors": errors}
+
+
 def _verify_product_page(context: Any, report: dict[str, Any], seller_page=None) -> None:
-    """首查可见直接通过。确认送审后，须退出审核列表且买家能看到同一商品。"""
+    """先确认同一商品不在审核列表，再核验买家详情，避免用缓存页面提前放行。"""
     from common.taskhub.lease import ensure_lease
 
-    pid = str(report["商品ID"])
-    if _buyer_detail_state(context, report) == "详情可见":
-        report["商品核验"] = "详情可见"
+    if _defer_review.get():
+        # 平台直接通过时本轮完成回写。只有未得出终态时才需要生成下游。
+        progress = _review_once(context, report, seller_page, {})
+        if progress:
+            report["_review_progress"] = progress
         return
 
+    pid = str(report["商品ID"])
     log = get_logger("doudian.publish.auto")
     client = None
     seen_pending = False
@@ -423,6 +505,9 @@ def _verify_product_page(context: Any, report: dict[str, Any], seller_page=None)
         if attempt:
             time.sleep(30)
         ensure_lease()
+        if seller_page is None:
+            reason = "没有商家页面，无法确认审核状态"
+            break
         try:
             if client is None:
                 client = DoudianClient()
@@ -433,7 +518,7 @@ def _verify_product_page(context: Any, report: dict[str, Any], seller_page=None)
             client = None
             errors += 1
             reason = f"审核列表查询失败（{type(exc).__name__}）"
-            if seller_page is None or errors >= 3:
+            if errors >= 3:
                 break
             log.warning("步骤:商品 %s %s，等待重查", pid, reason)
             continue
@@ -444,24 +529,27 @@ def _verify_product_page(context: Any, report: dict[str, Any], seller_page=None)
             reason = "核验超时，平台仍在审核中"
             log.info("步骤:商品 %s 仍在审核中，复查进度 %s/60", pid, attempt)
             continue
-        # 首次不在审核列表时沿用原判定。已送审商品退出列表后，给详情同步留出时间。
+        # 每次退出审核列表后都重新请求真实详情，只接受当前 ID 和非空标题。
+        if _buyer_detail_state(context, report) == "详情可见":
+            # 回写本次核实过的链接，不沿用旧任务或外部传入的地址。
+            attach_product_identity(report, pid)
+            report["商品核验"] = "详情可见"
+            return
         reason = "审核中列表未找到该商品，买家页不可见"
         if not seen_pending:
             break
-        if _buyer_detail_state(context, report) == "详情可见":
-            report["商品核验"] = "详情可见"
-            return
         missing += 1
         reason = f"已退出审核列表，买家页仍为{report['买家页状态']}"
         log.info("步骤:商品 %s %s，详情核验 %s/3", pid, reason, missing)
         if missing >= 3:
             break
     report["商品核验"] = "核验失败"
-    report.setdefault("block", []).append(f"商品 {pid} {reason}，请核对原商品，勿重复发布")
+    # 阻断信息会用作飞书备注。商品编号只在内部回执和运行日志中保留。
+    report.setdefault("block", []).append(f"{_REVIEW_NOTE}。{reason}")
 
 
 def _pending_receipt_path(loader: DoudianFeishuLoader, record_id: str, shop: str) -> Path:
-    """本机只暂存商品 ID，飞书保存成功后删除。不同表和店铺不能共用同一条回执。"""
+    """本机按表、记录和店铺保存待核验 ID，只有正式信息回填成功才能清理。"""
     key = f"{loader.app_token}\0{loader.product_table}\0{record_id}\0{shop}"
     return repo_root() / ".cache" / "doudian-pending" / hashlib.sha256(key.encode()).hexdigest()
 
@@ -469,7 +557,7 @@ def _pending_receipt_path(loader: DoudianFeishuLoader, record_id: str, shop: str
 def _save_pending_product(
     loader: DoudianFeishuLoader, record_id: str, receipt: Path, report: dict[str, Any],
 ) -> bool:
-    """只重试写入原商品，回执未保存时阻断本轮，避免把送审当成上架成功。"""
+    """商品 ID 只暂存于本机。飞书只提示已送审，避免其他设备把空 ID 当成可重新发布。"""
     from common.taskhub.lease import ensure_lease
 
     log = get_logger("doudian.publish.auto")
@@ -480,33 +568,32 @@ def _save_pending_product(
         temporary = receipt.with_suffix(f".{os.getpid()}.tmp")
         temporary.write_text(pid, encoding="ascii")
         temporary.replace(receipt)
+        if _defer_review.get():
+            # 调度任务马上做首查，先留本机回执即可，直接通过时飞书只收到一次成功回填。
+            report["_pending_receipt"] = receipt
+            return True
     except OSError as exc:
-        log.warning("步骤:本机保存商品 %s 回执失败（%s），继续尝试飞书", pid, type(exc).__name__)
+        log.warning("步骤:本机保存商品 %s 回执失败（%s），本轮中断后需人工核对", pid, type(exc).__name__)
+        report.setdefault("warn", []).append("本机无法保存待核验回执，本轮中断后请核对抖店原商品")
 
-    # 飞书的「上架状态」为单选，待核验只写进备注。局部更新不触发成功状态和上架时间。
-    fields = {
-        "商品ID": pid,
-        "商品链接": {"text": "商品链接", "link": report.get("商品链接") or build_product_link(pid)},
-        "备注": "商品已提交，待核验，请勿重复发布",
-    }
+    # 只更新备注，不发送空串或 null，避免重新送审时清掉此前已核验的商品信息。
+    fields = {"备注": _REVIEW_NOTE}
     for attempt in range(3):
         ensure_lease()
         try:
             loader.client.update_record(loader.app_token, loader.product_table, record_id, fields)
         except (FeishuApiError, FeishuLoadError, RequestException, ValueError) as exc:
             # 连接异常中可能带凭据，只记录类型。网络超时也可能已写入，重试同样的字段即可。
-            log.warning("步骤:商品 %s 飞书回执保存失败（%s），第 %s 次", pid, type(exc).__name__, attempt + 1)
+            log.warning("步骤:商品 %s 飞书待核验备注保存失败（%s），第 %s 次", pid, type(exc).__name__, attempt + 1)
             continue
-        log.info("步骤:已保存飞书回执 商品ID=%s，开始核验", pid)
-        try:
-            receipt.unlink(missing_ok=True)
-        except OSError as exc:
-            log.warning("步骤:本机回执清理失败（%s）", type(exc).__name__)
+        # 仅供本次编排在成功回写后清理；不会随任务报告传给网关。
+        report["_pending_receipt"] = receipt
+        log.info("步骤:已写入待核验备注，开始核验商品 %s", pid)
         return True
 
     report["记录id"] = record_id
     report.setdefault("block", []).append(
-        f"商品 {pid} 已提交，但飞书回执保存失败，请先核对并补填商品 ID，勿重复发布"
+        f"{_REVIEW_NOTE}。飞书备注保存失败，请在原设备重试核验"
     )
     return False
 
@@ -520,7 +607,8 @@ def _writeback_feishu(
     update_feishu: bool,
     log: Any,
 ) -> dict[str, Any]:
-    """本单飞书回写（成功→已上架；其余→数据异常）。"""
+    """只有买家详情核验通过才回填正式商品信息，失败只写状态和原因。"""
+    receipt = report.pop("_pending_receipt", None)
     if not update_feishu or not record_id:
         return report
     from common.taskhub.lease import ensure_lease
@@ -532,8 +620,11 @@ def _writeback_feishu(
         report.setdefault("warn", []).append(f"跳过飞书回写: {exc}")
         return report
 
-    if report.get("block"):
-        remark = "; ".join(str(x) for x in report["block"])[:500]
+    review = report.get("商品核验")
+    if report.get("block") or review == "审核中":
+        # 抖店审核中的商品只回填状态。审核驳回必须来自平台记录，超时保留审核中状态。
+        status = review if review in ("审核中", "审核驳回") else "数据异常"
+        remark = "; ".join(str(x) for x in report.get("block", []))[:500] or _REVIEW_NOTE
         last_exc: Exception | None = None
         for _ in range(3):
             # 重试只写同一条错误备注。若任务在网络超时期间被取消，不再继续写飞书。
@@ -541,26 +632,24 @@ def _writeback_feishu(
             try:
                 feishu.update_publish_status(
                     record_id,
-                    status="数据异常",
-                    # 保留已提交的商品标识，后续重试只复查，不再次创建商品。
-                    **({"product_id": report["商品ID"], "product_link": report["商品链接"]}
-                       if report.get("商品核验") else {}),
+                    status=status,
                     remark=remark,
                 )
-                log.info("步骤:飞书回写 数据异常")
+                log.info("步骤:飞书回写 %s", status)
                 last_exc = None
                 break
             except (FeishuLoadError, FeishuApiError, RequestException) as exc:
                 last_exc = exc
         if last_exc is not None:
             # HTTP 异常可能含完整地址和凭据，保留原始类目失败原因，仅记录回写异常类型。
-            report.setdefault("warn", []).append(f"飞书回写数据异常失败: {type(last_exc).__name__}")
-            log.warning("步骤:飞书回写数据异常失败 %s", type(last_exc).__name__)
+            report.setdefault("warn", []).append(f"飞书回写{status}失败: {type(last_exc).__name__}")
+            log.warning("步骤:飞书回写%s失败 %s", status, type(last_exc).__name__)
         return report
 
-    if do_submit and report.get("商品ID"):
+    if do_submit and report.get("商品ID") and report.get("商品核验") == "详情可见":
         last_exc = None
         for _ in range(3):
+            ensure_lease()
             try:
                 feishu.update_publish_status(
                     record_id,
@@ -572,14 +661,23 @@ def _writeback_feishu(
                 )
                 report.setdefault("ok", []).append("飞书已回写已上架")
                 log.info("步骤:飞书回写 已上架 商品ID=%s", report.get("商品ID"))
+                if receipt is not None:
+                    try:
+                        # 不清理其他提交写入的新回执。飞书失败或核验中断时，旧回执继续用于复查。
+                        if receipt.read_text(encoding="ascii").strip() == str(report["商品ID"]):
+                            receipt.unlink(missing_ok=True)
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, UnicodeError) as exc:
+                        log.warning("步骤:本机回执清理失败（%s）", type(exc).__name__)
                 last_exc = None
                 break
-            except FeishuLoadError as exc:
+            except (FeishuLoadError, FeishuApiError, RequestException) as exc:
                 last_exc = exc
         if last_exc is not None:
             # 平台已经生成商品 ID。回写失败只告警，不能把本单改成失败再重跑。
-            report.setdefault("warn", []).append(f"飞书回写已上架失败: {last_exc}")
-            log.warning("步骤:飞书回写已上架失败 %s", last_exc)
+            report.setdefault("warn", []).append(f"飞书回写已上架失败: {type(last_exc).__name__}")
+            log.warning("步骤:飞书回写已上架失败 %s", type(last_exc).__name__)
     return report
 
 
@@ -815,11 +913,32 @@ def publish_from_task_params(
 def _finish_publish(report, product, loader, record_id, do_submit, update_feishu, write_db, log):
     """首次提交与按商品 ID 复查共用回写规则，防止未核验的商品进入成功库。"""
     report["记录id"] = record_id
+    progress = report.pop("_review_progress", None)
+    if progress and not report.get("block"):
+        # 下游只需要写库字段和原提交回执，避免把素材凭据、浏览器上下文或本机路径传给网关。
+        fields = ("链接编号", "销售渠道", "销售产品", "渠道类目-可选", "渠道类目", "销售店铺", "运费模版",
+                  "属性模版表", "属性模版名称", "规格模版名称", "完整类目", "品牌", "链接长标题", "产品短标题",
+                  "规格模板_list", "shop", "记录id")
+        report["pending_review"] = {
+            "product_id": str(report["商品ID"]), "product_url": build_product_link(report["商品ID"]),
+            "record_id": record_id, "shop": resolve_shop_name(product.get("shop"), None, product, env_fallback=False),
+            "product": {key: product[key] for key in fields if key in product}, "progress": progress,
+        }
+        report["published_specs"] = []
+        report.pop("_pending_receipt", None)
+        if report.get("商品核验") == "审核中":
+            _writeback_feishu(report, loader=loader, record_id=record_id, do_submit=do_submit,
+                              update_feishu=update_feishu, log=log)
+        log.info("步骤:已提交商品，后续由抖店审核查询任务确认结果")
+        return report
+    # 提交接口返回 ID 只说明平台已接收。核验缺失时要阻止任务成功、规格登记和写库。
+    if do_submit and report.get("商品ID") and not report.get("block") and report.get("商品核验") != "详情可见":
+        report.setdefault("block", []).append(f"{_REVIEW_NOTE}。未确认买家页可访问")
     if report.get("商品核验"):
         log.info("步骤:买家页核验 %s 商品ID=%s", report["商品核验"], report["商品ID"])
     report["published_specs"] = (
         collect_spec_rows_from_product(product)
-        if report.get("商品ID") or (not do_submit and not report.get("block"))
+        if not report.get("block") and (report.get("商品ID") or not do_submit)
         else []
     )
     log.info(
@@ -838,11 +957,12 @@ def _finish_publish(report, product, loader, record_id, do_submit, update_feishu
         log=log,
     )
 
-    # 上架一个写一个：飞书回写成功且有商品ID 后立刻 upsert MySQL
+    # 成功库与飞书共用买家可访问的门槛。禁用飞书回写时也必须核验。
     if (
         write_db
         and do_submit
         and report.get("商品ID")
+        and report.get("商品核验") == "详情可见"
         and not report.get("block")
     ):
         try:

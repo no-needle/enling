@@ -32,6 +32,15 @@ def maybe_seed(conn: sqlite3.Connection, *, enable_examples: bool = True) -> Non
             description="由 Scheduler 查询飞书并转换商品参数，可单独执行或配置下游。",
             default_payload={"platform": "doudian", "record_id": ""},
         )
+    # 审核查询是正式上架链路的一环。关闭示例任务的生产库也要补登记，并保留管理员已有设置。
+    if not store.get_app_by_job(conn, store.DOUDIAN_REVIEW_JOB):
+        store.create_app(
+            conn,
+            job_name=store.DOUDIAN_REVIEW_JOB,
+            display_name="抖店上架审核查询",
+            description="复查已提交商品的审核状态，买家页可访问后再回写商品 ID 和链接。",
+            env_packages=["doudian"],
+        )
     # 天猫上架：已有部署补登记，与 prepare 一样幂等。
     if not store.get_app_by_job(conn, "tmall_publish"):
         store.create_app(

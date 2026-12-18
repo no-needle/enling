@@ -44,18 +44,28 @@ async def dispatch_next(
 
     def claim():
         with db.lock:
-            return None if managed_update.paused(db.conn, device_id) else store.take_dispatch_task(db.conn, device_id=device_id)
+            if managed_update.paused(db.conn, device_id):
+                return None, False
+            task = store.take_dispatch_task(db.conn, device_id=device_id)
+            # 只有支持接收回执、能创建审核任务的网关才通知 Worker 拆分。
+            # 管理员关闭审核应用或另配了下游时，保留原任务内核验，避免覆盖已有任务关联。
+            if task and task["job"] == "doudian_publish" and not task["payload"].get("_downstream_config"):
+                review_app = store.get_app_by_job(db.conn, store.DOUDIAN_REVIEW_JOB)
+                return task, bool(review_app and review_app["enabled"])
+            return task, False
 
     while True:
         generation = hub.queue_generation()
-        task = await asyncio.to_thread(claim) if db.backend == "mysql" else claim()
+        task, defer_review = await asyncio.to_thread(claim) if db.backend == "mysql" else claim()
         if task:
             publish_task_event(kind="task_updated", task=task)
             # 信封 device_id：指定设备用路由键；任意设备填领取方便于 Worker 侧日志
             route_device = (task.get("device_id") or "").strip()
             payload = dict(task.get("payload") or {})
             has_downstream = bool(payload.pop("_downstream_config", None))
-            report_result = has_downstream or task["job"] == "feishu_prepare_product"
+            report_result = has_downstream or defer_review or task["job"] in {
+                "feishu_prepare_product", store.DOUDIAN_REVIEW_JOB,
+            }
             if payload.get("prepared_upstream_task_id") and payload.get("task_param"):
                 # 已准备任务只交付完整业务参数，渠道引用由管理端保留。
                 payload.pop("channel_task", None)
@@ -74,6 +84,7 @@ async def dispatch_next(
                 "leased_until": task.get("leased_until"),
                 "has_downstream": has_downstream,
                 "report_result": report_result,
+                "defer_doudian_review": defer_review,
             }
         remaining = deadline - time.monotonic()
         if remaining <= 0:

@@ -43,6 +43,7 @@ from .registry import (
 
 _DEFAULT_ENV_PACKAGES: dict[str, tuple[str, ...]] = {
     "doudian_publish": ("doudian",),
+    "doudian_publish_check": ("doudian",),
 }
 
 
