@@ -97,20 +97,8 @@ def _material_schema():
     return {"data": {"model": {"category_properties": {"items": [field]}}}}
 
 
-def test_newline_separated_composition_from_feishu():
-    raw = '{"其它":"15"\n"无纺布":"25"\n"棉状木浆":"40"\n"高分子吸收体":"20"}'
-    product = {"上架属性": {"面料材质": raw}}
-    values, errors = _resolve_publish_properties(_material_schema(), product)
-    assert not errors
-    rows = values["785"]
-    assert [row["value_name"] for row in rows] == ["其它15%", "无纺布25%", "棉状木浆40%", "高分子吸收体20%"]
-    assert [row["measure_info"]["values"][1]["value"] for row in rows] == ["15", "25", "40", "20"]
-    assert all(row["measure_info"]["template_id"] == 42 and "diy_type" not in row for row in rows)
-    assert product["上架属性"]["面料材质"] == raw
-
-
-def test_newline_composition_uses_same_rules_for_alias_and_explicit_values():
-    raw = '{\r\n "棉": 55.5\r\n "麻": "44.50%"\r\n}'
+def test_valid_composition_uses_same_rules_for_alias_and_explicit_values():
+    raw = '{\r\n "棉": 55.5,\r\n "麻": "44.50%"\r\n}'
     for product in (
         {"上架属性": {"面料材质": [{"text": raw}]}},
         {"上架属性": {"材质": raw}},
@@ -119,11 +107,13 @@ def test_newline_composition_uses_same_rules_for_alias_and_explicit_values():
         values, errors = _resolve_publish_properties(_material_schema(), product)
         assert not errors
         assert [row["value_name"] for row in values["785"]] == ["棉55.5%", "麻44.5%"]
+        assert all(row["measure_info"]["template_id"] == 42 for row in values["785"])
 
 
 @pytest.mark.parametrize("raw", [
-    '{"棉":"50"\n"麻":"未知"}',
-    '{"棉":"50"\n"棉":"50"}',
+    '{"棉":"50"\n"麻":"50"}',
+    '{"棉":"50","麻":"未知"}',
+    '{"棉":"50","棉":"50"}',
     '{"棉": "101"}',
     '{"棉": "50"\n"麻": }',
     '{"棉": "50"\n"麻": "50"',

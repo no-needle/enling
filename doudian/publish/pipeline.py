@@ -34,9 +34,6 @@ from __future__ import annotations
 # json：报告 / model 落盘。
 import json
 
-# re 只识别成分表相邻两项之间的换行，避免改写其他飞书文本。
-import re
-
 # dataclass 将预检确定的规格类型和各值的提交字段一起交给组包阶段，避免传图后再猜一次。
 from dataclasses import dataclass
 
@@ -747,17 +744,15 @@ def _has_measure_template(definition):
 
 
 def _property_composition(definition, raw, values):
-    """飞书允许每行填一项。只修复成分表缺失的分隔符，无法确认的内容交给预检报错。"""
+    """成分表按原始 JSON 校验。格式错误时阻止整段文本作为自定义属性提交。"""
     label = definition["label"].strip()
     text = values[0] if len(values) == 1 else ""
     if text.startswith("{") and (label == "面料材质" or _has_measure_template(definition)):
-        # 仅在上一项数字或引号与下一项键名之间补逗号。已有逗号、缩进和普通换行原样保留。
-        text = re.sub(r'(?<=["0-9])[ \t]*[\r\n]\s*(?=")', ",", text)
         try:
             # 先保留键值对，避免 json.loads 默认静默覆盖同名成分，导致占比丢失。
             pairs = json.loads(text, object_pairs_hook=list)
         except json.JSONDecodeError as exc:
-            raise ValueError(f"属性「{label}」成分占比格式错误，请核对成分名称、数字和分隔符") from exc
+            raise ValueError(f"属性「{label}」成分占比格式错误，请在飞书填写标准 JSON，各项之间用英文逗号分隔") from exc
         components = {}
         for name, amount in pairs:
             name = name.strip()
