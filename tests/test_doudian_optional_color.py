@@ -13,12 +13,32 @@ import pytest
 from doudian.publish import pipeline
 
 
-@pytest.mark.parametrize("names", [("洗护瓶",), ("1盒", "2盒", "3盒【推荐】", "6盒【常备】")])
-def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names):
+def _package_spec():
+    """按安睡裤类目切换后的 getSchema 构造两项可选规格，调换顺序以排除按位置取值。"""
+    return {
+        "required": True, "label": "商品规格", "additions": {"support_default": True},
+        "items": [
+            {"required": False, "additions": {"name": "净含量", "cp_id": 3299, "support_diy": True}},
+            {"required": False, "additions": {"name": "套餐类型", "cp_id": 3164, "support_diy": True,
+                                               "ui_type": "measure"}},
+        ],
+        "value": [{"name": "套餐类型", "cp_id": 3164, "spec_values": []},
+                  {"name": "净含量", "cp_id": 3299, "spec_values": []}],
+    }
+
+
+@pytest.mark.parametrize("names,expected_group", [
+    (("洗护瓶",), "规格"),
+    (("1盒", "2盒", "3盒【推荐】", "6盒【常备】"), "规格"),
+    (("计量型1包", "计量型2包", "计量型3包", "计量型2包+产褥垫"), "套餐类型"),
+])
+def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names, expected_group):
     # 整个“商品规格”必填并不表示“颜色分类”必填。保留真实的规格图查找和组包过程。
-    spec = {"required": True, "label": "商品规格", "value": [],
-            "items": [{"label": "颜色分类", "required": False}],
-            "additions": {"support_diy": True, "all_spec_pic_required": True, "spec_item_len_limit": 2}}
+    spec = _package_spec() if expected_group == "套餐类型" else {
+        "required": True, "label": "商品规格", "value": [],
+        "items": [{"label": "颜色分类", "required": False}],
+        "additions": {"support_diy": True, "all_spec_pic_required": True, "spec_item_len_limit": 2},
+    }
     props = {
         "items": [
             {"id": "10", "label": "颜色", "required": False},
@@ -79,15 +99,66 @@ def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names
     if len(names) == 1:
         assert properties["14"] == [{"value_id": "9", "value_name": "是"}]
     groups = [group for group in model["spec_detail"]["value"] if not group.get("is_default")]
-    assert [group["name"] for group in groups] == ["规格"]
+    assert [group["name"] for group in groups] == [expected_group]
+    if expected_group == "套餐类型":
+        assert groups[0]["cp_id"] == 3164
     rows = model["sku_detail"]["value"]
     for i, (name, value, row) in enumerate(zip(names, groups[0]["spec_values"], rows, strict=True)):
         assert value["name"] == name
         assert value["img_url"] == f"https://example.invalid/{name}.png"
         assert row["spec_detail_ids"] == [value["id"]]
-        assert row["sku_pic"] == [value["img_url"]]
+        if expected_group == "套餐类型":
+            assert (value["cpv_id"], value["type_name"]) == (0, "自定义")
+            assert "sku_pic" not in row
+        else:
+            assert row["sku_pic"] == [value["img_url"]]
         assert (row["code"], row["price"], row["stock_info"]["stock_num"]) == (f"sku-{i}", str(i + 0.5), i + 10)
     assert product["规格参数名"] == ["颜色分类"]
+
+
+@pytest.mark.parametrize("name,values", [
+    ("颜色分类", ["红色", "蓝色"]), ("颜色", ["1包", "蓝色"]), ("颜色分类", ["100ml"]),
+    ("尺寸", ["1包", "2包"]), ("颜色分类", []),
+])
+def test_package_fallback_does_not_guess_unrelated_specs(name, values):
+    schema = {"data": {"model": {"spec_detail": _package_spec()}}}
+    with pytest.raises(ValueError, match="没有销售规格"):
+        pipeline._check_category_specs(schema, name, values, set(values))
+
+
+def test_package_fallback_respects_actual_group_permissions_and_required_fields():
+    spec = _package_spec()
+    schema = {"data": {"model": {"spec_detail": spec}}}
+    net, package = spec["items"]
+    package["additions"].update(cp_id=77, support_diy=False)
+    with pytest.raises(ValueError, match="套餐类型.*未匹配标准值"):
+        pipeline._check_category_specs(schema, "颜色分类", ["1包"], set())
+    # 对于平台已经提供标准值的套餐，直接选用它的编号，即使不允许自定义也可提交。
+    package["additions"]["property_values"] = [{"value": "1包", "cpv_id": 123}]
+    plan = pipeline._check_category_specs(schema, "颜色", ["1包"], set())
+    assert (plan.name, plan.cp_id, plan.values) == ("套餐类型", 77, ({"cpv_id": 123},))
+    net["required"] = True
+    with pytest.raises(ValueError, match="必填销售规格「净含量」"):
+        pipeline._check_category_specs(schema, "颜色分类", ["1包"], set())
+    net["required"] = False
+    spec["additions"]["all_spec_pic_required"] = True
+    with pytest.raises(ValueError, match="规格图.*1包"):
+        pipeline._check_category_specs(schema, "颜色分类", ["1包"], set())
+    package["disabled"] = True
+    with pytest.raises(ValueError, match="套餐类型.*不可用"):
+        pipeline._check_category_specs(schema, "颜色分类", ["1包"], {"1包"})
+    # 旧表单 value 即使留着套餐占位，当前 items 只开放净含量时也不能把包装塞进去。
+    spec["items"] = [net]
+    with pytest.raises(ValueError, match="没有销售规格.*可选规格：净含量"):
+        pipeline._check_category_specs(schema, "颜色分类", ["1包"], {"1包"})
+
+
+def test_existing_color_alias_precedes_package_fallback():
+    spec = _package_spec()
+    spec["items"].append({"additions": {"name": "颜色", "cp_id": 88, "support_diy": True}})
+    schema = {"data": {"model": {"spec_detail": spec}}}
+    plan = pipeline._check_category_specs(schema, "颜色分类", ["1包"], set())
+    assert (plan.name, plan.cp_id) == ("颜色", 88)
 
 
 @pytest.mark.parametrize("field", [

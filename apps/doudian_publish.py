@@ -39,7 +39,9 @@ from typing import Any
 from common.defaults import resolve_cdp_url
 from common.envload import load_envs
 from common.runlog import ensure_run_log, get_logger
+from common.taskhub.lease import ensure_lease
 
+from doudian.publish import auto
 from doudian.publish.auto import (
     AutoPublishError,
     _record_id_of,
@@ -115,6 +117,8 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     - ``do_submit``：仅 payload **顶层**可选；默认 True 正式提交。勿写进
       ``task_param``（误带会剔除）。队列下游创建时不会自动带上该字段。
     - ``force_republish``：顶层可选；允许已上架商品再走流程，不改变提交开关。
+    - ``confirm_deleted_product_id``：在商家后台确认原商品已删除后，填写原 ID 字符串。
+      只用于原设备的单次正式上架，仍会复核原店铺、审核记录及买家页。
     - ``ensure_login``：默认 True；上架前先开浏览器并等待登录
     - ``shop_info``：任务携带的店铺资料，用于确认上架目标
     - ``shop``：没有 ``shop_info.name`` 时使用的目标店铺
@@ -128,6 +132,61 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         return _run_publish(payload)
     finally:
         _defer_review.reset(token)
+
+
+def _publish_single_product(product: dict[str, Any], *, confirmed_id: str | None, **options) -> dict[str, Any]:
+    """人工确认只解除一张旧回执，普通重试继续走原有的防重复提交流程。"""
+    record_id = _record_id_of(product)
+    shop = auto.resolve_shop_name(options["shop"], product, env_fallback=False)
+    if confirmed_id is None:
+        # 失败任务可能换机重跑。飞书审核期间只写状态和备注，另一台设备不能把空 ID 当成未提交。
+        # 仅对有异常或审核标记、且本机没有回执的快照补查，避免每个新商品多请求一次飞书。
+        if (options["do_submit"] and options["update_feishu"] and record_id and shop
+                and not product.get("_force_republish") and not auto.get_text(product.get("商品ID"))
+                and (auto.get_text(product.get("上架状态")) in ("数据异常", "审核中")
+                     or auto._REVIEW_NOTE in str(auto.get_text(product.get("备注")) or ""))):
+            loader = auto.DoudianFeishuLoader()
+            options["loader"] = loader
+            if not auto._pending_receipt_path(loader, record_id, shop).is_file():
+                fields = loader.get_product_record(record_id).get("fields") or {}
+                if (not auto.get_text(fields.get("商品ID")) and
+                        (auto.get_text(fields.get("上架状态")) == "审核中" or
+                         auto._REVIEW_NOTE in str(auto.get_text(fields.get("备注")) or ""))):
+                    raise AutoPublishError("飞书显示商品已提交，本机没有核验回执，请回到原设备复查，勿重复发布")
+        return publish_from_task_params(product, **options)
+
+    if (not record_id or not shop or auto.get_text(product.get("商品ID"))
+            or auto.get_text(product.get("上架状态")) == "已上架"):
+        raise AutoPublishError("确认删除仅用于有飞书记录、店铺且商品 ID 为空的原任务")
+    loader = auto.DoudianFeishuLoader()
+    receipt = auto._pending_receipt_path(loader, record_id, shop)
+    if not auto._receipt_matches(receipt, confirmed_id):
+        raise AutoPublishError("确认的商品 ID 与本机待核验回执不符或回执已处理，请核对原任务和设备")
+
+    # 买家页失效也可能是正常审核。人工确认仍须核对原店、指定 ID、最新飞书及平台响应。
+    # 复用同一个自动化浏览器，商家查询报错或查到在审、在售商品时都不能解除防重。
+    browser = auto.DoudianPublishBrowser()
+    try:
+        browser.open()
+        auto._verify_publish_shop(browser, shop, login=options["ensure_login"], login_phone=options["login_phone"])
+        report = {"商品ID": confirmed_id, "block": []}
+        progress = auto._review_once(browser.context, report, browser.page, {})
+        if not progress or progress["missing"] != 1:
+            state = report.get("商品核验") or "查询异常"
+            raise AutoPublishError(f"原商品核验结果为{state}，未重新发布，请移除删除确认后复查原商品")
+        fields = loader.get_product_record(record_id).get("fields") or {}
+        if (auto.get_text(fields.get("商品ID")) or
+                auto.get_text(fields.get("上架状态")) not in ("数据异常", "待上架", "审核驳回")):
+            raise AutoPublishError("飞书已有商品或上架状态不允许重新发布，请核对原商品")
+        ensure_lease()
+        log = get_logger(JOB_NAME)
+        if not auto._clear_pending_receipt(receipt, report, log):
+            raise AutoPublishError("原商品回执已变化或无法清理，已停止重新发布")
+        log.info("步骤:已人工确认原商品 %s 删除，按正常流程重新上架", confirmed_id)
+        # 不设置强制发布。真正上架前仍按常规流程核对飞书和可能出现的新回执。
+        return publish_from_task_params(product, browser=browser, loader=loader, **options)
+    finally:
+        browser.close()
 
 
 def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
@@ -152,6 +211,14 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
     # 缺省正式提交；仅顶层显式 false 才试跑。force_republish 只放行已上架，不改提交。
     do_submit = bool(data.get("do_submit", True))
     force_republish = data.get("force_republish") is True
+    confirmed_id = data.get("confirm_deleted_product_id")
+    if confirmed_id is not None:
+        # 商品编号可能超出 JavaScript 安全整数范围，必须由操作者显式输入完整字符串。
+        if (not isinstance(confirmed_id, str) or not confirmed_id.isascii() or
+                not confirmed_id.isdigit() or not confirmed_id.strip("0")):
+            raise AutoPublishError("confirm_deleted_product_id 必须填写已确认删除的原商品 ID 字符串")
+        if not do_submit or not update_feishu or force_republish or data.get("mode") == "loop":
+            raise AutoPublishError("确认删除只支持单次正式上架并回写飞书，不能与强制发布同时使用")
     shop_info = data.get("shop_info")
     shop_info = shop_info if isinstance(shop_info, dict) else {}
     task_shop = str(shop_info.get("name") or "").strip()
@@ -188,7 +255,7 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             raise AutoPublishError("已准备任务缺少可用的 task_param")
     if not prepared and (
         (queue_reference and ("channel_task" in data or not task_params))
-        or (force_republish and record_id and not task_params and not business.get("上架属性"))
+        or ((force_republish or confirmed_id) and record_id and not task_params and not business.get("上架属性"))
     ):
         # 复用原渠道任务的参数构建逻辑。飞书读取发生在 Worker 执行时。
         from doudian.publish.feishu.load import build_task_params_from_queue_task
@@ -215,6 +282,9 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
         or ("once" if task_params or record_id else "loop")
     )
     mode = str(mode).strip()
+    if confirmed_id and (not task_params or mode != "once" or
+                         (record_id and _record_id_of(task_params) not in ("", record_id))):
+        raise AutoPublishError("确认删除需要单次上架任务且飞书记录必须一致")
     log.info(
         "步骤:解析入参 mode=%s do_submit=%s cdp=%s record_id=%s has_task_params=%s",
         mode,
@@ -228,6 +298,10 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
         # 使用账号名进入原短信登录流程，跳过登录时只执行现有店铺核对。
         login_phone = _task_login_phone(data, shop_info) if ensure_login else None
         if isinstance(task_params, dict) and task_params:
+            # 只有下面明确放行的任务级开关可以触发重发，飞书数据和嵌套参数不能绕过回执检查。
+            task_params = dict(task_params)
+            task_params.pop("_force_republish", None)
+            task_params.pop("confirm_deleted_product_id", None)
             # 手工下发的完整商品可能只在任务顶层带飞书记录 ID。补进副本，确保校验失败也能回写原行。
             if record_id and not _record_id_of(task_params):
                 task_params = {**task_params, "记录id": record_id}
@@ -244,8 +318,9 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
             link_no = task_params.get("链接编号") or ""
             log.info("步骤:task_params上架 链接编号=%s", link_no or "-")
             # 上架流程用任务解析出的目标店铺校验浏览器登录态。
-            report = publish_from_task_params(
+            report = _publish_single_product(
                 task_params,
+                confirmed_id=confirmed_id,
                 cdp_url=cdp_url,
                 asset_dir=asset_dir,
                 do_submit=do_submit,

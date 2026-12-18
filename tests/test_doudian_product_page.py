@@ -20,6 +20,7 @@ def test_detail_requires_matching_product():
         ({"product_id": "123", "title_info": {"title": "储奶袋"}}, {}, "详情可见"),
         ({"product_id": "123", "title_info": {"title": "  "}}, {}, "待核验"),
         ({"product_id": "456", "title_info": {"title": "其他"}}, {}, "待核验"),
+        ({"product_id": "456"}, {"status": 1}, "待核验"),
         ({}, {"status": 1}, "商品已失效"),
     ]:
         response.json.return_value = {"status_code": 0, "fallback_page": fallback,
@@ -27,11 +28,12 @@ def test_detail_requires_matching_product():
         report = {"商品ID": "123", "block": []}
         assert auto._buyer_detail_state(context, report) == expected
         assert report["买家页状态"] == expected
-    assert page.close.call_count == 4
+    assert page.close.call_count == 5
 
 
 def test_timeout_never_means_rejection(monkeypatch):
     monkeypatch.setattr(auto, "DoudianClient", MagicMock())
+    monkeypatch.setattr(auto.time, "sleep", MagicMock())
     context = MagicMock()
     context.new_page.return_value.expect_response.side_effect = TimeoutError()
     report = {"商品ID": "123", "block": []}
@@ -55,6 +57,8 @@ def test_pending_checks_exact_id_across_pages():
 
 @pytest.mark.parametrize("response", [
     {"code": 0, "total": 2, "data": []},
+    {"code": 0, "total": 2, "data": [{"product_id": "999", "publish_status": 0}]},
+    {"code": 0, "total": -1, "data": []},
     {"code": 0, "data": [{"product_id": "123"}]},
     {"code": 0, "data": [{"publish_status": 0}]},
     {"code": 0, "st": 1, "data": []},
@@ -74,7 +78,8 @@ def test_review_waits_for_exit_and_visible_detail(monkeypatch):
     context, seller, loader = MagicMock(), MagicMock(), MagicMock()
     pending = {"code": 0, "data": [{"product_id": "123", "publish_status": 0}]}
     absent = {"code": 0, "data": []}
-    seller.evaluate.side_effect = [pending, TimeoutError(), pending, absent, absent]
+    # 第一次退出审核列表时买家页还不可见，会额外查一次驳回记录。
+    seller.evaluate.side_effect = [pending, TimeoutError(), pending, absent, absent, absent]
     response = context.new_page.return_value.expect_response.return_value.__enter__.return_value.value
     invalid = {"status_code": 0, "fallback_page": {"status": 1}}
     visible = {"status_code": 0, "promotion_h5": {"basic_info_data": {
@@ -83,7 +88,7 @@ def test_review_waits_for_exit_and_visible_detail(monkeypatch):
     report = {"商品ID": "123", "商品链接": "link", "block": []}
     _verify_product_page(context, report, seller)
     assert not report["block"] and report["商品核验"] == "详情可见"
-    assert sleep.call_count == 4 and seller.evaluate.call_count == 5
+    assert sleep.call_count == 4 and seller.evaluate.call_count == 6
     _writeback_feishu(report, loader=loader, record_id="rec", do_submit=True,
                       update_feishu=True, log=MagicMock())
     fields = loader.update_publish_status.call_args.kwargs
@@ -102,11 +107,11 @@ def test_pending_timeout_or_unavailable_never_publishes(monkeypatch):
         report = {"商品ID": "123", "商品链接": "link", "block": []}
         _verify_product_page(context, report, seller)
         assert report["block"] and "驳回" not in str(report["block"])
-        assert seller.evaluate.call_count == (61 if still_pending else 4)
+        assert seller.evaluate.call_count == (60 if still_pending else 7)
         _writeback_feishu(report, loader=loader, record_id="rec", do_submit=True,
                           update_feishu=True, log=MagicMock())
         fields = loader.update_publish_status.call_args.kwargs
-        assert fields["status"] == "数据异常"
+        assert fields["status"] == ("审核中" if still_pending else "数据异常")
         assert not {"product_id", "product_link", "publish_time_ms"} & fields.keys()
         assert "123" not in fields["remark"] and "link" not in fields["remark"]
 
@@ -388,6 +393,7 @@ def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, mo
         assert set(fields) == {"status", "remark"}
         if outcome == "审核驳回":
             assert "商品类目填写错误" in fields["remark"] and "其他商品" not in fields["remark"]
+        assert auto._pending_receipt_path(loader, "recTest", "测试店").exists() == (outcome == "查询异常")
         auto.write_one_published_to_db.assert_not_called()
     else:
         assert result["ok"] and fields["status"] == "已上架"
@@ -403,3 +409,178 @@ def test_review_network_failure_keeps_confirmed_pending_status(submitted_product
     progress = {"attempt": 3, "seen_pending": True, "errors": 2}
     assert auto._review_once(MagicMock(), report, MagicMock(), progress) is None
     assert report["商品核验"] == "审核中" and report["block"]
+
+
+def _old_receipt(loader, pid="100"):
+    """复现旧网关重跑场景，任务和飞书都没有商品 ID，只有原设备留有回执。"""
+    receipt = auto._pending_receipt_path(loader, "recTest", "测试店")
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_text(pid, encoding="ascii")
+    return receipt
+
+
+def test_old_receipt_rejection_releases_only_after_successful_writeback(submitted_product, monkeypatch):
+    product, loader = submitted_product
+    receipt = _old_receipt(loader)
+    browser = MagicMock()
+    browser.page.evaluate.return_value = {"code": 0, "data": [
+        {"product_id": "100", "publish_status": 2, "audit_reason": [{"reason": "请修改商品类目"}]},
+    ]}
+    monkeypatch.setattr(auto, "_buyer_detail_state", MagicMock(return_value="商品已失效"))
+    loader.update_publish_status.side_effect = auto.RequestException("模拟飞书连接中断")
+    first = auto.publish_from_task_params(product, loader=loader, browser=browser)
+    assert first["商品核验"] == "审核驳回" and receipt.read_text() == "100"
+    assert first["warn"] and loader.update_publish_status.call_count == 3
+    loader.update_publish_status.side_effect = None
+    second = auto.publish_from_task_params(product, loader=loader, browser=browser)
+    assert second["reconciled"] and second["block"] == ["审核驳回，请修改商品类目"]
+    loader.update_publish_status.assert_called_with("recTest", status="审核驳回", remark=second["block"][0])
+    assert not receipt.exists()
+    auto.publish_product.assert_not_called()
+    auto.write_one_published_to_db.assert_not_called()
+
+    # 只有下一次用户重新执行才生成新商品，驳回当轮不会自动再发。
+    auto._buyer_detail_state.return_value = "详情可见"
+    result = auto.publish_from_task_params(product, loader=loader, browser=browser)
+    assert not result["block"] and result["商品ID"] == "123"
+    auto.publish_product.assert_called_once()
+
+
+@pytest.mark.parametrize("reason", [None, "", [{}], [{"reason": ""}], [1], {"other": "未知"}])
+def test_inconclusive_receipt_never_reposts(submitted_product, monkeypatch, reason):
+    product, loader = submitted_product
+    receipt = _old_receipt(loader)
+    browser = MagicMock()
+    browser.page.evaluate.return_value = {"code": 0, "data": [
+        {"product_id": "999", "publish_status": 2, "audit_reason": "其他商品驳回"},
+        {"product_id": "100", "publish_status": 2, "audit_reason": reason},
+    ]}
+    monkeypatch.setattr(auto, "_buyer_detail_state", MagicMock(return_value="商品已失效"))
+    result = auto.publish_from_task_params(product, loader=loader, browser=browser)
+    assert result["商品核验"] == "核验失败" and result["block"]
+    assert auto._pending_review.call_count == 3 and auto.time.sleep.call_count == 2
+    assert receipt.read_text() == "100"
+    auto.publish_product.assert_not_called()
+    auto.write_one_published_to_db.assert_not_called()
+
+
+def test_old_review_cannot_clear_a_new_receipt(submitted_product):
+    _, loader = submitted_product
+    receipt = _old_receipt(loader, "200")
+    report = {"商品核验": "审核驳回", "商品ID": "100", "block": ["审核驳回"], "_pending_receipt": receipt}
+    _writeback_feishu(report, loader=loader, record_id="recTest", do_submit=True,
+                      update_feishu=True, log=MagicMock())
+    assert receipt.read_text() == "200"
+    loader.update_publish_status.assert_not_called()
+
+
+def test_deferred_review_cannot_overwrite_an_already_closed_receipt(submitted_product, monkeypatch):
+    from apps import run_job
+
+    product, loader = submitted_product
+    monkeypatch.setattr(auto, "DoudianFeishuLoader", MagicMock(return_value=loader))
+    monkeypatch.setattr(auto, "DoudianPublishBrowser", MagicMock())
+    auto._pending_review.return_value = True
+    result = run_job("doudian_publish", {"task_param": product, "ensure_login": False,
+                                         "_defer_doudian_review": True})
+    receipt = auto._pending_receipt_path(loader, "recTest", "测试店")
+    receipt.unlink()
+    with pytest.raises(auto.AutoPublishError, match="回执"):
+        run_job("doudian_publish_check", {"pending_review": result["pending_review"], "ensure_login": False})
+    auto._pending_review.assert_called_once()
+    loader.update_publish_status.assert_called_once()
+
+
+@pytest.mark.parametrize("defer", [True, False])
+def test_manual_deleted_receipt_is_bound_to_one_old_product(submitted_product, monkeypatch, defer):
+    from apps import run_job
+
+    product, loader = submitted_product
+    receipt = _old_receipt(loader)
+    loader.get_product_record.return_value = {"fields": {"上架状态": "数据异常", "商品ID": ""}}
+    monkeypatch.setattr(auto, "DoudianFeishuLoader", MagicMock(return_value=loader))
+    monkeypatch.setattr(auto, "DoudianPublishBrowser", MagicMock())
+    monkeypatch.setattr(auto, "_rejection_reason", MagicMock(return_value=""))
+    monkeypatch.setattr(auto, "_buyer_detail_state", MagicMock(side_effect=["商品已失效", "详情可见"]))
+    payload = {"task_param": product, "prepared_upstream_task_id": "upstream",
+               "confirm_deleted_product_id": "100", "ensure_login": False, "_defer_doudian_review": defer}
+    result = run_job("doudian_publish", payload)
+    assert result["ok"] and result["report"]["商品ID"] == "123"
+    assert not receipt.exists() and "pending_review" not in result
+    assert loader.update_publish_status.call_args.kwargs["product_id"] == "123"
+    # 参数仍留在旧任务时，再点击立即执行也不能放行第二次。
+    with pytest.raises(auto.AutoPublishError, match="回执"):
+        run_job("doudian_publish", payload)
+    auto.publish_product.assert_called_once()
+    auto.write_one_published_to_db.assert_called_once()
+
+
+@pytest.mark.parametrize("state", ["审核中", "详情可见", "查询异常", "买家页超时", "回执不匹配", "飞书已有商品"])
+def test_manual_confirmation_never_overrides_live_product(submitted_product, monkeypatch, state):
+    from apps import run_job
+
+    product, loader = submitted_product
+    receipt = _old_receipt(loader)
+    loader.get_product_record.return_value = {"fields": {"上架状态": "数据异常"}}
+    monkeypatch.setattr(auto, "DoudianFeishuLoader", MagicMock(return_value=loader))
+    monkeypatch.setattr(auto, "DoudianPublishBrowser", MagicMock())
+    monkeypatch.setattr(auto, "_rejection_reason", MagicMock(return_value=""))
+    detail = {"买家页超时": "待核验", "详情可见": "详情可见"}.get(state, "商品已失效")
+    monkeypatch.setattr(auto, "_buyer_detail_state", MagicMock(return_value=detail))
+    auto._pending_review.return_value = state == "审核中"
+    if state == "查询异常":
+        auto._pending_review.side_effect = TimeoutError()
+    if state == "飞书已有商品":
+        loader.get_product_record.return_value = {"fields": {"商品ID": [{"text": "999"}]}}
+    with pytest.raises(auto.AutoPublishError):
+        run_job("doudian_publish", {"task_params": product, "ensure_login": False,
+                "confirm_deleted_product_id": "999" if state == "回执不匹配" else "100"})
+    assert receipt.read_text() == "100"
+    auto.publish_product.assert_not_called()
+    loader.update_publish_status.assert_not_called()
+
+
+@pytest.mark.parametrize("key", ["task_param", "task_params"])
+def test_business_payload_cannot_force_republish(submitted_product, monkeypatch, key):
+    from apps import run_job
+
+    product, loader = submitted_product
+    _old_receipt(loader)
+    monkeypatch.setattr(auto, "DoudianFeishuLoader", MagicMock(return_value=loader))
+    monkeypatch.setattr(auto, "DoudianPublishBrowser", MagicMock())
+    monkeypatch.setattr(auto, "_buyer_detail_state", MagicMock(return_value="详情可见"))
+    payload = {key: {**product, "_force_republish": True, "confirm_deleted_product_id": "100"},
+               "ensure_login": False}
+    result = run_job("doudian_publish", payload)
+    assert result["ok"] and result["report"]["商品ID"] == "100"
+    auto.publish_product.assert_not_called()
+
+
+@pytest.mark.parametrize("fields", [
+    {"上架状态": "审核中"},
+    {"上架状态": "数据异常", "备注": [{"text": auto._REVIEW_NOTE + "。审核中列表未找到该商品"}]},
+])
+def test_failed_snapshot_on_another_worker_cannot_publish_without_receipt(submitted_product, monkeypatch, fields):
+    from apps import run_job
+
+    product, loader = submitted_product
+    loader.get_product_record.return_value = {"fields": fields}
+    monkeypatch.setattr(auto, "DoudianFeishuLoader", MagicMock(return_value=loader))
+    monkeypatch.setattr(auto, "DoudianPublishBrowser", MagicMock())
+    with pytest.raises(auto.AutoPublishError, match="原设备"):
+        run_job("doudian_publish", {"task_param": {**product, "上架状态": "数据异常"}, "ensure_login": False})
+    auto.publish_product.assert_not_called()
+    loader.update_publish_status.assert_not_called()
+
+
+def test_failed_snapshot_with_rejection_can_publish_after_correction(submitted_product, monkeypatch):
+    from apps import run_job
+
+    product, loader = submitted_product
+    loader.get_product_record.return_value = {"fields": {"上架状态": "审核驳回", "备注": "请修改商品类目"}}
+    monkeypatch.setattr(auto, "DoudianFeishuLoader", MagicMock(return_value=loader))
+    monkeypatch.setattr(auto, "DoudianPublishBrowser", MagicMock())
+    monkeypatch.setattr(auto, "_buyer_detail_state", MagicMock(return_value="详情可见"))
+    result = run_job("doudian_publish", {"task_param": {**product, "上架状态": "数据异常"}, "ensure_login": False})
+    assert result["ok"] and result["report"]["商品ID"] == "123"
+    auto.publish_product.assert_called_once()

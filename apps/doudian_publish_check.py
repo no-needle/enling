@@ -36,9 +36,10 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         loader = auto.DoudianFeishuLoader()
         path = auto._pending_receipt_path(loader, record_id, shop)
         # 同一记录再次送审后，过期查询不能覆盖新商品的状态或删除它的回执。
-        if path.is_file() and path.read_text(encoding="ascii").strip() != pid:
-            raise auto.AutoPublishError("本机已有其他商品回执，请核对最新上架任务")
-        report["_pending_receipt"] = path
+        if receipt.get("requires_receipt") or path.is_file():
+            if not auto._receipt_matches(path, pid):
+                raise auto.AutoPublishError("原商品回执已清理或更换，请核对最新上架任务")
+            report["_pending_receipt"] = path
 
     login = bool(payload.get("ensure_login", True))
     phone = _task_login_phone(payload, shop_info) if login else None
@@ -55,6 +56,8 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         if retry["seen_pending"] and not progress.get("seen_pending"):
             auto._writeback_feishu(report, loader=loader, record_id=record_id, do_submit=True,
                                    update_feishu=update_feishu, log=log)
+            if report.get("block"):
+                return {"job": JOB_NAME, "ok": False, "report": report}
         report.pop("_pending_receipt", None)
         log.info("步骤:商品 %s 等待下次审核核验，第 %s 次", pid, retry["attempt"])
         return {"job": JOB_NAME, "ok": True, "review_retry": retry, "report": report}

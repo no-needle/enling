@@ -34,6 +34,9 @@ from __future__ import annotations
 # json：报告 / model 落盘。
 import json
 
+# re.search 从规格名中识别包装数量，保留原文用于匹配规格图和库存行。
+import re
+
 # dataclass 将预检确定的规格类型和各值的提交字段一起交给组包阶段，避免传图后再猜一次。
 from dataclasses import dataclass
 
@@ -546,6 +549,11 @@ def _appeal_properties(pub, execute_js, schema, product, leaf_id):
 
 
 _COLOR_LABELS = {"颜色", "颜色分类"}
+# 飞书旧模板把包装数量也放在“颜色分类”下。允许“计量型2包+产褥垫”和“3盒【推荐】”
+# 这类后缀，但不把重量、容量或仅有一个数字的色号当作套餐。
+_PACKAGE_COUNT = re.compile(
+    r"(?:\d+|[一二三四五六七八九十百两]+)\s*(?:包|盒|袋|箱|卷|件|条|片|个|套)装?(?=$|[\s+＋×*【（(])"
+)
 _COSMETIC_LABELS = ("是否为化妆品", "是否为特殊用途化妆品")
 
 
@@ -660,6 +668,11 @@ def _check_category_specs(body, name, values, images) -> _SpecPlan:
     if name in _COLOR_LABELS and name not in groups:
         # 部分类目把相同销售属性显示为“颜色”，仅在另一名称唯一命中时对齐。
         name = next((label for label in groups if label in _COLOR_LABELS), name)
+        # 安睡裤等类目切换后只提供“套餐类型”和“净含量”。整组都是包装规格才改用
+        # 套餐，组合装不能按净含量填写。这里只换组名，仍由最终表单校验必填项、
+        # 可用性、标准值和自定义权限，避免沿用切换前的编号或改写 SKU 名称。
+        if name not in groups and "套餐类型" in groups and values and all(_PACKAGE_COUNT.search(v) for v in values):
+            name = "套餐类型"
     for group in [field, *items, *(field.get("value") or [])]:
         if not isinstance(group, dict) or not group.get("required"):
             continue
