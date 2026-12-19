@@ -236,7 +236,7 @@ class PublishOptions:
     # 设成 (0, 0) 关掉（批量测试用）。
     #
     # **并发模式下这个值失效**：多线程下「第 N 张再等」没有意义（线程本来就在
-    # 交替跑），等待时间改由 ``upload_concurrency`` 这个总闸控制。
+    # 交替跑），等待时间改由平台信号量 ``upload_platform_limit`` 控制。
     upload_interval_sec: tuple[float, float] = (1.5, 3.0)
     # 图片并发上传的线程数。
     #
@@ -246,7 +246,10 @@ class PublishOptions:
     # 串行跑 22 张实测要 265 秒（占整单 88%）。
     #
     # 取值：1 = 退化成原来的串行（保留这条路径便于排查风控问题）；
-    # 默认 **3**；环境变量 ``PDD_UPLOAD_CONCURRENCY`` 可覆盖（夹在 1~32）。
+    # 默认 **10**（线程池/排队窗口）；环境变量 ``PDD_UPLOAD_CONCURRENCY`` 可覆盖
+    # （夹在 1~32）。注意：线程池调到 10 **不等于**平台瞬时并发 10；真正同时
+    # 向平台发 store_image 的数量由 ``upload_platform_limit`` 信号量控制，默认仍
+    # 为 3（下面的 2026-12-07 实测上限）。
     #
     # 2026-12-07 实测的并发上限
     # ------------------------
@@ -267,9 +270,10 @@ class PublishOptions:
     #   ② 每次 ``get_signature`` 返回的签名是**唯一**的（完整字符串不重复，
     #      只是前 52 字符是时间片公共前缀），所以并发取签本身不是失败主因。
     #
-    # 真要提速只能从「少传」下手（已托管的 URL 直接复用），不要往上加并发。
+    # 真要提速只能从「少传」下手（已托管的 URL 直接复用），不要把平台信号量
+    # 往上加；线程池可以保留较大的排队窗口（默认 10），但实际并发仍卡 3。
     upload_concurrency: int = field(
-        default_factory=lambda: _env_int("PDD_UPLOAD_CONCURRENCY", 3, low=1, high=32)
+        default_factory=lambda: _env_int("PDD_UPLOAD_CONCURRENCY", 10, low=1, high=32)
     )
     # 图片传完到 save 之间的缓冲（秒，随机区间）。抖店默认等 60–120 秒再提交，
     # pdd 是纯接口、风控面小，默认 0；要和抖店同节奏时传 (60, 120)。
@@ -2009,7 +2013,8 @@ def _resolve_image_urls(
     ``v3/store_image`` 才是把几 MB 图片字节灌上去，所以真正值得并行的是它。
     这里直接把整段 ``upload_image`` 丢进 ``ThreadPoolExecutor``：
 
-    - 并发数取 ``options.upload_concurrency``（默认 3，见该字段的说明）；
+    - 线程池大小取 ``options.upload_concurrency``（默认 10），真正并发上传由
+      ``options.upload_platform_limit`` 信号量控制（默认 3，平台实测上限）；
     - **返回顺序与输入顺序严格一致**：先在结果数组里占好位，谁传完就往对应下标
       回填，最后按序过滤掉空位——gallery 的第 N 张必须还是第 N 张；
     - 并发 > 1 时不再按 ``upload_interval_sec`` 逐张 sleep（多线程下「第几张」

@@ -1,0 +1,4 @@
+# 运行产物：实时类目目录、原始平台 schema、Excel 模板和日志均属于本地数据。
+output/
+__pycache__/
+*.py[cod]
