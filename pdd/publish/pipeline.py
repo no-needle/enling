@@ -313,6 +313,8 @@ class PublishOptions:
         default_factory=lambda: _env_int("PDD_UPLOAD_PLATFORM_LIMIT", 3, low=1, high=10)
     )
 
+    # 只控制详情图文件登记，不影响上传、白底图或详情页楼层。
+    file_id_enabled: bool = field(default_factory=lambda: _env_bool("PDD_FILE_ID_ENABLED", False))
 
 
 def _now() -> str:
@@ -1384,13 +1386,9 @@ def build_draft_from_task_params(
     :param goods_commit_id: 同上
     :param image_urls: 已上传好的主图 + 图集 URL（第一张作主图，其余进 ``gallery``）
     :param client: 传了才会尝试多 SKU（需要拉类目规格名）；不传导则一律单 SKU
-    :param options: 发布参数。只用到 ``detail_via_decoration``——
-        决定详情图是「进 gallery（type=2）」还是「只走 decoration 独立接口」。
-        不传按 ``PublishOptions()`` 的默认值（走独立接口）。
-    :param detail_file_ids: 调用方预先拿到的 ``url → file_id`` 映射。主发布链
-        由 ``FileIdRegistrationJob`` 在上传完成后并发登记并传入；传 ``None``
-        时保留旧的串行登记行为（兼容克隆/旧调用/单测）。传空字典表示「已经
-        预登记过且全部失败」，不再重复串行请求。
+    :param options: 发布参数，包括详情页楼层和可选的文件登记开关。
+    :param detail_file_ids: 已有的 ``url → file_id`` 映射（含空字典）直接使用。
+        仅当未传映射、启用登记且提供客户端时才串行登记。
     """
     opts = options or PublishOptions()
     task = dict(task_params or {})
@@ -1583,16 +1581,11 @@ def build_draft_from_task_params(
 
     gallery: list[GalleryImage] = [GalleryImage(url=u, type=1) for u in main_urls]
 
-    # 逐张登记 ``file_id``。这一步失败只是少个 id（服务端按未登记素材处理），
-    # 不阻断发布；但成功时审核链路更顺，且与手动抓包一致。
-    #
-    # 主发布链在图片上传完成后已经用 ``FileIdRegistrationJob`` 并发登记并传入
-    # 映射（detail_file_ids 非 None），这里直接使用，不再重复发起串行请求；
-    # 只有旧调用/克隆/单测未预登记时才走下面的兼容串行路径。
+    # 独立构建草稿也遵守开关；跳过登记时仍按原顺序写入全部详情图。
     provided_file_ids = detail_file_ids is not None
     detail_file_ids = dict(detail_file_ids or {})
 
-    if not provided_file_ids and client is not None:
+    if opts.file_id_enabled and not provided_file_ids and client is not None:
         try:
             galerie = PddGalerie(client)
         except Exception as exc:  # noqa: BLE001
@@ -1612,7 +1605,7 @@ def build_draft_from_task_params(
                 logger.info(
                     "步骤:详情图 file_id 已登记 %d/%d 张", len(detail_file_ids), len(detail_urls)
                 )
-    elif provided_file_ids:
+    elif provided_file_ids and opts.file_id_enabled:
         logger.info(
             "步骤:详情图沿用预登记 file_id %d/%d 张", len(detail_file_ids), len(detail_urls)
         )
@@ -3012,7 +3005,12 @@ def publish_from_task_params(
             for u in _as_list(task.get("详情图"))
             if str(u).strip().startswith(("http://", "https://"))
         ]
-        if detail_urls_for_file_id and resolve_file_id_concurrency() > 1:
+        detail_file_ids: dict[str, int] | None = None
+        if not opts.file_id_enabled:
+            detail_file_ids = {}
+            _step(report, "file_id_registration", skipped=True, reason="详情图 file_id 登记已关闭，直接使用图片 URL",
+                  detail_count=len(detail_urls_for_file_id), requested=0, registered=0, failed=0, duration_sec=0)
+        elif detail_urls_for_file_id and resolve_file_id_concurrency() > 1:
             try:
                 file_id_job = FileIdRegistrationJob(detail_urls_for_file_id, cli)
                 file_id_job.start()
@@ -3098,7 +3096,6 @@ def publish_from_task_params(
         # ②.5 等详情图 file_id 登记池结束（此前已与 create_new/白底图登记重叠），
         # 单独记一条步骤：duration_sec 是登记池真实总耗时，elapsed_sec 只表示
         # 主线程从上一埋点到这里的等待间隔。
-        detail_file_ids: dict[str, int] | None = None
         if file_id_job is not None:
             file_id_result: FileIdRegistrationResult = file_id_job.wait()
             detail_file_ids = file_id_result.file_ids

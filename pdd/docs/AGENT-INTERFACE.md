@@ -227,7 +227,9 @@ python -m pdd session launch-chrome -A 哇爱-旗舰店 --port 9223 # 拉起带�
 
 ### 详情图 `file_id` 并发登记（2026-12-16）
 
-主上架链在图片上传完成后会启动 `pdd.publish.file_id_registry.FileIdRegistrationJob`，与 `create_new`、白底图登记重叠执行，最后把 `url → file_id` 映射传给 `build_draft_from_task_params`。
+默认关闭（`PDD_FILE_ID_ENABLED=0` 或未配置）。保留全部详情图 URL 和顺序，`file_id` 为 `null`，不调用 `file/create`，不影响白底图登记。报告 `file_id_registration` 记录 `skipped=true`、`detail_count` 和 `requested=0`。单独设置并发数不会启用登记。
+
+仅在 `PDD_FILE_ID_ENABLED=1` 时使用以下登记逻辑。并发池可与 `create_new`、白底图登记重叠执行，再把 `url → file_id` 映射传给 `build_draft_from_task_params`。
 
 - 默认并发 **1**：`PDD_FILE_ID_CONCURRENCY=1` 时不启动并发池，沿用 `build_draft_from_task_params` 原有串行登记；只有显式设为 2~4 才启动并发池。
 - 2026-12-16 生产日志：2 并发 + 3s 启动间隔时 17 张详情图全部 `40002`，耗时 243s；根因是 `file/create` 限流阈值更严，且客户端内部 4 次重试叠加并发。现并发池默认请求间隔提高到 6000ms、关闭客户端内部重试，连续 2 次 `40002/54001` 触发熔断停止后续登记（`aborted=true`）。

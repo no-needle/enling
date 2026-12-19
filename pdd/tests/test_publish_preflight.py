@@ -115,7 +115,8 @@ def test_valid_input_keeps_real_combinations_only(order, monkeypatch):
 
 
 @pytest.mark.parametrize("source", ["目录", "混合清单", "混合目录"])
-def test_matched_images_and_template_reach_saved_draft_once(order, monkeypatch, source):
+@pytest.mark.parametrize("enabled", [None, "0", "1"])
+def test_matched_images_and_template_reach_saved_draft_once(order, monkeypatch, source, enabled):
     """规格排序与文件排序不同，且有富文本模版名和额外图片时，检查最终 edit 请求。"""
     for name in ("蓝-M.jpg", "红-L.png", "备用.jpg"):
         (order.folder / name).touch()
@@ -141,9 +142,17 @@ def test_matched_images_and_template_reach_saved_draft_once(order, monkeypatch, 
         return result
 
     monkeypatch.setenv("PDD_DETAIL_VIA_DECORATION", "0")
-    monkeypatch.setenv("PDD_FILE_ID_CONCURRENCY", "1")
+    if enabled is None:
+        monkeypatch.delenv("PDD_FILE_ID_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("PDD_FILE_ID_ENABLED", enabled)
+    monkeypatch.setenv("PDD_FILE_ID_CONCURRENCY", "2" if enabled == "0" else "1")
+    monkeypatch.setattr(pipeline, "FileIdRegistrationJob", lambda *a: pytest.fail("不应启动登记池"))
     monkeypatch.setattr(pipeline, "resolve_image_urls", upload)
-    monkeypatch.setattr(pipeline.PddGalerie, "create_file_id", lambda *_: 7)
+    registered = []
+    monkeypatch.setattr(pipeline.PddGalerie, "create_file_id", lambda _, url: registered.append(url) or 7)
+    if source == "混合清单":
+        order.task["详情图"] = ["https://example.invalid/d1.jpg", "https://example.invalid/d2.jpg"]
     monkeypatch.setattr(spec, "list_spec_names", lambda *_: [spec.SpecName(1, "颜色"), spec.SpecName(2, "尺寸")])
     monkeypatch.setattr(spec, "register_spec_group", lambda *a, **kw: 8)
     monkeypatch.setattr(pipeline.GoodsCommit, "save_body", lambda _, body: saved.append(body) or {"result": True})
@@ -153,6 +162,15 @@ def test_matched_images_and_template_reach_saved_draft_once(order, monkeypatch, 
     assert order.events == expected + ["飞书", "建壳", "平台", "上传"]
     assert "备用.jpg" not in urls
     [body] = saved
+    if source == "混合清单":
+        expected_urls = [urls["d1.jpg"], urls["d2.jpg"]]
+        assert registered == (expected_urls if enabled == "1" else [])
+        assert [item for item in body["gallery"] if item["type"] == 2] == [
+            {"url": url, "type": 2, "file_id": 7 if enabled == "1" else None} for url in expected_urls
+        ]
+        if enabled != "1":
+            step = next(s for s in result["report"]["steps"] if s["step"] == "file_id_registration")
+            assert step["skipped"] and step["requested"] == 0 and step["detail_count"] == 2
     first = urls["红-L.png"] if source == "目录" else bound_url
     assert [sku["thumb_url"] for sku in body["skus"]] == [first, urls["蓝-M.jpg"]]
     assert body["propertys_tid"] == 1

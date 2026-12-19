@@ -188,6 +188,7 @@ def test_file_id_pool_aborts_after_repeated_rate_limit(monkeypatch):
 
 def test_pipeline_starts_file_id_pool_before_create_new(monkeypatch):
     monkeypatch.setenv("PDD_FILE_ID_CONCURRENCY", "2")
+    monkeypatch.setenv("PDD_FILE_ID_ENABLED", "1")
     monkeypatch.setenv("PDD_FILE_ID_MIN_INTERVAL_MS", "0")
     events = []
     started = threading.Event()
