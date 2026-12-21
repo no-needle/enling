@@ -365,20 +365,26 @@ def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, mo
         else:
             loader.update_publish_status.assert_called_once_with("recTest", status="审核中", remark=auto._REVIEW_NOTE)
         query = {"pending_review": pending, "ensure_login": False, "record_id": "recTest"}
+        # 下游只读 Worker 保存的商家登录态，不能启动第二个浏览器。
+        auto.DoudianPublishBrowser.reset_mock()
+        merchant = auto.DoudianClient.return_value
+        merchant.get.return_value.json.return_value = {"code": 0, "data": {"shop_name": "测试店"}}
         step = run_job("doudian_publish_check", query)
         assert step["review_retry"]["attempt"] == 2
         query["review_retry"] = step["review_retry"]
         if outcome != "查询异常":
-            auto._buyer_detail_state.return_value = "详情可见"
             auto._pending_review.return_value = False
-        if outcome == "审核驳回":
-            auto._buyer_detail_state.return_value = "商品已失效"
-            page = auto.DoudianPublishBrowser.return_value.page
-            page.evaluate.return_value = {"code": 0, "data": [
-                {"product_id": "456", "publish_status": 2, "audit_reason": "其他商品"},
-                {"product_id": "123", "publish_status": 2, "audit_reason": "商品类目填写错误"},
-            ]}
+            shop_body = {"code": 0, "data": {"shop_name": "测试店"}}
+            rejected = {"product_id": "123", "publish_status": 2, "audit_reason": "商品类目填写错误"}
+            passed = {"product_id": "123", "publish_status": 1, "audit_time": 12345}
+            merchant.get.return_value.json.side_effect = [
+                shop_body, {"code": 0, "data": [rejected] if outcome == "审核驳回" else []},
+                {"code": 0, "data": [passed]},
+            ]
+        auto._buyer_detail_state.reset_mock()
         result = run_job("doudian_publish_check", query)
+        auto.DoudianPublishBrowser.assert_not_called()
+        auto._buyer_detail_state.assert_not_called()
         assert "review_retry" not in result
     auto.publish_product.assert_called_once()
     auto.time.sleep.assert_not_called()
@@ -396,6 +402,36 @@ def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, mo
         assert fields["product_id"] == "123" and fields["product_link"] == auto.build_product_link("123")
         auto.write_one_published_to_db.assert_called_once()
         assert not auto._pending_receipt_path(loader, "recTest", "测试店").exists()
+
+
+@pytest.mark.parametrize("case", ["审核中", "店铺不符", "列表无记录", "审核时间为空"])
+def test_review_http_only(monkeypatch, case):
+    # 复用真实分页逻辑，审核中命中立即结束，不能因为其他列表为空就发布成功。
+    client = MagicMock()
+    monkeypatch.setattr(auto, "DoudianClient", MagicMock(return_value=client))
+    monkeypatch.setattr(auto, "_buyer_detail_state", MagicMock())
+    pid = "3860838646320071000"
+    shop = "其他店" if case == "店铺不符" else "测试店"
+    pending = {"product_id": pid, "publish_status": 0, "audit_time": 0, "audit_reason": None}
+    client.get.return_value.json.side_effect = [
+        {"code": 0, "data": {"shop_name": shop}},
+        {"code": 0, "data": [pending] if case == "审核中" else []},
+        {"code": 0, "data": []},
+        {"code": 0, "data": [dict(pending, publish_status=1)] if case == "审核时间为空" else []},
+    ]
+    report = {"商品ID": pid, "block": []}
+    retry = auto._review_once(None, report, None, {}, review_shop="测试店")
+    auto._buyer_detail_state.assert_not_called()
+    assert retry and not report["block"]
+    if case == "店铺不符":
+        assert retry["errors"] == 1 and client.get.call_count == 1
+    elif case == "审核中":
+        assert retry["seen_pending"] and report["商品核验"] == "审核中"
+        assert client.get.call_count == 2
+        assert client.get.call_args.args[0] == "/product/tproduct/publishList"
+        assert client.get.call_args.kwargs["params"] == {"page": 0, "pageSize": 20, "publish_status": 0}
+    else:
+        assert retry["missing"] == 1 and not retry["errors"]
 
 
 def test_review_network_failure_keeps_confirmed_pending_status(submitted_product):

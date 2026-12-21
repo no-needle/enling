@@ -245,7 +245,11 @@ def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names
     for hook in ("_soft_recommend_title", "_soft_ai_recommend_category", "_soft_image_checks",
                  "_soft_title_badword", "simulate_manual_prefetch"):
         monkeypatch.setattr(pipeline, hook, Mock())
-    monkeypatch.setattr(pipeline, "sleep_after_uploads", Mock(return_value=0))
+    # 模拟正式提交，旧设备仍配置 40～60 秒时也不应调用传图后的等待。
+    from doudian.publish import anti_risk
+    wait = Mock(return_value=0)
+    monkeypatch.setattr(anti_risk, "_sleep_range", wait)
+    pub.add_with_schema.return_value = {"data": {"product_id": "123"}}
     monkeypatch.setattr(pipeline, "_upload_paths", lambda pub, paths, *a, **kw: [
         f"https://example.invalid/{path.name}" for path in paths
     ])
@@ -269,8 +273,10 @@ def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names
         product.pop("category_properties")
         product["上架属性"] = {"材质": ["棉"]}
     report = pipeline.publish_product(product, client=Mock(), asset_dir=tmp_path, report_dir=tmp_path,
-                                      do_submit=False, include_sku_pic=True)
-    pub.add_with_schema.assert_not_called()
+                                      do_submit=electric, include_sku_pic=True,
+                                      anti_risk={"enabled": True, "post_upload_min_sec": 40, "post_upload_max_sec": 60})
+    wait.assert_not_called()
+    assert pub.add_with_schema.call_count == int(electric)
     assert not report["block"], report["block"]
     assert report["properties_blank"] == []
     model = json.loads((tmp_path / "publish_model_yingdao.json").read_text(encoding="utf-8"))

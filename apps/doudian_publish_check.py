@@ -1,11 +1,10 @@
-"""抖店审核下游。每次只查原商品一次，网关负责延迟重排，等待期间释放浏览器和设备。"""
+"""抖店审核下游。每次只查原商品一次，网关负责延迟重排，直接请求平台接口，全程不启动浏览器。"""
 
 # typing 用于标注网关传入的 JSON 字典，商品 ID 始终使用字符串以保留长整数精度。
 from typing import Any
 
 from common.runlog import get_logger
 from doudian.publish import auto
-from .doudian_publish import _task_login_phone
 from .registry import register
 
 JOB_NAME = "doudian_publish_check"
@@ -41,15 +40,8 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
                 raise auto.AutoPublishError("原商品回执已清理或更换，请核对最新上架任务")
             report["_pending_receipt"] = path
 
-    login = bool(payload.get("ensure_login", True))
-    phone = _task_login_phone(payload, shop_info) if login else None
-    browser = auto.DoudianPublishBrowser()
-    try:
-        browser.open()
-        auto._verify_publish_shop(browser, shop, login=login, login_phone=phone)
-        retry = auto._review_once(browser.context, report, browser.page, progress)
-    finally:
-        browser.close()
+    # 上架时已在原 Worker 保存店铺会话，复查仅使用该会话，不打开页面或自动切换店铺。
+    retry = auto._review_once(None, report, None, progress, review_shop=shop)
 
     if retry:
         # 首查可能遇到网络延迟，第一次确定审核中时补写状态，后续轮询不反复刷飞书。
@@ -62,7 +54,7 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         log.info("步骤:商品 %s 等待下次审核核验，第 %s 次", pid, retry["attempt"])
         return {"job": JOB_NAME, "ok": True, "review_retry": retry, "report": report}
 
-    # 仅详情可见的商品进入成功回写，审核驳回只回填状态和平台原因。
+    # 仅发布记录确认通过的商品进入成功回写，审核驳回只回填状态和平台原因。
     auto._finish_publish(report, product, loader, record_id, True, update_feishu,
                          bool(payload.get("write_db", True)), log)
     return {"job": JOB_NAME, "ok": not report["block"], "report": report}

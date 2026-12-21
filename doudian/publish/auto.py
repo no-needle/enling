@@ -10,8 +10,8 @@
    b. 用 ``record_id`` 查飞书 → 完整上架参数
    c. 复用已开页面，核对顶栏店名。店铺不符时退出并重新登录，再核对店名。
    d. 下素材 → 创建页采签 → ``publish_product`` 接口上架
-   e. 本机暂存送审回执。商品退出审核列表且买家详情可见后，才向飞书和 MySQL 写入正式商品信息。
-   f. 防风控：传图后等 40–60 秒再上架；命中通道风控阻塞等人 ``continue``；
+   e. 本机暂存送审回执。首查详情可见或下游确认审核通过后，才向飞书和 MySQL 写入正式商品信息。
+   f. 命中通道风控时暂停，等待人工确认 ``continue``。
       单间再等 45–75 秒，下一单上传前随机逛 ``/ffa/g/list`` 或刚上架详情
    g. 单笔异常只记日志/ack「数据异常」，**不退出循环**
    h. 队列空：默认**不退出**，保持浏览器登录，按 ``wait_seconds`` 继续轮询
@@ -355,14 +355,21 @@ def _publish_record(page, client, pid: str, status: int) -> dict | None:
     total = None
     received = 0
     while True:
-        params = query_params_without_sign(client)
-        params.update(page=index, pageSize=20, publish_status=status)
-        body = page.evaluate("""async params => {
-            if (location.origin !== "https://fxg.jinritemai.com") return null;
-            const response = await fetch("/product/tproduct/publishList?" + new URLSearchParams(params),
-                {signal: AbortSignal.timeout(4000), cache: "no-store"});
-            return response.ok ? await response.json() : null;
-        }""", params)
+        query = dict(page=index, pageSize=20, publish_status=status)
+        if page is None:
+            # 下游使用同一份已核对店铺的会话，公共参数由客户端自动补齐。
+            response = client.get("/product/tproduct/publishList", params=query, timeout=10, allow_redirects=False)
+            response.raise_for_status()
+            body = response.json()
+        else:
+            params = query_params_without_sign(client)
+            params.update(query)
+            body = page.evaluate("""async params => {
+                if (location.origin !== "https://fxg.jinritemai.com") return null;
+                const response = await fetch("/product/tproduct/publishList?" + new URLSearchParams(params),
+                    {signal: AbortSignal.timeout(4000), cache: "no-store"});
+                return response.ok ? await response.json() : null;
+            }""", params)
         if (not isinstance(body, dict) or not ({"code", "st"} & body.keys())
                 or any(str(body[key]) != "0" for key in ("code", "st", "errno") if key in body)):
             raise ValueError("发布记录查询失败")
@@ -449,7 +456,7 @@ _REVIEW_NOTE = "商品已提交，待核验，请勿重复发布"
 _defer_review = ContextVar("doudian_defer_review", default=False)
 
 
-def _review_once(context, report, seller_page, previous):
+def _review_once(context, report, seller_page, previous, *, review_shop=None):
     """新旧网关复用同一轮核验。返回下次复查的进度，得出终态时返回 None。"""
     from common.taskhub.lease import ensure_lease
 
@@ -462,20 +469,30 @@ def _review_once(context, report, seller_page, previous):
     # 同步轮询会复用报告，不能把上一轮的审核中或失效页当成本次查询结果。
     report.pop("商品核验", None)
     report.pop("买家页状态", None)
-    # 买家接口已核对商品 ID 和标题，详情可见时直接完成，避免列表同步延迟产生多余下游任务。
-    detail = _buyer_detail_state(context, report)
-    if detail == "详情可见":
-        attach_product_identity(report, pid)
-        report["商品核验"] = "详情可见"
-        return None
-    if seller_page is None:
-        report["商品核验"] = "核验失败"
-        report.setdefault("block", []).append(f"{_REVIEW_NOTE}。没有商家页面，无法确认审核状态")
-        return None
     review_failed = False
     try:
-        client = DoudianClient()
-        client.load_session()
+        if review_shop is not None:
+            # 本机登录态可能已经切换。先校验商家身份，避免把其他店铺的空列表当成审核结束。
+            client = DoudianClient()
+            client.load_session()
+            response = client.get("/center/qualification/shop/info", timeout=10, allow_redirects=False)
+            response.raise_for_status()
+            body = response.json()
+            if body.get("code") != 0 or (body.get("data") or {}).get("shop_name", "").strip() != review_shop:
+                raise ValueError("本机抖店登录已失效或店铺不匹配")
+        else:
+            # 原上架任务首查仍可直接成功。独立审核任务只读商家发布记录，不打开商品链接。
+            detail = _buyer_detail_state(context, report)
+            if detail == "详情可见":
+                attach_product_identity(report, pid)
+                report["商品核验"] = "详情可见"
+                return None
+            if seller_page is None:
+                report["商品核验"] = "核验失败"
+                report.setdefault("block", []).append(f"{_REVIEW_NOTE}。没有商家页面，无法确认审核状态")
+                return None
+            client = DoudianClient()
+            client.load_session()
         if _pending_review(seller_page, client, pid):
             seen = True
             missing = 0
@@ -487,7 +504,16 @@ def _review_once(context, report, seller_page, previous):
                 report["商品核验"] = "审核驳回"
                 report["block"].append(f"审核驳回，{rejection}")
                 return None
-            if detail != "商品已失效":
+            if review_shop is not None:
+                # 离开审核中列表存在同步延迟。仅接受同一商品已审核且无驳回原因的通过记录。
+                passed = _publish_record(None, client, pid, 1)
+                if passed and int(passed.get("audit_time") or 0) > 0 and not passed.get("audit_reason"):
+                    attach_product_identity(report, pid)
+                    report["商品核验"] = "审核通过"
+                    return None
+                missing += 1
+                reason = "发布记录未确认审核结果，请在抖店后台核对原商品"
+            elif detail != "商品已失效":
                 # 买家页超时、响应不完整或商品不匹配，都不能证明旧商品已经失效。
                 errors = int(previous.get("errors", 0)) + 1
                 reason = "买家页查询未能确认原商品，请稍后复查"
@@ -665,7 +691,7 @@ def _writeback_feishu(
             log.warning("步骤:飞书回写%s失败 %s", status, type(last_exc).__name__)
         return report
 
-    if do_submit and report.get("商品ID") and report.get("商品核验") == "详情可见":
+    if do_submit and report.get("商品ID") and report.get("商品核验") in ("详情可见", "审核通过"):
         last_exc = None
         for _ in range(3):
             ensure_lease()
@@ -948,10 +974,10 @@ def _finish_publish(report, product, loader, record_id, do_submit, update_feishu
         log.info("步骤:已提交商品，后续由抖店审核查询任务确认结果")
         return report
     # 提交接口返回 ID 只说明平台已接收。核验缺失时要阻止任务成功、规格登记和写库。
-    if do_submit and report.get("商品ID") and not report.get("block") and report.get("商品核验") != "详情可见":
-        report.setdefault("block", []).append(f"{_REVIEW_NOTE}。未确认买家页可访问")
+    if do_submit and report.get("商品ID") and not report.get("block") and report.get("商品核验") not in ("详情可见", "审核通过"):
+        report.setdefault("block", []).append(f"{_REVIEW_NOTE}。未确认商品发布结果")
     if report.get("商品核验"):
-        log.info("步骤:买家页核验 %s 商品ID=%s", report["商品核验"], report["商品ID"])
+        log.info("步骤:商品核验 %s 商品ID=%s", report["商品核验"], report["商品ID"])
     report["published_specs"] = (
         collect_spec_rows_from_product(product)
         if not report.get("block") and (report.get("商品ID") or not do_submit)
@@ -973,12 +999,12 @@ def _finish_publish(report, product, loader, record_id, do_submit, update_feishu
         log=log,
     )
 
-    # 成功库与飞书共用买家可访问的门槛。禁用飞书回写时也必须核验。
+    # 成功库与飞书共用商品核验结果。禁用飞书回写时也必须核验。
     if (
         write_db
         and do_submit
         and report.get("商品ID")
-        and report.get("商品核验") == "详情可见"
+        and report.get("商品核验") in ("详情可见", "审核通过")
         and not report.get("block")
     ):
         try:

@@ -1470,7 +1470,7 @@ class ProductPublisher:
             except ValueError:
                 return default
 
-        # 默认 3–6s：配合传图后 40–60s，单次上架墙钟约 3 分钟。
+        # 此间隔仅用于直接调用多图分批上传的场景。
         lo = max(0.0, _f("DOUDIAN_UPLOAD_INTERVAL_MIN_SEC", 3.0))
         hi = max(0.0, _f("DOUDIAN_UPLOAD_INTERVAL_MAX_SEC", 6.0))
         if hi < lo:

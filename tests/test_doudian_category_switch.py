@@ -62,7 +62,6 @@ def test_switch_to_feishu_category_before_building_skus(tmp_path, monkeypatch, c
     monkeypatch.setattr(pipeline, "ProductPublisher", Mock(return_value=pub))
     for hook in ("_soft_recommend_title", "_soft_image_checks", "_soft_title_badword", "simulate_manual_prefetch"):
         monkeypatch.setattr(pipeline, hook, Mock())
-    monkeypatch.setattr(pipeline, "sleep_after_uploads", Mock(return_value=0))
     monkeypatch.setattr(pipeline, "_upload_paths", lambda pub, paths, *a, **kw: [
         f"https://example.invalid/{path.name}" for path in paths
     ])

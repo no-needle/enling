@@ -12,7 +12,7 @@
    - **首张电脑主图后**：标题敏感词 → AI 推荐类目 ``predictCategoryN``（软）
      → **立刻 ``getSchema``**
 4. 按飞书完整路径核对推荐类目，必要时申请切换。用最终表单匹配规格，组件明确允许时按飞书原名新建缺少的规格组。
-5. 其余图继续传完 → 随机等 40–60 秒 → 填属性 / 拼 model → ``addWithSchema``
+5. 其余图继续传完 → 填属性 / 拼 model → ``addWithSchema``
 
 签名策略
 --------
@@ -68,7 +68,6 @@ from .anti_risk import (
     apply_risk_flags,
     load_anti_risk_config,
     simulate_manual_prefetch,
-    sleep_after_uploads,
 )
 from .measure_attr import (
     build_measure_property_values,
@@ -1971,12 +1970,7 @@ def publish_product(
         k: (len(v) if isinstance(v, list) else v) for k, v in uploaded.items()
     }
 
-    # ---- 3.5) 全部传图成功后随机等 40–60 秒，再拼 model / addWithSchema ----
-    waited = sleep_after_uploads(risk_cfg, do_submit=do_submit)
-    if waited > 0:
-        report.setdefault("ok", []).append(f"传图后等待提交 {waited:.0f}s")
-
-    # ---- 3.6) 防风控：模拟人手打开创建页常见旁路请求 ----
+    # 图片上传已同步返回素材地址，直接进入后续预取与表单校验，无需按固定时间等待。
     simulate_manual_prefetch(pub, cfg=risk_cfg, report=report)
 
     assert schema_body is not None and schema_ctx is not None
