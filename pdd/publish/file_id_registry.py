@@ -10,10 +10,12 @@
 
 这里提供一个有界并发登记池：
 
-- 默认并发 ``2``（``PDD_FILE_ID_CONCURRENCY``，1~4），先小流量验证；
+- 默认并发 ``1``（``PDD_FILE_ID_CONCURRENCY``，1~4；1 走主流程串行登记，
+  2~4 才启用本线程池），先小流量验证；
 - 每个任务使用独立 ``PddClient`` / ``requests.Session``，不跨线程共享 Session；
 - 所有登记请求和主线程的请求共享同一个 ``SharedRequestGate``，按账号统一节拍；
-- 单张失败只记录，不抛出，不影响其他图片和整单发布；
+- 单张失败只记录；但**连续 3 次失败**会置 ``aborted=True`` 并停止后续登记，
+  调用方（pipeline）据此把本次上架判为失败，并由 Worker 回写飞书「数据异常」；
 - 返回的 ``file_ids`` 按输入 URL 首次出现的顺序排列，调用方再用 URL 取 ``file_id``，
   因此不会改乱详情图顺序。
 
@@ -59,7 +61,9 @@ MIN_CONCURRENCY = 1
 MAX_CONCURRENCY = 4
 MIN_INTERVAL_MS = 0
 MAX_INTERVAL_MS = 15000
-RATE_LIMIT_CODES = frozenset({"40002", "54001"})
+# 连续失败熔断阈值（2026-12-19）：任一原因连续登记失败 3 次就停止本次上架，
+# 不再把后续详情图全部打一遍（生产日志里 17 张连续 40002 耗了 396 秒）。
+FILE_ID_FAILURE_ABORT_THRESHOLD = 3
 
 
 def _env_int(name: str, default: int, *, low: int, high: int) -> int:
@@ -284,11 +288,11 @@ class FileIdRegistrationJob:
         self._result: FileIdRegistrationResult | None = None
         self._start_mono = 0.0
         self._started_at = ""
-        # 频控熔断：一旦本批出现连续 2 次 40002/54001，就停止后续 URL，避免
-        # 把整条上架流程继续耗在必定失败的重试上（file_id 属于可降级项）。
+        # 连续失败熔断：连续 3 次登记失败（不限错误码）就停止后续 URL，
+        # 并把整单上架判失败，由调用方回写飞书「数据异常」。
         self._abort_event = threading.Event()
-        self._rate_lock = threading.Lock()
-        self._rate_limit_streak = 0
+        self._streak_lock = threading.Lock()
+        self._failure_streak = 0
         self._abort_reason: str | None = None
 
     def start(self) -> "FileIdRegistrationJob":
@@ -343,14 +347,14 @@ class FileIdRegistrationJob:
         return self
 
     def _register_one(self, url: str) -> dict[str, Any]:
-        """单个 URL 的登记任务；任何异常都转换成失败记录，不向外抛出。"""
+        """单个 URL 的登记任务；异常转换成失败记录，连续失败达到阈值则熔断。"""
         assert self._snapshot is not None and self.gate is not None
         if self._abort_event.is_set():
             return {
                 "url": url,
                 "file_id": None,
-                "error": "已检测到连续频控，停止后续 file_id 登记",
-                "error_code": "RATE_LIMIT_ABORTED",
+                "error": "已检测到连续登记失败，停止后续 file_id 登记",
+                "error_code": "FILE_ID_ABORTED",
             }
         try:
             if self._register_fn is not None:
@@ -360,26 +364,39 @@ class FileIdRegistrationJob:
                 fid = PddGalerie(cli).create_file_id(url)
             if not fid:
                 raise GalerieError("create_file_id 未返回有效 file_id", body={})
+            # 成功就清零连续失败计数（仅当熔断尚未触发）。
+            with self._streak_lock:
+                if not self._abort_event.is_set():
+                    self._failure_streak = 0
             return {"url": url, "file_id": int(fid), "error": None, "error_code": None}
-        except Exception as exc:  # noqa: BLE001 — 单张失败属于可降级项
+        except Exception as exc:  # noqa: BLE001 — 单张失败先记录，连续 3 次才熔断
             code = _error_code(exc)
             message = f"{type(exc).__name__}: {exc}"
+            with self._streak_lock:
+                self._failure_streak += 1
+                streak = self._failure_streak
+                if (
+                    streak >= FILE_ID_FAILURE_ABORT_THRESHOLD
+                    and not self._abort_event.is_set()
+                ):
+                    self._abort_event.set()
+                    self._abort_reason = (
+                        f"连续 {streak} 次详情图 file_id 登记失败"
+                        f"（最近 code={code}: {message[:160]}），停止后续登记"
+                    )
+                    logger.warning(
+                        "步骤:详情图 file_id 连续 %d 次登记失败，熔断停止后续登记 code=%s",
+                        streak,
+                        code,
+                    )
             logger.warning(
-                "步骤:详情图 file_id 登记失败 url=...%s code=%s %s",
+                "步骤:详情图 file_id 登记失败 url=...%s code=%s 连续失败=%d/%d %s",
                 url[-48:],
                 code,
+                streak,
+                FILE_ID_FAILURE_ABORT_THRESHOLD,
                 message[:300],
             )
-            if str(code) in RATE_LIMIT_CODES:
-                with self._rate_lock:
-                    self._rate_limit_streak += 1
-                    if self._rate_limit_streak >= 2 and not self._abort_event.is_set():
-                        self._abort_event.set()
-                        self._abort_reason = f"连续频控 code={code}，已停止后续 {len(self._unique_urls)} 张登记"
-                        logger.warning(
-                            "步骤:详情图 file_id 连续频控 code=%s，熔断停止后续登记",
-                            code,
-                        )
             return {"url": url, "file_id": None, "error": message, "error_code": code}
 
     def _restore_main_gate(self) -> None:

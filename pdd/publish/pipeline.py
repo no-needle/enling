@@ -129,6 +129,7 @@ from .images import AssetImageError, split_asset_images
 
 # 详情图 file_id 并发登记池：上传完成后后台启动，与建壳/白底图登记重叠执行。
 from .file_id_registry import (
+    FILE_ID_FAILURE_ABORT_THRESHOLD,
     FileIdRegistrationJob,
     FileIdRegistrationResult,
     resolve_file_id_concurrency,
@@ -314,9 +315,9 @@ class PublishOptions:
     upload_platform_limit: int = field(
         default_factory=lambda: _env_int("PDD_UPLOAD_PLATFORM_LIMIT", 3, low=1, high=10)
     )
-
     # 只控制详情图文件登记，不影响上传、白底图或详情页楼层。
     file_id_enabled: bool = field(default_factory=lambda: _env_bool("PDD_FILE_ID_ENABLED", False))
+
 
 
 def _now() -> str:
@@ -1378,6 +1379,41 @@ def _fetch_draft_template(
             return {}
 
 
+def _register_detail_file_ids_serial(
+    galerie: Any,
+    detail_urls: Sequence[str],
+) -> dict[str, int]:
+    """串行登记详情图 ``file_id``；连续 3 次失败抛 PublishError 停止上架。
+
+    成功会把连续失败计数清零；只有**连续**失败达到
+    ``FILE_ID_FAILURE_ABORT_THRESHOLD`` 才中止，偶尔单张失败不影响后续。
+    """
+    file_ids: dict[str, int] = {}
+    consecutive_failures = 0
+    for url in detail_urls:
+        try:
+            fid = galerie.create_file_id(url)
+            if not fid:
+                raise GalerieError("create_file_id 未返回有效 file_id", body={})
+            file_ids[url] = fid
+            consecutive_failures = 0
+        except Exception as exc:  # noqa: BLE001 — 连续 3 次才中止
+            consecutive_failures += 1
+            logger.warning(
+                "步骤:详情图登记 file_id 失败（连续失败 %d/%d）%s: %s",
+                consecutive_failures,
+                FILE_ID_FAILURE_ABORT_THRESHOLD,
+                type(exc).__name__,
+                exc,
+            )
+            if consecutive_failures >= FILE_ID_FAILURE_ABORT_THRESHOLD:
+                raise PublishError(
+                    "详情图 file_id 连续 %d 次登记失败，停止上架：%s: %s"
+                    % (consecutive_failures, type(exc).__name__, exc)
+                ) from exc
+    return file_ids
+
+
 def build_draft_from_task_params(
     task_params: dict[str, Any],
     *,
@@ -1600,15 +1636,7 @@ def build_draft_from_task_params(
             galerie = None
             logger.warning("步骤:构造 galerie 失败（file_id 将留空）%s: %s", type(exc).__name__, exc)
         if galerie is not None:
-            for url in detail_urls:
-                try:
-                    fid = galerie.create_file_id(url)
-                    if fid:
-                        detail_file_ids[url] = fid
-                except Exception as exc:  # noqa: BLE001 — 单张失败不影响其余
-                    logger.warning(
-                        "步骤:详情图登记 file_id 失败（跳过）%s: %s", type(exc).__name__, exc
-                    )
+            detail_file_ids = _register_detail_file_ids_serial(galerie, detail_urls)
             if detail_file_ids:
                 logger.info(
                     "步骤:详情图 file_id 已登记 %d/%d 张", len(detail_file_ids), len(detail_urls)
@@ -1917,7 +1945,10 @@ def _upload_one(
 
     def _do_with_signature() -> str:
         if signature is None:
-            return galerie.upload_image(local, stage=trace.stage)
+            # 每次尝试都在 get_signature 前采集，重试也不复用上一份 anti-content。
+            return galerie.upload_image(
+                local, stage=lambda name: trace._upload_stage(name, galerie.client)
+            )
         with trace.stage('store_image'):
             body = galerie.store_image(signature, local)
             url = galerie._extract_url(body)
@@ -3142,6 +3173,11 @@ def publish_from_task_params(
                 abort_reason=file_id_result.abort_reason,
                 failure_samples=file_id_result.failures[:3],
             )
+            if file_id_result.aborted:
+                raise PublishError(
+                    "详情图 file_id 连续登记失败，停止上架：%s"
+                    % (file_id_result.abort_reason or "连续失败达到阈值")
+                )
 
         # ③ 组装 157 字段（传 client 后才会尝试多 SKU：需要拉类目规格名）
         draft = build_draft_from_task_params(

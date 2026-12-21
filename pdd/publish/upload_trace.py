@@ -30,6 +30,8 @@ class UploadBatch:
     def __init__(self):
         self.stop = threading.Event()
         self.reason = ''
+        # 采集和取签共用客户端，请求发完才能换下一份请求头。与错误计数分锁，避免死锁。
+        self._signature_lock = threading.Lock()
         self._lock = threading.Lock()
         self._last = None
         self._count = 0
@@ -53,6 +55,20 @@ class UploadAttempt:
         self.label = label
         self.detail = ''
         self.lines = []
+
+    @contextmanager
+    def _upload_stage(self, name, client):
+        """在 galerie 的签名阶段前逐次刷新；文件域请求不占用取签锁。"""
+        if name != 'get_signature':
+            with self.stage(name):
+                yield
+            return
+        with self.batch._signature_lock:
+            # 等锁时批次可能已中止，stage 进入时会重新检查停止标记。
+            with self.stage('anti-content'):
+                client.ensure_anti(force=True)
+            with self.stage(name):
+                yield
 
     @contextmanager
     def stage(self, name):

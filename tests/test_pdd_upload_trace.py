@@ -23,6 +23,11 @@ class Client:
         self.calls = []
         self.message = message
 
+    def ensure_anti(self, *, force):
+        # 用独立事件标记采集，不把它计入 HTTP 请求次数。
+        assert force
+        self.anti_at = getattr(self, 'anti_at', []) + [self.calls.count('get_signature')]
+
     def api_post(self, url, **kwargs):
         name = url.rsplit('/', 1)[-1]
         self.calls.append(name)
@@ -34,6 +39,25 @@ class Client:
         if name == 'get_endpoint':
             return {'endpoint': 'upload.example'}
         return {'url': 'https://pfs.pinduoduo.com/' + kwargs['files']['image'][0]}
+
+
+@pytest.mark.parametrize('workers', [1, 3])
+def test_anti_before_batch_signatures(images, workers):
+    client = Client()
+    opts = pipeline.PublishOptions(upload_concurrency=workers, upload_interval_sec=(0, 0))
+    pipeline.resolve_image_urls(images[:3], galerie=PddGalerie(client), options=opts)
+    assert client.anti_at == [0, 1, 2]
+    assert client.calls.count('get_signature') == 3
+
+
+def test_anti_failure_stops_before_signature(images):
+    client = Client()
+    def fail(**kwargs):
+        raise RuntimeError('secret')
+    client.ensure_anti = fail
+    with pytest.raises(pipeline.PublishError, match='anti-content') as info:
+        pipeline.resolve_image_urls(images[:1], galerie=PddGalerie(client), options=pipeline.PublishOptions())
+    assert not client.calls and 'secret' not in str(info.value)
 
 
 @pytest.mark.parametrize('stage', ['get_signature', 'get_endpoint', 'store_image'])
@@ -63,6 +87,8 @@ def test_serial_retry_and_redaction(images, caplog, monkeypatch):
         pipeline.resolve_image_urls(images, galerie=PddGalerie(client),
                                     options=pipeline.PublishOptions(upload_concurrency=1))
     assert len(client.calls) == 3
+    # 同一张图的两次重试也必须重新获取，不能沿用首次签名请求的值。
+    assert client.anti_at == [0, 1, 2]
     assert 'secret' not in caplog.text + str(info.value)
 
 
@@ -84,17 +110,18 @@ def test_reset_and_skip_remaining_stages():
 
 def test_inflight_does_not_continue(images):
     ready = threading.Event()
-    client = Client('get_signature')
+    # 取签现在串行执行；让首张图阻塞在可并行的入口查询阶段。
+    client = Client('get_endpoint')
     original = client.api_post
     batch = UploadBatch()
     first = []
 
     def post(url, **kwargs):
-        if not first:
+        if url.endswith('/get_endpoint') and not first:
             first.append(url)
             ready.set()
             assert batch.stop.wait(5)
-            return {'result': {'signature': 'secret'}}
+            return {'endpoint': 'upload.example'}
         return original(url, **kwargs)
 
     client.api_post = post
@@ -103,7 +130,8 @@ def test_inflight_does_not_continue(images):
         with pytest.raises(pipeline.PublishError, match='提前中止'):
             pipeline.resolve_image_urls(images, galerie=PddGalerie(client),
                                         options=pipeline.PublishOptions(upload_concurrency=10, upload_platform_limit=3))
-    assert ready.is_set() and client.calls == ['get_signature'] * 3
+    assert ready.is_set() and client.calls.count('get_endpoint') == 3
+    assert 'store_image' not in client.calls
 
 
 def test_success_order_and_default_callback(images):

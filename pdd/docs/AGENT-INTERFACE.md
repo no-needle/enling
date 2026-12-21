@@ -225,16 +225,17 @@ python -m pdd session launch-chrome -A 哇爱-旗舰店 --port 9223 # 拉起带�
 | `submit` 报 610003 | 没先成功 save 一次 |
 | 保存草稿成功但页面没变 | 草稿 vs 提交是两回事，`check_status` 不同 |
 
-### 详情图 `file_id` 并发登记（2026-12-16）
+### 详情图 `file_id` 并发登记（2026-12-16；2026-12-19 连续失败中止）
 
 默认关闭（`PDD_FILE_ID_ENABLED=0` 或未配置）。保留全部详情图 URL 和顺序，`file_id` 为 `null`，不调用 `file/create`，不影响白底图登记。报告 `file_id_registration` 记录 `skipped=true`、`detail_count` 和 `requested=0`。单独设置并发数不会启用登记。
 
 仅在 `PDD_FILE_ID_ENABLED=1` 时使用以下登记逻辑。并发池可与 `create_new`、白底图登记重叠执行，再把 `url → file_id` 映射传给 `build_draft_from_task_params`。
 
 - 默认并发 **1**：`PDD_FILE_ID_CONCURRENCY=1` 时不启动并发池，沿用 `build_draft_from_task_params` 原有串行登记；只有显式设为 2~4 才启动并发池。
-- 2026-12-16 生产日志：2 并发 + 3s 启动间隔时 17 张详情图全部 `40002`，耗时 243s；根因是 `file/create` 限流阈值更严，且客户端内部 4 次重试叠加并发。现并发池默认请求间隔提高到 6000ms、关闭客户端内部重试，连续 2 次 `40002/54001` 触发熔断停止后续登记（`aborted=true`）。
+- 2026-12-16 生产日志：2 并发 + 3s 启动间隔时 17 张详情图全部 `40002`，耗时 243s；根因是 `file/create` 限流阈值更严，且客户端内部 4 次重试叠加并发。现并发池默认请求间隔提高到 6000ms、关闭客户端内部重试。
+- **连续失败熔断（2026-12-19）**：串行与并发登记路径都计数连续失败（不限错误码；成功一次清零）；连续 **3 次**详情图 `file_id` 登记失败即停止后续登记，pipeline 抛 `PublishError` 中止本次上架，Worker 把飞书状态回写为「数据异常」。并发池的 `aborted=true` / `abort_reason` 会在报告中保留，后续未执行的 URL 以 `error_code=FILE_ID_ABORTED` 记入失败列表。
 - 账号级统一请求启动间隔：`PDD_FILE_ID_MIN_INTERVAL_MS`（默认沿用 `PDD_REQUEST_DELAY_MIN_MS`，否则 6000ms）。登记线程与主线程共享同一闸门；每个线程使用独立 Session，不共享主客户端 CookieJar。
-- 单张失败只记入报告并继续，不影响整单；`file_ids` 按输入 URL 首次出现顺序排列，重复详情 URL 只请求一次。
+- 非连续的单张失败只记入报告并继续；`file_ids` 按输入 URL 首次出现顺序排列，重复详情 URL 只请求一次。
 - 报告新增步骤 `file_id_registration`，字段包括 `duration_sec`（登记池真实总耗时）、`requested`、`unique`、`registered`、`failed`、`concurrency`、`interval_ms`、`aborted`、`abort_reason`、`failure_samples`。
 - `_step()` 自 2026-12-16 起把 `elapsed_sec` 记在当前步骤上（旧版错记在上一步，最后一步还可能被整单耗时覆盖）。
 

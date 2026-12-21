@@ -158,8 +158,8 @@ def test_file_id_pool_uses_independent_sessions_and_preserves_order(monkeypatch)
     assert getattr(base, "_request_gate", None) is None
 
 
-def test_file_id_pool_aborts_after_repeated_rate_limit(monkeypatch):
-    """生产日志 17×40002 的防回归：连续 40002 应快速熔断，不能再耗 4 分钟。"""
+def test_file_id_pool_aborts_after_three_consecutive_failures(monkeypatch):
+    """连续 3 次登记失败应熔断，不能再把整批 URL 全试一遍（17×40002 防回归）。"""
     urls = [f"https://pfs.pinduoduo.com/{i}.jpg" for i in range(6)]
     calls = []
     lock = threading.Lock()
@@ -178,17 +178,18 @@ def test_file_id_pool_aborts_after_repeated_rate_limit(monkeypatch):
 
     assert result.aborted is True
     assert "40002" in (result.abort_reason or "")
-    # 两路各自的首个请求会并行，之后应立即停止，不能把 6 个 URL 全试一遍。
-    assert 2 <= len(calls) <= 3
+    assert "连续 3 次" in (result.abort_reason or "")
+    # 两路并行：第 3 次失败触发熔断时可能还有 1 个在途请求，最多 4 次；不会跑满 6 次。
+    assert 3 <= len(calls) <= 4
     assert len(result.failures) == 6
     assert sum(
-        1 for item in result.failures if item["error_code"] == "RATE_LIMIT_ABORTED"
-    ) >= 3
+        1 for item in result.failures if item["error_code"] == "FILE_ID_ABORTED"
+    ) >= 2
 
 
 def test_pipeline_starts_file_id_pool_before_create_new(monkeypatch):
-    monkeypatch.setenv("PDD_FILE_ID_CONCURRENCY", "2")
     monkeypatch.setenv("PDD_FILE_ID_ENABLED", "1")
+    monkeypatch.setenv("PDD_FILE_ID_CONCURRENCY", "2")
     monkeypatch.setenv("PDD_FILE_ID_MIN_INTERVAL_MS", "0")
     events = []
     started = threading.Event()
@@ -280,3 +281,119 @@ def test_pipeline_starts_file_id_pool_before_create_new(monkeypatch):
     # create_new 等到登记线程真正启动后才结束，证明两者是重叠执行的。
     assert any(evt == "create_new_start" for evt, _ in events)
     assert any(evt == "file_id_start" for evt, _ in events)
+
+
+def test_serial_file_id_registration_aborts_after_three_consecutive_failures():
+    """默认串行路径也要连续 3 次失败即停，且不再尝试后面的 URL。"""
+    urls = [f"https://pfs.pinduoduo.com/{i}.jpg" for i in range(5)]
+    attempts = []
+
+    class FakeGalerie:
+        def create_file_id(self, url):
+            attempts.append(url)
+            raise GalerieError("接口异常", code=40002, body={})
+
+    with pytest.raises(pipeline.PublishError, match="连续 3 次"):
+        pipeline._register_detail_file_ids_serial(FakeGalerie(), urls)
+
+    assert attempts == urls[:3]
+
+
+def test_serial_file_id_registration_success_resets_failure_streak():
+    """连续失败中间只要成功一次就清零，非连续的单张失败不会熔断。"""
+    urls = [f"https://pfs.pinduoduo.com/{i}.jpg" for i in range(6)]
+    attempts = []
+
+    class FakeGalerie:
+        def create_file_id(self, url):
+            attempts.append(url)
+            if url.endswith(("/0.jpg", "/1.jpg", "/3.jpg", "/4.jpg")):
+                raise GalerieError("接口异常", code=40002, body={})
+            return 9000 + len(attempts)
+
+    file_ids = pipeline._register_detail_file_ids_serial(FakeGalerie(), urls)
+
+    assert len(attempts) == 6
+    assert set(file_ids) == {urls[2], urls[5]}
+
+
+def test_pipeline_raises_when_file_id_job_aborts(monkeypatch):
+    """并发登记熔断时整单上架失败，不再进入 build_draft/save。"""
+    monkeypatch.setenv("PDD_FILE_ID_ENABLED", "1")
+    monkeypatch.setenv("PDD_FILE_ID_CONCURRENCY", "2")
+    monkeypatch.setenv("PDD_FILE_ID_MIN_INTERVAL_MS", "0")
+    attempts = []
+    lock = threading.Lock()
+
+    def fake_create_file_id(self, url, **_kwargs):
+        with lock:
+            attempts.append(url)
+        time.sleep(0.01)
+        raise GalerieError("操作太过频繁", code=40002, body={})
+
+    monkeypatch.setattr(file_id_registry.PddGalerie, "create_file_id", fake_create_file_id)
+
+    detail_urls = [f"https://pfs.pinduoduo.com/{i}.jpg" for i in range(4)]
+    monkeypatch.setattr(
+        pipeline,
+        "resolve_image_urls",
+        lambda *a, **k: ["https://pfs.pinduoduo.com/a.jpg", *detail_urls],
+    )
+    build_draft_called = []
+    monkeypatch.setattr(
+        pipeline,
+        "build_draft_from_task_params",
+        lambda *a, **k: (build_draft_called.append(True), None)[1],
+    )
+
+    class FakeCommit:
+        def __init__(self, _client):
+            pass
+
+        def save_body(self, _body):
+            return {"result": True}
+
+    def fake_create_goods(_cli):
+        return SimpleNamespace(goods_id=123, goods_commit_id="456")
+
+    client = _base_client()
+    task = {
+        "商品标题": "测试商品",
+        "主图": ["https://pfs.pinduoduo.com/a.jpg"],
+        "详情图": detail_urls,
+        "售价": 100,
+    }
+    options = pipeline.PublishOptions(do_submit=False, verify=False, retries=0)
+
+    with pytest.raises(pipeline.PublishError, match="详情图 file_id 连续登记失败"):
+        pipeline.publish_from_task_params(
+            task,
+            client=client,
+            options=options,
+            commit=FakeCommit(client),
+            create_fn=fake_create_goods,
+        )
+
+    assert len(attempts) <= 4
+    assert not build_draft_called
+
+
+def test_file_id_abort_writes_feishu_data_error():
+    """file_id 连续失败后的失败报告回写飞书时，状态应为「数据异常」并带原因。"""
+    from pdd.publish.feishu import write_publish_result
+
+    writes = []
+    loader = SimpleNamespace(
+        update_publish_status=lambda *args, **kwargs: writes.append(kwargs)
+    )
+    report = {
+        "ok": False,
+        "submitted": False,
+        "error": "PublishError: 详情图 file_id 连续 3 次登记失败，停止上架",
+    }
+
+    result = write_publish_result("recTest", report, loader=loader)
+
+    assert result["ok"] is True
+    assert result["status"] == writes[0]["status"] == "数据异常"
+    assert "file_id 连续 3 次登记失败" in writes[0]["remark"]
