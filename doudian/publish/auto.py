@@ -462,6 +462,17 @@ def _review_once(context, report, seller_page, previous):
     # 同步轮询会复用报告，不能把上一轮的审核中或失效页当成本次查询结果。
     report.pop("商品核验", None)
     report.pop("买家页状态", None)
+    # 买家接口已核对商品 ID 和标题，详情可见时直接完成，避免列表同步延迟产生多余下游任务。
+    detail = _buyer_detail_state(context, report)
+    if detail == "详情可见":
+        attach_product_identity(report, pid)
+        report["商品核验"] = "详情可见"
+        return None
+    if seller_page is None:
+        report["商品核验"] = "核验失败"
+        report.setdefault("block", []).append(f"{_REVIEW_NOTE}。没有商家页面，无法确认审核状态")
+        return None
+    review_failed = False
     try:
         client = DoudianClient()
         client.load_session()
@@ -470,10 +481,6 @@ def _review_once(context, report, seller_page, previous):
             missing = 0
             report["商品核验"] = "审核中"
             reason = "核验超时，平台仍在审核中"
-        elif (detail := _buyer_detail_state(context, report)) == "详情可见":
-            attach_product_identity(report, pid)
-            report["商品核验"] = "详情可见"
-            return None
         else:
             rejection = _rejection_reason(seller_page, client, pid)
             if rejection:
@@ -491,13 +498,14 @@ def _review_once(context, report, seller_page, previous):
         raise
     except Exception as exc:
         # 网络中断或分页异常不能作为审核结果，记录连续失败次数，避免无限重排。
+        review_failed = True
         errors = int(previous.get("errors", 0)) + 1
         reason = f"审核列表查询失败（{type(exc).__name__}）"
     if errors:
         # 必须连续得到明确的失效页，中途接口异常时重新计数。
         missing = 0
     if attempt >= 60 or errors >= 3 or missing >= 3:
-        if errors and seen and "买家页状态" not in report:
+        if review_failed and seen:
             # 网络中断时保留最后一次确认的审核状态，任务本身仍报告查询失败。
             report["商品核验"] = "审核中"
         elif report.get("商品核验") != "审核中":
@@ -509,10 +517,6 @@ def _review_once(context, report, seller_page, previous):
 
 def _verify_product_page(context: Any, report: dict[str, Any], seller_page=None) -> None:
     """旧网关在本任务内等待，新网关只执行首查，后续均核对同一商品的审核记录。"""
-    if seller_page is None:
-        report["商品核验"] = "核验失败"
-        report.setdefault("block", []).append(f"{_REVIEW_NOTE}。没有商家页面，无法确认审核状态")
-        return
     log = get_logger("doudian.publish.auto")
     progress = {}
     while True:

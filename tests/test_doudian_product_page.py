@@ -84,11 +84,11 @@ def test_review_waits_for_exit_and_visible_detail(monkeypatch):
     invalid = {"status_code": 0, "fallback_page": {"status": 1}}
     visible = {"status_code": 0, "promotion_h5": {"basic_info_data": {
         "product_id": "123", "title_info": {"title": "测试商品"}}}}
-    response.json.side_effect = [invalid, visible]
+    response.json.side_effect = [invalid] * 4 + [visible]
     report = {"商品ID": "123", "商品链接": "link", "block": []}
     _verify_product_page(context, report, seller)
     assert not report["block"] and report["商品核验"] == "详情可见"
-    assert sleep.call_count == 4 and seller.evaluate.call_count == 6
+    assert sleep.call_count == 4 and seller.evaluate.call_count == 5
     _writeback_feishu(report, loader=loader, record_id="rec", do_submit=True,
                       update_feishu=True, log=MagicMock())
     fields = loader.update_publish_status.call_args.kwargs
@@ -116,21 +116,14 @@ def test_pending_timeout_or_unavailable_never_publishes(monkeypatch):
         assert "123" not in fields["remark"] and "link" not in fields["remark"]
 
 
-@pytest.mark.parametrize("review", [True, TimeoutError(), None])
-def test_visible_detail_alone_cannot_bypass_review(monkeypatch, review):
-    # 同一链接可能暂时能打开。审核中、审核查询异常或缺少商家页都不能据此成功回填。
+def test_visible_detail_skips_review(monkeypatch):
+    # 买家已能看到目标商品时，不依赖商家列表同步或登录态。
     monkeypatch.setattr(auto, "DoudianClient", MagicMock())
-    monkeypatch.setattr(auto.time, "sleep", MagicMock())
     monkeypatch.setattr(auto, "_buyer_detail_state", MagicMock(return_value="详情可见"))
-    seller = MagicMock() if review is not None else None
-    if review is True:
-        seller.evaluate.return_value = {"code": 0, "data": [{"product_id": "123", "publish_status": 0}]}
-    elif seller is not None:
-        seller.evaluate.side_effect = review
-    report = {"商品ID": "123", "商品链接": auto.build_product_link("123"), "block": []}
-    _verify_product_page(MagicMock(), report, seller)
-    assert report["block"] and report["商品核验"] != "详情可见"
-    auto._buyer_detail_state.assert_not_called()
+    report = {"商品ID": "123", "block": []}
+    _verify_product_page(MagicMock(), report, None)
+    assert not report["block"] and report["商品核验"] == "详情可见"
+    auto.DoudianClient.assert_not_called()
 
 
 @pytest.fixture
@@ -247,8 +240,7 @@ def test_review_until_visible_only_then_writes_identity(submitted_product, monke
 
     def check_page(context, report):
         assert_pending()
-        assert auto._pending_review.call_count == 3
-        return "详情可见"
+        return "详情可见" if auto._pending_review.call_count == 2 else "商品已失效"
 
     auto._pending_review.side_effect = [True, True, False]
     monkeypatch.setattr(auto, "_buyer_detail_state", check_page)
@@ -349,7 +341,9 @@ def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, mo
     monkeypatch.setattr(auto, "DoudianFeishuLoader", MagicMock(return_value=loader))
     monkeypatch.setattr(auto, "DoudianPublishBrowser", MagicMock())
     monkeypatch.setattr(auto, "_buyer_detail_state", MagicMock(return_value="详情可见"))
-    auto._pending_review.return_value = outcome != "直接通过"
+    if outcome != "直接通过":
+        auto._buyer_detail_state.return_value = "商品已失效"
+    auto._pending_review.return_value = True
     if outcome == "查询异常":
         auto._pending_review.side_effect = TimeoutError()
     payload = {"task_params": product, "ensure_login": False, "_defer_doudian_review": True}
@@ -358,13 +352,14 @@ def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, mo
     auto.time.sleep.assert_not_called()
     if outcome == "直接通过":
         assert "pending_review" not in result
+        auto._pending_review.assert_not_called()
         loader.client.update_record.assert_not_called()
         loader.update_publish_status.assert_called_once()
     else:
         pending = result["pending_review"]
         assert pending["product_id"] == "123" and pending["shop"] == "测试店"
         auto.write_one_published_to_db.assert_not_called()
-        auto._buyer_detail_state.assert_not_called()
+        auto._buyer_detail_state.assert_called_once()
         if outcome == "查询异常":
             loader.update_publish_status.assert_not_called()
         else:
@@ -374,6 +369,7 @@ def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, mo
         assert step["review_retry"]["attempt"] == 2
         query["review_retry"] = step["review_retry"]
         if outcome != "查询异常":
+            auto._buyer_detail_state.return_value = "详情可见"
             auto._pending_review.return_value = False
         if outcome == "审核驳回":
             auto._buyer_detail_state.return_value = "商品已失效"

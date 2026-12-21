@@ -7,7 +7,7 @@
 
 1. 解析类目 / 运费
 2. 传图前核对主图比例：电脑端约 **1:1**、手机端约 **3:4**；不符则写入 ``block`` 中止
-3. ``batchupload`` 传图（默认一张一张，张间随机间隔 3–6 秒）
+3. ``batchupload`` 串行传图，每张处理完成后立即发送下一张。
    - 每张上传后：``getBadWordHint`` 图片检测 + ``submitPredictTask``
    - **首张电脑主图后**：标题敏感词 → AI 推荐类目 ``predictCategoryN``（软）
      → **立刻 ``getSchema``**
@@ -1329,29 +1329,20 @@ def _upload_paths(
     *,
     on_each: Any | None = None,
 ) -> list[str]:
-    """batchupload；默认逐张上传，张间随机间隔 3–6 秒。
+    """按素材顺序同步上传，每张校验完成后直接继续。
 
     ``on_each(latest_url, urls_so_far)``：每张成功后回调（图检 / 标题检）。
     """
-    if not paths:
-        return []
-    cum: list[str] = []
-
-    def _on_uploaded(chunk_urls: list[str]) -> None:
-        for u in chunk_urls:
-            cum.append(u)
-            if on_each is not None:
-                on_each(u, list(cum))
-
-    body = pub.batch_upload_images(
-        [str(p) for p in paths],
-        on_uploaded=_on_uploaded,
-    )
-    urls = list(body.get("urls") or [])
-    if len(urls) != len(paths):
-        raise RuntimeError(
-            f"{label} 上传数不匹配: want={len(paths)} got={len(urls)}"
-        )
+    # 单张调用不会进入公共客户端的批间休眠。每次确认唯一 URL 后再回调，
+    # 保证图片顺序与 SKU 一一对应，上传或图检失败时也不会提前发送后续素材。
+    urls: list[str] = []
+    for path in paths:
+        got = pub.batch_upload_images([str(path)]).get("urls") or []
+        if len(got) != 1:
+            raise RuntimeError(f"{label} {path.name} 上传数不匹配: want=1 got={len(got)}")
+        urls.append(got[0])
+        if on_each is not None:
+            on_each(got[0], list(urls))
     return urls
 
 

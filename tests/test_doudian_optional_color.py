@@ -13,6 +13,36 @@ import pytest
 from doudian.publish import pipeline
 
 
+def test_publish_images_in_order_without_interval(tmp_path, monkeypatch):
+    """即使机器保留旧间隔配置，发布流程也应在回调完成后直接发送下一张。"""
+    from doudian.publish import product
+
+    monkeypatch.setenv("DOUDIAN_UPLOAD_INTERVAL_MIN_SEC", "3")
+    monkeypatch.setenv("DOUDIAN_UPLOAD_INTERVAL_MAX_SEC", "6")
+    sleep = Mock()
+    monkeypatch.setattr(product.time, "sleep", sleep)
+    client = Mock()
+    events = []
+
+    def upload(path, *, data, files):
+        assert len(files) == 1
+        name = files[0][1][0]
+        events.append(name)
+        response = Mock(content=b"json")
+        response.json.return_value = {"code": 0, "data": [name]}
+        return response
+
+    client.post.side_effect = upload
+    paths = [tmp_path / name for name in ("2.jpg", "1.jpg")]
+    for path in paths:
+        path.write_bytes(b"image")
+    urls = pipeline._upload_paths(pipeline.ProductPublisher(client), paths, "主图",
+                                  on_each=lambda url, done: events.append(done))
+    assert events == ["2.jpg", ["2.jpg"], "1.jpg", ["2.jpg", "1.jpg"]]
+    assert urls == ["2.jpg", "1.jpg"]
+    sleep.assert_not_called()
+
+
 def _package_spec():
     """按安睡裤类目切换后的 getSchema 构造两项可选规格，调换顺序以排除按位置取值。"""
     return {
