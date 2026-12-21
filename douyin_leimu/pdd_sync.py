@@ -47,6 +47,7 @@ from common.feishu import FeishuApiError
 from common.runlog import get_logger
 
 from pdd.anti_content import AntiContentMissing
+from pdd.attribute_fields import PDD_ATTRIBUTE_METADATA_FIELDS
 from pdd.attr import AttrError, fetch_template, iter_properties, template_tid, value_options
 from pdd.category_online import CategoryResolveError, list_children, list_level1, resolve_online
 from pdd.client import PddApiError, PddClient, PddRateLimited, PddSessionExpiredError
@@ -81,7 +82,7 @@ PDD_CHANNEL_TABLE_ID = "tbljETsDaMWB4izM"  # 销售渠道
 PDD_CATEGORY_TABLE_ID = "tbluVkEIV3vTqkmm"  # 渠道类目
 PDD_CHANNEL = "拼多多"
 
-RESERVED_FIELDS = {"属性模版名称", "产品简称__", "销售渠道", "渠道类目", "自动编号"}
+RESERVED_FIELDS = PDD_ATTRIBUTE_METADATA_FIELDS
 
 
 class PddSyncError(Exception):

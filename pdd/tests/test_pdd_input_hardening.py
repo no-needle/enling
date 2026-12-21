@@ -98,6 +98,32 @@ def _multi_choice_template() -> dict:
     }
 
 
+@pytest.mark.parametrize("source", ["上架属性", "attributes"])
+def test_pdd_metadata_excluded_from_validation_and_payload(source, monkeypatch):
+    from pdd import attr
+
+    row = {
+        "产品简称__": [{"text": "产褥垫_经典款", "type": "text"}],
+        "属性模版名称": "模板A", "属性模板名称": "模板A", "渠道类目": "看护垫",
+        "销售渠道": "拼多多", "自动编号": 5, "品牌": "哇爱",
+    }
+    template = {"modules": [{"id": 1, "propertys": [{"name_alias": "品牌"}]}]}
+    task = {source: row, "商品属性模板": template}
+    names = pipeline._attribute_names(task)
+    assert names == ["品牌"]
+    pipeline._check_platform_names(names, template, 15393)
+    seen = []
+    monkeypatch.setattr(attr, "build_properties", lambda _, attrs: seen.append(attrs) or [])
+    monkeypatch.setattr(pipeline, "_attrs_to_properties", lambda attrs, *_: seen.append(attrs) or [])
+    monkeypatch.setattr(pipeline, "_load_property_map", lambda: {})
+    pipeline._build_properties(task)
+    assert seen == [{"品牌": "哇爱"}, {"品牌": "哇爱"}]
+    assert "产品简称__" in row
+    row["未知业务属性"] = "值"
+    with pytest.raises(pipeline.PublishError, match="找不到：未知业务属性$"):
+        pipeline._check_platform_names(pipeline._attribute_names(task), template, 15393)
+
+
 def test_multi_value_attribute_preserves_each_option():
     """只有已知属性名和有效选项才能通过，且每个选择应保留自己的 vid。"""
     template = _multi_choice_template()

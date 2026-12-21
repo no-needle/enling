@@ -99,6 +99,7 @@ from urllib.parse import unquote, urlparse
 # requests：下载远程图片（不带登录态的公开 URL 也能拉）。
 import requests
 
+from ..attribute_fields import PDD_ATTRIBUTE_METADATA_FIELDS
 from ..client import PddApiError, PddClient, PddRateLimited
 from ..galerie import GalerieError, PddGalerie
 from ..goods import GoodsVerifyResult, verify_published
@@ -577,7 +578,7 @@ def _build_properties(task: dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(explicit, list) and explicit:
         return [dict(item) for item in explicit if isinstance(item, dict)]
 
-    attrs = task.get("上架属性") or task.get("attributes")
+    attrs = _platform_attributes(task)
 
     # 第 2 条：接口拉来的类目模板（调用方在 _run_once 里塞进 task）
     template = task.get("商品属性模板")
@@ -943,15 +944,21 @@ def _check_feishu_template(
         raise _PreflightError(f"飞书属性模版「{name}」没有可核对的上架属性，请补齐属性值。")
 
 
-def _attribute_names(task: dict[str, Any]) -> list[str]:
-    """飞书整行含管理列，沿用上游 feishu/product.py 的排除规则，只核对有值的业务列。"""
+def _platform_attributes(task: dict[str, Any]) -> dict[str, Any]:
+    """预检和属性组装共用同一份过滤结果，不修改飞书原始行。"""
     attrs = task.get("上架属性") or task.get("attributes") or {}
     if not isinstance(attrs, dict):
         raise _PreflightError("上架属性格式错误，应为属性名与属性值组成的对象。")
-    metadata = {"属性模版名称", "属性模板名称", "渠道类目", "销售渠道", "自动编号"}
+    return {
+        str(key).strip(): value for key, value in attrs.items()
+        if str(key).strip() not in PDD_ATTRIBUTE_METADATA_FIELDS
+    }
+
+
+def _attribute_names(task: dict[str, Any]) -> list[str]:
     return [
-        str(key).strip() for key, value in attrs.items()
-        if str(key).strip() not in metadata and value not in (None, "", [], {}) and str(value).strip()
+        key for key, value in _platform_attributes(task).items()
+        if value not in (None, "", [], {}) and str(value).strip()
     ]
 
 
