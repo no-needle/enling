@@ -288,3 +288,15 @@ def test_disabled_review_job_keeps_original_synchronous_verification(hub):
     client.post(ENDPOINT, json={"job": "doudian_publish"})
     claim = _take(client, "box-a").json()
     assert claim["defer_doudian_review"] is False
+
+
+def test_review_pending_after_sixty_checks(hub):
+    # 已确认在审的任务只延后下次查询，不能因为平台审核慢就结束。
+    client, _ = hub
+    client.post(ENDPOINT, json={"job": "doudian_publish_check", "payload": {
+        "pending_review": {"product_id": "123"}, "review_retry": {"attempt": 59, "seen_pending": True},
+    }})
+    claim = _take(client, "box-a").json()
+    retry = {"attempt": 60, "seen_pending": True, "missing": 0, "errors": 0}
+    done = _ack(client, claim, ok=True, result={"review_retry": retry})
+    assert done["payload"]["review_retry"] == retry

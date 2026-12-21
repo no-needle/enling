@@ -55,8 +55,16 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         return {"job": JOB_NAME, "ok": True, "review_retry": retry, "report": report}
 
     # 仅发布记录确认通过的商品进入成功回写，审核驳回只回填状态和平台原因。
-    auto._finish_publish(report, product, loader, record_id, True, update_feishu,
-                         bool(payload.get("write_db", True)), log)
+    if report.get("商品核验") == "审核驳回":
+        report["published_specs"] = []
+        auto._writeback_feishu(report, loader=loader, record_id=record_id, do_submit=True,
+                               update_feishu=update_feishu, log=log)
+    else:
+        auto._finish_publish(report, product, loader, record_id, True, update_feishu,
+                             bool(payload.get("write_db", True)), log)
+    # 回写失败保留回执，重跑本查询只会复查原商品。
+    if report.pop("_writeback_failed", False):
+        report["block"].append("审核结果已确认，飞书回写失败，请重试审核查询")
     return {"job": JOB_NAME, "ok": not report["block"], "report": report}
 
 

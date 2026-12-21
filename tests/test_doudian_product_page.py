@@ -390,7 +390,7 @@ def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, mo
     auto.time.sleep.assert_not_called()
     fields = loader.update_publish_status.call_args.kwargs
     if outcome in ("审核驳回", "查询异常"):
-        assert not result["ok"]
+        assert result["ok"] == (outcome == "审核驳回")
         assert fields["status"] == ("审核驳回" if outcome == "审核驳回" else "数据异常")
         assert set(fields) == {"status", "remark"}
         if outcome == "审核驳回":
@@ -616,3 +616,34 @@ def test_failed_snapshot_with_rejection_can_publish_after_correction(submitted_p
     result = run_job("doudian_publish", {"task_param": {**product, "上架状态": "数据异常"}, "ensure_login": False})
     assert result["ok"] and result["report"]["商品ID"] == "123"
     auto.publish_product.assert_called_once()
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_review_shop_parameter_error_rechecks_exact_id(monkeypatch, pending):
+    # 店铺信息接口参数异常时，仍能按回执核对发布记录，超过 60 轮也能继续等审核。
+    client = MagicMock()
+    monkeypatch.setattr(auto, "DoudianClient", MagicMock(return_value=client))
+    row = {"product_id": "123", "publish_status": 0}
+    client.get.return_value.json.side_effect = [
+        {"code": 1000004}, {"code": 0, "data": [row] if pending else []},
+        {"code": 0, "data": []},
+        {"code": 0, "data": [dict(row, publish_status=1, audit_time=123)]},
+    ]
+    report = {"商品ID": "123", "block": []}
+    progress = {"attempt": 65, "errors": 2, "seen_pending": True}
+    retry = auto._review_once(None, report, None, progress, review_shop="测试店")
+    assert not report["block"]
+    if pending:
+        assert retry["attempt"] == 66 and retry["errors"] == 0
+    else:
+        assert retry is None and report["商品核验"] == "审核通过"
+
+
+def test_review_rejected_without_reason():
+    # 仅在有审核时间的驳回记录上允许缺省原因，避免把空占位记录误认成驳回。
+    client = MagicMock()
+    row = {"product_id": "123", "publish_status": 2, "audit_reason": None}
+    client.get.return_value.json.return_value = {"code": 0, "data": [row]}
+    assert not auto._rejection_reason(None, client, "123")
+    row["audit_time"] = 123
+    assert "未提供" in auto._rejection_reason(None, client, "123")

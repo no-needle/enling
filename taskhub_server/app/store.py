@@ -1381,7 +1381,9 @@ def ack_dispatch_task(
                 previous = body.get("review_retry") or {}
                 attempt = retry.get("attempt") if isinstance(retry, dict) else None
                 prior = previous.get("attempt", 0) if isinstance(previous, dict) else None
-                if type(attempt) is int and type(prior) is int and attempt == prior + 1 and 1 <= attempt < 60:
+                # 平台审核可能超过半小时，已查到审核中的任务继续按原间隔复查。
+                if (type(attempt) is int and type(prior) is int and attempt == prior + 1 and attempt >= 1
+                        and (attempt < 60 or retry.get("seen_pending") is True)):
                     body["review_retry"] = {
                         key: retry[key] for key in ("attempt", "seen_pending", "missing", "errors")
                         if key in retry and isinstance(retry[key], int)

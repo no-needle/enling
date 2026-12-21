@@ -414,6 +414,9 @@ def _rejection_reason(page, client, pid: str) -> str:
             item = item.get("reason") or item.get("message") or item.get("reject_reason")
         if isinstance(item, str) and item.strip():
             messages.append(item.strip())
+    # 下游接口按商品 ID 精确命中驳回列表且已有审核时间时，平台可能未提供文字原因。
+    if page is None and row and not messages and int(row.get("audit_time") or 0) > 0:
+        return "平台未提供驳回原因，请在抖店后台查看"
     return "、".join(messages)[:400]
 
 
@@ -478,7 +481,12 @@ def _review_once(context, report, seller_page, previous, *, review_shop=None):
             response = client.get("/center/qualification/shop/info", timeout=10, allow_redirects=False)
             response.raise_for_status()
             body = response.json()
-            if body.get("code") != 0 or (body.get("data") or {}).get("shop_name", "").strip() != review_shop:
+            # 实测资质接口可能单独返回参数解析错误。仅此时允许依据原回执和商家列表
+            # 中完全相同的商品 ID 核验，空列表不能证明通过，明确店铺不符仍停止。
+            name = str((body.get("data") or {}).get("shop_name") or "").strip()
+            if str(body.get("code")) == "1000004" and not name:
+                report.setdefault("warn", []).append("店铺接口参数异常，改按原商品 ID 核对商家发布记录")
+            elif str(body.get("code")) != "0" or name != review_shop:
                 raise ValueError("本机抖店登录已失效或店铺不匹配")
         else:
             # 原上架任务首查仍可直接成功。独立审核任务只读商家发布记录，不打开商品链接。
@@ -502,7 +510,11 @@ def _review_once(context, report, seller_page, previous, *, review_shop=None):
             rejection = _rejection_reason(seller_page, client, pid)
             if rejection:
                 report["商品核验"] = "审核驳回"
-                report["block"].append(f"审核驳回，{rejection}")
+                # 独立任务的目标是查明结果，驳回也表示查询完成。原发布任务仍需阻止成功入库。
+                if review_shop is not None:
+                    report["审核原因"] = rejection
+                else:
+                    report["block"].append(f"审核驳回，{rejection}")
                 return None
             if review_shop is not None:
                 # 离开审核中列表存在同步延迟。仅接受同一商品已审核且无驳回原因的通过记录。
@@ -530,7 +542,8 @@ def _review_once(context, report, seller_page, previous, *, review_shop=None):
     if errors:
         # 必须连续得到明确的失效页，中途接口异常时重新计数。
         missing = 0
-    if attempt >= 60 or errors >= 3 or missing >= 3:
+    # 独立任务每轮释放设备，平台仍在审核时无需设置总轮次上限。
+    if (attempt >= 60 and review_shop is None) or errors >= 3 or missing >= 3:
         if review_failed and seen:
             # 网络中断时保留最后一次确认的审核状态，任务本身仍报告查询失败。
             report["商品核验"] = "审核中"
@@ -663,10 +676,12 @@ def _writeback_feishu(
         return report
 
     review = report.get("商品核验")
-    if report.get("block") or review == "审核中":
+    if report.get("block") or review in ("审核中", "审核驳回"):
         # 抖店审核中的商品只回填状态。审核驳回必须来自平台记录，超时保留审核中状态。
         status = review if review in ("审核中", "审核驳回") else "数据异常"
         remark = "; ".join(str(x) for x in report.get("block", []))[:500] or _REVIEW_NOTE
+        if status == "审核驳回" and report.get("审核原因"):
+            remark = f"审核驳回，{report['审核原因']}"
         last_exc: Exception | None = None
         for _ in range(3):
             # 重试只写同一条错误备注。若任务在网络超时期间被取消，不再继续写飞书。
@@ -687,6 +702,7 @@ def _writeback_feishu(
                 last_exc = exc
         if last_exc is not None:
             # HTTP 异常可能含完整地址和凭据，保留原始类目失败原因，仅记录回写异常类型。
+            report["_writeback_failed"] = True
             report.setdefault("warn", []).append(f"飞书回写{status}失败: {type(last_exc).__name__}")
             log.warning("步骤:飞书回写%s失败 %s", status, type(last_exc).__name__)
         return report
@@ -713,6 +729,7 @@ def _writeback_feishu(
                 last_exc = exc
         if last_exc is not None:
             # 平台已经生成商品 ID。回写失败只告警，不能把本单改成失败再重跑。
+            report["_writeback_failed"] = True
             report.setdefault("warn", []).append(f"飞书回写已上架失败: {type(last_exc).__name__}")
             log.warning("步骤:飞书回写已上架失败 %s", type(last_exc).__name__)
     return report
