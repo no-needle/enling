@@ -136,6 +136,7 @@ from .file_id_registry import (
 
 # 运费模板名 → cost_template_id（先按店铺写死，渠道模板接口出来再换在线查）。
 from .freight import resolve_cost_template_id
+from .upload_trace import FAILURE_LIMIT as UPLOAD_FAILURE_LIMIT, UploadAttempt, UploadBatch, UploadStopped
 
 # logger 必须走 common.runlog，不能直接 ``logging.getLogger(__name__)``。
 #
@@ -1882,6 +1883,7 @@ def _upload_one(
     tail_jitter_sec: float = 0.0,
     signature: str | None = None,
     semaphore: threading.Semaphore | None = None,
+    batch: UploadBatch,
 ) -> str:
     """在某个工作线程里上传一张图，返回拼多多图床 URL。
 
@@ -1915,15 +1917,17 @@ def _upload_one(
 
     def _do_with_signature() -> str:
         if signature is None:
-            return galerie.upload_image(local)
-        body = galerie.store_image(signature, local)
-        url = galerie._extract_url(body)
-        if not url:
-            raise GalerieError("store_image 响应里找不到图片 URL", body=body)
-        return url
+            return galerie.upload_image(local, stage=trace.stage)
+        with trace.stage('store_image'):
+            body = galerie.store_image(signature, local)
+            url = galerie._extract_url(body)
+            if not url:
+                raise GalerieError("store_image 响应里找不到图片 URL", body=body)
+            return url
 
     last_error: Exception | None = None
     for attempt in range(3):
+        trace = UploadAttempt(batch, f'第{index + 1}/{total}张 {local.name}（第{attempt + 1}次尝试）')
         try:
             # 整段（取签 + 传图）都在闸门内，这样对平台的瞬时并发才真的受控
             if semaphore is not None:
@@ -1932,12 +1936,18 @@ def _upload_one(
             else:
                 url = _do_with_signature()
             break
+        except UploadStopped:
+            if trace.lines:
+                trace.lines.append('批次已中止，跳过后续阶段')
+                trace.flush()
+            raise
         except Exception as exc:  # noqa: BLE001 — 只对可重试错误重来
+            trace.flush()
             status = getattr(exc, "status_code", None)
             code = getattr(exc, "code", None)
-            retriable = status == 401 or code == 48143
-            if not retriable or attempt >= 2:
-                raise
+            retriable = status == 401 or str(code) == '48143'
+            if batch.stop.is_set() or not retriable or attempt >= 2:
+                raise PublishError(batch.reason or trace.detail or type(exc).__name__) from exc
             last_error = exc
             backoff = 0.6 * (attempt + 1) + random.uniform(0, 0.6)
             logger.warning(
@@ -1950,12 +1960,14 @@ def _upload_one(
                 status,
                 code,
             )
-            time.sleep(backoff)
+            if batch.stop.wait(backoff):
+                raise UploadStopped from exc
             # 重试必须重新取签：旧签名已被用掉或判失效
             signature = None
     else:  # pragma: no cover — 循环里 break / raise 已覆盖所有路径
         raise PublishError("图片上传重试耗尽: %s" % (last_error,))
 
+    trace.flush()
     logger.info(
         "步骤:图片上传完成 第 %d/%d 张 %s 耗时 %.1fs",
         index + 1,
@@ -2051,11 +2063,13 @@ def _resolve_image_urls(
         return [u for u in slots if u]
 
     # ── 第二段：并发上传 ────────────────────────────────────────────
+    batch = UploadBatch()
+    logger.info('步骤:图片上传诊断 trace=v1 待传=%d 连续同码中止阈值=%d', len(pending), UPLOAD_FAILURE_LIMIT)
     if concurrency <= 1 or len(pending) <= 1:
         # 串行：保留原行为（含逐张 sleep），排查风控时按这个跑
         for done, (index, local) in enumerate(pending, start=1):
             slots[index] = _upload_one(
-                index, total, local, galerie=galerie, options=options
+                index, total, local, galerie=galerie, options=options, batch=batch
             )
             if high > 0 and done < len(pending):
                 pause = random.uniform(low, max(low, high))
@@ -2104,8 +2118,8 @@ def _resolve_image_urls(
         stagger = 0.12 if concurrency > 1 else 0.0
         future_map = {}
         for seq, (index, local) in enumerate(pending):
-            if stagger and seq:
-                time.sleep(stagger)
+            if batch.stop.is_set() or (seq and batch.stop.wait(stagger)):
+                break
             future_map[
                 pool.submit(
                     _upload_one,
@@ -2119,16 +2133,24 @@ def _resolve_image_urls(
                     # 不再传预取签名：让每张自己现取，避免签名老化
                     signature=None,
                     semaphore=semaphore,
+                    batch=batch,
                 )
             ] = (index, local)
         for future in concurrent.futures.as_completed(future_map):
             index, local = future_map[future]
             try:
                 slots[index] = future.result()
+            except UploadStopped:
+                continue
             except Exception as exc:  # noqa: BLE001 — 收集后统一报，同时保留其他张的结果
                 errors.append("第 %d 张 %s: %s: %s" % (index + 1, local.name, type(exc).__name__, exc))
                 logger.error("步骤:图片上传失败 第 %d/%d 张 %s %s", index + 1, total, local.name, exc)
     elapsed = time.time() - started
+    if batch.reason:
+        completed = sum(bool(slots[i]) for i, _ in pending)
+        raise PublishError(
+            f'{batch.reason}；已成功={completed}，未完成={len(pending) - completed}（含中止项）'
+        )
     logger.info(
         "步骤:图片并发上传结束 成功=%d 失败=%d 耗时=%.1fs",
         len(pending) - len(errors),
@@ -2137,8 +2159,8 @@ def _resolve_image_urls(
     )
     if errors:
         raise PublishError(
-            "图片上传有 %d 张失败（并发=%d）：\n  %s"
-            % (len(errors), concurrency, "\n  ".join(errors[:10]))
+            "图片上传有 %d 张失败（线程池=%d，平台上限=%d）：\n  %s"
+            % (len(errors), concurrency, platform_limit, "\n  ".join(errors[:10]))
         )
     return [u for u in slots if u]
 

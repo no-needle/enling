@@ -47,6 +47,8 @@ from __future__ import annotations
 
 # json：pic_operations 是 JSON 字符串，不能传 dict（requests 会编码成表单字段）。
 import json
+from contextlib import AbstractContextManager, nullcontext
+from typing import Callable
 
 # mimetypes：图片 MIME 推断。
 import mimetypes
@@ -256,20 +258,21 @@ class PddGalerie:
         image: str | Path,
         *,
         pic_operations: dict[str, Any] | None = None,
+        stage: Callable[[str], AbstractContextManager] = nullcontext,
     ) -> str:
         """一步上传：签名 → 入口 → 收图，返回图片 URL。
 
         三步必须连着跑：``signature`` 有效期很短（实测半小时内即过期）。
         """
-        signature = self.get_signature()
-        self.get_upload_host()
-        body = self.store_image(signature, image, pic_operations=pic_operations)
-        url = self._extract_url(body)
-        if not url:
-            raise GalerieError(
-                "store_image 响应里找不到图片 URL",
-                body=body,
-            )
+        with stage("get_signature"):
+            signature = self.get_signature()
+        with stage("get_endpoint"):
+            self.get_upload_host()
+        with stage("store_image"):
+            body = self.store_image(signature, image, pic_operations=pic_operations)
+            url = self._extract_url(body)
+            if not url:
+                raise GalerieError("store_image 响应里找不到图片 URL", body=body)
         return url
 
     def create_file_id(self, url: str, *, extension: str = "jpeg", name: str = "") -> int | None:

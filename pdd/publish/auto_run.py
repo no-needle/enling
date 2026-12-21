@@ -1011,9 +1011,9 @@ def auto_run(opts: AutoRunOptions) -> dict[str, Any]:
         task = normalize_doudian_task(task, client=None, with_assets=False)
         step("normalize", title=str(task.get("商品标题") or "")[:36])
 
-        # ── ④ 建 client + 注入 anti-content ────────────────────────
+        # 此处只完成客户端初始化，不代表上传接口已通过校验。
         cli = _prepare_client(opts, shop)
-        step("anti_content", ok=True)
+        step("client_ready", upload_verified=False)
 
         # ── ⑤ 素材：分流（或下载后分流）────────────────────────────
         _prepare_assets(opts, task, record_id=record_id or None)
