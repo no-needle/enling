@@ -11,7 +11,7 @@
    - 每张上传后：``getBadWordHint`` 图片检测 + ``submitPredictTask``
    - **首张电脑主图后**：标题敏感词 → AI 推荐类目 ``predictCategoryN``（软）
      → **立刻 ``getSchema``**
-4. 按飞书完整路径核对推荐类目，必要时申请切换。只用最终表单匹配规格类型和每个 SKU 的值。
+4. 按飞书完整路径核对推荐类目，必要时申请切换。用最终表单匹配规格，组件明确允许时按飞书原名新建缺少的规格组。
 5. 其余图继续传完 → 随机等 40–60 秒 → 填属性 / 拼 model → ``addWithSchema``
 
 签名策略
@@ -595,11 +595,14 @@ def _omitted_property_ids(schema_body: dict[str, Any], affirmed: set[str]) -> se
 
 @dataclass(frozen=True)
 class _SpecPlan:
-    """保留最终表单的销售属性编号和值，顺序与输入 SKU 一致。旧版自由规格没有 cp_id。"""
+    """规格值顺序与输入 SKU 一致。平台允许新建的组和旧版自由规格都没有 cp_id。"""
 
     name: str
     cp_id: int | None = None
     values: tuple[dict[str, Any], ...] = ()
+    measure_group_id: str | None = None
+    custom_group: bool = False
+    include_default: bool = True
 
 
 def _standard_spec_options(nodes, cp_id, parent=""):
@@ -618,6 +621,51 @@ def _standard_spec_options(nodes, cp_id, parent=""):
             yield name, int(value_id), parent
 
 
+# 飞书用下划线分隔品名、单件数量和包装数量。这里只识别结构，单位是否合法由
+# 单品模板各自的 unit_options 决定，避免把“20张_1盒”等未授权单位当成普通自定义值。
+_PACKAGE_PARTS = re.compile(r"([^_]+)_([0-9]+)([^\d_\s]+)_([0-9]+)([^\d_\s]+)")
+
+
+def _measured_package_values(rule, values):
+    """按抖店单品模板构造计量值，展示名和提交的单位、连接符来自同一组模块。"""
+    templates = [t for t in rule.get("measure_templates") or []
+                 if t.get("display_name") == "单品" and not t.get("disabled") and t.get("available") is not False]
+    if len(templates) != 1 or not templates[0].get("template_id"):
+        raise ValueError("套餐类型缺少唯一可用的单品计量模板，请核对当前类目")
+    template = templates[0]
+    modules = template.get("value_modules") or []
+    if len(modules) != 3 or modules[0].get("unit_options") or any(not m.get("module_id") for m in modules):
+        raise ValueError("套餐类型单品模板与品名、单件数量、包装数量不匹配")
+    fields = []
+    for raw in values:
+        match = _PACKAGE_PARTS.fullmatch(raw)
+        if not match:
+            raise ValueError(f"套餐类型「{raw}」格式不一致，请按品名_20片_1盒填写")
+        label, count, unit, packs, package = match.groups()
+        parts = []
+        for module, text, suffix_unit in zip(modules, (label, count, packs), (None, unit, package), strict=True):
+            part = {"module_id": module["module_id"], "prefix": module.get("prefix") or "",
+                    "suffix": module.get("suffix") or "", "value": text}
+            if suffix_unit:
+                # 片数与盒数各有独立的单位列表，不能把其它类目的单位编号直接带进来。
+                ids = {o.get("value") for o in module.get("unit_options") or []
+                       if o.get("label") == suffix_unit and o.get("value")
+                       and not o.get("disabled") and o.get("available") is not False}
+                if len(ids) != 1:
+                    raise ValueError(f"套餐类型「{raw}」无法匹配单品模板单位「{suffix_unit}」")
+                limits = module.get("validate_rule") or {}
+                amount = int(text)
+                if (amount < 1 or (limits.get("min") is not None and amount < float(limits["min"]))
+                        or (limits.get("max") is not None and amount > float(limits["max"]))):
+                    raise ValueError(f"套餐类型「{raw}」数量超出单品模板范围")
+                part.update(unit_id=ids.pop(), unit_name=suffix_unit)
+            parts.append(part)
+        display = "".join(p["prefix"] + p["value"] + p.get("unit_name", "") + p["suffix"] for p in parts)
+        fields.append({"name": display, "invalid": False,
+                       "measure_info": {"template_id": template["template_id"], "values": parts}})
+    return tuple(fields)
+
+
 def _resolve_spec_values(group, values):
     """按名称精确匹配标准值，只有该规格本身允许自定义时才创建新值。"""
     rule = group["additions"]
@@ -628,6 +676,10 @@ def _resolve_spec_values(group, values):
     if not raw_id.isdecimal() or int(raw_id) <= 0:
         raise ValueError(f"当前类目销售规格「{name}」缺少有效的 cp_id")
     cp_id = int(raw_id)
+    if (name == "套餐类型" and rule.get("ui_type") == "measure" and rule.get("support_diy") is not False
+            and any(_PACKAGE_PARTS.fullmatch(v) for v in values)):
+        fields = _measured_package_values(rule, values)
+        return _SpecPlan(name, cp_id, fields, str(group.get("id") or ""), include_default=False)
     options = {}
     for label, value_id, parent in _standard_spec_options(rule.get("property_values"), cp_id):
         options.setdefault(label, set()).add((value_id, parent))
@@ -679,14 +731,21 @@ def _check_category_specs(body, name, values, images) -> _SpecPlan:
         label = str((group.get("additions") or {}).get("name") or group.get("label") or group.get("name") or "").strip()
         if label in _COLOR_LABELS and (label != name or label not in groups):
             raise ValueError(f"当前类目必填销售规格「{label}」，请在抖店选择标准颜色值")
-        if label in groups and label != name:
+        if group is not field and label and label != name:
             raise ValueError(f"当前类目必填销售规格「{label}」，请核对飞书规格模板")
-    if groups:
-        if name not in groups:
-            raise ValueError(f"当前类目没有销售规格「{name}」，可选规格：{'、'.join(groups)}")
+    if name in groups:
         if len(groups[name]) != 1:
             raise ValueError(f"当前类目销售规格「{name}」重名，无法唯一匹配")
         plan = _resolve_spec_values(groups[name][0], values)
+    elif groups or (not items and not field.get("value") and rules.get("support_diy") is True
+                    and "support_default" in rules):
+        # 电动修甲刀没有预定义组，但明确下发自由组和默认占位权限。复用自建组路径，
+        # 保留飞书组名，图片只写在规格值上。缺少这些权限的旧表单继续使用下方兼容逻辑。
+        # 披肩表单只推荐「尺码」，组件级 support_diy 允许另建「颜色分类」。
+        # 子项的同名开关只允许添加该项的值，不能据此新建组或跳过已有组的标准值检查。
+        if not name or rules.get("disable_add") is True or rules.get("support_diy") is not True:
+            raise ValueError(f"当前类目没有销售规格「{name}」，可选规格：{'、'.join(groups)}")
+        plan = _SpecPlan(name, custom_group=True, include_default=rules.get("support_default") is True)
     else:
         # 老表单无分组定义，只有组件明确允许 DIY 时才能把可选颜色改为自由规格。
         if name in _COLOR_LABELS and rules.get("support_diy") is not True:
@@ -694,11 +753,12 @@ def _check_category_specs(body, name, values, images) -> _SpecPlan:
         if rules.get("support_diy") is False:
             raise ValueError("当前类目不支持现有自定义规格，请调整规格模板")
         plan = _SpecPlan("规格" if name in _COLOR_LABELS else name)
+    display_names = [v["name"] for v in plan.values] if plan.measure_group_id is not None else values
     for key, size, label in (
         ("spec_single_limit", len(values), "规格数量"),
         ("spec_value_limit", len(values), "规格值数量"),
         ("spec_item_len_limit", len(plan.name), "规格名称长度"),
-        ("spec_value_len_limit", max(map(len, values), default=0), "规格值长度"),
+        ("spec_value_len_limit", max(map(len, display_names), default=0), "规格值长度"),
     ):
         limit = int(rules.get(key) or 0)
         if 0 < limit < size:
@@ -805,7 +865,7 @@ def _check_material_alias(definition, values, composition):
 def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
     """按当前类目校验属性标签和枚举，拒绝过期 ID、模糊命中及冲突预填。
 
-    未命中 options 时对齐影刀「新建属性」：``value_id=0`` + ``diy_type``。
+    按最终表单区分普通文本、标准选项和手填下拉值。文本框可能带没有编号的建议词。
     飞书键在本类目 schema 中不存在时（如披肩无「产品名称」，但表里有
     「产品简称__」）跳过，不阻断；简称另写入 ``short_product_name``。
     ``asset_dir`` 保留给调用方，当前不参与改写飞书材质。
@@ -851,6 +911,13 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
     def resolve_values(definition, values):
         label = definition["label"]
         options = definition.get("options") or []
+        diy = definition.get("diy_type")
+        plain_text = definition["ui_type"] == "text" and diy in (0, "0")
+        dropdown = definition["ui_type"] in {"select", "multi_select"}
+        if plain_text:
+            # 护垫两份 getSchema 中，产品名称有时只返回“卫生护垫”这个建议词，
+            # 有时没有 options。没有编号的建议不能用来校验选项 ID，也不限制飞书输入。
+            options = [o for o in options if o["value_id"] not in ("", "0", "None")]
         resolved = []
         for name, supplied_id in values:
             matches = {
@@ -871,26 +938,32 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
                     )
                     continue
                 resolved.append({"value_id": option_id, "value_name": name})
-                # 选项 ID 命中但该属性本身支持自定义（diy_type=1）时，影刀包里
-                # 仍会带 ``diy_type``：如本色刀纸的 材质(3127) 提交
-                # ``{value_id:"0", value_name:"PE", diy_type:1}``。
-                # 少这个标记，后端会把 value_id=0 当成“空选项”而不是“自定义值”。
-                if definition.get("diy_type") not in (None, "", 0, "0", False):
-                    resolved[-1]["diy_type"] = definition["diy_type"]
+                # 护垫和披肩成功包里，可手填的下拉框选中标准值时仍标为 0。
+                # 产地也保留完整的选项结构，具体编号始终用本次表单匹配。
+                if (dropdown and (str(diy) == "1" or label == "产地")
+                        and option_id.isdecimal() and int(option_id) > 0):
+                    resolved[-1].update(diy_type=0, measure_info=None, tags=None)
+                elif diy not in (None, "", 0, "0", False):
+                    resolved[-1]["diy_type"] = diy
                 continue
-            # 对齐影刀成功包：枚举没有该项（如材质 PE）时新建属性。
+            # 先拦截旧任务的过期编号，避免把已失效的标准值悄悄改成手填值。
             if supplied_id not in (None, "", "0"):
                 errors.append(
                     f"属性「{label}」的值「{name}」不在当前类目允许选项中"
                     f"（且预填 value_id={supplied_id} 无效）"
                 )
                 continue
-            diy = definition.get("diy_type")
-            if diy in (None, "", 0, "0", False):
-                diy = 1
-            resolved.append(
-                {"value_id": "0", "value_name": name, "diy_type": diy}
-            )
+            if plain_text:
+                # 影刀直接录入产品名称、生产企业名称和规格时只提交编号 0 与正文。
+                resolved.append({"value_id": "0", "value_name": name})
+            elif dropdown and str(diy) == "1" and not definition["required"]:
+                # 护垫的表层特点、披肩的厚度均为可自填的选填项，手填时使用空编号。
+                resolved.append({"value_id": "", "value_name": name, "diy_type": 1,
+                                 "measure_info": None, "tags": None})
+            else:
+                # 必填材质（如 PE）与旧表单继续沿用影刀新建属性的编号 0。
+                resolved.append({"value_id": "0", "value_name": name,
+                                 "diy_type": 1 if diy in (None, "", 0, "0", False) else diy})
         return resolved
 
     def _fill_measure_or_values(definition, composition, values, *, material_alias=False):
@@ -1026,6 +1099,37 @@ def _detail_image_paths(folder: Path, first, main_paths: list[Path]) -> list[Pat
 
 
 
+def _publish_after_sale(field):
+    """保留最终类目表单的售后承诺。寄修时长由店铺表单决定，不能给所有商品承诺 90 天。"""
+    sale = {
+        "quality_problem_return": {"option_id": None, "selected": True},
+        "supply_day_return_selector": {"option_id": "7-1", "selected": True},
+    }
+    sale.update(field.get("value") or {})
+    for item in field.get("items") or []:
+        key = item.get("id")
+        if item.get("available") is False or item.get("hidden"):
+            sale.pop(key, None)
+            continue
+        # disabled 的选中值是平台锁定的保障，仍需随表单提交。
+        if key in ("three_guarantees", "fix_duration") and item.get("required"):
+            choice = sale.get(key) or {}
+            if not choice.get("selected") or not choice.get("option_id"):
+                raise ValueError(f"必填售后服务「{item.get('label') or key}」缺少平台默认值，请核对店铺售后设置")
+    return sale
+
+
+def _publish_reduce_type(field):
+    """两份提交包均选择付款减库存。仅在平台允许切换且提供该选项时覆盖下单减库存。"""
+    default = str(field.get("value") or "2")
+    if field.get("disabled") or field.get("hidden") or field.get("available") is False:
+        return default
+    for option in field.get("options") or []:
+        if str(option.get("value")) == "2" and not option.get("disabled") and option.get("available") is not False:
+            return "2"
+    return default
+
+
 def _resolve_detail_prettify_uri(
     product: dict[str, Any], schema_defaults: dict[str, Any]
 ) -> str | None:
@@ -1045,13 +1149,45 @@ def _resolve_detail_prettify_uri(
     return None
 
 
+def _build_publish_specs(plan: _SpecPlan, skus, images):
+    """先按飞书原名绑定规格图，再按最终表单填入标准选项、计量值或自由组。"""
+    groups, value_ids = build_spec_detail(
+        spec_name=plan.name, values=[str(sku["name"]) for sku in skus], value_images=images,
+    )
+    group, default = groups
+    if plan.cp_id is not None:
+        # 平台的属性编号和 SKU 引用的临时编号分属不同字段。
+        group["cp_id"] = plan.cp_id
+        for value, fields in zip(group["spec_values"], plan.values, strict=True):
+            value.update(fields)
+
+    if plan.custom_group or plan.measure_group_id is not None:
+        # 披肩的自建组与护垫的计量组都省略组级 invalid。同毫秒生成的随机编号
+        # 可能碰撞，从组编号起顺序分配，默认占位不参与 SKU 的价格、库存和图片关联。
+        base = int(group["id"])
+        group["id"] = plan.measure_group_id or group["id"]
+        group.pop("invalid", None)
+        for index, value in enumerate(group["spec_values"]):
+            value_ids[index] = value["id"] = str(base + index + 1)
+        if plan.include_default:
+            default["id"] = str(base + len(value_ids) + 1)
+            default["spec_values"][0]["id"] = str(base + len(value_ids) + 2)
+    elif plan.cp_id is not None:
+        default["invalid"] = True
+    return (groups if plan.include_default else [group]), value_ids
+
+
 def _build_publish_sku_rows(skus, value_ids, spec_urls):
     """按规格项 ID 组 SKU，按规格名找已上传的图片，避免按图片顺序绑错。"""
     rows = []
     for sku, value_id in zip(skus, value_ids, strict=True):
         url = spec_urls.get(str(sku["name"]))
+        # 飞书读取价格时统一转为浮点数。影刀按元提交整数文本，含角分的价格保留原精度。
+        price = sku["price"]
+        if isinstance(price, float) and price.is_integer():
+            price = int(price)
         rows.extend(build_sku_detail(
-            price=sku["price"],
+            price=price,
             stock=int(sku.get("stock") or 0),
             spec_detail_ids=[value_id],
             sku_pic=[url] if url else None,
@@ -1680,7 +1816,12 @@ def publish_product(
                 schema_body, original_spec_name, [str(s["name"]) for s in skus],
                 {str(s["name"]) for s in skus if s.get("_spec_path") and Path(s["_spec_path"]).is_file()},
             )
-            if spec_plan.cp_id is not None:
+            legacy_spec = spec_plan.cp_id is None and not spec_plan.custom_group
+            if spec_plan.custom_group:
+                report["ok"].append(f"按飞书原名新建规格组「{spec_plan.name}」，共 {len(skus)} 个 SKU")
+            elif spec_plan.measure_group_id is not None:
+                report["ok"].append(f"套餐类型已按单品计量模板填写 {len(spec_plan.values)} 个 SKU")
+            elif spec_plan.cp_id is not None:
                 custom = sum(value["cpv_id"] == 0 for value in spec_plan.values)
                 report["ok"].append(
                     f"规格「{spec_plan.name}」cp_id={spec_plan.cp_id}，"
@@ -1807,7 +1948,7 @@ def publish_product(
         uploaded["spec_pics"] = spec_urls
         if spec_urls:
             report["ok"].append(f"规格图已上传 {len(spec_urls)}")
-            if not include_sku_pic and spec_plan.cp_id is None:
+            if not include_sku_pic and legacy_spec:
                 report["warn"].append(
                     "默认不写入 sku_pic（避免部分类目 code=10013）；"
                     "需要时传 include_sku_pic=True"
@@ -1891,39 +2032,26 @@ def publish_product(
         dump_report(report, out_dir)
         return report
 
-    # 规格图写 spec_values.img_url（影刀成功包即如此）；sku_pic 默认不写（防 10013）。
+    # 披肩成功包只在 spec_values.img_url 写图。仅旧版表单允许按开关额外写 sku_pic。
     sku_images = uploaded.get("spec_pics", {}) or {}
-    spec_detail, value_ids = build_spec_detail(
-        spec_name=spec_plan.name,
-        values=[str(s["name"]) for s in skus],
-        value_images=sku_images,
-    )
-    if spec_plan.cp_id is not None:
-        # cp_id/cpv_id 是平台属性编号，不能替换 SKU 引用的临时 id。影刀保留默认组但标为无效。
-        group, default = spec_detail
-        group["cp_id"] = spec_plan.cp_id
-        for value, fields in zip(group["spec_values"], spec_plan.values, strict=True):
-            value.update(fields)
-        default["invalid"] = True
-    # 有平台规格类型时，抓包只在规格值上写图。兼容旧表单原有的额外 SKU 图开关。
+    spec_detail, value_ids = _build_publish_specs(spec_plan, skus, sku_images)
     sku_rows = _build_publish_sku_rows(
-        skus, value_ids, sku_images if include_sku_pic and spec_plan.cp_id is None else {}
+        skus, value_ids, sku_images if include_sku_pic and legacy_spec else {}
     )
     if sku_images:
         report["ok"].append(f"已按规格绑定 {len(sku_images)} 张规格图（spec_values.img_url）")
 
     market_price = max(float(s["price"]) for s in skus)
+    # 只读取最终类目，避免把切换前的售后选项带到新类目。
+    final_fields = schema_body["data"]["model"]
+    try:
+        after_sale = _publish_after_sale(final_fields.get("after_sale") or {})
+    except ValueError as exc:
+        report["block"].append(str(exc))
+        dump_report(report, out_dir)
+        return report
     model_extra: dict[str, Any] = {
-        "after_sale": {
-            "quality_problem_return": {
-                "option_id": None,
-                "selected": True,
-            },
-            "supply_day_return_selector": {
-                "option_id": "7-1",
-                "selected": True,
-            },
-        },
+        "after_sale": after_sale,
         "presell_type": "0",
         "title_prefix": "",
         "title_suffix": "",
@@ -1944,7 +2072,7 @@ def publish_product(
             model_extra["size_info"] = product["size_info"]
 
     # getSchema 下发的 model 默认值：发布页 JS 就是拿这些值初始化表单的，
-    # 所以它比我们硬编码的默认值更贴近影刀实际提交（如 reduce_type）。
+    # 免息活动等字段沿用页面初始值，扣库存方式单独按可选项判断。
     schema_defaults = schema_default_values(schema_body)
 
     def _schema_default(field: str, fallback: Any) -> Any:
@@ -1994,7 +2122,7 @@ def publish_product(
             or _schema_default("delivery_delay_day", "2")
         ),
         # 影刀包 reduce_type="2"；旧实现默认 "1" 是早期抓包残留。
-        reduce_type=str(_schema_default("reduce_type", "2")),
+        reduce_type=_publish_reduce_type(final_fields.get("reduce_type") or {}),
         support_c_preview=bool(_schema_default("support_c_preview", True)),
         interest_free_activity_id=interest_free_id or None,
         wrap_values=True,

@@ -26,6 +26,69 @@ def test_source_attributes_match_exact_schema_labels_and_options():
     }
 
 
+def test_customizable_select_keeps_standard_option_identity():
+    """对齐披肩成功包。图案允许手填时，选中的标准条纹仍按平台选项提交。"""
+    schema = {"data": {"model": {"category_properties": {"items": [
+        {"id": "1869", "label": "图案", "additions": {"ui_type": "select", "diy_type": 1},
+         "options": [{"value_id": "34242", "value_name": "条纹"}]},
+    ]}}}}
+    values, errors = _resolve_publish_properties(schema, {"上架属性": {"图案": "条纹"}})
+    assert not errors
+    assert values["1869"] == [{"value_id": "34242", "value_name": "条纹", "diy_type": 0,
+                               "measure_info": None, "tags": None}]
+    values, errors = _resolve_publish_properties(schema, {"上架属性": {"图案": "手绘条纹"}})
+    assert not errors
+    assert values["1869"] == [{"value_id": "", "value_name": "手绘条纹", "diy_type": 1,
+                               "measure_info": None, "tags": None}]
+
+
+def test_pad_text_suggestions_are_not_standard_options():
+    """两次护垫表单分别带无编号建议和空建议。普通文本都应能覆盖建议或沿用同名文本。"""
+    text = {"ui_type": "text", "diy_type": 0}
+    name = {"id": "1479", "label": "产品名称", "required": True, "additions": text}
+    schema = {"data": {"model": {"category_properties": {"items": [
+        name, {"id": "2685", "label": "生产企业名称", "required": True, "additions": text},
+        {"id": "93", "label": "规格", "additions": text},
+    ]}}}}
+    for options in ([{"value_name": "卫生护垫"}], None):
+        name["options"] = options
+        for title in ("卫生护垫", "产妇护垫"):
+            product = {"上架属性": {"产品名称": title, "生产企业名称": "示例企业", "规格": "20片"}}
+            values, errors = _resolve_publish_properties(schema, product)
+            assert not errors
+            assert values == {
+                "1479": [{"value_id": "0", "value_name": title}],
+                "2685": [{"value_id": "0", "value_name": "示例企业"}],
+                "93": [{"value_id": "0", "value_name": "20片"}],
+            }
+        # 旧任务中显式携带的非零 ID 仍需校验，不能因文本框允许手填就忽略错误。
+        product["category_properties"] = {"1479": [{"value_id": "88", "value_name": "卫生护垫"}]}
+        _, errors = _resolve_publish_properties(schema, product)
+        assert any("value_id=88" in error for error in errors)
+
+
+def test_pad_select_values_follow_current_schema_and_feishu():
+    """飞书中的标准值和影刀手填值不同，不能根据成功包把所有护垫改成同一表层特点。"""
+    schema = {"data": {"model": {"category_properties": {"items": [
+        {"id": "2915", "label": "表层特点", "additions": {"ui_type": "select", "diy_type": 1},
+         "options": [{"value_id": "29963", "value_name": "棉柔面"}]},
+        {"id": "1880", "label": "产地", "additions": {"ui_type": "select", "diy_type": 0},
+         "options": [{"value_id": "13850", "value_name": "中国大陆"}]},
+        {"id": "2090", "label": "是否有香味", "additions": {"ui_type": "select", "diy_type": 0},
+         "options": [{"value_id": "8448", "value_name": "无香气"}]},
+    ]}}}}
+    for surface, option_id, diy in (("棉柔面", "29963", 0), ("棉柔亲肤", "", 1)):
+        values, errors = _resolve_publish_properties(schema, {"上架属性": {
+            "表层特点": surface, "产地": "中国大陆", "是否有香味": "无香气",
+        }})
+        assert not errors
+        assert values["2915"] == [{"value_id": option_id, "value_name": surface, "diy_type": diy,
+                                   "measure_info": None, "tags": None}]
+        assert values["1880"] == [{"value_id": "13850", "value_name": "中国大陆", "diy_type": 0,
+                                   "measure_info": None, "tags": None}]
+        assert values["2090"] == [{"value_id": "8448", "value_name": "无香气"}]
+
+
 def test_stale_preselected_option_cannot_replace_source_material():
     _, errors = _resolve_publish_properties(_schema(), {
         "上架属性": {"材质": "原生竹浆"},
@@ -88,7 +151,7 @@ def test_material_pe_diy_when_absent_from_textile_enum():
         {"id": "3127", "label": "材质", "required": True, "options": [
             {"value_id": "1", "value_name": "棉"},
             {"value_id": "2", "value_name": "桑蚕丝"},
-        ], "additions": {"diy_type": 1}},
+        ], "additions": {"ui_type": "select", "diy_type": 1}},
     ]}}}}
     values, errors = _resolve_publish_properties(schema, {
         "上架属性": {"材质": ["PE"]},

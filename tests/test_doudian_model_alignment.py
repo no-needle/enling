@@ -189,6 +189,29 @@ def test_prefilled_properties_both_shapes():
     assert "618" not in prefilled
 
 
+def test_after_sale_respects_category_defaults():
+    from doudian.publish import pipeline
+
+    # 锁定的已选保障要保留，当前类目不可用的保修期限不能沿用旧值。
+    field = {"items": [{"id": "three_guarantees", "disabled": True, "required": True},
+                       {"id": "fix_duration", "available": False}],
+             "value": {"three_guarantees": {"selected": True, "option_id": "1"},
+                       "fix_duration": {"selected": True, "option_id": "120"}}}
+    sale = pipeline._publish_after_sale(field)
+    assert "fix_duration" not in sale
+    assert sale["three_guarantees"] == field["value"]["three_guarantees"]
+    assert "three_guarantees" not in pipeline._publish_after_sale({})
+
+
+def test_restricted_stock_mode_keeps_default():
+    from doudian.publish import pipeline
+
+    for field in ({"disabled": True, "options": [{"value": "2"}]},
+                  {"options": [{"value": "2", "disabled": True}]},
+                  {"options": [{"value": "1"}]}):
+        assert pipeline._publish_reduce_type(dict(field, value="1")) == "1"
+
+
 def test_detail_prettify_uri_priority():
     assert _resolve_detail_prettify_uri(
         {"detail_prettify_uri": "detail_prettify_a_1"}, {"detail_prettify_uri": "x"}

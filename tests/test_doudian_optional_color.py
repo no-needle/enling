@@ -27,8 +27,141 @@ def _package_spec():
     }
 
 
+def _optional_size_spec():
+    """披肩表单只推荐尺码，新增规格组和给尺码新增选项各有独立的权限。"""
+    return {
+        "required": True, "label": "商品规格",
+        "additions": {"support_diy": True, "support_default": True, "all_spec_pic_required": True},
+        "items": [{"id": "10000", "required": False, "additions": {
+            "name": "尺码", "cp_id": 2989, "is_recommend": True, "support_diy": True,
+        }}],
+        "value": [{"id": "10000", "name": "尺码", "cp_id": 2989, "spec_values": []}],
+    }
+
+
+def test_custom_group_respects_required_size_and_image_rules():
+    spec = _optional_size_spec()
+    schema = {"data": {"model": {"spec_detail": spec}}}
+    # 飞书也可能用“花型”等自由组名。权限取自规格组件，和单项是否支持自定义值无关。
+    spec["items"][0]["additions"]["support_diy"] = False
+    plan = pipeline._check_category_specs(schema, "花型", ["条纹"], {"条纹"})
+    assert plan.name == "花型" and plan.cp_id is None
+    with pytest.raises(ValueError, match="规格图.*米色条纹"):
+        pipeline._check_category_specs(schema, "颜色分类", ["黑色条纹", "米色条纹"], {"黑色条纹"})
+    spec["items"][0]["required"] = True
+    with pytest.raises(ValueError, match="必填销售规格「尺码」"):
+        pipeline._check_category_specs(schema, "颜色分类", ["灰色条纹"], {"灰色条纹"})
+
+
+@pytest.mark.parametrize("permission,disable_add", [(False, False), (None, False), ("false", False), (True, True)])
+def test_optional_size_cannot_grant_permission_for_a_new_group(permission, disable_add):
+    spec = _optional_size_spec()
+    spec["additions"].update(support_diy=permission, disable_add=disable_add)
+    schema = {"data": {"model": {"spec_detail": spec}}}
+    with pytest.raises(ValueError, match="没有销售规格.*颜色分类.*尺码"):
+        pipeline._check_category_specs(schema, "颜色分类", ["灰色条纹"], {"灰色条纹"})
+
+
+@pytest.mark.parametrize("support_default", [True, False])
+def test_custom_group_ids_and_default_follow_schema(monkeypatch, support_default):
+    # 固定生成器，复现批量组包时临时编号碰撞，确认每个 SKU 始终指向自己的规格值。
+    monkeypatch.setattr("doudian.publish.product._frontend_spec_id", lambda: "1000000")
+    spec = _optional_size_spec()
+    spec["additions"]["support_default"] = support_default
+    schema = {"data": {"model": {"spec_detail": spec}}}
+    names = ["灰色条纹", "黑色条纹", "米色条纹"]
+    skus = [{"name": name, "price": 38.0} for name in names]
+    images = {name: f"https://example.invalid/{name}.jpg" for name in names}
+    plan = pipeline._check_category_specs(schema, "颜色分类", names, images)
+    groups, ids = pipeline._build_publish_specs(plan, skus, images)
+    assert len(groups) == (2 if support_default else 1)
+    all_ids = [group["id"] for group in groups]
+    all_ids.extend(value["id"] for group in groups for value in group["spec_values"])
+    assert len(all_ids) == len(set(all_ids))
+    assert ids == [value["id"] for value in groups[0]["spec_values"]]
+    rows = pipeline._build_publish_sku_rows(skus, ids, {})
+    assert [row["price"] for row in rows] == ["38"] * 3
+
+
+def _measured_package():
+    """保留抓包中单品模板的三段结构，单位从对应模块选择。"""
+    spec = _package_spec()
+    group = spec["items"][1]
+    group["id"] = "10000"
+    group["additions"]["measure_templates"] = [{
+        "display_name": "单品", "template_id": 80, "value_modules": [
+            {"module_id": 96, "unit_options": []},
+            {"module_id": 97, "suffix": "*", "unit_options": [{"label": "片", "value": 112}]},
+            {"module_id": 98, "unit_options": [{"label": "盒", "value": 117}],
+             "validate_rule": {"min": 1, "max": 10000}},
+        ],
+    }]
+    return spec
+
+
+def test_pad_requires_one_measured_group_and_allows_missing_sku_images():
+    """护垫两次 getSchema 都禁止新增规格组，允许在既有套餐类型下添加计量值。"""
+    group = _measured_package()["items"][1]
+    group["required"] = True
+    group["additions"]["measure_templates"].insert(0, {"display_name": "两类组合", "template_id": 81})
+    spec = {
+        "required": True, "label": "商品规格", "items": [group],
+        "additions": {"disable_add": True, "all_spec_pic_required": False, "expand_spec_pic": False},
+        "value": [{"cp_id": 3164, "id": "10000", "name": "套餐类型", "spec_values": []}],
+    }
+    schema = {"data": {"model": {"spec_detail": spec}}}
+    counts = (1, 2, 3, 6)
+    names = [f"产妇护垫_20片_{n}盒" for n in counts]
+    skus = [{"name": name, "price": price, "stock": 10000, "code": f"pad-{n}"}
+            for n, name, price in zip(counts, names, (15.9, 29.9, 39.9, 78.9), strict=True)]
+    plan = pipeline._check_category_specs(schema, "颜色分类", names, set())
+    groups, ids = pipeline._build_publish_specs(plan, skus, {})
+    rows = pipeline._build_publish_sku_rows(skus, ids, {})
+    assert len(groups) == 1 and len(set(ids)) == 4
+    assert (groups[0]["name"], groups[0]["cp_id"], groups[0]["id"]) == ("套餐类型", 3164, "10000")
+    for n, sku, value, row in zip(counts, skus, groups[0]["spec_values"], rows, strict=True):
+        assert set(value) == {"id", "name", "invalid", "measure_info"}
+        assert value["name"] == f"产妇护垫20片*{n}盒"
+        assert value["measure_info"]["template_id"] == 80
+        assert row["spec_detail_ids"] == [value["id"]] and "sku_pic" not in row
+        assert (row["code"], row["price"], row["stock_info"]["stock_num"]) == (
+            sku["code"], str(sku["price"]), sku["stock"])
+    # 单位无法匹配时不能把整条编码当作自定义商品名，绕开单品模板的校验。
+    with pytest.raises(ValueError, match="单位「张」"):
+        pipeline._check_category_specs(schema, "颜色分类", ["产妇护垫_20张_1盒"], set())
+
+
+def test_measured_package_uses_live_template_and_unit_permissions():
+    spec = _measured_package()
+    schema = {"data": {"model": {"spec_detail": spec}}}
+    group = spec["items"][1]
+    template = group["additions"]["measure_templates"][0]
+    template["template_id"] = 81
+    unit = template["value_modules"][2]["unit_options"][0]
+    unit["value"] = 987
+    plan = pipeline._check_category_specs(schema, "颜色分类", ["护垫_20片_1盒"], set())
+    info = plan.values[0]["measure_info"]
+    assert info["template_id"] == 81 and info["values"][2]["unit_id"] == 987
+    unit["available"] = False
+    with pytest.raises(ValueError, match="单位「盒」"):
+        pipeline._check_category_specs(schema, "颜色分类", ["护垫_20片_1盒"], set())
+    group["additions"]["measure_templates"] = []
+    with pytest.raises(ValueError, match="单品计量模板"):
+        pipeline._check_category_specs(schema, "颜色分类", ["护垫_20片_1盒"], set())
+
+
+@pytest.mark.parametrize("bad", ["护垫_20片_2袋", "护垫_20片_10001盒", "护垫_20片_0盒", "护垫2盒"])
+def test_measured_package_rejects_invalid_or_mixed_rows(bad):
+    schema = {"data": {"model": {"spec_detail": _measured_package()}}}
+    with pytest.raises(ValueError, match="套餐类型"):
+        pipeline._check_category_specs(schema, "颜色分类", ["护垫_20片_1盒", bad], set())
+
+
 @pytest.mark.parametrize("names,expected_group", [
     (("洗护瓶",), "规格"),
+    (("磨甲器基础款", "磨甲器护理套装"), "颜色分类"),
+    (("灰色条纹", "黑色条纹", "米色条纹"), "颜色分类"),
+    (tuple(f"产妇护垫_20片_{n}盒" for n in (1, 2, 3, 6)), "套餐类型"),
     (("1盒", "2盒", "3盒【推荐】", "6盒【常备】"), "规格"),
     (("计量型1包", "计量型2包", "计量型3包", "计量型2包+产褥垫"), "套餐类型"),
 ])
@@ -39,6 +172,16 @@ def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names
         "items": [{"label": "颜色分类", "required": False}],
         "additions": {"support_diy": True, "all_spec_pic_required": True, "spec_item_len_limit": 2},
     }
+    measured = names[0].startswith("产妇护垫_")
+    if measured:
+        spec = _measured_package()
+    if expected_group == "颜色分类":
+        spec = _optional_size_spec()
+    electric = names[0] == "磨甲器基础款"
+    if electric:
+        # 磨甲器只下发组件级权限，没有预定义销售规格。
+        spec.pop("items")
+        spec["value"] = []
     props = {
         "items": [
             {"id": "10", "label": "颜色", "required": False},
@@ -60,6 +203,13 @@ def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names
     pub.get_schema.return_value = {"data": {"context": {"category_id": "22"},
                                            "model": {"spec_detail": spec, "category_properties": props}}}
     pub.get_freight_template_list.return_value = {"data": []}
+    if electric:
+        fields = pub.get_schema.return_value["data"]["model"]
+        fields["after_sale"] = {"value": {
+            "three_guarantees": {"selected": True, "option_id": "1"},
+            "fix_duration": {"selected": True, "option_id": "90"},
+        }, "items": [{"id": k, "required": True} for k in ("three_guarantees", "fix_duration")]}
+        fields["reduce_type"] = {"value": "1", "options": [{"value": "1"}, {"value": "2"}]}
     monkeypatch.setattr(pipeline, "ProductPublisher", Mock(return_value=pub))
     monkeypatch.setattr(pipeline, "_select_publish_category", Mock(return_value=({"category_leaf_id": 22}, False)))
     for hook in ("_soft_recommend_title", "_soft_ai_recommend_category", "_soft_image_checks",
@@ -95,6 +245,12 @@ def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names
     assert report["properties_blank"] == []
     model = json.loads((tmp_path / "publish_model_yingdao.json").read_text(encoding="utf-8"))
     properties = model["category_properties"]["value"]
+    if electric:
+        sale = model["after_sale"]["value"]
+        assert sale["three_guarantees"] == {"selected": True, "option_id": "1"}
+        assert sale["fix_duration"] == {"selected": True, "option_id": "90"}
+        assert sale["supply_day_return_selector"]["option_id"] == "7-1"
+        assert model["reduce_type"]["value"] == "2"
     assert set(properties) == ({"12", "14"} if len(names) == 1 else {"12"})
     if len(names) == 1:
         assert properties["14"] == [{"value_id": "9", "value_name": "是"}]
@@ -102,13 +258,35 @@ def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names
     assert [group["name"] for group in groups] == [expected_group]
     if expected_group == "套餐类型":
         assert groups[0]["cp_id"] == 3164
+    if expected_group == "颜色分类":
+        # 影刀自由组保留默认占位，颜色不借用尺码的 cp_id，图片只挂在规格值上。
+        assert set(groups[0]) == {"id", "name", "spec_values"}
+        assert [g["name"] for g in model["spec_detail"]["value"]] == ["颜色分类", "默认"]
+        assert len({v["id"] for v in groups[0]["spec_values"]}) == len(names)
     rows = model["sku_detail"]["value"]
     for i, (name, value, row) in enumerate(zip(names, groups[0]["spec_values"], rows, strict=True)):
-        assert value["name"] == name
+        if measured:
+            assert len(model["spec_detail"]["value"]) == 1
+            assert groups[0]["id"] == "10000"
+            assert value["name"] == name.replace("_20片_", "20片*")
+            assert value["invalid"] is False
+            assert value["measure_info"] == {"template_id": 80, "values": [
+                {"module_id": 96, "prefix": "", "suffix": "", "value": "产妇护垫"},
+                {"module_id": 97, "prefix": "", "suffix": "*", "value": "20", "unit_id": 112, "unit_name": "片"},
+                {"module_id": 98, "prefix": "", "suffix": "", "value": str((1, 2, 3, 6)[i]),
+                 "unit_id": 117, "unit_name": "盒"},
+            ]}
+            assert "cpv_id" not in value and "type_name" not in value
+        else:
+            assert value["name"] == name
         assert value["img_url"] == f"https://example.invalid/{name}.png"
         assert row["spec_detail_ids"] == [value["id"]]
-        if expected_group == "套餐类型":
-            assert (value["cpv_id"], value["type_name"]) == (0, "自定义")
+        if expected_group == "颜色分类":
+            assert set(value) == {"id", "name", "img_url"}
+            assert "sku_pic" not in row
+        elif expected_group == "套餐类型":
+            if not measured:
+                assert (value["cpv_id"], value["type_name"]) == (0, "自定义")
             assert "sku_pic" not in row
         else:
             assert row["sku_pic"] == [value["img_url"]]
