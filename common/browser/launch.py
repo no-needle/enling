@@ -406,6 +406,70 @@ def chrome_profile_locked(user_data_dir: str | Path) -> bool:
     return False
 
 
+def _windows_marker_busy(marker: Path) -> bool:
+    """独占打开已有文件（不写、不创建）。共享冲突或权限不明时按占用处理。"""
+    import ctypes
+    from ctypes import wintypes as wt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE]
+    open_file.restype = wt.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wt.HANDLE]
+    close.restype = wt.BOOL
+    # GENERIC_READ, share=0, OPEN_EXISTING。Chrome 正持有的锁不可独占打开。
+    handle = open_file(str(marker), 0x80000000, 0, None, 3, 0, None)
+    if handle == wt.HANDLE(-1).value:
+        return ctypes.get_last_error() not in (2, 3)  # 文件/目录已不存在
+    close(handle)
+    return False
+
+
+def _windows_profile_running(profile: Path, *, port: int | None = None) -> bool:
+    """只比较 Chrome 主进程的完整目录，不因其它店铺或日常窗口而误判。"""
+    script = (
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+        "Where-Object { $_.CommandLine -notmatch '--type=' } | "
+        "ForEach-Object { if (!$_.CommandLine) { throw 'missing command line' }; $_.CommandLine }"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, encoding="utf-8", check=True, timeout=8,
+        )
+        for line in result.stdout.splitlines():
+            if port is not None and not re.search(rf'(?:^|\s)"?--remote-debugging-port={port}"?(?:\s|$)', line):
+                continue
+            match = re.search(
+                r'(?i)(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir(?:=|\s+)(?:"([^"]+)"|([^\s"]+)))',
+                line,
+            )
+            if match and Path(next(v for v in match.groups() if v)).resolve() == profile.resolve():
+                return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return port is None  # 未知时按占用处理，但不能确认可复用
+    return False
+
+
+def _launch_profile_busy(profile: Path, *, isolated: bool) -> bool:
+    # 仅针对 Windows 独立启动。日常目录、跨平台符号锁和同步工具保持保守判断。
+    if not isolated or sys.platform != "win32":
+        return chrome_profile_locked(profile)
+    if not chrome_profile_locked(profile):
+        return False
+    daily = default_chrome_user_data_dir()
+    if daily is not None and profile.resolve() == Path(daily).resolve():
+        return chrome_profile_locked(profile)
+    # Windows 异常退出可能留下 lockfile；不要删除它或绕过 Chrome 自身的单实例保护。
+    for name in ("lockfile", "SingletonLock", "SingletonCookie"):
+        marker = profile / name
+        if marker.is_symlink() or _windows_marker_busy(marker):
+            return True
+    return _windows_profile_running(profile)
+
+
 def launch_chrome_with_cdp(
     *,
     cdp_url: str,
@@ -431,14 +495,21 @@ def launch_chrome_with_cdp(
     )
     profile.mkdir(parents=True, exist_ok=True)
 
-    if chrome_profile_locked(profile) and not probe_cdp(cdp_url):
-        # 日常 Chrome 已开但没调试口：不能再起第二份同目录，也不能 CDP 附着
-        raise ChromeLaunchError(
-            "日常 Chrome 已在运行，且调试端口未开启，无法附着。"
-            f"\n请先完全退出 Chrome（托盘图标也要退出），再重试；"
-            f"任务会用同一用户目录重新打开并开启 --remote-debugging-port={port}。"
-            f"\nuser_data_dir={profile}"
-        )
+    if _launch_profile_busy(profile, isolated=not prefer_default_profile):
+        # 上一次进程可能正在退出，或同一窗口的调试口还在初始化。
+        for _ in range(6):
+            if probe_cdp(cdp_url, timeout_sec=0.3):
+                if sys.platform == "win32" and not prefer_default_profile and not _windows_profile_running(profile, port=port):
+                    raise ChromeLaunchError(f"端口 {port} 已就绪，但未确认属于当前目录：{profile.resolve()}")
+                return {"ok": True, "launched": False, "ready": True, "port": port,
+                        "cdp_url": cdp_url.rstrip("/"), "user_data_dir": str(profile.resolve())}
+            time.sleep(0.5)
+        if _launch_profile_busy(profile, isolated=not prefer_default_profile):
+            raise ChromeLaunchError(
+                f"Chrome 用户目录仍被占用或无法确认锁已释放，调试端口 {port} 未就绪。"
+                f"请只退出使用该目录的 Chrome 后重试，无需关闭其他窗口。"
+                f"\nuser_data_dir={profile.resolve()}"
+            )
 
     # 取舍：不用 Playwright launch_persistent_context，
     # 因为后续多个步骤（ensure_login / risk）各自 connect_over_cdp，
@@ -543,6 +614,11 @@ def ensure_chrome_cdp(
             }
         time.sleep(max(0.2, float(poll_sec)))
 
+    if not prefer_default_profile:
+        raise ChromeLaunchError(
+            f"Chrome 调试端口 {parse_cdp_port(url)} 在 {wait_sec}s 内未就绪。"
+            f"请检查端口冲突或同目录窗口：{launched.get('user_data_dir')}"
+        )
     raise ChromeLaunchError(
         f"已用日常用户目录启动 Chrome（pid={launched.get('pid')}），"
         f"但在 {wait_sec}s 内仍无法访问 CDP {url!r}。\n"
