@@ -129,7 +129,7 @@
       <el-table-column label="执行输出" min-width="132">
         <template #default="{ row }">
           <el-button v-if="row.output_summary" link :type="outputTone(row.output_summary)"
-            @click.stop="openOutput(row.task_id, row.output_run_id)">{{ row.output_summary }} ↗</el-button>
+            @click.stop="openOutput(row.task_id, row.output_run_id)">{{ outputLabel(row.output_summary) }} ↗</el-button>
           <span v-else class="muted">—</span>
         </template>
       </el-table-column>
@@ -254,7 +254,7 @@
         <el-table-column label="执行输出" min-width="132">
           <template #default="{ row }">
             <el-button v-if="row.output_summary" link :type="outputTone(row.output_summary)"
-              @click.stop="openOutput(runsTaskId, row.id)">{{ row.output_summary }} ↗</el-button>
+              @click.stop="openOutput(runsTaskId, row.id)">{{ outputLabel(row.output_summary) }} ↗</el-button>
             <span v-else class="muted">—</span>
           </template>
         </el-table-column>
@@ -622,7 +622,12 @@ const productUrl = computed(() => {
   const link = outputData.value?.商品链接
   return typeof link === 'string' && link.startsWith('https://haohuo.jinritemai.com/') ? link : ''
 })
+// 已保存的旧批次只统一展示名称，保留原始进度和错误次数。
+function outputLabel(label) {
+  return label === '待核验' ? '审核中' : label
+}
 function outputTone(label) {
+  if (outputLabel(label) === '审核中') return 'warning'
   if (['上架成功', '飞书查询成功'].includes(label)) return 'success'
   if (['审核驳回', '核验失败', '飞书查询失败'].includes(label)) return 'danger'
   return 'primary'
@@ -637,7 +642,7 @@ async function openOutput(taskId, runId) {
   showOutput.value = outputLoading.value = true
   try {
     const result = await fetchRunOutput(taskId, runId)
-    if (request === outputRequest) outputData.value = result
+    if (request === outputRequest) outputData.value = { ...result, 执行结果: outputLabel(result.执行结果) }
   } catch (error) {
     if (request !== outputRequest || !showOutput.value) return
     showOutput.value = false

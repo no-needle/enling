@@ -134,6 +134,12 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
         _defer_review.reset(token)
 
 
+def _has_review_note(fields):
+    # 老任务和新任务都可能只剩备注，跨设备复查时必须识别两种写法以免重发。
+    remark = str(auto.get_text(fields.get("备注")) or "")
+    return any(note in remark for note in (auto._REVIEW_NOTE, auto._PENDING_NOTE))
+
+
 def _publish_single_product(product: dict[str, Any], *, confirmed_id: str | None, **options) -> dict[str, Any]:
     """人工确认只解除一张旧回执，普通重试继续走原有的防重复提交流程。"""
     record_id = _record_id_of(product)
@@ -144,14 +150,14 @@ def _publish_single_product(product: dict[str, Any], *, confirmed_id: str | None
         if (options["do_submit"] and options["update_feishu"] and record_id and shop
                 and not product.get("_force_republish") and not auto.get_text(product.get("商品ID"))
                 and (auto.get_text(product.get("上架状态")) in ("数据异常", "审核中")
-                     or auto._REVIEW_NOTE in str(auto.get_text(product.get("备注")) or ""))):
+                     or _has_review_note(product))):
             loader = auto.DoudianFeishuLoader()
             options["loader"] = loader
             if not auto._pending_receipt_path(loader, record_id, shop).is_file():
                 fields = loader.get_product_record(record_id).get("fields") or {}
                 if (not auto.get_text(fields.get("商品ID")) and
                         (auto.get_text(fields.get("上架状态")) == "审核中" or
-                         auto._REVIEW_NOTE in str(auto.get_text(fields.get("备注")) or ""))):
+                         _has_review_note(fields))):
                     raise AutoPublishError("飞书显示商品已提交，本机没有核验回执，请回到原设备复查，勿重复发布")
         return publish_from_task_params(product, **options)
 

@@ -1301,10 +1301,8 @@ def _business_output(job, body, result, ok):
     state = report.get("商品核验")
     output = {}
     if isinstance(progress, dict) and (result.get("review_retry") or result.get("pending_review")):
-        # 曾经在审不等于本轮仍在审，网络错误和列表同步延迟都要如实展示。
-        state = "审核中" if progress.get("seen_pending") and not (
-            progress.get("errors") or progress.get("missing")
-        ) else "待核验"
+        # 已提交但未得到最终结论时统一显示审核中，保留异常和空列表次数供排查。
+        state = "审核中"
         output["查询进度"] = {k: progress[k] for k in ("attempt", "errors", "missing", "seen_pending") if k in progress}
     if state in ("详情可见", "审核通过"):
         label = "上架成功"
@@ -1313,7 +1311,9 @@ def _business_output(job, body, result, ok):
     elif state == "审核驳回":
         label = state
         output["审核原因"] = report.get("审核原因") or "请到抖店后台查看"
-    elif state in ("审核中", "待核验", "核验失败"):
+    elif state in ("审核中", "待核验"):
+        label = "审核中"
+    elif state == "核验失败":
         label = state
     else:
         return None
@@ -1461,18 +1461,17 @@ def ack_dispatch_task(
                 previous = body.get("review_retry") or {}
                 attempt = retry.get("attempt") if isinstance(retry, dict) else None
                 prior = previous.get("attempt", 0) if isinstance(previous, dict) else None
-                # 平台审核可能超过半小时，已查到审核中的任务继续按原间隔复查。
-                if (type(attempt) is int and type(prior) is int and attempt == prior + 1 and attempt >= 1
-                        and (attempt < 60 or retry.get("seen_pending") is True)):
+                # 即使平台一直没有返回在审记录，也只校验轮次连续性，不设审核时长上限。
+                if type(attempt) is int and type(prior) is int and attempt == prior + 1 and attempt >= 1:
                     body["review_retry"] = {
-                        key: retry[key] for key in ("attempt", "seen_pending", "missing", "errors")
+                        key: retry[key] for key in ("attempt", "seen_pending", "missing", "errors", "pending_written")
                         if key in retry and isinstance(retry[key], int)
                     }
                     return _reschedule_dispatch(
                         conn, tid, body, latest, finished, finished + _REVIEW_INTERVAL,
-                        message="网关：商品审核结果待确认，30 秒后再次查询",
+                        message="网关：商品审核中，30 秒后再次查询",
                     )
-                ok, error = False, "抖店审核查询轮次异常或已达上限，请核对原商品"
+                ok, error = False, "抖店审核查询轮次异常，请核对原商品"
         recurring = row["schedule_type"] == "cron" and bool((row["schedule_expr"] or "").strip())
         if config:
             # 周期任务可为每轮执行生成一条下游。当前租约校验和写事务保证重复回报不重复创建。

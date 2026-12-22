@@ -454,6 +454,8 @@ def _buyer_detail_state(context, report):
 
 
 _REVIEW_NOTE = "商品已提交，待核验，请勿重复发布"
+# 旧备注仍用于识别跨设备重试。独立查询链路对外只展示审核中，不把查询异常当作驳回。
+_PENDING_NOTE = "商品已提交，审核中，请勿重复发布"
 
 
 _defer_review = ContextVar("doudian_defer_review", default=False)
@@ -542,8 +544,13 @@ def _review_once(context, report, seller_page, previous, *, review_shop=None):
     if errors:
         # 必须连续得到明确的失效页，中途接口异常时重新计数。
         missing = 0
-    # 独立任务每轮释放设备，平台仍在审核时无需设置总轮次上限。
-    if (attempt >= 60 and review_shop is None) or errors >= 3 or missing >= 3:
+    # 独立任务每轮释放设备。列表暂时为空或查询超时都不能证明终态；
+    # seen_pending 只表示平台确实返回过在审记录，不能为统一显示而改写。
+    if review_shop is not None or _defer_review.get():
+        report["商品核验"] = "审核中"
+        if errors or missing:
+            report.setdefault("warn", []).append("本轮未取得平台审核结果，将继续查询原商品")
+    elif attempt >= 60 or errors >= 3 or missing >= 3:
         if review_failed and seen:
             # 网络中断时保留最后一次确认的审核状态，任务本身仍报告查询失败。
             report["商品核验"] = "审核中"
@@ -680,6 +687,8 @@ def _writeback_feishu(
         # 抖店审核中的商品只回填状态。审核驳回必须来自平台记录，超时保留审核中状态。
         status = review if review in ("审核中", "审核驳回") else "数据异常"
         remark = "; ".join(str(x) for x in report.get("block", []))[:500] or _REVIEW_NOTE
+        if status == "审核中" and not report.get("block"):
+            remark = _PENDING_NOTE
         if status == "审核驳回" and report.get("审核原因"):
             remark = f"审核驳回，{report['审核原因']}"
         last_exc: Exception | None = None
@@ -984,6 +993,8 @@ def _finish_publish(report, product, loader, record_id, do_submit, update_feishu
         if report.get("商品核验") == "审核中":
             _writeback_feishu(report, loader=loader, record_id=record_id, do_submit=do_submit,
                               update_feishu=update_feishu, log=log)
+            # 仅在写入成功后停止补写，避免初次飞书超时导致整段审核期状态空白。
+            progress["pending_written"] = not report.get("_writeback_failed") and bool(update_feishu and record_id)
         report.pop("_pending_receipt", None)
         if report.get("block"):
             report.pop("pending_review", None)

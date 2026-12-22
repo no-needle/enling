@@ -44,12 +44,14 @@ def run(payload: dict[str, Any]) -> dict[str, Any]:
     retry = auto._review_once(None, report, None, progress, review_shop=shop)
 
     if retry:
-        # 首查可能遇到网络延迟，第一次确定审核中时补写状态，后续轮询不反复刷飞书。
-        if retry["seen_pending"] and not progress.get("seen_pending"):
+        # 兼容老回执和首次回写失败的任务。状态是否写入与是否命中过平台列表分开记录。
+        retry["pending_written"] = bool(progress.get("pending_written"))
+        if update_feishu and record_id and not retry["pending_written"]:
             auto._writeback_feishu(report, loader=loader, record_id=record_id, do_submit=True,
                                    update_feishu=update_feishu, log=log)
             if report.get("block"):
                 return {"job": JOB_NAME, "ok": False, "report": report}
+            retry["pending_written"] = not report.pop("_writeback_failed", False)
         report.pop("_pending_receipt", None)
         log.info("步骤:商品 %s 等待下次审核核验，第 %s 次", pid, retry["attempt"])
         return {"job": JOB_NAME, "ok": True, "review_retry": retry, "report": report}

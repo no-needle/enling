@@ -360,10 +360,7 @@ def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, mo
         assert pending["product_id"] == "123" and pending["shop"] == "测试店"
         auto.write_one_published_to_db.assert_not_called()
         auto._buyer_detail_state.assert_called_once()
-        if outcome == "查询异常":
-            loader.update_publish_status.assert_not_called()
-        else:
-            loader.update_publish_status.assert_called_once_with("recTest", status="审核中", remark=auto._REVIEW_NOTE)
+        loader.update_publish_status.assert_called_once_with("recTest", status="审核中", remark=auto._PENDING_NOTE)
         query = {"pending_review": pending, "ensure_login": False, "record_id": "recTest"}
         # 下游只读 Worker 保存的商家登录态，不能启动第二个浏览器。
         auto.DoudianPublishBrowser.reset_mock()
@@ -385,17 +382,29 @@ def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, mo
         result = run_job("doudian_publish_check", query)
         auto.DoudianPublishBrowser.assert_not_called()
         auto._buyer_detail_state.assert_not_called()
+        if outcome == "查询异常":
+            # 第三次超时仍保留原回执，恢复后用同一商品 ID 查通过记录。
+            assert result["ok"] and result["review_retry"]["errors"] == 3
+            assert result["report"]["商品核验"] == "审核中"
+            loader.update_publish_status.assert_called_once()
+            query["review_retry"] = result["review_retry"]
+            auto._pending_review.side_effect = None
+            auto._pending_review.return_value = False
+            merchant.get.return_value.json.side_effect = [
+                {"code": 0, "data": {"shop_name": "测试店"}},
+                {"code": 0, "data": []},
+                {"code": 0, "data": [{"product_id": "123", "publish_status": 1, "audit_time": 12345}]},
+            ]
+            result = run_job("doudian_publish_check", query)
         assert "review_retry" not in result
     auto.publish_product.assert_called_once()
     auto.time.sleep.assert_not_called()
     fields = loader.update_publish_status.call_args.kwargs
-    if outcome in ("审核驳回", "查询异常"):
-        assert result["ok"] == (outcome == "审核驳回")
-        assert fields["status"] == ("审核驳回" if outcome == "审核驳回" else "数据异常")
+    if outcome == "审核驳回":
+        assert result["ok"] and fields["status"] == "审核驳回"
         assert set(fields) == {"status", "remark"}
-        if outcome == "审核驳回":
-            assert "商品类目填写错误" in fields["remark"] and "其他商品" not in fields["remark"]
-        assert auto._pending_receipt_path(loader, "recTest", "测试店").exists() == (outcome == "查询异常")
+        assert "商品类目填写错误" in fields["remark"] and "其他商品" not in fields["remark"]
+        assert not auto._pending_receipt_path(loader, "recTest", "测试店").exists()
         auto.write_one_published_to_db.assert_not_called()
     else:
         assert result["ok"] and fields["status"] == "已上架"
@@ -420,9 +429,9 @@ def test_review_http_only(monkeypatch, case):
         {"code": 0, "data": [dict(pending, publish_status=1)] if case == "审核时间为空" else []},
     ]
     report = {"商品ID": pid, "block": []}
-    retry = auto._review_once(None, report, None, {}, review_shop="测试店")
+    retry = auto._review_once(None, report, None, {"attempt": 65, "missing": 3}, review_shop="测试店")
     auto._buyer_detail_state.assert_not_called()
-    assert retry and not report["block"]
+    assert retry and not report["block"] and report["商品核验"] == "审核中"
     if case == "店铺不符":
         assert retry["errors"] == 1 and client.get.call_count == 1
     elif case == "审核中":
@@ -431,7 +440,7 @@ def test_review_http_only(monkeypatch, case):
         assert client.get.call_args.args[0] == "/product/tproduct/publishList"
         assert client.get.call_args.kwargs["params"] == {"page": 0, "pageSize": 20, "publish_status": 0}
     else:
-        assert retry["missing"] == 1 and not retry["errors"]
+        assert retry["missing"] == 4 and not retry["errors"]
 
 
 def test_review_network_failure_keeps_confirmed_pending_status(submitted_product):
@@ -590,6 +599,7 @@ def test_business_payload_cannot_force_republish(submitted_product, monkeypatch,
 
 @pytest.mark.parametrize("fields", [
     {"上架状态": "审核中"},
+    {"上架状态": "数据异常", "备注": auto._PENDING_NOTE},
     {"上架状态": "数据异常", "备注": [{"text": auto._REVIEW_NOTE + "。审核中列表未找到该商品"}]},
 ])
 def test_failed_snapshot_on_another_worker_cannot_publish_without_receipt(submitted_product, monkeypatch, fields):

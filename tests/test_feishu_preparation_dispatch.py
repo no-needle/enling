@@ -321,13 +321,15 @@ def test_disabled_review_job_keeps_original_synchronous_verification(hub):
     assert claim["defer_doudian_review"] is False
 
 
-def test_review_pending_after_sixty_checks(hub):
+@pytest.mark.parametrize("seen", [True, False])
+def test_review_pending_after_sixty_checks(hub, seen):
     # 已确认在审的任务只延后下次查询，不能因为平台审核慢就结束。
     client, _ = hub
     client.post(ENDPOINT, json={"job": "doudian_publish_check", "payload": {
-        "pending_review": {"product_id": "123"}, "review_retry": {"attempt": 59, "seen_pending": True},
+        "pending_review": {"product_id": "123"}, "review_retry": {"attempt": 59, "seen_pending": seen},
     }})
     claim = _take(client, "box-a").json()
-    retry = {"attempt": 60, "seen_pending": True, "missing": 0, "errors": 0}
+    retry = {"attempt": 60, "seen_pending": seen, "missing": 4, "errors": 0}
     done = _ack(client, claim, ok=True, result={"review_retry": retry})
     assert done["payload"]["review_retry"] == retry
+    assert done["status"] == "计划中" and done["output_summary"] == "审核中"
