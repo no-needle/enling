@@ -1,0 +1,21 @@
+{
+  "note": "cookie and extra headers removed",
+  "url": "https://mms.pinduoduo.com/galerie/business/get_signature",
+  "request_header_names": [
+    "Accept",
+    "Anti-Content",
+    "Cookie",
+    "ETag",
+    "Origin",
+    "Referer",
+    "User-Agent",
+    "content-type",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform"
+  ],
+  "anti_content_length": 499,
+  "anti_content_prefix": "0asAfqnUGiQaU9dxahGD13l3",
+  "postData": "{\"bucket_tag\":\"mms-goods-image\"}",
+  "blocked_store_image": true
+}

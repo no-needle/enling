@@ -1,0 +1,49 @@
+{
+  "target": {
+    "title": "发布新商品",
+    "url": "https://mms.pinduoduo.com/goods/category?id=209339761153&goods_id=1045185686137&type=add&sourcePage=goodsList"
+  },
+  "source_script": {
+    "url": "https://mms-static.pddpic.com/main/_next/static/chunks/commons.87e0b6a8710697e6fc5f.js",
+    "sha256": "492d11ddc713d1c91efc323386071979e2fec14f51df83dfcaa0f5b21523736e",
+    "module": "fbeZ"
+  },
+  "vendor_fbez_factory": {
+    "sha256": "a47a154a3195e0390d8832882d58c59dd8ebc030f7f3b22d0f90b0002bb118f6"
+  },
+  "captured_signature_request": {
+    "url": "https://mms.pinduoduo.com/galerie/business/get_signature",
+    "method": "POST",
+    "body": "{\"bucket_tag\":\"mms-goods-image\"}",
+    "anti_content_length": 499,
+    "anti_content_prefix": "0asAfqnUGiQaU9dxahGD13l3",
+    "cookie_removed": true,
+    "upload_blocked_for_safety": true,
+    "file_input_cleared": true
+  },
+  "checks": [
+    {
+      "method": "original fbeZ module executed in the live page via CDP, then POST get_signature",
+      "http_status": 200,
+      "success": true,
+      "anti_content_length": 498,
+      "note": "body and header only; cookie handled by the page"
+    },
+    {
+      "method": "final Node + jsdom generator, server_time from /api/server/_stm, direct HTTPS POST get_signature",
+      "http_status": 200,
+      "success": true,
+      "server_time": 1797900496787,
+      "anti_content_length": 342,
+      "anti_content_prefix": "0asWtxUeM_Ve2p8ynyKGpFKc",
+      "signature_length": 664,
+      "note": "direct Node fetch; cookie read from the live browser in memory and not persisted"
+    }
+  ],
+  "local_tests": {
+    "npm_test": "passed",
+    "generated_header_charset": "base64url",
+    "repeat_generation_differs": true,
+    "python_worker": "passed"
+  }
+}

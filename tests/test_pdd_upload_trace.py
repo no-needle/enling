@@ -1,5 +1,6 @@
 import logging
 import threading
+from contextlib import contextmanager
 
 import pytest
 
@@ -22,10 +23,21 @@ class Client:
         self.failed = failed
         self.calls = []
         self.message = message
+        self._anti_mode = 'cdp'
+
+    @contextmanager
+    def _local_anti_context(self):
+        previous = self._anti_mode
+        self._anti_mode = 'local'
+        try:
+            yield
+        finally:
+            self._anti_mode = previous
 
     def ensure_anti(self, *, force):
         # 用独立事件标记采集，不把它计入 HTTP 请求次数。
         assert force
+        assert self._anti_mode == 'local'
         self.anti_at = getattr(self, 'anti_at', []) + [self.calls.count('get_signature')]
 
     def api_post(self, url, **kwargs):

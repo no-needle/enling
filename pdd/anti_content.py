@@ -24,42 +24,48 @@
 2. ``parse_devtools()``：把从浏览器 DevTools 复制的请求头解析成对象——这是
    手工排查时的来源。
 
-自动化场景的来源：``capture_via_cdp()``
----------------------------------------
-既然密文只能由前端 JS 算，那就**借**浏览器已经算好的那一份，而不是自己实现算法：
+自动化场景的来源：``capture_via_cdp()`` / 本地生成器
+---------------------------------------------------
+旧链路用 ``capture_via_cdp()`` **借**浏览器已经算好的那一份：
 
 1. 用 Playwright 附着已登录的 Chrome（``PDD_CHROME_CDP``，默认 9222）；
 2. 新开一个后台页签打开 ``mms.pinduoduo.com/goods/list``；
 3. 页面自己会发几十个 XHR，每个都带 ``anti-content``——监听请求头抄下来；
 4. 缓存到 ``pdd/.tmp/.anti_content.json``（带采集时间），几分钟内可直接复用。
 
-这样被风控的查询类接口（商品列表 / 改价 / 上下架 / 素材中心）用纯 HTTP 也能调，
-不必开浏览器常驻。**主上架链路（create_new → edit → submit）实测不需要它**，
-所以没有缓存时业务照常跑，只有查询类功能会提示先 ``pdd anti capture``。
-
-本地生成为什么不直接实现
-------------------------
-``anti-content`` 由 ``mms.pinduoduo.com`` 页面里的 webpack 反爬模块生成，
-混淆程度高、随前端发版变化。开源社区流传的复现基本针对移动端
-``yangkeduo.com``，与商家后台（MMS）不是同一套算法，直接搬过来会得到
-``48143``。所以本模块选择「采集 + 缓存」；生成器 ``generate_anti_content()``
-保留占位，将来若移植成功，调用方代码不用改。
+图片上传取签链路现在优先使用 ``pdd/pdd-anti-content`` 里的本地生成器：
+Node + jsdom 执行从当前站点 ``commons.*.js`` 提取的 ``fbeZ`` 模块，按服务器时间
+生成新的 ``anti-content``。生成器由 ``generate_anti_content()`` 管理为常驻
+Node worker，每张图取签前强制生成新值，避免复用缓存导致 48143。该生成器只用于
+图片上传取签；其它查询接口仍沿用 CDP 采集/缓存，避免把未实测的凭证扩散到别处。
 
 标准库 / 第三方依赖
 ------------------
 - ``re``：从 DevTools 头文本里抽字段。
 - ``json`` / ``time`` / ``os`` / ``pathlib``：缓存文件读写与时效判断。
 - ``dataclasses``：三元组与缓存条目。
-- ``playwright``（延迟导入）：附着 CDP 抓取前端现算的 ``anti-content``。
+- ``playwright``（延迟导入）：旧链路附着 CDP 抓取前端现算的 ``anti-content``。
+- ``pdd/pdd-anti-content``：图片取签用的本地生成器；由 Node + jsdom 执行
+  ``fbeZ`` 模块，Python 适配器通过常驻 JSONL worker 调用，不占用浏览器。
 """
 
 from __future__ import annotations
+
+# atexit：进程退出时关闭常驻 Node 生成器 worker，避免留下子进程。
+import atexit
+
+# importlib.util：按文件路径加载 pdd-anti-content 里的 Python 适配器；
+# 该目录名带连字符，不能直接写普通 import。
+import importlib.util
 
 # json：缓存文件读写（含采集时间、来源页）。
 import json
 
 # os：读 ``PDD_CHROME_CDP`` / ``PDD_ANTI_FILE`` 等环境变量。
 import os
+
+# threading：本地 Node worker 的 stdin/stdout 是单通道，必须串行调用。
+import threading
 
 # re：从 DevTools 复制的头文本里抽取字段，容忍大小写与多余空白。
 import re
@@ -90,6 +96,7 @@ __all__ = [
     "DEFAULT_ANTI_TTL_MS",
     "capture_via_cdp",
     "ensure_anti_content",
+    "generate_anti_content",
     "load_cached_anti",
     "parse_devtools",
     "resolve_anti_cache_path",
@@ -108,6 +115,25 @@ DEFAULT_ANTI_TTL_MS = 8 * 60 * 1000
 # 缓存文件默认位置：pdd/.tmp 已 gitignore，不会把凭证带进仓库。
 _PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_ANTI_CACHE_PATH = _PACKAGE_DIR / ".tmp" / ".anti_content.json"
+
+# pdd-anti-content 是独立 Node 项目，目录名带连字符，因此按文件路径加载其
+# Python 适配器；适配器内部会启动 `node generator/cli.js --batch` 常驻 worker。
+_LOCAL_ANTI_PROJECT_DIR = _PACKAGE_DIR / "pdd-anti-content"
+_LOCAL_ANTI_ADAPTER_PATH = _LOCAL_ANTI_PROJECT_DIR / "generator" / "pdd_anti_content.py"
+
+# 与 pdd-anti-content/generator/anti-content.js 的默认页面和 UA 对齐。
+# 生成的 anti-content 内含浏览器环境信息，所以 HTTP 请求头也要使用同一组值，
+# 否则可能被判定为「密文与请求环境不匹配」。
+_LOCAL_ANTI_REFERER = "https://mms.pinduoduo.com/goods/category?id=1"
+_LOCAL_ANTI_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+)
+
+# 常驻 worker 生命周期由本模块管理：所有生成调用共享同一个 Node 进程，
+# 通过锁串行化 stdin/stdout；退出时 atexit 负责 close，避免孤儿进程。
+_local_anti_lock = threading.Lock()
+_local_anti_worker: Any | None = None
 
 # 素材/商品页的默认来源页。第一版按抓包固定，将来可按业务动作切换。
 DEFAULT_REFERER = "https://mms.pinduoduo.com/"
@@ -206,21 +232,102 @@ def parse_devtools(text: str) -> AntiContent:
     )
 
 
-def generate_anti_content(*_args: Any, **_kwargs: Any) -> AntiContent:
-    """TODO(pdd) 本地生成 ``anti-content``。
+def _load_local_anti_generator_class() -> type:
+    """按路径加载 pdd-anti-content 的 ``AntiContentGenerator`` 类。
 
-    规划中的实现路径：抓 ``mms.pinduoduo.com`` 页面引用的反爬 chunk →
-    在 Node 里用 jsdom 起最小 DOM 环境执行 → 导出 ``(ua, cookie, ts) ->
-    cipher``。完成后本函数返回 ``AntiContent(source="generator")``，
-    调用方代码不需要任何改动。
-
-    当前未实现，直接调用会抛 ``NotImplementedError``，避免被误当成可用实现。
+    这里不把项目目录永久塞进 ``sys.path``，而是用 importlib 从文件加载，
+    避免多个业务包出现同名 Python 模块时互相覆盖。
     """
-    raise NotImplementedError(
-        "anti-content 本地生成尚未实现；"
-        "当前请用 pdd.anti_content.capture_via_cdp() 从已登录 Chrome 采集，"
-        "或 parse_devtools() 手工粘贴抓包值"
+    if not _LOCAL_ANTI_ADAPTER_PATH.is_file():
+        raise AntiContentMissing(
+            f"找不到 pdd-anti-content Python 适配器: {_LOCAL_ANTI_ADAPTER_PATH}"
+        )
+    spec = importlib.util.spec_from_file_location(
+        "_pdd_anti_content_worker", _LOCAL_ANTI_ADAPTER_PATH
     )
+    if spec is None or spec.loader is None:
+        raise AntiContentMissing(
+            f"无法加载 pdd-anti-content Python 适配器: {_LOCAL_ANTI_ADAPTER_PATH}"
+        )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    generator_cls = getattr(module, "AntiContentGenerator", None)
+    if not isinstance(generator_cls, type):
+        raise AntiContentMissing("pdd-anti-content 适配器缺少 AntiContentGenerator")
+    return generator_cls
+
+
+def _create_local_anti_worker() -> Any:
+    """创建常驻 Node worker；Node 可执行文件可用 ``PDD_ANTI_NODE`` 覆盖。"""
+    node_command = (os.getenv("PDD_ANTI_NODE") or "node").strip() or "node"
+    return _load_local_anti_generator_class()(node_command=node_command)
+
+
+def _close_local_anti_worker() -> None:
+    """关闭常驻 Node worker；由 ``atexit`` 注册，普通退出时释放子进程。"""
+    global _local_anti_worker
+    with _local_anti_lock:
+        worker = _local_anti_worker
+        _local_anti_worker = None
+        if worker is not None:
+            try:
+                worker.close()
+            except Exception:  # noqa: BLE001 — 退出清理失败不覆盖主流程异常
+                pass
+
+
+atexit.register(_close_local_anti_worker)
+
+
+def generate_anti_content(server_time: int | None = None) -> AntiContent:
+    """用 ``pdd-anti-content`` 本地生成一份新的抗风控头和浏览器上下文。
+
+    ``pdd-anti-content`` 按 ``server_time``（缺省时由 Node worker 请求
+    ``/api/server/_stm``）生成 ``anti-content``；本函数把结果包装成现有
+    ``AntiContent``，供 ``PddClient.ensure_anti()`` 注入请求头。每次调用都会
+    生成新值，不写缓存，因为图片取签每次都必须使用新的 anti-content。
+
+    失败时关闭当前 worker 并重试一次；失败原因只带异常类型，避免把可能的
+    请求头/凭据内容带进日志。
+    """
+    global _local_anti_worker
+    with _local_anti_lock:
+        last_error: Exception | None = None
+        for attempt in range(2):
+            worker = _local_anti_worker
+            try:
+                if worker is None:
+                    worker = _create_local_anti_worker()
+                    _local_anti_worker = worker
+                value, _generated_server_time = worker.generate(server_time)
+                text = str(value or "")
+                if not text:
+                    raise RuntimeError("本地 anti-content 为空")
+                return AntiContent(
+                    value=text,
+                    # 新生成器只返回 anti-content；x-visit-time 属于旧 CDP 采集
+                    # 链路的配对头，这里留空，让客户端不要再发旧值。
+                    visit_time="",
+                    referer=_LOCAL_ANTI_REFERER,
+                    source="generator",
+                    extra_headers={"user-agent": _LOCAL_ANTI_USER_AGENT},
+                )
+            except Exception as exc:
+                last_error = exc
+                if _local_anti_worker is not None:
+                    try:
+                        _local_anti_worker.close()
+                    except Exception:  # noqa: BLE001 — 清理旧 worker 失败继续重建
+                        pass
+                _local_anti_worker = None
+                if attempt == 0:
+                    continue
+                raise AntiContentMissing(
+                    f"本地生成 anti-content 失败：{type(exc).__name__}"
+                ) from exc
+        raise AntiContentMissing(
+            f"本地生成 anti-content 失败：{type(last_error).__name__}"
+        )
 
 
 # ───────────────────────────────────────── 从浏览器「借」现算的 anti-content

@@ -55,6 +55,10 @@ import random
 # time：毫秒时间戳（拼多多部分接口要求 ``timestamp`` 参数）+ 请求节流计时。
 import time
 
+# contextlib.contextmanager：定义一个临时上下文，上传取签期间切换本地
+# anti-content 生成方式，退出时恢复，避免污染同一客户端的后续请求。
+from contextlib import contextmanager
+
 # Path：默认 Session 落盘在包目录，和 bianjie/doudian 保持同样的相对位置。
 from pathlib import Path
 
@@ -361,6 +365,9 @@ class PddClient:
         self._anti_content: str | None = None
         # 与 anti-content 配对的附加头（x-visit-time / referer），见 apply_anti_content。
         self._anti_headers: dict[str, str] = {}
+        # anti-content 来源：cdp 为旧的浏览器采集；local 为 pdd-anti-content
+        # 本地生成。上传取签时会临时切到 local，其它接口保持原行为。
+        self._anti_mode = "cdp"
         # 上一次请求的时间戳（毫秒），用于节流。
         self._last_request_ms: int = 0
 
@@ -706,10 +713,11 @@ class PddClient:
         用 duck typing（只看 ``value`` / ``visit_time`` / ``referer``）而不是
         导入 ``AntiContent`` 类型，避免 ``client`` 与 ``anti_content`` 循环依赖。
         """
+        # 先清掉上一份 anti-content 带来的配对头，避免切换生成方式时把
+        # 旧的 x-visit-time / user-agent 残留到新密文上（两者不匹配会报 48143）。
+        self.clear_anti_content()
+        self._anti_headers.clear()
         if anti is None:
-            self.clear_anti_content()
-            self._anti_headers.pop("x-visit-time", None)
-            self._anti_headers.pop("referer", None)
             return
         self._anti_content = anti.value
         if getattr(anti, "visit_time", None):
@@ -726,16 +734,38 @@ class PddClient:
 
         被风控的查询类接口（商品列表 / 素材中心 / 上下架）在调用前先来这一下；
         主上架链路（create_new → edit → submit）不需要它。
+        图片上传取签在 ``_local_anti_context`` 中把来源切到本地生成器，
+        其它场景仍走 CDP 采集/缓存。
         """
-        from .anti_content import DEFAULT_ANTI_TTL_MS, ensure_anti_content
+        if getattr(self, "_anti_mode", "cdp") == "local":
+            from .anti_content import generate_anti_content
 
-        anti = ensure_anti_content(
-            cdp_url,
-            ttl_ms=DEFAULT_ANTI_TTL_MS if ttl_ms is None else ttl_ms,
-            force_refresh=force,
-        )
+            anti = generate_anti_content()
+        else:
+            from .anti_content import DEFAULT_ANTI_TTL_MS, ensure_anti_content
+
+            anti = ensure_anti_content(
+                cdp_url,
+                ttl_ms=DEFAULT_ANTI_TTL_MS if ttl_ms is None else ttl_ms,
+                force_refresh=force,
+            )
         self.apply_anti_content(anti)
         return anti
+
+    @contextmanager
+    def _local_anti_context(self):
+        """在图片取签期间临时使用 ``pdd-anti-content`` 本地生成器。
+
+        一个客户端可能同时承担上架查询、提交等其它接口，那些链路仍应保持
+        原来的 CDP 来源；这里保存/恢复 ``_anti_mode``，并在取签阶段让
+        ``_with_retry`` 的内部重试也继续走本地生成器，不会重新拉起浏览器。
+        """
+        previous = getattr(self, "_anti_mode", "cdp")
+        self._anti_mode = "local"
+        try:
+            yield
+        finally:
+            self._anti_mode = previous
 
     def _throttle(self) -> None:
         """在两次请求之间插入**随机**等待。

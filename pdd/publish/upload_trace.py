@@ -1,5 +1,7 @@
 """每批图片共享错误计数，每次尝试单独记录各阶段，不记录请求参数或响应体。"""
-from contextlib import contextmanager
+# contextmanager/nullcontext：没有本地切换能力的轻量测试客户端走空上下文；
+# 真实 PddClient 则用 _local_anti_context 在取签期间切到 pdd-anti-content。
+from contextlib import contextmanager, nullcontext
 import re
 import threading
 import time
@@ -58,17 +60,25 @@ class UploadAttempt:
 
     @contextmanager
     def _upload_stage(self, name, client):
-        """在 galerie 的签名阶段前逐次刷新；文件域请求不占用取签锁。"""
+        """在 galerie 的签名阶段前逐次刷新；文件域请求不占用取签锁。
+
+        真实 PddClient 提供 ``_local_anti_context``：整段取签（包括客户端内部
+        因限流产生的重试）都临时使用 ``pdd-anti-content`` 本地生成器；退出后
+        恢复原来源，避免影响同一客户端后续的商品查询/提交请求。
+        """
         if name != 'get_signature':
             with self.stage(name):
                 yield
             return
         with self.batch._signature_lock:
-            # 等锁时批次可能已中止，stage 进入时会重新检查停止标记。
-            with self.stage('anti-content'):
-                client.ensure_anti(force=True)
-            with self.stage(name):
-                yield
+            local_context = getattr(client, "_local_anti_context", None)
+            context = local_context() if callable(local_context) else nullcontext()
+            with context:
+                # 等锁时批次可能已中止，stage 进入时会重新检查停止标记。
+                with self.stage('anti-content'):
+                    client.ensure_anti(force=True)
+                with self.stage(name):
+                    yield
 
     @contextmanager
     def stage(self, name):

@@ -1,0 +1,21 @@
+{
+  "name": "pdd-anti-content-generator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PDD merchant upload Anti-Content generator extracted from the live page's fbeZ module",
+  "main": "generator/anti-content.js",
+  "type": "commonjs",
+  "scripts": {
+    "gen": "node generator/cli.js",
+    "gen:json": "node generator/cli.js --json",
+    "test": "node tests/generator.test.js",
+    "test:live": "node tests/live-get-signature.test.js"
+  },
+  "dependencies": {
+    "jsdom": "^29.1.1"
+  },
+  "devDependencies": {
+    "acorn": "^8.19.2",
+    "prettier": "^3.6.2"
+  }
+}
