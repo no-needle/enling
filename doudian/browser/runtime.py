@@ -49,10 +49,14 @@ from urllib.parse import urlsplit
 # typing：摘要。
 from typing import Any
 
+# time.sleep 用于短暂等待 Chrome 初始化调试端口，避免连续空转探测。
+import time
+
+# 复用启动器对 Windows 文件句柄和 Chrome 进程的联合检查。
+from common.browser import launch
 from common.browser.cdp import default_chrome_user_data_dir
 from common.browser.launch import (
     ChromeLaunchError,
-    chrome_profile_locked,
     ensure_chrome_cdp,
     find_chrome_executable,
     parse_cdp_port,
@@ -220,6 +224,18 @@ class DoudianPublishBrowser:
             log.info("步骤:复用已启动的抖店自动化 Chrome cdp=%s", cdp)
             return self._open_via_cdp(cdp)
 
+        # 异常退出可能留下未占用的 lockfile。同步前先判断真实占用，避免覆盖
+        # 正在启动的浏览器数据。等待期间只探测端口，不删锁、不结束其他任务。
+        if launch._launch_profile_busy(profile, isolated=True):
+            for _ in range(6):
+                time.sleep(0.5)
+                if probe_cdp(cdp, timeout_sec=0.3):
+                    return self._open_via_cdp(cdp)
+            if launch._launch_profile_busy(profile, isolated=True):
+                raise BrowserLoginError(
+                    f"自动化 Chrome 目录仍被占用或无法确认锁已释放，调试端口 {parse_cdp_port(cdp)} 未就绪"
+                )
+
         daily = default_chrome_user_data_dir() if self.sync_from_daily else None
         if self.sync_from_daily and (daily is None or not (daily / "Default").is_dir()):
             # 新设备可能从未启动过日常 Chrome，直接使用自动化目录走正常登录。
@@ -236,8 +252,8 @@ class DoudianPublishBrowser:
                 self._last_sync.get("elapsed_sec"),
             )
 
-        if chrome_profile_locked(profile):
-            # 同一 profile 被占用时，只允许附着，避免第二个进程抢目录。
+        if self.headless and launch._launch_profile_busy(profile, isolated=True):
+            # 无头模式不经过公共启动器，需要单独复查同步期间是否出现新占用。
             if probe_cdp(cdp):
                 return self._open_via_cdp(cdp)
             raise BrowserLoginError("自动化 Chrome 目录被占用，但统一 CDP 不可用")

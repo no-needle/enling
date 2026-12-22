@@ -3,6 +3,9 @@
 # SimpleNamespace 用来模拟页面和 CDP 连接，测试不会启动真实浏览器。
 from types import SimpleNamespace
 
+# pytest 用于断言真实占用时只报错，不同步或启动第二个 Chrome。
+import pytest
+
 from doudian.browser import runtime
 
 
@@ -33,6 +36,53 @@ def test_new_device_without_daily_profile_starts_automation_chrome(monkeypatch, 
 
     assert browser.open() is browser
     assert events == [profile]
+
+
+def test_stale_marker_does_not_block_isolated_launch(monkeypatch, tmp_path):
+    # 模拟异常退出后文件仍存在，但没有进程占用，启动过程中不能删除锁文件。
+    from common.browser import launch
+
+    profile = tmp_path / "automation"
+    profile.mkdir()
+    marker = profile / "lockfile"
+    marker.touch()
+    browser = runtime.DoudianPublishBrowser(user_data_dir=profile, sync_from_daily=False)
+    monkeypatch.setattr(launch, "_launch_profile_busy", lambda path, *, isolated: not isolated)
+    monkeypatch.setattr(runtime, "probe_cdp", lambda url: False)
+    events = []
+    monkeypatch.setattr(runtime, "ensure_chrome_cdp", lambda url, **kw: events.append(kw["user_data_dir"]))
+    monkeypatch.setattr(browser, "_open_via_cdp", lambda url: browser)
+    assert browser.open() is browser
+    assert events == [profile] and marker.exists()
+
+
+def test_busy_profile_waits_before_sync(monkeypatch, tmp_path):
+    # 首次探测时 Chrome 正在启动，不能向正在使用的目录复制登录态。
+    from common.browser import launch
+
+    (tmp_path / "Default").mkdir()
+    profile = tmp_path / "automation"
+    profile.mkdir()
+    (profile / "lockfile").touch()
+    browser = runtime.DoudianPublishBrowser(user_data_dir=profile, sync_from_daily=True)
+    monkeypatch.setattr(launch, "_launch_profile_busy", lambda path, *, isolated: True)
+    monkeypatch.setattr(runtime, "default_chrome_user_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(runtime, "sync_daily_default_profile", lambda path: pytest.fail("占用时不应同步"))
+    results = iter([False, False, True])
+    monkeypatch.setattr(runtime, "probe_cdp", lambda url, **kw: next(results))
+    monkeypatch.setattr(browser, "_open_via_cdp", lambda url: browser)
+    assert browser.open() is browser
+
+
+def test_busy_profile_without_port_stops_before_sync(monkeypatch, tmp_path):
+    # 持续占用时不能把调试端口超时当成可以抢占目录的依据。
+    browser = runtime.DoudianPublishBrowser(user_data_dir=tmp_path, sync_from_daily=True)
+    monkeypatch.setattr(runtime.launch, "_launch_profile_busy", lambda path, *, isolated: True)
+    monkeypatch.setattr(runtime.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(runtime, "probe_cdp", lambda url, **kw: False)
+    monkeypatch.setattr(runtime, "default_chrome_user_data_dir", lambda: pytest.fail("不应进入同步流程"))
+    with pytest.raises(runtime.BrowserLoginError, match="仍被占用"):
+        browser.open()
 
 
 def test_choose_doudian_tab_and_keep_context_open():
