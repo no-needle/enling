@@ -72,6 +72,45 @@ def test_generate_anti_content_restarts_worker_after_error(monkeypatch):
     assert workers[0].closed is True
 
 
+def test_generate_anti_content_uses_remote_service_when_configured(monkeypatch):
+    called = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {
+                "ok": True,
+                "anti_content": "remote-anti",
+                "server_time": 123,
+                "referer": "https://mms.pinduoduo.com/goods/category?id=1",
+                "user_agent": "remote-ua",
+            }
+
+    def fake_post(url, **kwargs):
+        called.update({"url": url, **kwargs})
+        return FakeResponse()
+
+    monkeypatch.setattr(anti_content.requests, "post", fake_post)
+    monkeypatch.setattr(
+        anti_content,
+        "_create_local_anti_worker",
+        lambda: (_ for _ in ()).throw(AssertionError("不应启动本地 worker")),
+    )
+    monkeypatch.setenv("PDD_ANTI_SERVICE_URL", "http://127.0.0.1:18089/")
+    monkeypatch.setenv("PDD_ANTI_SERVICE_TOKEN", "test-token")
+
+    anti = anti_content.generate_anti_content(123)
+
+    assert anti.value == "remote-anti"
+    assert anti.source == "generator"
+    assert anti.visit_time == ""
+    assert anti.extra_headers["user-agent"] == "remote-ua"
+    assert called["url"] == "http://127.0.0.1:18089/generate"
+    assert called["json"] == {"server_time": 123}
+    assert called["headers"]["X-Anti-Token"] == "test-token"
+
+
 def test_client_local_context_uses_generator_and_clears_stale_headers(monkeypatch):
     sentinel = anti_content.AntiContent(
         value="generated-anti",

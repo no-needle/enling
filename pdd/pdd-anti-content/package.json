@@ -8,6 +8,7 @@
   "scripts": {
     "gen": "node generator/cli.js",
     "gen:json": "node generator/cli.js --json",
+    "service": "node service/server.js",
     "test": "node tests/generator.test.js",
     "test:live": "node tests/live-get-signature.test.js"
   },

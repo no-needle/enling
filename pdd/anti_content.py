@@ -47,6 +47,9 @@ Node worker，每张图取签前强制生成新值，避免复用缓存导致 48
 - ``playwright``（延迟导入）：旧链路附着 CDP 抓取前端现算的 ``anti-content``。
 - ``pdd/pdd-anti-content``：图片取签用的本地生成器；由 Node + jsdom 执行
   ``fbeZ`` 模块，Python 适配器通过常驻 JSONL worker 调用，不占用浏览器。
+  也可以通过 ``PDD_ANTI_SERVICE_URL`` 调用独立的 HTTP Docker 服务。
+- ``requests``：配置 ``PDD_ANTI_SERVICE_URL`` 时调用远程生成服务的 POST
+  ``/generate``；未配置时使用本地 Node worker，不触发网络服务请求。
 """
 
 from __future__ import annotations
@@ -81,6 +84,9 @@ from pathlib import Path
 
 # typing：类型标注。
 from typing import Any
+
+# requests：可选的 HTTP 生成服务客户端；仅配置 PDD_ANTI_SERVICE_URL 时使用。
+import requests
 
 # logger 走 common.runlog（``app.*`` 那棵树的 handler + INFO 级别）。
 # 直接 ``logging.getLogger(__name__)`` 会拿到 ``pdd.anti_content``，
@@ -279,17 +285,83 @@ def _close_local_anti_worker() -> None:
 atexit.register(_close_local_anti_worker)
 
 
-def generate_anti_content(server_time: int | None = None) -> AntiContent:
-    """用 ``pdd-anti-content`` 本地生成一份新的抗风控头和浏览器上下文。
+def _generate_anti_content_remote(
+    service_url: str,
+    server_time: int | None = None,
+) -> AntiContent:
+    """向 Docker 版 pdd-anti-content 服务请求一份新的 anti-content。
 
-    ``pdd-anti-content`` 按 ``server_time``（缺省时由 Node worker 请求
-    ``/api/server/_stm``）生成 ``anti-content``；本函数把结果包装成现有
-    ``AntiContent``，供 ``PddClient.ensure_anti()`` 注入请求头。每次调用都会
+    ``service_url`` 是服务根地址（例如 ``http://127.0.0.1:18089``），实际
+    请求 ``POST {service_url}/generate``。服务只返回生成结果，不接触平台
+    Cookie；可选令牌通过 ``X-Anti-Token`` 发送。
+    """
+    base = service_url.strip().rstrip("/")
+    endpoint = base if base.endswith("/generate") else base + "/generate"
+    headers = {"content-type": "application/json"}
+    token = (os.getenv("PDD_ANTI_SERVICE_TOKEN") or "").strip()
+    if token:
+        headers["X-Anti-Token"] = token
+    payload: dict[str, Any] = {}
+    if server_time is not None:
+        payload["server_time"] = int(server_time)
+    try:
+        timeout = float(os.getenv("PDD_ANTI_SERVICE_TIMEOUT_SEC") or "15")
+        if timeout <= 0:
+            timeout = 15.0
+    except ValueError:
+        timeout = 15.0
+    try:
+        response = requests.post(
+            endpoint,
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        raise AntiContentMissing(
+            f"远程生成 anti-content 请求失败：{type(exc).__name__}"
+        ) from exc
+    if response.status_code != 200:
+        raise AntiContentMissing(
+            f"远程生成 anti-content 失败：HTTP {response.status_code}"
+        )
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise AntiContentMissing("远程生成 anti-content 返回非 JSON") from exc
+    if not isinstance(body, dict) or body.get("ok") is not True:
+        raise AntiContentMissing("远程生成 anti-content 返回失败")
+    value = str(body.get("anti_content") or "")
+    if not value:
+        raise AntiContentMissing("远程生成 anti-content 结果为空")
+    return AntiContent(
+        value=value,
+        visit_time="",
+        referer=str(body.get("referer") or _LOCAL_ANTI_REFERER),
+        source="generator",
+        extra_headers={
+            "user-agent": str(body.get("user_agent") or _LOCAL_ANTI_USER_AGENT)
+        },
+    )
+
+
+def generate_anti_content(server_time: int | None = None) -> AntiContent:
+    """用 ``pdd-anti-content`` 生成一份新的抗风控头和浏览器上下文。
+
+    默认在当前 Python 进程内启动/复用常驻 Node worker（首次调用时自动启动，
+    不需要手工起服务）。如果设置 ``PDD_ANTI_SERVICE_URL``，则改为调用
+    Docker 版的 HTTP 生成服务，便于多个应用共用同一个 Node/jsdom worker。
+
+    ``server_time`` 缺省时由生成器请求 ``/api/server/_stm``；每次调用都会
     生成新值，不写缓存，因为图片取签每次都必须使用新的 anti-content。
 
-    失败时关闭当前 worker 并重试一次；失败原因只带异常类型，避免把可能的
+    本地 worker 失败时关闭并重试一次；失败原因只带异常类型，避免把可能的
     请求头/凭据内容带进日志。
     """
+    service_url = (os.getenv("PDD_ANTI_SERVICE_URL") or "").strip()
+    if service_url:
+        return _generate_anti_content_remote(service_url, server_time)
+
     global _local_anti_worker
     with _local_anti_lock:
         last_error: Exception | None = None

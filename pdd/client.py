@@ -366,7 +366,8 @@ class PddClient:
         # 与 anti-content 配对的附加头（x-visit-time / referer），见 apply_anti_content。
         self._anti_headers: dict[str, str] = {}
         # anti-content 来源：cdp 为旧的浏览器采集；local 为 pdd-anti-content
-        # 本地生成。上传取签时会临时切到 local，其它接口保持原行为。
+        # 生成器（进程内 Node worker 或 PDD_ANTI_SERVICE_URL HTTP 服务）。
+        # 上传取签时会临时切到 local，其它接口保持原行为。
         self._anti_mode = "cdp"
         # 上一次请求的时间戳（毫秒），用于节流。
         self._last_request_ms: int = 0
@@ -754,11 +755,12 @@ class PddClient:
 
     @contextmanager
     def _local_anti_context(self):
-        """在图片取签期间临时使用 ``pdd-anti-content`` 本地生成器。
+        """在图片取签期间临时使用 ``pdd-anti-content`` 生成器。
 
-        一个客户端可能同时承担上架查询、提交等其它接口，那些链路仍应保持
-        原来的 CDP 来源；这里保存/恢复 ``_anti_mode``，并在取签阶段让
-        ``_with_retry`` 的内部重试也继续走本地生成器，不会重新拉起浏览器。
+        生成器默认是进程内 Node worker；设置 ``PDD_ANTI_SERVICE_URL`` 后
+        由 ``generate_anti_content`` 改走 HTTP 服务。一个客户端可能同时承担
+        上架查询、提交等其它接口，那些链路仍保持原来的 CDP 来源；这里保存/
+        恢复 ``_anti_mode``，并让取签内部重试继续走同一来源，不重新拉起浏览器。
         """
         previous = getattr(self, "_anti_mode", "cdp")
         self._anti_mode = "local"

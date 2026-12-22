@@ -1,0 +1,9 @@
+node_modules
+analysis
+evidence
+tests
+.git
+__pycache__
+*.pyc
+*.log
+.env

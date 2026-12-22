@@ -124,6 +124,14 @@ npm run test:live
 4. 后续 `file.pinduoduo.com` 的 `store_image` 使用的是 `upload_sign`（由 `get_signature` 返回）与图片 multipart，不再需要 `Anti-Content`。
 5. 如果站点更新了前端脚本（`commons.*.js` 哈希变化或 `fbeZ` 模块重构），需要用新版脚本重新提取 `generator/vendor/fbeZ.factory.js`。
 
+## Docker 服务与部署文档
+
+当前仓库的图片取签会自动使用本地常驻 Node worker；多个应用共用时可使用本项目的 HTTP Docker 服务。部署、接入、验证和排障步骤见：
+
+- [DEPLOY.md](./DEPLOY.md)
+- `docker compose up -d --build`（在本目录执行，详见部署文档）
+- 应用侧只需设置 `PDD_ANTI_SERVICE_URL`，可选 `PDD_ANTI_SERVICE_TOKEN`
+
 ## 后续
 
 下一步可以直接基于这个生成器接上图片上传三段式：`get_signature` → `get_endpoint` → `store_image`，再做批量队列、重试和图片预处理。当前交付聚焦在还原 `Anti-Content` 本身。

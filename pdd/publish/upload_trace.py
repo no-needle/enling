@@ -63,8 +63,9 @@ class UploadAttempt:
         """在 galerie 的签名阶段前逐次刷新；文件域请求不占用取签锁。
 
         真实 PddClient 提供 ``_local_anti_context``：整段取签（包括客户端内部
-        因限流产生的重试）都临时使用 ``pdd-anti-content`` 本地生成器；退出后
-        恢复原来源，避免影响同一客户端后续的商品查询/提交请求。
+        因限流产生的重试）都临时使用 ``pdd-anti-content`` 生成器（进程内
+        Node worker，或配置了 ``PDD_ANTI_SERVICE_URL`` 时的 HTTP 服务）；
+        退出后恢复原来源，避免影响后续商品查询/提交请求。
         """
         if name != 'get_signature':
             with self.stage(name):

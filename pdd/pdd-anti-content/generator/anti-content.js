@@ -155,5 +155,6 @@ module.exports = {
   getServerTime,
   makeAntiContent,
   DEFAULT_USER_AGENT,
+  DEFAULT_URL,
   SERVER_TIME_URL,
 };

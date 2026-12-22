@@ -1,0 +1,26 @@
+services:
+  pdd-anti-content:
+    build:
+      context: .
+      args:
+        # 国内网络可按需指定 npm 镜像源；留空使用默认源。
+        NPM_REGISTRY: ${NPM_REGISTRY:-}
+    restart: unless-stopped
+    environment:
+      PDD_ANTI_HOST: 0.0.0.0
+      PDD_ANTI_PORT: 8080
+      # 留空表示仅依赖网络隔离；跨主机或共享网络时建议设置。
+      PDD_ANTI_SERVICE_TOKEN: ${PDD_ANTI_SERVICE_TOKEN:-}
+    ports:
+      # 默认只绑定宿主机回环地址，避免把生成接口直接暴露到公网。
+      - "${PDD_ANTI_BIND:-127.0.0.1}:${PDD_ANTI_HTTP_PORT:-18089}:8080"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 10s
