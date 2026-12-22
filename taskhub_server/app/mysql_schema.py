@@ -169,6 +169,8 @@ MYSQL_TABLE_DEFINITIONS = {
         task_id VARCHAR(64) NOT NULL,
         started_at DOUBLE NOT NULL,
         finished_at DOUBLE,
+        output_summary VARCHAR(128),
+        output_json MEDIUMTEXT,
         device_id VARCHAR(255) NOT NULL DEFAULT '',
         status VARCHAR(64) NOT NULL DEFAULT '状态未知',
         INDEX dispatch_log_runs_task (task_id, started_at),
@@ -194,6 +196,13 @@ def init_mysql_schema(conn: "MySQLConnection") -> None:
     # 才能通过 SELECT ... FOR UPDATE 锁定一个确定存在的主键。
     for table, columns in MYSQL_TABLE_DEFINITIONS.items():
         conn.execute(f"CREATE TABLE IF NOT EXISTS `{table}` ({columns}) {_TABLE_OPTIONS}")
+    # 两列分别检查，部署中断后再次启动仍能补齐历史表结构。
+    for column, kind in (("output_summary", "VARCHAR(128)"), ("output_json", "MEDIUMTEXT")):
+        if conn.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "
+            f"AND table_name = 'dispatch_log_runs' AND column_name = '{column}'"
+        ).fetchone() is None:
+            conn.execute(f"ALTER TABLE dispatch_log_runs ADD COLUMN {column} {kind}")
     # 生产历史批次较多，总览只扫描有结束时间的最近一天，避免反复读取整张日志批次表。
     if conn.execute(
         "SELECT 1 FROM information_schema.statistics WHERE table_schema = DATABASE() "

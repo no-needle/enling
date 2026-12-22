@@ -178,6 +178,12 @@ export async function fetchQueueInfo(taskId) {
   return data
 }
 
+// 按执行批次精确读取，避免轮询改变当前查看的结果。
+export async function fetchRunOutput(taskId, runId) {
+  const { data } = await client().get(`/api/admin/dispatch-tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(runId)}/output`)
+  return data
+}
+
 export async function fetchDispatchRuns(taskId, params) {
   const { data } = await client().get(`/api/admin/dispatch-tasks/${encodeURIComponent(taskId)}/runs`, { params })
   return data

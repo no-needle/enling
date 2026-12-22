@@ -1368,6 +1368,20 @@ def admin_dispatch_detail(request: Request, task_id: str):
     return row
 
 
+@router.get("/dispatch-tasks/{task_id}/runs/{run_id}/output", dependencies=[Depends(require_perm("dispatch:read"))])
+def admin_run_output(request: Request, task_id: str, run_id: str, response: Response):
+    """仅点击输出时读取完整结果，分页刷新不重复传输商品资料。"""
+    db = _db(request)
+    with db.lock:
+        row = db.conn.execute(
+            "SELECT output_json FROM dispatch_log_runs WHERE task_id=? AND id=?", (task_id, run_id)
+        ).fetchone()
+    if not row or not row["output_json"]:
+        raise HTTPException(404, "该批次没有保存输出")
+    response.headers["Cache-Control"] = "no-store"
+    return json.loads(row["output_json"])
+
+
 @router.get("/dispatch-tasks/{task_id}/runs", dependencies=[Depends(require_perm("dispatch:read"))])
 def admin_dispatch_runs(
     request: Request, task_id: str, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),

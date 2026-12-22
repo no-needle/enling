@@ -705,6 +705,7 @@ def create_feishu_preparation(
 # 运行批次单独记录实际执行者，后续改绑不会改写历史执行设备。
 _DISPATCH_WITH_TIMING = f"""
     SELECT t.*, run.started_at AS started_at, run.finished_at AS finished_at,
+           run.output_summary, run.id AS output_run_id,
            COALESCE(route_account.login_device_ids_json, t.device_ids_json) AS route_ids_json,
            CASE WHEN t.status = '执行中' THEN t.consumer
                 WHEN t.status IN ('成功', '失败', '已跳过', '计划中', '等待重试') THEN COALESCE(run.device_id, '')
@@ -770,6 +771,8 @@ def _dispatch_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
         payload.setdefault("task_param", {key: value for key, value in source.items() if key != "task_id"})
     return {
         "task_id": d["task_id"],
+        "output_summary": d.get("output_summary"),
+        "output_run_id": d.get("output_run_id"),
         "device_id": did,
         "device_ids": devices,
         # 实际执行设备来自运行记录，不回填调度约束，重跑时仍可由其他设备领取。
@@ -1256,6 +1259,75 @@ def _reschedule_dispatch(conn, tid, body, latest, finished, retry_at, error="", 
     return out
 
 
+def _output_fields(value):
+    """飞书关联属性可能再次包含附件或账号对象，逐层过滤授权字段。"""
+    if isinstance(value, list):
+        return [_output_fields(item) for item in value]
+    if isinstance(value, dict):
+        hidden = ("token", "password", "secret", "cookie", "authorization", "密码", "令牌")
+        return {key: _output_fields(item) for key, item in value.items()
+                if key.lower() not in ("extra", "shop_info", "accounts", "login_id", "phone")
+                and not any(word in key.lower() for word in hidden)}
+    return value
+
+
+def _business_output(job, body, result, ok):
+    """流程执行成功与商品审核通过是两个独立结论。禁止把完整账号或浏览器报告当成输出。"""
+    if job == "feishu_prepare_product":
+        product = result.get("task_param")
+        if not ok:
+            return {"执行结果": "飞书查询失败"}
+        if not isinstance(product, dict):
+            return None
+        # 飞书附件的 extra 内嵌授权信息，仅展示文件名和大小。
+        fields = {key: product[key] for key in (
+            "记录id", "链接编号", "销售产品", "销售渠道", "销售店铺", "完整类目", "渠道类目", "品牌",
+            "链接长标题", "产品短标题", "运费模版", "属性模版名称", "规格模版名称", "上架属性",
+            "规格参数名", "规格模板_list", "上架状态", "商品ID",
+        ) if key in product}
+        for key in ("素材附件", "其他图片"):
+            if isinstance(product.get(key), list):
+                fields[key] = [{k: item.get(k) for k in ("name", "size")}
+                               for item in product[key] if isinstance(item, dict)]
+        return {"执行结果": "飞书查询成功", "查询结果": _output_fields(fields)}
+    if job not in ("doudian_publish", DOUDIAN_REVIEW_JOB):
+        return None
+    report = result.get("report")
+    report = report if isinstance(report, dict) else {}
+    receipt = result.get("pending_review") or body.get("pending_review")
+    receipt = receipt if isinstance(receipt, dict) else {}
+    progress = result.get("review_retry") or receipt.get("progress")
+    pid = report.get("商品ID") or receipt.get("product_id")
+    state = report.get("商品核验")
+    output = {}
+    if isinstance(progress, dict) and (result.get("review_retry") or result.get("pending_review")):
+        # 曾经在审不等于本轮仍在审，网络错误和列表同步延迟都要如实展示。
+        state = "审核中" if progress.get("seen_pending") and not (
+            progress.get("errors") or progress.get("missing")
+        ) else "待核验"
+        output["查询进度"] = {k: progress[k] for k in ("attempt", "errors", "missing", "seen_pending") if k in progress}
+    if state in ("详情可见", "审核通过"):
+        label = "上架成功"
+        if report.get("商品链接"):
+            output["商品链接"] = report["商品链接"]
+    elif state == "审核驳回":
+        label = state
+        output["审核原因"] = report.get("审核原因") or "请到抖店后台查看"
+    elif state in ("审核中", "待核验", "核验失败"):
+        label = state
+    else:
+        return None
+    if pid:
+        output["商品ID"] = str(pid)
+    if receipt:
+        output["查询参数"] = {k: receipt[k] for k in ("product_id", "record_id", "shop") if k in receipt}
+        product = receipt.get("product")
+        output["查询参数"]["link_no"] = body.get("link_no") or (
+            product.get("链接编号") if isinstance(product, dict) else None
+        )
+    return {"执行结果": label, **output}
+
+
 def ack_dispatch_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -1356,6 +1428,14 @@ def ack_dispatch_task(
                 out = get_dispatch_by_id(conn, tid)
                 conn.commit()
                 return out
+        # 通过租约和批次校验后再写，和本轮回报同事务提交。重排前也要保存本次查询。
+        if latest and not skipped and isinstance(result, dict):
+            output = _business_output(row["job"], body, result, ok)
+            if output:
+                conn.execute(
+                    "UPDATE dispatch_log_runs SET output_summary=?, output_json=? WHERE id=? AND task_id=?",
+                    (output["执行结果"], json.dumps(output, ensure_ascii=False), latest["id"], tid),
+                )
         if is_preparation and isinstance(result, dict):
             if not ok:
                 error = result.get("error") or error

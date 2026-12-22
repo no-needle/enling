@@ -64,7 +64,7 @@ async def dispatch_next(
             payload = dict(task.get("payload") or {})
             has_downstream = bool(payload.pop("_downstream_config", None))
             report_result = has_downstream or defer_review or task["job"] in {
-                "feishu_prepare_product", store.DOUDIAN_REVIEW_JOB,
+                "feishu_prepare_product", "doudian_publish", store.DOUDIAN_REVIEW_JOB,
             }
             if payload.get("prepared_upstream_task_id") and payload.get("task_param"):
                 # 已准备任务只交付完整业务参数，渠道引用由管理端保留。

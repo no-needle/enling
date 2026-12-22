@@ -305,6 +305,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
 def _migrate_dispatch_log_runs(conn: sqlite3.Connection) -> None:
     """补齐旧批次元数据，从尚存的网关事件恢复可识别的执行结果。"""
     columns = {row[1] for row in conn.execute("PRAGMA table_info(dispatch_log_runs)")}
+    # 老批次没有可靠的输出，保留空值，避免把当前任务参数当作历史结果。
+    for column in ("output_summary", "output_json"):
+        if column not in columns:
+            conn.execute(f"ALTER TABLE dispatch_log_runs ADD COLUMN {column} TEXT")
     if "status" in columns:
         return
     conn.execute("ALTER TABLE dispatch_log_runs ADD COLUMN finished_at REAL")

@@ -126,6 +126,13 @@
           <span v-else class="task-status" :data-status="row.status">{{ row.status }}</span>
         </template>
       </el-table-column>
+      <el-table-column label="执行输出" min-width="132">
+        <template #default="{ row }">
+          <el-button v-if="row.output_summary" link :type="outputTone(row.output_summary)"
+            @click.stop="openOutput(row.task_id, row.output_run_id)">{{ row.output_summary }} ↗</el-button>
+          <span v-else class="muted">—</span>
+        </template>
+      </el-table-column>
       <el-table-column label="最近一次执行" min-width="215">
         <template #default="{ row }">
           <template v-if="row.started_at != null">
@@ -243,7 +250,14 @@
           <template #default="{ row }">{{ formatRunDuration(row.duration_sec) }}</template>
         </el-table-column>
         <el-table-column prop="device_id" label="执行设备" min-width="90" />
-        <el-table-column prop="status" label="结果" min-width="90" />
+        <el-table-column prop="status" label="任务状态" min-width="90" />
+        <el-table-column label="执行输出" min-width="132">
+          <template #default="{ row }">
+            <el-button v-if="row.output_summary" link :type="outputTone(row.output_summary)"
+              @click.stop="openOutput(runsTaskId, row.id)">{{ row.output_summary }} ↗</el-button>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
         <el-table-column v-if="canReadTaskLogs" label="操作" width="102">
           <template #default="{ row }">
             <el-button link type="primary" @click="openTaskLog(row)">查看日志</el-button>
@@ -256,6 +270,23 @@
       <template #footer>
         <el-button v-if="canReadTaskLogs && !taskRunTotal && !loadingTaskRuns" @click="openTaskLog(null)">查看旧日志</el-button>
         <el-button :loading="loadingTaskRuns" @click="readTaskRuns()">刷新记录</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="showOutput" title="执行输出" width="min(760px, 94vw)" append-to-body destroy-on-close>
+      <div v-loading="outputLoading" style="min-height: 90px">
+        <template v-if="outputData">
+          <div class="detail-summary">
+            <el-tag :type="outputTone(outputData.执行结果)">{{ outputData.执行结果 }}</el-tag>
+            <span class="muted">批次 {{ outputRun }}</span>
+            <el-link v-if="productUrl" :href="productUrl" target="_blank" rel="noopener noreferrer" type="primary">打开商品 ↗</el-link>
+          </div>
+          <pre class="json-content" tabindex="0">{{ outputText }}</pre>
+        </template>
+      </div>
+      <template #footer>
+        <el-button @click="showOutput = false">关闭</el-button>
+        <el-button type="primary" :disabled="!outputData" @click="copyText(outputText, '已复制执行输出')">复制输出</el-button>
       </template>
     </el-dialog>
 
@@ -530,6 +561,7 @@ import {
   fetchQueueInfo,
   fetchDispatchLog,
   fetchDispatchRuns,
+  fetchRunOutput,
   listApps,
   listDevices,
   listShops,
@@ -578,6 +610,41 @@ function formatRunDuration(value) {
   const hours = Math.floor(seconds / 3600)
   const minutes = Math.floor(seconds / 60) % 60
   return `${hours ? `${hours} 小时 ` : ''}${minutes} 分 ${seconds % 60} 秒`
+}
+
+const showOutput = ref(false)
+const outputLoading = ref(false)
+const outputData = ref(null)
+const outputRun = ref('')
+const outputText = computed(() => JSON.stringify(outputData.value, null, 2))
+// 只将抖店买家页显示为可点击链接，其他返回值按纯文本处理。
+const productUrl = computed(() => {
+  const link = outputData.value?.商品链接
+  return typeof link === 'string' && link.startsWith('https://haohuo.jinritemai.com/') ? link : ''
+})
+function outputTone(label) {
+  if (['上架成功', '飞书查询成功'].includes(label)) return 'success'
+  if (['审核驳回', '核验失败', '飞书查询失败'].includes(label)) return 'danger'
+  return 'primary'
+}
+
+let outputRequest = 0
+async function openOutput(taskId, runId) {
+  // 快速切换两次查询时，旧请求不能覆盖新选择的批次。
+  const request = ++outputRequest
+  outputRun.value = runId
+  outputData.value = null
+  showOutput.value = outputLoading.value = true
+  try {
+    const result = await fetchRunOutput(taskId, runId)
+    if (request === outputRequest) outputData.value = result
+  } catch (error) {
+    if (request !== outputRequest || !showOutput.value) return
+    showOutput.value = false
+    ElMessage.error(error?.response?.data?.detail || '读取执行输出失败')
+  } finally {
+    if (request === outputRequest) outputLoading.value = false
+  }
 }
 
 async function openTaskRuns(row) {

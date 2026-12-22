@@ -85,6 +85,9 @@ function slimRow(row) {
     job: row.job,
     device_id: row.device_id || '',
     executed_device_id: row.executed_device_id || '',
+    // 缓存只保留输出入口，商品明细始终由当前账号按权限获取。
+    output_summary: row.output_summary || null,
+    output_run_id: row.output_run_id || null,
     device_ids: Array.isArray(row.device_ids) ? row.device_ids : [],
     priority: row.priority,
     schedule_type: row.schedule_type,

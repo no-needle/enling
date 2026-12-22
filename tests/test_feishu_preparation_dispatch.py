@@ -165,8 +165,15 @@ def test_doudian_review_follows_actual_worker_and_reuses_one_task(hub):
     })
     assert response.status_code == 200, response.text
     prepare = _take(client, "box-a").json()
-    product = {"记录id": "rec-test", "链接编号": "link-test"}
+    product = {"记录id": "rec-test", "链接编号": "link-test",
+               "上架属性": {"图片": [{"attachmentToken": "private-example", "name": "素材.jpg"}]}}
     _ack(client, prepare, ok=True, result={"task_param": product})
+    def output(task):
+        # 输出按任务和批次共同定位，防止再次查询覆盖此前的审核中记录。
+        return client.get(f"{ENDPOINT}/{task['task_id']}/runs/{task['run_id']}/output").json()
+
+    assert output(prepare)["查询结果"]["链接编号"] == "link-test"
+    assert output(prepare)["查询结果"]["上架属性"]["图片"] == [{"name": "素材.jpg"}]
     publish = _take(client, "box-b").json()
     assert publish["defer_doudian_review"] and publish["report_result"]
     receipt = {
@@ -177,6 +184,7 @@ def test_doudian_review_follows_actual_worker_and_reuses_one_task(hub):
     submitted = _ack(client, publish, ok=True, result={"pending_review": receipt})
     assert submitted["status"] == "成功"
     child_id = submitted["payload"]["downstream_task_id"]
+    assert output(publish)["查询参数"]["product_id"] == "123"
     duplicate = _ack(client, publish, ok=True, result={"pending_review": receipt})
     assert duplicate["payload"]["downstream_task_id"] == child_id
     child = client.get(f"{ENDPOINT}/{child_id}").json()
@@ -211,8 +219,31 @@ def test_doudian_review_follows_actual_worker_and_reuses_one_task(hub):
     assert again["payload"]["review_retry"] == retry
     assert again["payload"]["pending_review"] == receipt
     assert _ack(client, check, ok=True, result={})["status"] == "执行中"
-    assert _ack(client, again, ok=True, result={})["status"] == "成功"
+    rejected = {"report": {"商品核验": "审核驳回", "审核原因": "类目错误", "商品ID": "123"}}
+    assert _ack(client, again, ok=True, result=rejected)["status"] == "成功"
+    assert output(again)["执行结果"] == "审核驳回"
+    assert output(again)["审核原因"] == "类目错误"
+    assert output(check)["执行结果"] == "审核中"
+    assert client.get(f"{ENDPOINT}/{child_id}").json()["output_summary"] == "审核驳回"
+    assert client.get(f"{ENDPOINT}/{child_id}/runs/{publish['run_id']}/output").status_code == 404
     assert len(client.get(ENDPOINT).json()["items"]) == 4
+
+
+@pytest.mark.parametrize(("job", "state"), [
+    ("doudian_publish", "详情可见"), ("doudian_publish_check", "审核通过"),
+])
+def test_published_output_keeps_exact_link(hub, job, state):
+    # 长商品 ID 需要按字符串原样返回，输出也不能复制无关的浏览器上下文。
+    client, _ = hub
+    client.post(ENDPOINT, json={"job": job})
+    claim = _take(client, "box-a").json()
+    pid = "3860000000000000001"
+    url = f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={pid}"
+    report = {"商品核验": state, "商品ID": pid, "商品链接": url, "cookie": "private-example"}
+    done = _ack(client, claim, ok=True, result={"report": report})
+    assert done["output_summary"] == "上架成功"
+    path = f"{ENDPOINT}/{claim['task_id']}/runs/{claim['run_id']}/output"
+    assert client.get(path).json() == {"执行结果": "上架成功", "商品ID": pid, "商品链接": url}
 
 
 @pytest.mark.parametrize(("ok", "skipped", "result", "status"), [

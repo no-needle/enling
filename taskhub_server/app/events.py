@@ -43,7 +43,7 @@ _REDIS_TYPES = _TASK_CHANGE_TYPES | {"task_batch", "task_resync", "queue_changed
 _WS_TASK_FIELDS = (
     "task_id", "status", "job", "device_id", "device_ids", "executed_device_id", "assign_device", "consumer", "priority",
     "schedule_type", "schedule_expr", "next_run_at", "expires_at",
-    "started_at", "finished_at", "duration_sec", "created_at", "updated_at",
+    "started_at", "finished_at", "duration_sec", "created_at", "updated_at", "output_summary", "output_run_id",
 )
 
 

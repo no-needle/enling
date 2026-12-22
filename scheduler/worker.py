@@ -423,6 +423,11 @@ def process_one_dispatch(
             if raw.get("defer_doudian_review") and job == "doudian_publish" and not skipped:
                 # 网关只需要审核交接信息，不上传整份素材、表单和运行日志。
                 ack_result = {"pending_review": result_dict["pending_review"]} if result_dict.get("pending_review") else {}
+                # 直接上架没有下游回执，仍要保留买家可见的链接。只发送业务结果字段。
+                if isinstance(report, dict):
+                    ack_result["report"] = {key: report[key] for key in (
+                        "商品核验", "商品ID", "商品链接", "审核原因"
+                    ) if key in report}
             else:
                 ack_result = result
             ack = hub.ack_dispatch_task(

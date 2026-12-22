@@ -107,7 +107,7 @@ def list_runs(conn, task_id, limit, offset):
     total = conn.execute("SELECT COUNT(*) FROM dispatch_log_runs WHERE task_id=?", (task_id,)).fetchone()[0]
     rows = conn.execute(
         # 未完成的批次没有实际耗时。MAX 避免系统时钟校正造成负值。
-        "SELECT id, started_at, finished_at, status, device_id, "
+        "SELECT id, started_at, finished_at, status, device_id, output_summary, "
         "MAX(0, finished_at - started_at) AS duration_sec, "
         "EXISTS (SELECT 1 FROM dispatch_log_entries WHERE run_id=r.id AND created_at>=?) AS has_logs "
         f"FROM dispatch_log_runs r WHERE task_id=? ORDER BY {LATEST_RUN_ORDER} LIMIT ? OFFSET ?",
