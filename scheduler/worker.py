@@ -23,6 +23,9 @@ import sqlite3
 # time：取任务失败后短暂退避。
 import time
 
+# urlsplit 用于检查备用网关只包含 HTTPS 站点地址，避免向错误路径发送令牌。
+from urllib.parse import urlsplit
+
 # typing：摘要。
 from typing import Any
 
@@ -42,6 +45,7 @@ from common.taskhub.lease import (
     activate_lease,
     decide_renew,
     renew_interval_seconds,
+    renew_failure_is_network,
     reset_lease,
 )
 
@@ -78,12 +82,72 @@ def _job_ok(result: Any) -> bool:
     return bool(result.get("ok", True))
 
 
+class _WorkerGateway(TaskHubClient):
+    """只对调度请求切换线路。两条线路必须指向同一服务，业务提交不参与重试。"""
+
+    def __init__(self, fallback, **kwargs):
+        super().__init__(**kwargs)
+        # 两个客户端各自固定地址，避免心跳、领单和续租线程互相改写目标。
+        self._backup = TaskHubClient(base_url=fallback, token=self.token)
+        self._next_backup = False
+
+    def _call(self, method, path, **kwargs):
+        primary = super()._call
+        backup = self._backup._call
+        if path == "/dispatch/next":
+            # 长轮询超时可能已产生租约。交给调度主循环退避，下轮换线路，成功后恢复首选。
+            try:
+                result = (backup if self._next_backup else primary)(method, path, **kwargs)
+            except TaskHubError as exc:
+                self._next_backup = not self._next_backup and renew_failure_is_network(exc)
+                raise
+            self._next_backup = False
+            return result
+
+        if path not in ("/dispatch/renew", "/dispatch/ack", "/api/heartbeat/device", "/api/heartbeat/rpa"):
+            return primary(method, path, **kwargs)
+        # 短请求限制单次等待，保留原 run_id。心跳本身定期发送，只补一次避免阻塞下一轮。
+        heartbeat = path.startswith("/api/heartbeat/")
+        kwargs["timeout"] = min(kwargs.get("timeout") or self.default_timeout, 4 if heartbeat else 8)
+        delays = (2,) if heartbeat else (2, 5, 10)
+        for index in range(len(delays) + 1):
+            try:
+                return (backup if index % 2 else primary)(method, path, **kwargs)
+            except TaskHubError as exc:
+                if index == len(delays) or not renew_failure_is_network(exc):
+                    raise
+                get_logger("scheduler").warning("步骤:网关 %s 网络异常，%s 秒后切换线路", path, delays[index])
+                time.sleep(delays[index])
+
+    def _call_with_retry(self, method, path, *, body=None, attempts=3):
+        # 回报已在上层按线路重试，避免与公共客户端的三次重试相乘。
+        if path == "/dispatch/ack":
+            return self._call(method, path, body=body)
+        return super()._call_with_retry(method, path, body=body, attempts=attempts)
+
+
+def _worker_gateway(**kwargs):
+    fallback = os.getenv("TASKHUB_FALLBACK_URL", "").strip().rstrip("/")
+    if not fallback:
+        return TaskHubClient(**kwargs)
+    url = urlsplit(fallback)
+    if url.scheme != "https" or not url.hostname or url.username is not None or url.path or url.query or url.fragment:
+        raise TaskHubError("TASKHUB_FALLBACK_URL 必须是 HTTPS 站点根地址")
+    return _WorkerGateway(fallback, **kwargs)
+
+
 def _execute_job_child(pipe, job, payload, gateway, task_id, run_id, log_path, packages=()):
     """子进程运行应用，提交前仍直接向网关检查本轮租约。"""
-    hub = TaskHubClient(**gateway)
+    hub = _worker_gateway(**gateway)
 
     def check_lease():
-        result = hub.renew_dispatch_lease(task_id, run_id)
+        try:
+            result = hub.renew_dispatch_lease(task_id, run_id)
+        except TaskHubError as exc:
+            # 未确认租约时禁止继续提交或把网络异常写成商品资料错误。
+            if renew_failure_is_network(exc):
+                raise LeaseLost("网关网络异常，无法确认租约，停止写入，请先核对原商品") from exc
+            raise
         if not result or not result.get("renewed"):
             raise LeaseLost("任务租约已撤销")
 
@@ -413,7 +477,7 @@ def run_worker(
     # 挂控制台+文件日志，避免「看起来没输出」
     ensure_run_log("scheduler")
     log = get_logger("scheduler")
-    client = hub or TaskHubClient()
+    client = hub or _worker_gateway()
     update_agent = UpdateAgent(client, did)
     if update_agent.key:
         # 维护期间需要及时回报预检和重启结果。
