@@ -332,7 +332,7 @@ def test_force_republish_saves_new_product_instead_of_rechecking_old_one(submitt
     auto.publish_product.assert_called_once()
 
 
-@pytest.mark.parametrize("outcome", ["直接通过", "审核后通过", "审核驳回", "查询异常"])
+@pytest.mark.parametrize("outcome", ["直接通过", "审核后通过", "审核驳回", "查询异常", "原商品缺失"])
 def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, monkeypatch, outcome):
     # 通过真实注册入口执行上下游，浏览器、飞书和数据库均为离线替身。
     from apps import run_job
@@ -378,6 +378,19 @@ def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, mo
                 shop_body, {"code": 0, "data": [rejected] if outcome == "审核驳回" else []},
                 {"code": 0, "data": [passed]},
             ]
+        if outcome == "原商品缺失":
+            # 模拟旧任务已经空转多轮，本轮应直接结束并保留防重复提交的原回执。
+            query["review_retry"]["missing"] = 61
+            merchant.get.return_value.json.side_effect = [
+                {"code": 1000004}, {"code": 0, "data": []}, {"code": 0, "data": []},
+                {"code": 200, "st": 200, "errno": 0, "msg": "商品不存在或已彻底删除"},
+            ]
+            result = run_job("doudian_publish_check", query)
+            assert not result["ok"] and "review_retry" not in result
+            assert loader.update_publish_status.call_args.kwargs["status"] == "数据异常"
+            assert auto._receipt_matches(auto._pending_receipt_path(loader, "recTest", "测试店"), "123")
+            auto.write_one_published_to_db.assert_not_called()
+            return
         auto._buyer_detail_state.reset_mock()
         result = run_job("doudian_publish_check", query)
         auto.DoudianPublishBrowser.assert_not_called()
@@ -413,7 +426,7 @@ def test_dispatch_review_only_after_unconfirmed_submission(submitted_product, mo
         assert not auto._pending_receipt_path(loader, "recTest", "测试店").exists()
 
 
-@pytest.mark.parametrize("case", ["审核中", "店铺不符", "列表无记录", "审核时间为空"])
+@pytest.mark.parametrize("case", ["审核中", "店铺不符", "列表无记录", "审核时间为空", "商品不存在", "详情异常"])
 def test_review_http_only(monkeypatch, case):
     # 复用真实分页逻辑，审核中命中立即结束，不能因为其他列表为空就发布成功。
     client = MagicMock()
@@ -427,12 +440,21 @@ def test_review_http_only(monkeypatch, case):
         {"code": 0, "data": [pending] if case == "审核中" else []},
         {"code": 0, "data": []},
         {"code": 0, "data": [dict(pending, publish_status=1)] if case == "审核时间为空" else []},
+        {"code": 200, "msg": "商品不存在或已彻底删除" if case == "商品不存在" else "服务异常"}
+        if case in ("商品不存在", "详情异常") else {"code": 0, "data": {"product_id": pid}},
     ]
     report = {"商品ID": pid, "block": []}
     retry = auto._review_once(None, report, None, {"attempt": 65, "missing": 3}, review_shop="测试店")
     auto._buyer_detail_state.assert_not_called()
+    if case == "商品不存在":
+        client.get.assert_called_with("/product/tproduct/previewDetail", params={"product_id": pid})
+        assert retry is None and report["商品核验"] == "核验失败"
+        assert "商品不存在或已彻底删除" in report["block"][0]
+        return
     assert retry and not report["block"] and report["商品核验"] == "审核中"
-    if case == "店铺不符":
+    if case == "详情异常":
+        assert retry["errors"] == 1 and retry["missing"] == 0
+    elif case == "店铺不符":
         assert retry["errors"] == 1 and client.get.call_count == 1
     elif case == "审核中":
         assert retry["seen_pending"] and report["商品核验"] == "审核中"

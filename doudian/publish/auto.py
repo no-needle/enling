@@ -78,6 +78,7 @@ from .feishu.load import (
     build_task_params_from_queue_task,
     get_text,
 )
+from .product import ProductApiError, ProductPublisher
 from .feishu.product import (
     DEFAULT_FOLDERS, build_skus_from_product, list_images, list_unsupported_images,
     load_freight_config, normalize_asset_name,
@@ -526,6 +527,20 @@ def _review_once(context, report, seller_page, previous, *, review_shop=None):
                     report["商品核验"] = "审核通过"
                     return None
                 missing += 1
+                # 发布列表可能延迟同步。连续三轮都找不到记录后，才按原商品 ID 查商家详情。
+                # 详情可读不能证明审核通过，只有明确的业务错误才停止复查，保留回执防止重复发布。
+                if missing >= 3 and not passed:
+                    try:
+                        ProductPublisher(client).preview_detail(pid)
+                    except ProductApiError as exc:
+                        if (str(exc.body.get("code")) != "200"
+                                or exc.body.get("msg") != "商品不存在或已彻底删除"):
+                            raise
+                        report["商品核验"] = "核验失败"
+                        report.setdefault("block", []).append(
+                            f"{_REVIEW_NOTE}。抖店返回商品不存在或已彻底删除，请在原店铺核对商品 {pid}"
+                        )
+                        return None
                 reason = "发布记录未确认审核结果，请在抖店后台核对原商品"
             elif detail != "商品已失效":
                 # 买家页超时、响应不完整或商品不匹配，都不能证明旧商品已经失效。
