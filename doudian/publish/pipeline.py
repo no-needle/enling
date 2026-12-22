@@ -1083,6 +1083,7 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
 
     # 飞书模板与最终推荐类目可能不同。先处理全部同名项和显式 ID，再单向补缺，
     # 防止“材质”覆盖“面料材质”，也不把包装材质、面层材质等近似名称混用。
+    prefilled = schema_prefilled_properties(schema_body)
     for pid, definition in by_id.items():
         if not definition.get("required") or pid in result:
             continue
@@ -1100,6 +1101,35 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
                 if filled:
                     result[pid] = filled
                     continue
+        # 必填校验早于提交前的选填补全。仅接受最终表单中能核实的整组预填，
+        # 避免把过期选项降级为自定义值，或将度量属性误作普通文本。
+        rows = prefilled.get(pid)
+        if rows and definition["label"] not in _COSMETIC_LABELS:
+            options = definition["options"]
+            if options and all(any(
+                opt["value_name"].strip() == row["value_name"]
+                and opt["value_id"] not in ("", "0", "None")
+                and row["value_id"] in ("", "0", opt["value_id"])
+                for opt in options
+            ) for row in rows) and not any(row.get("measure_info") for row in rows):
+                result[pid] = resolve_values(definition, [(r["value_name"], r["value_id"]) for r in rows])
+                continue
+            if not options and definition["ui_type"] == "text" and all(
+                not row.get("measure_info") and row["value_id"] in ("", "0") for row in rows
+            ):
+                result[pid] = rows
+                continue
+        # 这款纱布护脐带已由业务确认四季通用。只补缺，选项编号仍从本店当前类目读取。
+        if (definition["label"] == "适用季节"
+                and product.get("销售产品") == "婴儿护脐带"
+                and product.get("规格模版名称") == "婴儿护脐带_抖音_规格_20261014049"
+                and str((schema_body["data"].get("context") or {}).get("category_id")) == "1000009587"):
+            season_ids = [opt["value_id"] for opt in definition["options"]
+                          if opt["value_name"].strip() == "四季通用" and opt["value_id"].isdecimal()
+                          and int(opt["value_id"]) > 0]
+            if len(season_ids) == 1:
+                result[pid] = resolve_values(definition, [("四季通用", season_ids[0])])
+                continue
         errors.append(f"必填属性「{definition['label']}」缺少可提交的值")
     return result, errors
 

@@ -446,6 +446,48 @@ def test_required_color_group_cannot_be_replaced(source, key):
         pipeline._check_category_specs({"data": {"model": {"spec_detail": spec}}}, "颜色分类", ["一盒"], {})
 
 
+@pytest.mark.parametrize("whole", [True, False])
+def test_required_season_prefill_before_validation(whole):
+    """两种预填结构都要在必填检查前取值，不能覆盖飞书或接受已过期的选项。"""
+    spring = {"value_name": "春", "value_id": "64321"}
+    winter = {"value_name": "冬", "value_id": "64531"}
+    season = {"id": "1343", "label": "适用季节", "required": True, "additions": {"ui_type": "multi_select"},
+              "options": [spring, winter]}
+    props = {"items": [season]}
+    schema = {"data": {"model": {"category_properties": props}}}
+    rows = [dict(spring)]
+    if whole:
+        props["value"] = {"1343": rows}
+    else:
+        season["value"] = rows
+    result, errors = pipeline._resolve_publish_properties(schema, {"上架属性": {"适用季节": ""}})
+    assert not errors and result["1343"][0]["value_id"] == "64321"
+    result, errors = pipeline._resolve_publish_properties(schema, {"上架属性": {"适用季节": "冬"}})
+    assert not errors and result["1343"][0]["value_id"] == "64531"
+    rows[0]["value_id"] = "999"
+    assert pipeline._resolve_publish_properties(schema, {})[1]
+    rows.clear()
+    assert pipeline._resolve_publish_properties(schema, {})[1]
+
+
+def test_band_season_only_when_missing():
+    """业务确认的季节只用于该商品，平台预填和飞书明确选择均优先。"""
+    season = {"id": "1343", "label": "适用季节", "required": True,
+              "additions": {"ui_type": "multi_select", "diy_type": 1},
+              "options": [{"value_name": "春", "value_id": "1"}, {"value_name": "四季通用", "value_id": "2"}]}
+    schema = {"data": {"context": {"category_id": "1000009587"},
+                       "model": {"category_properties": {"items": [season]}}}}
+    product = {"销售产品": "婴儿护脐带", "规格模版名称": "婴儿护脐带_抖音_规格_20261014049"}
+    props, errors = pipeline._resolve_publish_properties(schema, product)
+    assert not errors and props["1343"][0]["value_id"] == "2"
+    assert pipeline._resolve_publish_properties(schema, dict(product, 销售产品="其他商品"))[1]
+    season["value"] = [season["options"][0]]
+    assert pipeline._resolve_publish_properties(schema, product)[0]["1343"][0]["value_name"] == "春"
+    season["value"] = []
+    season["options"].pop()
+    assert pipeline._resolve_publish_properties(schema, product)[1]
+
+
 def test_required_color_property_and_other_spec_names_are_preserved():
     color = {"id": "10", "label": "颜色", "required": True,
              "options": [{"value_id": "7", "value_name": "白色"}]}
