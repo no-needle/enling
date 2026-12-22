@@ -38,7 +38,7 @@ import json
 import re
 
 # dataclass 将预检确定的规格类型和各值的提交字段一起交给组包阶段，避免传图后再猜一次。
-from dataclasses import dataclass
+from dataclasses import dataclass, replace  # replace 为不可变规格方案附加共用尺码。
 
 # unquote：影刀 URL 里 a_bogus 常被百分号编码。
 from urllib.parse import unquote
@@ -92,6 +92,7 @@ from .feishu.product import (
     validate_main_image_aspects,
 )
 from .product import (
+    TOP_LEVEL_CONTEXT_KEYS,
     ProductApiError,
     ProductPublisher,
     build_pic_value,
@@ -602,6 +603,7 @@ class _SpecPlan:
     measure_group_id: str | None = None
     custom_group: bool = False
     include_default: bool = True
+    shared_size: "_SpecPlan | None" = None
 
 
 def _standard_spec_options(nodes, cp_id, parent=""):
@@ -724,12 +726,24 @@ def _check_category_specs(body, name, values, images) -> _SpecPlan:
         # 可用性、标准值和自定义权限，避免沿用切换前的编号或改写 SKU 名称。
         if name not in groups and "套餐类型" in groups and values and all(_PACKAGE_COUNT.search(v) for v in values):
             name = "套餐类型"
+    # 影刀尺码模板的 selected_size 只有均码。只对同款护脐带的包装组合补第二维，
+    # 不把模板编号当销售属性编号，也不把同类目的儿童肚兜或显式尺码改为均码。
+    category = (body["data"].get("context") or {}).get("category_id") or _category_leaf(
+        ((body["data"].get("model") or {}).get("goods_category") or {}).get("value") or {}
+    )
+    shared_size = None
+    if (str(category) == "1000009587" and name in _COLOR_LABELS and values
+            and all(re.fullmatch(r"纱布护脐带1盒(?:\+(?:防水贴|碘伏棉签)[1-9]\d*盒)*", v) for v in values)
+            and len(groups.get("尺码大小", [])) == 1 and groups["尺码大小"][0].get("required")):
+        shared_size = _resolve_spec_values(groups["尺码大小"][0], ["均码"])
     for group in [field, *items, *(field.get("value") or [])]:
         if not isinstance(group, dict) or not group.get("required"):
             continue
         label = str((group.get("additions") or {}).get("name") or group.get("label") or group.get("name") or "").strip()
         if label in _COLOR_LABELS and (label != name or label not in groups):
             raise ValueError(f"当前类目必填销售规格「{label}」，请在抖店选择标准颜色值")
+        if shared_size and label == shared_size.name:
+            continue
         if group is not field and label and label != name:
             raise ValueError(f"当前类目必填销售规格「{label}」，请核对飞书规格模板")
     if name in groups:
@@ -766,7 +780,7 @@ def _check_category_specs(body, name, values, images) -> _SpecPlan:
         missing = [value for value in values if value not in images]
         if missing:
             raise ValueError("当前类目要求补齐规格图：" + "、".join(missing))
-    return plan
+    return replace(plan, shared_size=shared_size) if shared_size else plan
 
 
 def _check_category_schema(body: dict[str, Any], leaf_id: Any, appeal: bool) -> None:
@@ -1148,12 +1162,77 @@ def _resolve_detail_prettify_uri(
     return None
 
 
+def _create_band_template(pub, execute_js, context, out_dir, skus, detail_urls):
+    """按护脐带抓包创建本次发布专用的尺码推荐表，模板与图片均属于当前店铺。"""
+    import base64  # 解码浏览器 Canvas 返回的 JPEG，交给现有素材上传接口。
+    from decimal import Decimal  # 最低售价在模板上下文中按分传递，避免浮点截断。
+    from common.taskhub.lease import ensure_lease  # 领单失效后不能继续创建店铺资源。
+
+    if execute_js is None:
+        raise ValueError("生成护脐带尺码图需要当前抖店发布页，请连接自动化浏览器")
+    ensure_lease()
+    # 只复用该款抓包的推荐数据。图片和两份 JSON 共用同一行，避免图文不一致。
+    specs = {"身高(cm)": "50", "体重(斤)": "4"}
+    front = dict(title="尺码推荐", desc="", tempName="", headerName="尺码",
+                 configTable=[{"size": "均码", "specMap": specs}], selectedSpecs=list(specs),
+                 specOptions=list(specs), selectedSize=["均码"], selectedSizeSpecValMap={})
+    data = dict(title="尺码推荐", sub_title="", selected_size=["均码"], selected_specs=list(specs),
+                config={"均码": specs}, selected_size_spec_val_map={})
+    # 在内存中绘制，无须打开新页面，也不复用抓包中的素材地址。
+    chart = execute_js("""() => {
+        const table = """ + json.dumps(front, ensure_ascii=False) + """;
+        const c = document.createElement('canvas');
+        c.width = 1125; c.height = 396;
+        const g = c.getContext('2d');
+        g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+        g.fillStyle = '#eef2f6'; g.fillRect(24, 130, 1077, 110);
+        g.textAlign = 'center'; g.fillStyle = '#182332';
+        g.font = 'bold 44px sans-serif'; g.fillText(table.title, 562, 83);
+        g.font = '36px sans-serif';
+        const row = table.configTable[0];
+        [table.headerName, ...table.selectedSpecs].forEach((name, i) => {
+            g.fillText(name, 204 + i * 359, 198);
+            g.fillText(i ? row.specMap[name] : row.size, 204 + i * 359, 322);
+        });
+        return c.toDataURL('image/jpeg', 0.95).split(',')[1];
+    }""")
+    path = out_dir / "size_recommend.jpg"
+    path.write_bytes(base64.b64decode(chart, validate=True))
+    url, = _upload_paths(pub, [path], "尺码推荐图")
+    ctx = {k: context[k] for k in TOP_LEVEL_CONTEXT_KEYS
+           if k in context and k not in ("token", "n_token", "version", "operation_list")}
+    feature = dict(ctx.get("feature") or {})
+    feature.update(description_imgs=json.dumps(detail_urls[:1]), more_materials="[]",
+                   min_sku_price=str(int(min(Decimal(str(s["price"])) for s in skus) * 100)))
+    ctx.update(operation_type="normal", category_id="1000009587", feature=feature)
+    payload = dict(template_name="", template_type="size_info", is_shareable=False, is_commit=False,
+                   category_id=ctx["category_id"], context=ctx, image=dict(url=url, width=1125, height=396),
+                   component_front_data=json.dumps(front, ensure_ascii=False),
+                   component_data=json.dumps(data, ensure_ascii=False), **pub._common_body_fields())
+    ensure_lease()
+    result = signed_json_post(execute_js, "/product/tproduct/addTemplate", payload,
+                              query_params_without_sign(pub.client))
+    tid = str((result.get("data") or {}).get("template_id") or "")
+    if not tid.isdecimal() or int(tid) <= 0:
+        raise ValueError("抖店未返回有效尺码模板编号")
+    return tid
+
+
 def _build_publish_specs(plan: _SpecPlan, skus, images):
     """先按飞书原名绑定规格图，再按最终表单填入标准选项、计量值或自由组。"""
     groups, value_ids = build_spec_detail(
         spec_name=plan.name, values=[str(sku["name"]) for sku in skus], value_images=images,
     )
     group, default = groups
+    if plan.shared_size:
+        # 两个真实规格组取代默认占位。临时 ID 在整个表单内唯一，每个套餐引用同一尺码。
+        base = int(group["id"])
+        for index, value in enumerate(group["spec_values"], 1):
+            value_ids[index - 1] = value["id"] = str(base + index)
+        size_id = str(base + len(value_ids) + 2)
+        size_group = {"id": str(base + len(value_ids) + 1), "name": plan.shared_size.name,
+                      "cp_id": plan.shared_size.cp_id,
+                      "spec_values": [{"id": size_id, "name": "均码", **plan.shared_size.values[0]}]}
     if plan.cp_id is not None:
         # 平台的属性编号和 SKU 引用的临时编号分属不同字段。
         group["cp_id"] = plan.cp_id
@@ -1173,6 +1252,8 @@ def _build_publish_specs(plan: _SpecPlan, skus, images):
             default["spec_values"][0]["id"] = str(base + len(value_ids) + 2)
     elif plan.cp_id is not None:
         default["invalid"] = True
+    if plan.shared_size:
+        return [group, size_group], [[value_id, size_id] for value_id in value_ids]
     return (groups if plan.include_default else [group]), value_ids
 
 
@@ -1188,7 +1269,7 @@ def _build_publish_sku_rows(skus, value_ids, spec_urls):
         rows.extend(build_sku_detail(
             price=price,
             stock=int(sku.get("stock") or 0),
-            spec_detail_ids=[value_id],
+            spec_detail_ids=value_id if isinstance(value_id, list) else [value_id],
             sku_pic=[url] if url else None,
             extra={"code": sku["code"]} if sku.get("code") else None,
         ))
@@ -2048,11 +2129,10 @@ def publish_product(
     }
     # 飞书已给结构化尺码：直接写入 model，不再调 AI
     if size_info_already_filled(product):
-        if product.get("size_info_template_id") or product.get("尺码模板ID"):
-            model_extra["size_info_template_id"] = str(
-                product.get("size_info_template_id")
-                or product.get("尺码模板ID")
-            )
+        # 与 size_info_already_filled 接受的两种飞书字段拼写保持一致。
+        existing_id = product.get("size_info_template_id") or product.get("尺码模板ID") or product.get("尺码模版ID")
+        if existing_id:
+            model_extra["size_info_template_id"] = str(existing_id)
         if isinstance(product.get("size_info"), dict):
             model_extra["size_info"] = product["size_info"]
 
@@ -2168,6 +2248,28 @@ def publish_product(
                 )
                 dump_report(report, out_dir)
                 return report
+
+    # 模板列表可能为空。显式模板和素材图析优先，预演不创建资源；正式提交只创建一次。
+    if spec_plan.shared_size and not size_img and not size_info_already_filled(product):
+        from common.taskhub.lease import LeaseLost  # 取消任务时交回调度层，不回写商品异常。
+
+        if not do_submit:
+            report["warn"].append("正式提交时将创建护脐带均码推荐表，预演不创建模板")
+        else:
+            try:
+                tid = _create_band_template(pub, execute_js, schema_ctx, out_dir, skus,
+                                            uploaded.get("description") or [])
+            except LeaseLost:
+                raise
+            except (ValueError, RuntimeError, ProductApiError) as exc:
+                # 浏览器异常可能携带完整请求地址，不能把会话参数写进飞书备注。
+                reason = str(exc).split("url=")[0].split("?")[0][:180]
+                report["block"].append(f"护脐带尺码模板创建失败: {reason}")
+                dump_report(report, out_dir)
+                return report
+            model["size_info_template_id"] = {"value": tid}
+            report["model_keys"] = sorted(model)
+            report["ok"].append("已关联当前店铺的护脐带均码推荐表")
 
     model_path = out_dir / "publish_model_yingdao.json"
     model_path.write_text(

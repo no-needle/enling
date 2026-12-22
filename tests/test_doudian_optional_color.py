@@ -43,6 +43,59 @@ def test_publish_images_in_order_without_interval(tmp_path, monkeypatch):
     sleep.assert_not_called()
 
 
+def test_belly_band_shared_size():
+    """护脐带只有包装组合不同，五个 SKU 应引用同一个均码且保留各自的图和编码。"""
+    names = ["纱布护脐带1盒" + suffix for suffix in
+             ("", "+碘伏棉签1盒", "+防水贴1盒", "+防水贴1盒+碘伏棉签1盒", "+防水贴2盒")]
+    images = {name: f"https://example.com/{i}.jpg" for i, name in enumerate(names)}
+    skus = [{"name": name, "price": 23.9 + i, "stock": 100, "code": str(i)} for i, name in enumerate(names)]
+    size = {"name": "尺码大小", "cp_id": 22, "property_values": [{"value": "均码", "cpv_id": 88}]}
+    field = {"items": [{"additions": {"name": "颜色分类", "cp_id": 11, "support_diy": True}},
+                       {"required": True, "additions": size}]}
+    body = {"data": {"context": {"category_id": "1000009587"}, "model": {"spec_detail": field}}}
+    plan = pipeline._check_category_specs(body, "颜色分类", names, images)
+    groups, ids = pipeline._build_publish_specs(plan, skus, images)
+    rows = pipeline._build_publish_sku_rows(skus, ids, {})
+    assert [g["name"] for g in groups] == ["颜色分类", "尺码大小"]
+    shared, = groups[1]["spec_values"]
+    assert shared["name"] == "均码" and shared["cpv_id"] == 88
+    assert len(set(v["id"] for v in groups[0]["spec_values"]) | {shared["id"]}) == 6
+    for i, (row, value) in enumerate(zip(rows, groups[0]["spec_values"], strict=True)):
+        assert row["spec_detail_ids"] == [value["id"], shared["id"]]
+        assert row["code"] == str(i) and value["img_url"] == images[names[i]]
+    with pytest.raises(ValueError, match="尺码大小"):
+        pipeline._check_category_specs(body, "颜色分类", ["纱布护脐带1盒+大码"], {})
+    size["property_values"] = []
+    with pytest.raises(ValueError, match="均码"):
+        pipeline._check_category_specs(body, "颜色分类", names, images)
+    body["data"]["context"]["category_id"] = "其他类目"
+    with pytest.raises(ValueError, match="必填销售规格"):
+        pipeline._check_category_specs(body, "颜色分类", names, images)
+
+
+def test_belly_band_template(tmp_path, monkeypatch):
+    """模板 ID 用字符串保留精度，且不把旧商品或别的店铺的信息写进本次请求。"""
+    pub = Mock()
+    pub._common_body_fields.return_value = {"appid": 1}
+    pub.batch_upload_images.return_value = {"urls": ["https://example.com/new.jpg"]}
+    post = Mock(return_value={"code": 0, "data": {"template_id": "9876543210123456789"}})
+    monkeypatch.setattr(pipeline, "signed_json_post", post)
+    monkeypatch.setattr(pipeline, "query_params_without_sign", lambda _: {})
+    ctx = {"shop_id": "12", "category_id": "1000009587", "product_id": "0", "feature": {}}
+    js = Mock(return_value="/9j/2Q==")
+    args = (pub, js, ctx, tmp_path, [{"price": 23.9}], ["https://example.com/detail.jpg"])
+    assert pipeline._create_band_template(*args) == "9876543210123456789"
+    _, path, payload, _ = post.call_args.args
+    assert path == "/product/tproduct/addTemplate"
+    assert payload["context"]["feature"]["min_sku_price"] == "2390" and ctx["feature"] == {}
+    assert payload["context"]["product_id"] == "0"
+    assert json.loads(payload["component_data"])["config"]["均码"] == {"身高(cm)": "50", "体重(斤)": "4"}
+    assert payload["image"]["url"] == "https://example.com/new.jpg"
+    post.return_value = {"code": 0, "data": {}}
+    with pytest.raises(ValueError, match="模板编号"):
+        pipeline._create_band_template(*args)
+
+
 def _package_spec():
     """按安睡裤类目切换后的 getSchema 构造两项可选规格，调换顺序以排除按位置取值。"""
     return {
