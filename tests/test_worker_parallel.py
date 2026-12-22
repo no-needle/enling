@@ -58,5 +58,8 @@ def test_local_exclusion_keeps_other_apps_available():
             assert not entered.is_set()
             with worker._local_slot("feishu_prepare_product", "third", Mock()):
                 assert not entered.is_set()
+            # 接口查询无需占用 Chrome；若错误地等待浏览器锁，首次续租时就让测试失败。
+            with worker._local_slot("doudian_publish_check", "review", Mock(side_effect=AssertionError)):
+                assert not entered.is_set()
         future.result(timeout=3)
         assert entered.is_set()

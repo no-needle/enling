@@ -202,20 +202,20 @@ def test_doudian_review_follows_actual_worker_and_reuses_one_task(hub):
     assert check["report_result"] and check["task_id"] == child_id
     assert check["payload"]["review_retry"] == receipt["progress"]
     assert check["env_packages"] == ["doudian"]
-    # 审核查询也会操作同一个浏览器。查询结束后，即使还在等审核，也要立即允许下一商品上架。
+    # 查询先启动时，同机仍可上架；上架未完成时，下一轮到期查询也能被领取。
     client.post(ENDPOINT, json={"job": "doudian_publish", "assign_device": True, "device_id": "box-b"})
-    assert _take(client, "box-b").status_code == 204
+    other = _take(client, "box-b").json()
+    assert other["job"] == "doudian_publish"
     retry = {"attempt": 2, "seen_pending": True, "errors": 0, "missing": 0}
     waiting = _ack(client, check, ok=True, result={"review_retry": retry})
     assert waiting["status"] == "计划中" and not waiting["consumer"] and waiting["leased_until"] is None
     assert waiting["next_run_at"] == schedule_util.format_iso(clock[0] + timedelta(seconds=30))
-    other = _take(client, "box-b").json()
-    assert other["job"] == "doudian_publish"
-    _ack(client, other, ok=True, result={})
     assert _take(client, "box-b").status_code == 204
     clock[0] += timedelta(seconds=30)
     again = _take(client, "box-b").json()
     assert again["task_id"] == child_id and again["run_id"] != check["run_id"]
+    assert client.get(f"{ENDPOINT}/{other['task_id']}").json()["status"] == "执行中"
+    _ack(client, other, ok=True, result={})
     assert again["payload"]["review_retry"] == retry
     assert again["payload"]["pending_review"] == receipt
     assert _ack(client, check, ok=True, result={})["status"] == "执行中"

@@ -1054,12 +1054,12 @@ def _json_has_device(conn, column: str, device_sql: str = "?") -> str:
     return f"{device_sql} IN (SELECT value FROM json_each({column}))"
 
 
-# 审核查询也会操作同一个浏览器，必须按实际领取设备互斥。
-# 但查询被中断可安全重试，只有真正提交商品的任务需要防止重复上架。
+# 独立审核只读取原设备保存的会话并请求发布记录，不占用 Chrome。
+# 按普通应用计入设备和全局并发，仍由原设备查询和核对回执。
 DOUDIAN_REVIEW_JOB = "doudian_publish_check"
 _REVIEW_INTERVAL = timedelta(seconds=30)
 _PUBLISH_JOBS = ("doudian_publish", "tmall_publish", "pdd_publish")
-_BROWSER_JOBS = (*_PUBLISH_JOBS, DOUDIAN_REVIEW_JOB)
+_BROWSER_JOBS = _PUBLISH_JOBS
 
 
 def _saturated_jobs(conn, device_id: str) -> tuple[list[str], bool, bool]:
