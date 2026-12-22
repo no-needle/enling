@@ -444,8 +444,18 @@ def _choose_category(client, data: dict[str, Any], original: dict[str, Any]) -> 
     raise _NoAvailableRecommendation(f"没有可用的推荐类目（{names}），请核对店铺类目资质及开通状态")
 
 
-def _select_publish_category(client, data, original):
-    """影刀 process25/56 先找飞书原类目，其他推荐可用也不能替代指定的目标。"""
+def _select_publish_category(client, data, original, *, product=None):
+    """常规商品按飞书选类。计量型卫生巾仅在平台推荐且店铺已开通时采用成功包的类目。"""
+    # 影刀成功包的四个包装属于颜色分类，安睡裤的套餐类型要求结构化计量值。
+    # 必须先选对类目再取整张表单，不能把另一类目的 cp_id 塞进安睡裤表单。
+    if (product and product.get("销售产品") == "计量型卫生巾"
+            and product.get("规格模版名称") == "计量型卫生巾_抖音_规格_20261012021"
+            and original.get("third_cname") == "安睡裤/安心裤"):
+        candidates = [row for row in _usable_recommendations(data) if _category_leaf(row) == "1000005950"]
+        if not candidates:
+            raise ValueError("计量型卫生巾的推荐列表中没有可用的「其他孕产用品」，请核对类目和店铺资质")
+        selected = _choose_category(client, {**data, "candidate_category_details": candidates}, {})
+        return selected, False
     target = _category_leaf(original)
     if not target:
         # 兼容未提供类目路径的精简商品。传了完整路径却解析失败时由入口提前阻断。
@@ -1877,7 +1887,7 @@ def publish_product(
             prediction = _soft_ai_recommend_category(
                 pub, title=title, pic_urls=list(first_pic), report=report, execute_js=execute_js,
             )
-            goods_cat, appeal = _select_publish_category(client, prediction, goods_cat)
+            goods_cat, appeal = _select_publish_category(client, prediction, goods_cat, product=product)
             leaf_id = goods_cat["category_leaf_id"]
             report["goods_category"] = goods_cat
             original_id = report["feishu_category"].get("category_leaf_id")

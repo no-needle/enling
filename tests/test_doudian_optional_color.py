@@ -96,6 +96,33 @@ def test_belly_band_template(tmp_path, monkeypatch):
         pipeline._create_band_template(*args)
 
 
+def test_metered_pad_uses_allowed_color_category(monkeypatch):
+    """成功包用其他孕产用品的颜色组，四个包装不能当成套餐计量文本提交。"""
+    names = ["计量型1包", "计量型2包", "计量型3包", "计量型2包+产褥垫"]
+    product = {"销售产品": "计量型卫生巾", "规格模版名称": "计量型卫生巾_抖音_规格_20261012021"}
+    original = {"category_leaf_id": 123, "third_cname": "安睡裤/安心裤"}
+    row = {"first_cid": 1000005784, "second_cid": 1000005794, "third_cid": 1000005950}
+    data = {"candidate_category_details": [original, row]}
+    tree = {0: (1000005784, "母婴用品"), 1000005784: (1000005794, "孕产妇用品"),
+            1000005794: (1000005950, "其他孕产用品")}
+    def children(client, parent):
+        cid, label = tree[parent]
+        return [{"id": cid, "name": label, "enable": True, "is_leaf": cid == 1000005950}]
+    monkeypatch.setattr(pipeline, "list_category_children", children)
+    select = pipeline._select_publish_category
+    assert select(None, data, original, product=product)[0]["category_leaf_id"] == 1000005950
+    assert select(None, data, original, product={}) == (original, False)
+    field = {"items": [{"additions": {"name": "颜色分类", "cp_id": 2752, "support_diy": True}}]}
+    plan = pipeline._check_category_specs({"data": {"model": {"spec_detail": field}}}, "颜色分类", names, {})
+    groups, ids = pipeline._build_publish_specs(plan, [{"name": n} for n in names], {})
+    assert groups[0]["cp_id"] == 2752 and groups[1]["is_default"]
+    assert [v["name"] for v in groups[0]["spec_values"]] == names
+    assert len(set(ids)) == 4
+    row["status"] = 2
+    with pytest.raises(ValueError, match="其他孕产用品"):
+        select(None, data, original, product=product)
+
+
 def _package_spec():
     """按安睡裤类目切换后的 getSchema 构造两项可选规格，调换顺序以排除按位置取值。"""
     return {
