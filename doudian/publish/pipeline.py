@@ -614,6 +614,7 @@ class _SpecPlan:
     custom_group: bool = False
     include_default: bool = True
     shared_size: "_SpecPlan | None" = None
+    shared_pack: dict[str, Any] | None = None
 
 
 def _standard_spec_options(nodes, cp_id, parent=""):
@@ -744,6 +745,38 @@ def _wet_paper_specs(group, values, product):
     return _SpecPlan("包装规格", 1870, fields, str(group.get("id") or "10000"), include_default=False)
 
 
+def _toothbrush_pack(group):
+    """牙刷手动包的 607 模板表示单板包装，套餐内的支数仍由第一组规格描述。"""
+    rule = group["additions"]
+    if (str(rule.get("cp_id")) != "5116" or group.get("disabled") or group.get("hidden")
+            or group.get("available") is False):
+        raise ValueError("牙刷商品规格不可用，请核对当前类目")
+    templates = rule.get("measure_templates")
+    if templates is not None:
+        matches = [t for t in templates if str(t.get("template_id")) == "607"
+                   and not t.get("disabled") and t.get("available") is not False]
+        if len(matches) != 1:
+            raise ValueError("牙刷商品规格缺少可用的 1支*1板 计量模板")
+        modules = matches[0].get("value_modules")
+        if modules is not None and [str(m.get("module_id")) for m in modules] != ["1314", "1315"]:
+            raise ValueError("牙刷商品规格计量模板已变更")
+    else:
+        modules = None
+    parts = []
+    for i, (mid, uid, unit, suffix) in enumerate(((1314, 114, "支", "*"), (1315, 220, "板", ""))):
+        # 没有下发单位列表时沿用手动包；平台明确限制单位时不绕过限制。
+        options = modules[i].get("unit_options") if modules else None
+        if options is not None and not any(
+            o.get("label") == unit and str(o.get("value")) == str(uid)
+            and not o.get("disabled") and o.get("available") is not False for o in options
+        ):
+            raise ValueError(f"牙刷商品规格计量模板不支持「{unit}」")
+        parts.append({"module_id": mid, "unit_id": uid, "unit_name": unit, "value": "1",
+                      "prefix": "", "suffix": suffix, "extra": {"unit_rule_type": "不区分单位"}})
+    return {"name": "1支*1板", "invalid": False, "cpv_path": [{"cp_id": 5116, "cpv_id": 0}],
+            "measure_info": {"template_id": 607, "values": parts}}
+
+
 def _check_category_specs(body, name, values, images, *, product=None) -> _SpecPlan:
     """先认最终类目的规格项，再校验整组数量、长度和图片。"""
     field = (body["data"].get("model") or {}).get("spec_detail") or {}
@@ -779,6 +812,11 @@ def _check_category_specs(body, name, values, images, *, product=None) -> _SpecP
                  and any(re.fullmatch(r"\d+片\d+提", v) for v in values))
     if wet_paper:
         name = "包装规格"
+    shared_pack = None
+    packs = groups.get("商品规格", [])
+    if (str(category) == "1000003604" and name != "商品规格" and len(packs) == 1
+            and packs[0].get("required")):
+        shared_pack = _toothbrush_pack(packs[0])
     shared_size = None
     if (str(category) == "1000009587" and name in _COLOR_LABELS and values
             and all(re.fullmatch(r"纱布护脐带1盒(?:\+(?:防水贴|碘伏棉签)[1-9]\d*盒)*", v) for v in values)
@@ -790,6 +828,8 @@ def _check_category_specs(body, name, values, images, *, product=None) -> _SpecP
         label = str((group.get("additions") or {}).get("name") or group.get("label") or group.get("name") or "").strip()
         if label in _COLOR_LABELS and (label != name or label not in groups):
             raise ValueError(f"当前类目必填销售规格「{label}」，请在抖店选择标准颜色值")
+        if shared_pack and label == "商品规格":
+            continue
         if shared_size and label == shared_size.name:
             continue
         if group is not field and label and label != name:
@@ -805,7 +845,9 @@ def _check_category_specs(body, name, values, images, *, product=None) -> _SpecP
         # 保留飞书组名，图片只写在规格值上。缺少这些权限的旧表单继续使用下方兼容逻辑。
         # 披肩表单只推荐「尺码」，组件级 support_diy 允许另建「颜色分类」。
         # 子项的同名开关只允许添加该项的值，不能据此新建组或跳过已有组的标准值检查。
-        if not name or rules.get("disable_add") is True or rules.get("support_diy") is not True:
+        # 手动包允许牙刷创建“规格”组。只有权限缺省时参考抓包，显式禁止时仍拦截。
+        allow_pack = shared_pack and name == "规格" and "support_diy" not in rules
+        if not name or rules.get("disable_add") is True or (rules.get("support_diy") is not True and not allow_pack):
             raise ValueError(f"当前类目没有销售规格「{name}」，可选规格：{'、'.join(groups)}")
         plan = _SpecPlan(name, custom_group=True, include_default=rules.get("support_default") is True)
     else:
@@ -829,7 +871,7 @@ def _check_category_specs(body, name, values, images, *, product=None) -> _SpecP
         missing = [value for value in values if value not in images]
         if missing:
             raise ValueError("当前类目要求补齐规格图：" + "、".join(missing))
-    return replace(plan, shared_size=shared_size) if shared_size else plan
+    return replace(plan, shared_size=shared_size, shared_pack=shared_pack)
 
 
 def _check_category_schema(body: dict[str, Any], leaf_id: Any, appeal: bool) -> None:
@@ -1300,6 +1342,9 @@ def _build_publish_specs(plan: _SpecPlan, skus, images):
         spec_name=plan.name, values=[str(sku["name"]) for sku in skus], value_images=images,
     )
     group, default = groups
+    if plan.shared_pack:
+        # 第二维取代默认占位。按第一组的临时编号顺序分配，防止不同套餐引用同一张图。
+        plan = replace(plan, include_default=False)
     if plan.shared_size:
         # 两个真实规格组取代默认占位。临时 ID 在整个表单内唯一，每个套餐引用同一尺码。
         base = int(group["id"])
@@ -1328,6 +1373,12 @@ def _build_publish_specs(plan: _SpecPlan, skus, images):
             default["spec_values"][0]["id"] = str(base + len(value_ids) + 2)
     elif plan.cp_id is not None:
         default["invalid"] = True
+    if plan.shared_pack:
+        base = int(group["id"]) + len(value_ids) + 1
+        pack_id = str(base + 1)
+        pack = {"id": str(base), "cp_id": 5116, "name": "商品规格",
+                "spec_values": [{"id": pack_id, **plan.shared_pack}]}
+        return [group, pack], [[value_id, pack_id] for value_id in value_ids]
     if plan.shared_size:
         return [group, size_group], [[value_id, size_id] for value_id in value_ids]
     return (groups if plan.include_default else [group]), value_ids

@@ -43,6 +43,30 @@ def test_publish_images_in_order_without_interval(tmp_path, monkeypatch):
     sleep.assert_not_called()
 
 
+def test_toothbrush_shared_pack():
+    """手动包把套餐名与包装计量分成两组，两个 SKU 共用同一包装值。"""
+    names = ["万毛牙刷2支", "万毛牙刷2支+牙膏1支"]
+    rule = {"name": "商品规格", "cp_id": 5116}
+    field = {"items": [{"required": True, "additions": rule}]}
+    body = {"data": {"context": {"category_id": "1000003604"}, "model": {"spec_detail": field}}}
+    images = {name: f"https://example.org/{i}.jpg" for i, name in enumerate(names)}
+    plan = pipeline._check_category_specs(body, "规格", names, images)
+    groups, ids = pipeline._build_publish_specs(plan, [{"name": n} for n in names], images)
+    assert [g["name"] for g in groups] == ["规格", "商品规格"]
+    pack, = groups[1]["spec_values"]
+    assert pack["name"] == "1支*1板" and pack["measure_info"]["template_id"] == 607
+    assert [p["unit_name"] for p in pack["measure_info"]["values"]] == ["支", "板"]
+    for n, item, pair in zip(names, groups[0]["spec_values"], ids, strict=True):
+        assert item["img_url"] == images[n] and pair == [item["id"], pack["id"]]
+    body["data"]["context"]["category_id"] = "123"
+    with pytest.raises(ValueError, match="必填销售规格"):
+        pipeline._check_category_specs(body, "规格", names, images)
+    body["data"]["context"]["category_id"] = "1000003604"
+    rule["measure_templates"] = [{"template_id": 607, "disabled": True}]
+    with pytest.raises(ValueError, match="计量模板"):
+        pipeline._check_category_specs(body, "规格", names, images)
+
+
 def test_belly_band_shared_size():
     """护脐带只有包装组合不同，五个 SKU 应引用同一个均码且保留各自的图和编码。"""
     names = ["纱布护脐带1盒" + suffix for suffix in
