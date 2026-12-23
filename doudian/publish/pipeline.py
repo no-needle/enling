@@ -1168,11 +1168,8 @@ def _resolve_publish_properties(schema_body, product, *, asset_dir=None):
             ):
                 result[pid] = rows
                 continue
-        # 这款纱布护脐带已由业务确认四季通用。只补缺，选项编号仍从本店当前类目读取。
-        if (definition["label"] == "适用季节"
-                and product.get("销售产品") == "婴儿护脐带"
-                and product.get("规格模版名称") == "婴儿护脐带_抖音_规格_20261014049"
-                and str((schema_body["data"].get("context") or {}).get("category_id")) == "1000009587"):
+        # 所有类目仅在必填季节缺失时补四季通用，编号必须由当前表单唯一确定。
+        if definition["label"] == "适用季节":
             season_ids = [opt["value_id"] for opt in definition["options"]
                           if opt["value_name"].strip() == "四季通用" and opt["value_id"].isdecimal()
                           and int(opt["value_id"]) > 0]

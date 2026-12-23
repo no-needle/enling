@@ -518,7 +518,7 @@ def test_required_season_prefill_before_validation(whole):
 
 
 def test_band_season_only_when_missing():
-    """业务确认的季节只用于该商品，平台预填和飞书明确选择均优先。"""
+    """必填季节缺省时使用四季通用，平台预填和飞书明确选择均优先。"""
     season = {"id": "1343", "label": "适用季节", "required": True,
               "additions": {"ui_type": "multi_select", "diy_type": 1},
               "options": [{"value_name": "春", "value_id": "1"}, {"value_name": "四季通用", "value_id": "2"}]}
@@ -527,12 +527,33 @@ def test_band_season_only_when_missing():
     product = {"销售产品": "婴儿护脐带", "规格模版名称": "婴儿护脐带_抖音_规格_20261014049"}
     props, errors = pipeline._resolve_publish_properties(schema, product)
     assert not errors and props["1343"][0]["value_id"] == "2"
-    assert pipeline._resolve_publish_properties(schema, dict(product, 销售产品="其他商品"))[1]
+    assert pipeline._resolve_publish_properties(schema, {})[0] == props
     season["value"] = [season["options"][0]]
     assert pipeline._resolve_publish_properties(schema, product)[0]["1343"][0]["value_name"] == "春"
     season["value"] = []
     season["options"].pop()
     assert pipeline._resolve_publish_properties(schema, product)[1]
+
+
+def test_required_season_across_categories():
+    """跨类目按在线选项补齐必填季节，不对选填项设置默认值。"""
+    season = {"id": "1343", "label": "适用季节", "required": True,
+              "additions": {"ui_type": "multi_select"},
+              "options": [{"value_name": "春", "value_id": "1"}, {"value_name": "四季通用", "value_id": "99"}]}
+    schema = {"data": {"context": {"category_id": "1000009661"},
+                       "model": {"category_properties": {"items": [season]}}}}
+    product = {"上架属性": {"适用季节": ""}}
+    resolve = pipeline._resolve_publish_properties
+    props, errors = resolve(schema, product)
+    assert not errors and props["1343"][0]["value_id"] == "99"
+    assert resolve(schema, dict(product, 上架属性={"适用季节": "春"}))[0]["1343"][0]["value_id"] == "1"
+    schema["data"]["context"]["category_id"] = "123"
+    assert resolve(schema, {})[0] == props
+    season["required"] = False
+    assert resolve(schema, {}) == ({}, [])
+    season["required"] = True
+    season["options"].pop()
+    assert resolve(schema, product)[1]
 
 
 def test_required_color_property_and_other_spec_names_are_preserved():
