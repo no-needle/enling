@@ -3,7 +3,7 @@
 复用现有拼多多实时接口：
 - ``pdd.category_online.resolve_online``（cat1List / categories）
 - ``pdd.attr.fetch_template``（template/mall）
-- ``pdd.anti_content.ensure_anti_content`` 通过独立登录 Chrome 采集 anti-content
+- ``pdd.anti_content.generate_anti_content`` 使用 pdd-anti-content 生成 anti-content
 
 目标模板空间取自现有 20 条拼多多链接：``ItTIbpU0OacnpBs7w0acUtzbnlc``，
 其基础关联表 ID 与抖音空间不同，因此本模块提供自己的字段计划，但建表/公式/
@@ -200,14 +200,14 @@ def _api_with_anti_refresh(
     try:
         return func()
     except PddRateLimited as exc:
-        client.ensure_anti(cdp_url, force=True)
+        client.ensure_anti(force=True)
         time.sleep(0.5)
         return func()
     except PddApiError as exc:
         code = str(getattr(exc, "code", "") or "")
         message = str(exc)
         if code == "48143" or "非法请求" in message:
-            client.ensure_anti(cdp_url, force=True)
+            client.ensure_anti(force=True)
             time.sleep(0.5)
             return func()
         raise
@@ -541,7 +541,7 @@ def _pdd_load_client(
         )
     client = PddClient(account=alias or None, session_path=session_path if not alias else None)
     client.load_session(session_path if session_path and not alias else None)
-    client.ensure_anti(cdp_url)
+    client.ensure_anti()
     return client
 
 

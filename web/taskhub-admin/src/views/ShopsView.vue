@@ -2,7 +2,7 @@
   <div class="management-page">
     <CatalogGrid title="店铺" :rows="rows" :loading="loading" row-key="shop_key"
       :search-fields="['shop_key', 'name', 'channel', 'platform', 'note']"
-      :selectors="[{ key: 'channel', label: '渠道', allowCreate: true }, { key: 'shop_key', name: 'name', label: '店铺' }]"
+      :selectors="[{ key: 'channel', label: '渠道', allowCreate: true }, { key: 'shop_key', name: 'shopLabel', label: '店铺' }]"
       placeholder="搜索店铺编号、名称、渠道或平台">
       <template #actions>
         <el-button type="success" @click="openCreateShop">添加店铺</el-button>
@@ -77,13 +77,13 @@
     <el-dialog v-model="shopShow" :title="shopEditing ? '编辑店铺' : '添加店铺'" width="520px">
       <el-form label-width="100px">
         <el-form-item label="店铺名" required>
-          <el-input v-model="shopForm.name" />
+          <el-input v-model="shopForm.name" placeholder="同一渠道内唯一，不同渠道可同名" />
         </el-form-item>
         <el-form-item label="shop_key">
           <el-input
             v-model="shopForm.shop_key"
             :disabled="shopEditing"
-            placeholder="可空，自动生成"
+            placeholder="留空自动生成；手填编号须全局唯一"
           />
         </el-form-item>
         <el-form-item label="渠道">
@@ -230,7 +230,11 @@ async function loadDevices() {
 async function load() {
   loading.value = true
   try {
-    rows.value = await listShops()
+    // 渠道只拼进筛选和确认文案，编辑、保存仍使用原始店名和固定编号。
+    rows.value = (await listShops()).map(shop => ({
+      ...shop,
+      shopLabel: `${shop.channel || '未填渠道'} · ${shop.name}`,
+    }))
   } catch (e) {
     ElMessage.error(e?.response?.data?.detail || e.message || '加载失败')
   } finally {
@@ -290,7 +294,7 @@ async function onSaveShop() {
 
 async function onDeleteShop(row) {
   try {
-    await ElMessageBox.confirm(`删除店铺 ${row.name} 及其账号？`, '确认', {
+    await ElMessageBox.confirm(`删除店铺 ${row.shopLabel}（${row.shop_key}）及其账号？`, '确认', {
       type: 'warning',
     })
     await deleteShop(row.shop_key)

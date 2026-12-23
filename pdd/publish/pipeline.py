@@ -2200,13 +2200,11 @@ def _resolve_image_urls(
 
 
 def _refresh_anti(cli: Any) -> bool:
-    """刷新 ``anti-content``（从 CDP 现采一份并注入）；CDP 不可用返回 False 不抛。
+    """刷新 ``anti-content``（由 pdd-anti-content 生成并注入）；失败返回 False。
 
     为什么单独抽出来：拼多多的**风控查询类接口**（类目下钻 / 类目规格名 /
-    属性模板 / 运费模板）都要求带 ``anti-content``，而主上架链路
-    （``create_new`` → ``edit`` → ``submit``）并不需要——所以上架流程里默认
-    从没注入过它。撞 40002 时先补采一份凭证，往往比重试等待有效得多
-    （2026-12-05 真机：干等 135 秒仍是 40002，补采后立刻通）。
+    属性模板 / 运费模板）都要求带 ``anti-content``。撞 40002 时先补一份新凭证，
+    往往比重试等待有效得多（2026-12-05 真机：干等 135 秒仍是 40002，补采后立刻通）。
     """
     try:
         cli.ensure_anti(force=True)

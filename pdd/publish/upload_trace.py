@@ -1,7 +1,6 @@
 """每批图片共享错误计数，每次尝试单独记录各阶段，不记录请求参数或响应体。"""
-# contextmanager/nullcontext：没有本地切换能力的轻量测试客户端走空上下文；
-# 真实 PddClient 则用 _local_anti_context 在取签期间切到 pdd-anti-content。
-from contextlib import contextmanager, nullcontext
+# contextmanager：把上传阶段包成日志计时上下文。
+from contextlib import contextmanager
 import re
 import threading
 import time
@@ -19,6 +18,10 @@ class UploadStopped(Exception):
 
 def _message(exc: Exception) -> str:
     if not isinstance(exc, PddApiError):
+        # AntiContentMissing 的文案由本项目构造，只包含依赖/服务/worker 的
+        # 安全诊断原因，把它保留下来能避免日志只剩一个异常类名。
+        if type(exc).__name__ == "AntiContentMissing":
+            return " ".join(str(exc).split())[:200] or type(exc).__name__
         return type(exc).__name__
     body = exc.body if isinstance(exc.body, dict) else {}
     text = str(body.get('error_msg') or body.get('errorMsg') or body.get('msg')
@@ -62,24 +65,20 @@ class UploadAttempt:
     def _upload_stage(self, name, client):
         """在 galerie 的签名阶段前逐次刷新；文件域请求不占用取签锁。
 
-        真实 PddClient 提供 ``_local_anti_context``：整段取签（包括客户端内部
-        因限流产生的重试）都临时使用 ``pdd-anti-content`` 生成器（进程内
-        Node worker，或配置了 ``PDD_ANTI_SERVICE_URL`` 时的 HTTP 服务）；
-        退出后恢复原来源，避免影响后续商品查询/提交请求。
+        ``PddClient.ensure_anti(force=True)`` 现在统一走 ``pdd-anti-content``
+        生成器（进程内 Node worker，或配置 ``PDD_ANTI_SERVICE_URL`` 时的
+        HTTP 服务）；锁保证取签请求串行，避免并发请求互相覆盖请求头。
         """
         if name != 'get_signature':
             with self.stage(name):
                 yield
             return
         with self.batch._signature_lock:
-            local_context = getattr(client, "_local_anti_context", None)
-            context = local_context() if callable(local_context) else nullcontext()
-            with context:
-                # 等锁时批次可能已中止，stage 进入时会重新检查停止标记。
-                with self.stage('anti-content'):
-                    client.ensure_anti(force=True)
-                with self.stage(name):
-                    yield
+            # 等锁时批次可能已中止，stage 进入时会重新检查停止标记。
+            with self.stage('anti-content'):
+                client.ensure_anti(force=True)
+            with self.stage(name):
+                yield
 
     @contextmanager
     def stage(self, name):

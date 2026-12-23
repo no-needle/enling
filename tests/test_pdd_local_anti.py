@@ -111,7 +111,28 @@ def test_generate_anti_content_uses_remote_service_when_configured(monkeypatch):
     assert called["headers"]["X-Anti-Token"] == "test-token"
 
 
-def test_client_local_context_uses_generator_and_clears_stale_headers(monkeypatch):
+def test_missing_jsdom_dependencies_produce_actionable_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(anti_content, "_LOCAL_ANTI_PROJECT_DIR", tmp_path)
+    monkeypatch.setattr(
+        anti_content,
+        "_load_local_anti_generator_class",
+        lambda: type("FakeGenerator", (), {}),
+    )
+
+    with pytest.raises(anti_content.AntiContentMissing, match="npm ci"):
+        anti_content._create_local_anti_worker()
+
+
+def test_upload_trace_keeps_anti_diagnostic_message():
+    from pdd.publish.upload_trace import _message
+
+    exc = anti_content.AntiContentMissing(
+        "pdd-anti-content 缺少 Node 依赖：请在该目录执行 npm ci"
+    )
+    assert "npm ci" in _message(exc)
+
+
+def test_client_uses_generator_and_clears_stale_headers(monkeypatch):
     sentinel = anti_content.AntiContent(
         value="generated-anti",
         visit_time="",
@@ -120,11 +141,11 @@ def test_client_local_context_uses_generator_and_clears_stale_headers(monkeypatc
         extra_headers={"user-agent": "generated-ua"},
     )
     monkeypatch.setattr(anti_content, "generate_anti_content", lambda: sentinel)
-
-    def cdp_must_not_run(*args, **kwargs):
-        raise AssertionError("本地取签上下文不应触发 CDP 采集")
-
-    monkeypatch.setattr(anti_content, "ensure_anti_content", cdp_must_not_run)
+    monkeypatch.setattr(
+        anti_content,
+        "capture_via_cdp",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("不应触发 CDP 采集")),
+    )
     client = PddClient(min_interval_ms=0)
     client.set_anti_content("old-anti")
     client._anti_headers.update(
@@ -135,12 +156,18 @@ def test_client_local_context_uses_generator_and_clears_stale_headers(monkeypatc
         }
     )
 
-    with client._local_anti_context():
-        got = client.ensure_anti(force=True)
+    got = client.ensure_anti(force=True)
 
     assert got is sentinel
     assert client._anti_content == "generated-anti"
-    assert client._anti_mode == "cdp"
     assert "x-visit-time" not in client._anti_headers
     assert client._anti_headers["referer"] == sentinel.referer
     assert client._anti_headers["user-agent"] == "generated-ua"
+
+
+def test_legacy_ensure_anti_content_uses_generator(monkeypatch):
+    sentinel = anti_content.AntiContent(
+        value="legacy-generated", visit_time="", source="generator"
+    )
+    monkeypatch.setattr(anti_content, "generate_anti_content", lambda: sentinel)
+    assert anti_content.ensure_anti_content(force_refresh=False) is sentinel

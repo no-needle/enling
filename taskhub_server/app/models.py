@@ -94,6 +94,10 @@ class AdminCreateDispatch(BaseModel):
     priority: int = 0
     schedule_type: str = "immediate"
     schedule_expr: str = ""
+    # 飞书可直接传业务店名，服务端按渠道解析为稳定编号，避免同名店串号。
+    channel: str = ""
+    shop: str = ""
+    shop_name: str = ""
     shop_key: str = ""
     account_name: str = ""
     # 过期：显式时刻 / 相对秒 / 快捷；都空 = 永不过期

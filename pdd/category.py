@@ -186,17 +186,16 @@ def refresh_name_ids_from_goods(
 ) -> dict[str, int]:
     """翻在售商品列表，刷新 ``cat_name → cat_id``，并把交集写回 ``category_map.json``。
 
-    只读操作（``goodsList`` 需要一个 anti-content，内部从浏览器现采）。
+    只读操作（``goodsList`` 需要 anti-content，统一由 pdd-anti-content 生成）。
     返回最新的 ``{类目名: cat_id}``；同时会更新两个 JSON 文件。
     """
     from pdd import goods_admin as ga
-    from pdd.anti_content import capture_via_cdp
+    from pdd.anti_content import generate_anti_content
     from pdd.client import PddClient
 
     client = PddClient(account=account)
     client.load_session()
-    captured = capture_via_cdp()
-    client.set_anti_content(getattr(captured, "value", captured))
+    client.apply_anti_content(generate_anti_content())
 
     mapping: dict[str, int] = {}
     samples: dict[str, dict[str, Any]] = {}

@@ -55,9 +55,6 @@ import random
 # time：毫秒时间戳（拼多多部分接口要求 ``timestamp`` 参数）+ 请求节流计时。
 import time
 
-# contextlib.contextmanager：定义一个临时上下文，上传取签期间切换本地
-# anti-content 生成方式，退出时恢复，避免污染同一客户端的后续请求。
-from contextlib import contextmanager
 
 # Path：默认 Session 落盘在包目录，和 bianjie/doudian 保持同样的相对位置。
 from pathlib import Path
@@ -365,10 +362,6 @@ class PddClient:
         self._anti_content: str | None = None
         # 与 anti-content 配对的附加头（x-visit-time / referer），见 apply_anti_content。
         self._anti_headers: dict[str, str] = {}
-        # anti-content 来源：cdp 为旧的浏览器采集；local 为 pdd-anti-content
-        # 生成器（进程内 Node worker 或 PDD_ANTI_SERVICE_URL HTTP 服务）。
-        # 上传取签时会临时切到 local，其它接口保持原行为。
-        self._anti_mode = "cdp"
         # 上一次请求的时间戳（毫秒），用于节流。
         self._last_request_ms: int = 0
 
@@ -731,43 +724,20 @@ class PddClient:
     # ---------------------------------------------------------------- 请求封装
 
     def ensure_anti(self, cdp_url: str | None = None, *, force: bool = False, ttl_ms: int | None = None) -> Any:
-        """确保拿到可用的 ``anti-content`` 并注入（缓存新鲜则不重新采集）。
+        """获取一份新的 ``anti-content`` 并注入客户端。
 
-        被风控的查询类接口（商品列表 / 素材中心 / 上下架）在调用前先来这一下；
-        主上架链路（create_new → edit → submit）不需要它。
-        图片上传取签在 ``_local_anti_context`` 中把来源切到本地生成器，
-        其它场景仍走 CDP 采集/缓存。
+        所有拼多多业务统一走 ``generate_anti_content()``：默认使用
+        ``pdd/pdd-anti-content`` 的进程内 Node worker，配置
+        ``PDD_ANTI_SERVICE_URL`` 时使用 Docker HTTP 服务。每次调用都生成新值，
+        避免旧 CDP 缓存/一次性凭证过期导致 48143。
+
+        ``cdp_url`` / ``force`` / ``ttl_ms`` 仅为旧调用签名兼容保留。
         """
-        if getattr(self, "_anti_mode", "cdp") == "local":
-            from .anti_content import generate_anti_content
+        from .anti_content import generate_anti_content
 
-            anti = generate_anti_content()
-        else:
-            from .anti_content import DEFAULT_ANTI_TTL_MS, ensure_anti_content
-
-            anti = ensure_anti_content(
-                cdp_url,
-                ttl_ms=DEFAULT_ANTI_TTL_MS if ttl_ms is None else ttl_ms,
-                force_refresh=force,
-            )
+        anti = generate_anti_content()
         self.apply_anti_content(anti)
         return anti
-
-    @contextmanager
-    def _local_anti_context(self):
-        """在图片取签期间临时使用 ``pdd-anti-content`` 生成器。
-
-        生成器默认是进程内 Node worker；设置 ``PDD_ANTI_SERVICE_URL`` 后
-        由 ``generate_anti_content`` 改走 HTTP 服务。一个客户端可能同时承担
-        上架查询、提交等其它接口，那些链路仍保持原来的 CDP 来源；这里保存/
-        恢复 ``_anti_mode``，并让取签内部重试继续走同一来源，不重新拉起浏览器。
-        """
-        previous = getattr(self, "_anti_mode", "cdp")
-        self._anti_mode = "local"
-        try:
-            yield
-        finally:
-            self._anti_mode = previous
 
     def _throttle(self) -> None:
         """在两次请求之间插入**随机**等待。
@@ -917,9 +887,9 @@ class PddClient:
            实测拼多多会在短时间高频访问后直接断 TLS 连接，
            表现为 ``SSLError: UNEXPECTED_EOF_WHILE_READING``，隔几秒重试就能过。
 
-        每次重试前，如果当前挂着 anti-content，会**强制重新采集一份**：
-        限流有两种成因——频率太高，或手上这份凭证已过期/被消耗；只等时间不换
-        凭证，第二种情况永远过不去。
+        每次重试前，如果当前挂着 anti-content，会通过 ``pdd-anti-content``
+        **重新生成一份**：限流有两种成因——频率太高，或手上这份凭证已过期/
+        被消耗；只等时间不换凭证，第二种情况永远过不去。
         """
         waits = (0,) + tuple(self.retry_backoff_ms)
         last_error: Exception | None = None
@@ -934,7 +904,7 @@ class PddClient:
                 # 也过不去（2026-12-05 真机踩到，白等 135 秒）。
                 # 现在改成：首次重试时无论有没有都采一次（已有时强制刷新）。
                 # 详情图 file_id 并发登记的工作线程会设置 _disable_anti_refresh，
-                # 避免多线程同时驱动 CDP 采集 anti-content；它们沿用快照请求头。
+                # 避免多线程同时驱动 anti-content 生成器；它们沿用快照请求头。
                 try:
                     self.ensure_anti(force=bool(self._anti_content))
                 except Exception:  # noqa: BLE001 — 采集失败就用手上这份再试

@@ -888,15 +888,14 @@ def cmd_goods_verify(args: argparse.Namespace, session_file: Path) -> int:
 
 
 def cmd_anti(args: argparse.Namespace) -> int:
-    """anti-content：采集 / 查看缓存 / 清缓存。
+    """anti-content：本地生成 / 查看摘要 / 清缓存。
 
-    被风控的查询类接口（商品列表、素材中心、上下架）需要它；
-    主上架链路不需要，所以这条命令是「按需」用的。
+    所有拼多多业务统一使用 pdd-anti-content 生成器；该命令的 capture 只用于
+    生成一份新值并落盘做排查，不会触发 CDP 或复用旧缓存。
     """
     from .anti_content import (
         AntiContentMissing,
-        DEFAULT_ANTI_TTL_MS,
-        capture_via_cdp,
+        generate_anti_content,
         load_cached_anti,
         resolve_anti_cache_path,
         save_cached_anti,
@@ -922,20 +921,14 @@ def cmd_anti(args: argparse.Namespace) -> int:
             print(f"no cache: {path}")
         return 0
 
-    # capture
-    if not args.force:
-        cached = load_cached_anti(ttl_ms=int(args.ttl_min * 60 * 1000))
-        if cached is not None:
-            print(f"cache hit（{len(cached.value)} 字符）；要重采加 --force")
-            return 0
+    # capture：统一走本地生成器或 PDD_ANTI_SERVICE_URL 指定的 HTTP 服务。
     try:
-        anti = capture_via_cdp(args.cdp, wait_ms=int(args.wait * 1000))
+        anti = generate_anti_content()
     except AntiContentMissing as exc:
-        print(f"采集失败: {exc}", file=sys.stderr)
+        print(f"生成失败: {exc}", file=sys.stderr)
         return 1
     path = save_cached_anti(anti)
-    ttl_min = DEFAULT_ANTI_TTL_MS // 60000
-    print(f"captured len={len(anti.value)} referer={anti.referer}\n→ {path}（默认 {ttl_min} 分钟内有效）")
+    print(f"generated len={len(anti.value)} referer={anti.referer}\n→ {path}（仅作排查摘要，业务不复用）")
     return 0
 
 
@@ -1378,17 +1371,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_account(short_title_p, long_name="--session-account")
 
     # --- anti ---
-    anti_p = sub.add_parser("anti", help="anti-content 采集 / 查看 / 清理")
+    anti_p = sub.add_parser("anti", help="anti-content 本地生成 / 查看 / 清理")
     anti_sub = anti_p.add_subparsers(dest="anti_command", required=True)
     anti_capture_p = anti_sub.add_parser(
-        "capture", help="从已登录 Chrome 采一份（缓存 8 分钟）"
+        "capture", help="用 pdd-anti-content 生成一份并落盘排查"
     )
-    anti_capture_p.add_argument("--cdp", default=None, help="CDP 地址，默认 PDD_CHROME_CDP")
-    anti_capture_p.add_argument("--force", action="store_true", help="忽略缓存强制重采")
+    anti_capture_p.add_argument("--cdp", default=None, help="兼容旧参数，已忽略")
+    anti_capture_p.add_argument("--force", action="store_true", help="兼容旧参数，始终生成新值")
     anti_capture_p.add_argument("--ttl-min", type=float, default=8.0, dest="ttl_min",
-                                help="缓存有效期分钟（默认 8）")
+                                help="兼容旧参数，已忽略")
     anti_capture_p.add_argument("--wait", type=float, default=9.0,
-                                help="最多等多久抓到（秒，默认 9）")
+                                help="兼容旧参数，已忽略")
     anti_sub.add_parser("show", help="看缓存摘要")
     anti_sub.add_parser("clear", help="删缓存")
 

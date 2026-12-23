@@ -4,11 +4,11 @@
 
 ## 1. 先回答：其他应用需要单独启动 worker 吗？
 
-### 进程内模式（默认，当前图片上传正在使用）
+### 进程内模式（默认，当前拼多多业务统一使用）
 
 **不需要手动启动 worker。**
 
-- Python 进程第一次执行图片取签时，`pdd/anti_content.py` 会懒加载本项目的 Python 适配器。
+- Python 进程第一次需要 `anti-content` 时（包括图片取签、商品查询、类目/属性查询、提交前刷新等），`pdd/anti_content.py` 会懒加载本项目的 Python 适配器。
 - 适配器自动执行 `node generator/cli.js --batch`，启动一个常驻 Node worker。
 - 同一 Python 进程内的多次取签复用这个 worker，但每次生成新的 `anti-content`。
 - Python 进程退出时通过 `atexit` 关闭 worker。
@@ -233,15 +233,16 @@ X-Anti-Token: <仅服务端配置令牌时需要>
 
 或 `not_found`、`invalid_json`、`invalid_server_time`、`generation_failed`。`generation_failed` 只在 HTTP 500 场景使用，详细堆栈看服务日志。
 
-## 5. 当前图片上传和 anti-content 的关系
+## 5. 当前拼多多业务和 anti-content 的关系
 
 接入代码位置：
 
 - `pdd/anti_content.py::generate_anti_content`：选择本地 worker 或远程 HTTP 服务。
-- `pdd/client.py::_local_anti_context`、`ensure_anti`：在图片取签期间切换到本地生成来源。
-- `pdd/publish/upload_trace.py::_upload_stage`：在 `get_signature` 前获取 new anti-content。
+- `pdd/client.py::ensure_anti`：所有拼多多调用统一生成并注入新的 anti-content；旧的 `cdp_url` 参数仅作签名兼容。
+- `pdd/publish/auto_run.py::_with_anti`、`pdd/category.py`、`pdd/cli.py anti capture`：统一改用 `generate_anti_content`。
+- `pdd/publish/upload_trace.py::_upload_stage`：在每张图片的 `get_signature` 前生成新 anti-content。
 
-流程仍然是：
+图片上传流程仍然是：
 
 ```text
 每张图片

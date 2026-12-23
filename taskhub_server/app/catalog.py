@@ -3,6 +3,7 @@
 
 账号字段：account_name（登录账号）、password（平台密码）、login_id（手机号，API 亦作 phone）。
 创建调度任务时可引用：选店铺写入 payload 的 shop/销售店铺，选设备做路由。
+渠道队列用「渠道 + 店铺名」匹配店铺；账号与历史任务则依赖全局唯一且固定的 shop_key。
 """
 
 from __future__ import annotations
@@ -435,6 +436,38 @@ def list_shops(
     return out
 
 
+def _check_shop_identity(
+    conn: sqlite3.Connection, title: str, channel: str, *, exclude_id: int = 0
+) -> None:
+    """在管理端写锁内查重，避免同一渠道有多条精确匹配，导致任务无法确定账号。"""
+    if not title:
+        raise ValueError("店铺名称不能为空")
+    # 旧编辑接口曾保留首尾空格；查重也要覆盖这些记录。停用的店铺仍可重新启用。
+    duplicate = conn.execute(
+        "SELECT 1 FROM shops WHERE TRIM(channel) = ? AND TRIM(name) = ? AND id <> ? LIMIT 1",
+        (channel, title, exclude_id),
+    ).fetchone()
+    if duplicate:
+        raise ValueError(f"该渠道下店铺已存在：{channel or '未填写渠道'} / {title}")
+
+
+def _auto_shop_key(conn: sqlite3.Connection, title: str, channel: str) -> str:
+    """优先沿用旧版店名编号；仅在撞号时为编号追加渠道，不改变业务店名。"""
+    base = _slug(title)
+    if not get_shop_by_key(conn, base, with_accounts=False):
+        return base
+    # 为渠道和序号预留空间，否则长店名截到 64 字后仍会撞号。手填编号也可能占用候选值。
+    tag = _slug(channel)[:32] if channel else "shop"
+    suffix = f"_{tag}"
+    serial = 1
+    while True:
+        key = base[:64 - len(suffix)] + suffix
+        if not get_shop_by_key(conn, key, with_accounts=False):
+            return key
+        serial += 1
+        suffix = f"_{tag}_{serial}"
+
+
 def create_shop(
     conn: sqlite3.Connection,
     *,
@@ -446,10 +479,13 @@ def create_shop(
     enabled: bool = True,
 ) -> dict[str, Any]:
     title = (name or "").strip()
-    if not title:
-        raise ValueError("店铺名称不能为空")
-    key = (shop_key or "").strip() or _slug(title)
-    if get_shop_by_key(conn, key, with_accounts=False):
+    channel = (channel or "").strip()
+    _check_shop_identity(conn, title, channel)
+    key = (shop_key or "").strip()
+    if not key:
+        key = _auto_shop_key(conn, title, channel)
+    elif get_shop_by_key(conn, key, with_accounts=False):
+        # 外部任务可能直接引用手填编号，不能在冲突时悄悄替换。
         raise ValueError(f"shop_key 已存在: {key}")
     now = _now()
     cur = conn.execute(
@@ -460,7 +496,7 @@ def create_shop(
         (
             key,
             title,
-            (channel or "").strip(),
+            channel,
             (platform or "").strip(),
             (note or "").strip(),
             1 if enabled else 0,
@@ -484,6 +520,11 @@ def update_shop(
     cur = get_shop_by_key(conn, shop_key, with_accounts=False)
     if not cur:
         return None
+    # 部分更新也必须按合并后的组合查重。只改备注或启用状态时，允许维护历史重名记录。
+    title = name.strip() if name is not None else cur["name"]
+    channel = channel.strip() if channel is not None else cur["channel"]
+    if (title, channel) != (cur["name"], cur["channel"]):
+        _check_shop_identity(conn, title, channel, exclude_id=cur["id"])
     now = _now()
     conn.execute(
         """
@@ -492,8 +533,8 @@ def update_shop(
         WHERE shop_key = ?
         """,
         (
-            name if name is not None else cur["name"],
-            channel if channel is not None else cur["channel"],
+            title,
+            channel,
             platform if platform is not None else cur["platform"],
             note if note is not None else cur["note"],
             (

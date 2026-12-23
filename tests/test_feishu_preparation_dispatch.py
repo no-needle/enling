@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from taskhub_server.app import schedule_util, store, task_logs
+from taskhub_server.app import catalog, schedule_util, store, task_logs
 from taskhub_server.app.main import create_app
 
 ENDPOINT = "/api/admin/dispatch-tasks"
@@ -36,6 +36,103 @@ def _ack(client, claim, **outcome):
         "task_id": claim["task_id"], "leased_until": claim["leased_until"],
         "run_id": claim["run_id"], **outcome,
     }).json()
+
+
+@pytest.fixture
+def same_name_shops(hub):
+    # 天猫先登记，占用裸店名编号；抖音使用独立编号，只有它绑定目标账号。
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        catalog.create_shop(db.conn, name="测试旗舰店", channel="天猫", shop_key="测试旗舰店")
+        catalog.create_account(db.conn, "测试旗舰店", account_name="天猫账号")
+        catalog.create_shop(db.conn, name="测试旗舰店", channel="抖音", shop_key="dy-test")
+        catalog.create_account(db.conn, "dy-test", account_name="测试旗舰店:数据员")
+        db.conn.commit()
+    return client
+
+
+@pytest.mark.parametrize("key", ["", "测试旗舰店", "dy-test"])
+def test_dispatch_matches_channel_before_preparation(same_name_shops, key):
+    client = same_name_shops
+    response = client.post(ENDPOINT, json={
+        "job": "doudian_publish", "prepare_feishu": True, "shop_key": key,
+        "account_name": "测试旗舰店:数据员",
+        "payload": {"record_id": "rec-test", "channel": " 抖音 ", "shop": " 测试旗舰店 "},
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["shop_key"] == "dy-test"
+    claim = _take(client, "box-a").json()
+    assert claim["payload"]["source"]["channel"] == "抖音"
+    done = _ack(client, claim, ok=True, result={"task_param": {"记录id": "rec-test"}})
+    child = client.get(f"{ENDPOINT}/{done['payload']['downstream_task_id']}").json()
+    assert (child["shop_key"], child["account_name"]) == ("dy-test", "测试旗舰店:数据员")
+    assert child["payload"]["shop_info"]["channel"] == "抖音"
+
+
+@pytest.mark.parametrize("fields", [
+    {"channel": "抖音", "shop": "测试旗舰店"},
+    {"channel": "抖音", "shop_name": "测试旗舰店"},
+    {"payload": {"销售渠道": "抖音", "销售店铺": "测试旗舰店"}},
+    {"payload": {"task_param": {"channel": "抖音", "shop": "测试旗舰店"}}},
+    {"payload": {"task_params": {"销售渠道": "抖音", "销售店铺": "测试旗舰店"}}},
+    {"channel": "抖音", "shop_key": "测试旗舰店"},
+    {"payload": {"channel": "抖音"}, "shop_key": "dy-test"},
+    {"shop_key": "dy-test"},
+])
+def test_direct_dispatch_resolves_shop_and_only_enabled_account(same_name_shops, fields):
+    response = same_name_shops.post(ENDPOINT, json={"job": "doudian_publish", **fields})
+    assert response.status_code == 200, response.text
+    task = response.json()
+    assert (task["shop_key"], task["account_name"]) == ("dy-test", "测试旗舰店:数据员")
+
+
+@pytest.mark.parametrize("channel, job", [("天猫", "tmall_publish"), ("拼多多", "pdd_publish")])
+def test_dispatch_uses_current_catalog_not_copied_shop_info(same_name_shops, channel, job):
+    client = same_name_shops
+    db = client.app.state.db
+    if channel == "拼多多":
+        with db.lock:
+            catalog.create_shop(db.conn, name="测试旗舰店_拼多多", channel=channel, shop_key="pdd-test")
+            catalog.create_account(db.conn, "pdd-test", account_name="拼多多账号")
+            db.conn.commit()
+    response = client.post(ENDPOINT, json={
+        "job": job, "payload": {"channel": channel, "shop": "测试旗舰店",
+                               "shop_info": {"shop_key": "dy-test", "channel": "抖音"}},
+    })
+    assert response.status_code == 200, response.text
+    task = response.json()
+    assert task["account_name"] == channel + "账号"
+    assert task["payload"]["shop_info"]["shop_key"] == task["shop_key"]
+    assert task["payload"]["shop_info"]["channel"] == channel
+
+
+def test_disabled_shop_does_not_route_to_namesake(same_name_shops):
+    client = same_name_shops
+    db = client.app.state.db
+    with db.lock:
+        catalog.update_shop(db.conn, "dy-test", enabled=False)
+        db.conn.commit()
+    response = client.post(ENDPOINT, json={
+        "job": "doudian_publish", "channel": "抖音", "shop_key": "测试旗舰店",
+    })
+    assert response.status_code == 400 and "未启用" in response.json()["detail"]
+    assert client.get(ENDPOINT).json()["items"] == []
+
+
+@pytest.mark.parametrize("changes, error", [
+    ({"account_name": "天猫账号"}, "账号不属于该店铺"),
+    ({"account_name": "测试旗舰店:数据员", "payload": {"子账号": "天猫账号"}}, "账号不一致"),
+    ({"shop_key": "different-key"}, "shop_key"),
+    ({"channel": "天猫"}, "渠道"),
+    ({"shop": "未登记店"}, "未登记店"),
+    ({"payload": {"channel": "天猫", "shop": "测试旗舰店"}}, "渠道"),
+])
+def test_dispatch_never_falls_back_to_another_shop(same_name_shops, changes, error):
+    request = {"job": "doudian_publish", "channel": "抖音", "shop": "测试旗舰店"}
+    response = same_name_shops.post(ENDPOINT, json={**request, **changes})
+    assert response.status_code == 400 and error in response.json()["detail"]
+    assert same_name_shops.get(ENDPOINT).json()["items"] == []
 
 
 @pytest.mark.parametrize("schedule_type", ["immediate", "once_at", "cron"])

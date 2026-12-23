@@ -219,15 +219,16 @@ class CommitItem:
 def _require_anti(client: PddClient) -> None:
     """调用 vodka 接口前确保手上有一份 anti-content。
 
-    没开 Chrome 时 ``ensure_anti()`` 会抛 :class:`AntiContentMissing`，这里补一句
-    可操作的提示后原样抛出——调用方要么先采集，要么换用不需要 anti 的通道。
+    ``ensure_anti()`` 统一调用 pdd-anti-content 本地生成器或 HTTP 服务；依赖缺失时
+    会抛 :class:`AntiContentMissing`。这里补一句可操作提示后原样抛出。
     """
     try:
         client.ensure_anti()
     except AntiContentMissing as exc:
         raise AntiContentMissing(
-            f"{exc}\n提示：先让已登录的 Chrome 开着（python -m pdd session watch 也行），"
-            f"再跑 python -m pdd anti capture"
+            f"{exc}\n提示：在 pdd/pdd-anti-content 执行 npm ci 并确认 Node 可用，"
+            f"或配置 PDD_ANTI_SERVICE_URL 指向 Docker 服务，"
+            f"再用 python -m pdd anti capture 验证生成"
         ) from exc
 
 

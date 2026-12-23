@@ -52,7 +52,7 @@
 依赖
 ----
 - ``pdd.login.ensure_login`` / ``pdd.session.store``：按店铺加载会话。
-- ``pdd.anti_content.ensure_anti_content``：现采 anti-content（走 CDP）。
+- ``pdd.anti_content.generate_anti_content``：生成 anti-content（pdd-anti-content）。
 - ``pdd.category_online.resolve_online``：类目名 → 四级 cat_ids。
 - ``pdd.publish.images.split_asset_images``：素材目录分流。
 - ``pdd.publish.feishu.prepare_images``：素材 zip 下载解压。
@@ -83,7 +83,7 @@ import time
 # typing：入参类型。
 from typing import Any
 
-from ..anti_content import ensure_anti_content
+from ..anti_content import generate_anti_content
 from ..category_online import clear_cache as clear_category_cache
 from ..category_online import resolve_online
 from ..client import PddClient
@@ -190,20 +190,10 @@ class AutoRunOptions:
 def _sync_cookies_to_browser(cli: PddClient, *, cdp_url: str | None = None) -> dict[str, Any]:
     """把 Session 文件里的 Cookie 灌进已启动的 Chrome，并验证浏览器里确实登录了。
 
-    为什么需要这一步
-    ----------------
-    ``ensure_login`` 的 ``mode=reuse`` 只做**一次 HTTP 探针**（拿磁盘 Cookie 请求
-    一个只读接口），有效就返回，**全程不碰浏览器**。但后续上架链路要的
-    ``anti-content`` 是从**浏览器发出的请求头**里抓的——
-
-    - 浏览器是新拉起的 ``.chrome_automation_profile``：里面一条拼多多 Cookie 都没有，
-      打开就是登录页，抓不到任何 ``mms.pinduoduo.com`` 请求；
-    - 浏览器是旧的但 Cookie 早过期：同样停在登录页。
-
-    两种情况下 ``capture_via_cdp`` 都会超时失败，然后类目/属性一路降级。
-
-    所以这里把磁盘 Cookie 通过 CDP 注入浏览器（等价于人工登录后浏览器里的状态），
-    再打开商家后台确认**没被踢回登录页**。注入是幂等的：重复跑只是覆盖同名 Cookie。
+    anti-content 已改由 ``pdd-anti-content`` 生成，不再依赖浏览器采集；但自动
+    登录和会话刷新仍需要浏览器：新 profile 里没有 Cookie 时会停在登录页，所以
+    这里把磁盘 Cookie 通过 CDP 注入浏览器，再打开商家后台确认登录态。注入是
+    幂等的：重复跑只是覆盖同名 Cookie。
 
     :return: ``{"ok": bool, "cookie_count": int, "url": str, "reason": str}``
     """
@@ -276,15 +266,9 @@ def _ensure_browser(opts: AutoRunOptions, *, shop: str) -> dict[str, Any]:
 
     为什么在**登录之前**做这一步
     ---------------------------
-    登录和 anti-content 采集都要往同一个 CDP 端口上附着浏览器。谁先起谁负责，
-    但顺序必须是「浏览器 → 登录 → 采集」：
-
-    - 浏览器没起就调 ``ensure_login``：它能自己起（``auto_launch=True``），
-      但用的是登录模块自己的 profile 逻辑，和后续 anti-content 采集用的可能
-      不是同一个窗口；
-    - 浏览器没起就采 anti-content：直接 ``ECONNREFUSED``，类目/属性全部降级。
-
-    所以统一在这里起，后面两步都复用这个窗口。
+    浏览器只负责自动登录和会话刷新；anti-content 已改由 pdd-anti-content 生成。
+    这里先拉起浏览器，后续 ``ensure_login`` 和 Cookie 同步复用同一个 CDP 窗口。
+    这样登录模块不必自己再启动一份浏览器，避免 profile 冲突。
 
     用 ``ensure_automation_chrome_cdp``（不是 ``ensure_chrome_cdp``）的原因：
     前者固定 ``.chrome_automation_profile`` + ``prefer_default_profile=False``，
@@ -574,22 +558,11 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
 
     # ── 浏览器与登录态（顺序：先起浏览器 → 再确认登录 → 没登录才登录）────
     #
-    # **为什么必须先起浏览器**（2026-12-07 杰哥指出顺序反了）
-    # ------------------------------------------------------
-    # 上架链路的「类目在线下钻 / 规格名 / 属性模板 / 运费模板」全都要
-    # ``anti-content``，而 anti-content 只能从**已登录的浏览器**里现采。
-    #
-    # 早先的顺序是「磁盘 Cookie 有效就直接开跑，等真撞了 40002 才临时连 CDP」，
-    # 于是：浏览器没开 → connect ECONNREFUSED 9222 → 采集失败 → 类目退回本地映射
-    # → 属性拿不全 → 后面一路将就。更糟的是浏览器刚拉起来时**还没有登录态**，
-    # 页面停在登录页，抓不到任何 mms.pinduoduo.com 的请求头。
-    #
-    # 现在的顺序：
-    #   ① ``ensure_automation_chrome_cdp``  把带 --remote-debugging-port 的 Chrome 拉起来
-    #   ② ``ensure_login``                  探针查登录态；有效就复用，失效就自动登录
-    #      （它会用同一个 CDP，在已开的窗口里走账密 / 短信验证码流程）
-    #   ③ 两步都过了才返回 client，后续链路才有 anti-content 可用
-    #
+    # anti-content 现已由 pdd-anti-content 生成，不再要求 Chrome 常驻；这里保留
+    # auto_login 流程是为了自动登录和会话刷新：
+    #   ① ``ensure_automation_chrome_cdp`` 拉起带调试端口的浏览器
+    #   ② 同步磁盘 Cookie 并运行 ``ensure_login``（账密 / 短信验证码流程）
+    #   ③ 登录完成后返回 client，后续接口使用新会话
     # 关掉 ``auto_login`` 就整段跳过（离线调试 / 已有外部浏览器时用）。
     if opts.auto_login:
         launched = _ensure_browser(opts, shop=shop)
@@ -641,11 +614,8 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
                 # 图形验证码由 ensure_login 默认的 cloud-code 识别处理；
                 # 这里补的是**短信验证码**（二次验证），两者是不同环节。
                 code_provider=_code_provider,
-                # **浏览器没登录就强制登录**，别让 ``mode=reuse`` 短路掉。
-                # ``ensure_login`` 的 reuse 判据是「磁盘 Cookie 的 HTTP 探针有效」，
-                # 而我们要的是「**浏览器里**已登录」（anti-content 从浏览器抓）。
-                # 两者不等价：磁盘 Cookie 可能有效但浏览器 profile 是干净的，
-                # 此时必须真的走一遍登录，否则后面采集必失败。
+                # 浏览器没登录时强制走登录，避免 ``mode=reuse`` 只验证磁盘 Cookie
+                # 就跳过浏览器登录；后续浏览器会话刷新仍需要浏览器内登录态。
                 force=not synced.get("ok"),
             )
             # ``ensure_login`` 返回 ``{ok, mode, session, cookie_count, token_present, probe}``：
@@ -738,18 +708,20 @@ def _prepare_client(opts: AutoRunOptions, shop: str) -> PddClient:
 def _with_anti(cli: PddClient, cdp_url: str | None, fn: Any) -> Any:
     """临时挂上 anti-content 执行 ``fn``，**无论成败都清掉**。
 
-    ``apply_anti_content(None)`` 会同时清掉 ``x-visit-time`` / ``referer``，
-    不留残余（三者必须成对出现，只清密文同样会 48143）。
+    anti-content 统一通过 ``pdd-anti-content`` 本地生成器（或
+    ``PDD_ANTI_SERVICE_URL`` 指定的 HTTP 服务）生成；``cdp_url`` 仅为旧调用
+    签名兼容保留。``apply_anti_content(None)`` 会同时清掉 ``x-visit-time`` /
+    ``referer``，不留残余（请求头必须成对出现，只清密文同样会 48143）。
     """
     injected = False
     try:
-        anti = ensure_anti_content(cdp_url, force_refresh=True)
+        anti = generate_anti_content()
         cli.apply_anti_content(anti)
         injected = True
         logger.info("步骤:临时挂上 anti-content 长度=%d", len(anti.value))
     except Exception as exc:  # noqa: BLE001 — 采不到就让接口自己去撞频控重试
         logger.warning(
-            "步骤:anti-content 采集失败 %s: %s", type(exc).__name__, exc
+            "步骤:anti-content 生成失败 %s: %s", type(exc).__name__, exc
         )
     try:
         return fn()

@@ -33,11 +33,12 @@
 3. 页面自己会发几十个 XHR，每个都带 ``anti-content``——监听请求头抄下来；
 4. 缓存到 ``pdd/.tmp/.anti_content.json``（带采集时间），几分钟内可直接复用。
 
-图片上传取签链路现在优先使用 ``pdd/pdd-anti-content`` 里的本地生成器：
+拼多多业务统一使用 ``pdd/pdd-anti-content`` 里的本地生成器：
 Node + jsdom 执行从当前站点 ``commons.*.js`` 提取的 ``fbeZ`` 模块，按服务器时间
 生成新的 ``anti-content``。生成器由 ``generate_anti_content()`` 管理为常驻
-Node worker，每张图取签前强制生成新值，避免复用缓存导致 48143。该生成器只用于
-图片上传取签；其它查询接口仍沿用 CDP 采集/缓存，避免把未实测的凭证扩散到别处。
+Node worker（或配置 ``PDD_ANTI_SERVICE_URL`` 时使用 Docker HTTP 服务），
+每次需要凭证时生成新值，避免复用缓存导致 48143。CDP 采集函数仅保留作手工调试，
+``ensure_anti_content()`` 及客户端注入也统一走该生成器。
 
 标准库 / 第三方依赖
 ------------------
@@ -69,6 +70,9 @@ import os
 
 # threading：本地 Node worker 的 stdin/stdout 是单通道，必须串行调用。
 import threading
+
+# shutil：在启动本地 worker 前检查 node 是否在 PATH 或显式路径中。
+import shutil
 
 # re：从 DevTools 复制的头文本里抽取字段，容忍大小写与多余空白。
 import re
@@ -264,9 +268,42 @@ def _load_local_anti_generator_class() -> type:
 
 
 def _create_local_anti_worker() -> Any:
-    """创建常驻 Node worker；Node 可执行文件可用 ``PDD_ANTI_NODE`` 覆盖。"""
+    """创建常驻 Node worker；Node 可执行文件可用 ``PDD_ANTI_NODE`` 覆盖。
+
+    启动前先检查 Node 与 jsdom 是否存在。这样其他机器拉取源码后忘记安装
+    ``pdd-anti-content`` 依赖时，日志能直接指出要执行 ``npm ci``，而不是只
+    看到笼统的 AntiContentMissing。
+    """
+    generator_cls = _load_local_anti_generator_class()
+    jsdom_marker = _LOCAL_ANTI_PROJECT_DIR / "node_modules" / "jsdom" / "package.json"
+    if not jsdom_marker.is_file():
+        raise AntiContentMissing(
+            "pdd-anti-content 缺少 Node 依赖：请在该目录执行 npm ci，"
+            "或设置 PDD_ANTI_SERVICE_URL 使用 Docker 服务"
+        )
     node_command = (os.getenv("PDD_ANTI_NODE") or "node").strip() or "node"
-    return _load_local_anti_generator_class()(node_command=node_command)
+    if shutil.which(node_command) is None:
+        raise AntiContentMissing(
+            f"未找到 Node 可执行文件：{node_command}；请安装 Node 或设置 PDD_ANTI_NODE"
+        )
+    return generator_cls(node_command=node_command)
+
+
+def _local_anti_error_summary(exc: Exception) -> str:
+    """把本地 worker 的异常归类成可安全写入日志的简短原因。"""
+    text = str(exc)
+    lowered = text.lower()
+    if "cannot find module 'jsdom'" in lowered or "module_not_found" in lowered:
+        return "Node 依赖缺失，请在 pdd/pdd-anti-content 执行 npm ci"
+    if "worker has exited" in lowered:
+        return "Node worker 提前退出"
+    if "worker returned no data" in lowered:
+        return "Node worker 未返回结果（检查 Node 依赖和 stderr）"
+    if isinstance(exc, FileNotFoundError):
+        return "未找到 Node 可执行文件"
+    if "invalid servertime" in lowered or "invalid server_time" in lowered:
+        return "server_time 参数无效"
+    return type(exc).__name__
 
 
 def _close_local_anti_worker() -> None:
@@ -384,6 +421,9 @@ def generate_anti_content(server_time: int | None = None) -> AntiContent:
                     source="generator",
                     extra_headers={"user-agent": _LOCAL_ANTI_USER_AGENT},
                 )
+            except AntiContentMissing:
+                # 依赖/Node 配置错误重试没有意义，直接带明确原因向上抛出。
+                raise
             except Exception as exc:
                 last_error = exc
                 if _local_anti_worker is not None:
@@ -395,10 +435,10 @@ def generate_anti_content(server_time: int | None = None) -> AntiContent:
                 if attempt == 0:
                     continue
                 raise AntiContentMissing(
-                    f"本地生成 anti-content 失败：{type(exc).__name__}"
+                    f"本地生成 anti-content 失败：{_local_anti_error_summary(exc)}"
                 ) from exc
         raise AntiContentMissing(
-            f"本地生成 anti-content 失败：{type(last_error).__name__}"
+            f"本地生成 anti-content 失败：{_local_anti_error_summary(last_error) if last_error else '未知原因'}"
         )
 
 
@@ -625,15 +665,11 @@ def ensure_anti_content(
     force_refresh: bool = False,
     wait_ms: int = 9000,
 ) -> AntiContent:
-    """缓存新鲜就用缓存，否则现采一次并落盘。
+    """兼容旧调用：统一通过 ``pdd-anti-content`` 生成新值。
 
-    这是业务侧唯一需要的入口：``client.apply_anti_content(ensure_anti_content())``。
+    旧参数 ``cdp_url`` / ``path`` / ``ttl_ms`` / ``force_refresh`` / ``wait_ms``
+    仅为兼容外部脚本保留；业务不再调用 CDP 抓取或复用 anti-content 缓存。
+    每次调用都返回一份新的 anti-content，避免一次性凭证过期导致 48143。
     """
-    if not force_refresh:
-        cached = load_cached_anti(path, ttl_ms=ttl_ms)
-        if cached is not None:
-            return cached
-    anti = capture_via_cdp(cdp_url, wait_ms=wait_ms)
-    save_cached_anti(anti, path)
-    return anti
+    return generate_anti_content()
 

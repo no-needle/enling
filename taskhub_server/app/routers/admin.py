@@ -358,15 +358,19 @@ def admin_create_shop(request: Request, body: AdminCreateShop):
 def admin_update_shop(request: Request, shop_key: str, body: AdminUpdateShop):
     db = _db(request)
     with db.lock:
-        row = catalog.update_shop(
-            db.conn,
-            shop_key,
-            name=body.name,
-            channel=body.channel,
-            platform=body.platform,
-            note=body.note,
-            enabled=body.enabled,
-        )
+        try:
+            row = catalog.update_shop(
+                db.conn,
+                shop_key,
+                name=body.name,
+                channel=body.channel,
+                platform=body.platform,
+                note=body.note,
+                enabled=body.enabled,
+            )
+        except ValueError as exc:
+            # 与新增接口一致，让表单展示渠道重名等可修正的输入错误。
+            raise HTTPException(400, str(exc)) from exc
         if not row:
             raise HTTPException(404, "shop not found")
         db.conn.commit()
@@ -1003,6 +1007,73 @@ def admin_list_dispatch(
     return {"items": items, "total": total, "has_more": offset + len(items) < total}
 
 
+def _resolve_dispatch_shop(conn, body: AdminCreateDispatch, payload: dict) -> str:
+    """在创建准备任务之前确定唯一店铺，避免父子任务各自按裸店名选到不同渠道。"""
+    key = body.shop_key.strip()
+    publish = body.job in PREPARE_FEISHU_JOBS
+    # 非上架应用的业务参数也可能叫 channel、shop；只有顶层显式选店或账号才解析它们。
+    if not publish and not (body.channel or body.shop or body.shop_name or key or body.account_name):
+        return key
+
+    # 不从应用默认参数推断店铺，默认 task_params 可能只是一份示例商品模板。
+    sources = [body.payload]
+    if publish:
+        for field in ("task_param", "channel_task"):
+            source = body.payload.get(field)
+            if isinstance(source, dict):
+                sources.append(source)
+        legacy = body.payload.get("task_params")
+        if isinstance(legacy, dict) and not (key or body.shop or body.shop_name):
+            sources.append(legacy)
+
+    def unique(label, fields, *values):
+        supplied = [*values, *(src.get(k) for src in sources for k in fields)]
+        choices = {v.strip() for v in supplied if isinstance(v, str) and v.strip()}
+        if len(choices) > 1:
+            raise ValueError(f"请求中的{label}不一致，请核对顶层字段和 payload")
+        return next(iter(choices), "")
+
+    channel = unique("渠道", ("channel", "销售渠道"), body.channel)
+    name = unique("店铺名称", ("shop", "shop_name", "销售店铺"), body.shop, body.shop_name)
+    if not channel or not (name or key):
+        if body.channel.strip() or body.shop.strip() or body.shop_name.strip():
+            raise ValueError("按店名选店时请同时填写渠道和店铺名称")
+        return key
+
+    target = _channel_publish_target(channel)
+    if publish and (not target or target[0] != body.job):
+        raise ValueError(f"渠道与上架应用不匹配: {channel} / {body.job}")
+    # 旧工作流有时只把店名放在 shop_key。若它是本渠道的正式编号则沿用，
+    # 否则只允许将裸店名按渠道重新匹配，不把其他店的自定义编号解释成店名。
+    if not name:
+        registered = catalog.get_shop_by_key(conn, key, with_accounts=False)
+        if registered and registered["channel"] == channel:
+            name = registered["name"]
+        elif registered and registered["name"] != key:
+            raise ValueError(f"shop_key 与渠道不一致: {channel} / {key}")
+        else:
+            name = key
+    # 复用渠道导入的精确匹配和历史后缀规则，查目录时不加载所有店铺的账号。
+    shop = store._match_channel_shop(catalog.list_shops(conn, with_accounts=False), name, channel)
+    if not shop:
+        raise ValueError(f"店铺不存在或匹配不唯一: {channel} / {name}")
+    if not shop["enabled"]:
+        raise ValueError(f"店铺未启用: {channel} / {name}")
+    if key and key not in (name, shop["shop_key"]):
+        raise ValueError(f"shop_key 与渠道、店铺名称不一致: {channel} / {name}")
+    # Worker 优先读取 shop_info；丢弃复制来的旧快照，由创建逻辑按本店账号重新注入。
+    payload.pop("shop_info", None)
+    payload.update(channel=channel, shop=name, shop_key=shop["shop_key"])
+    if publish:
+        # 创建逻辑用 setdefault 补账号，不能让旧 payload 覆盖已校验的登录身份。
+        account = unique("账号", (), body.account_name, body.payload.get("account_name"), body.payload.get("子账号"))
+        for field in ("account_name", "子账号"):
+            payload.pop(field, None)
+        if account:
+            payload["account_name"] = account
+    return shop["shop_key"]
+
+
 @router.post("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:write"))])
 def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
     db = _db(request)
@@ -1033,6 +1104,7 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
         for key in ("_downstream_config", "downstream_task_id", "upstream_task_id"):
             payload.pop(key, None)
         try:
+            shop_key = _resolve_dispatch_shop(conn, body, payload)
             downstream = dict(
                 job=body.job,
                 payload=payload,
@@ -1043,7 +1115,7 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
                 priority=body.priority,
                 schedule_type=body.schedule_type,
                 schedule_expr=body.schedule_expr,
-                shop_key=body.shop_key,
+                shop_key=shop_key,
                 account_name=body.account_name,
                 expires_at=body.expires_at or None,
                 expire_in_sec=body.expire_in_sec,
@@ -1058,7 +1130,7 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
                     or upstream.job.strip() in (FEISHU_PREP_JOB, PREPARE_PRODUCT_JOB)
                 ):
                     raise ValueError("请选择已启用的 Scheduler 上游应用")
-                if upstream.target_key in {"task_id", "upstream_task_id", "downstream_task_id", "run_device_id", "shop", "shop_info", "account_name", "source_task_id", "legacy_source_id", "channel_task", "prepared_upstream_task_id"}:
+                if upstream.target_key in {"task_id", "upstream_task_id", "downstream_task_id", "run_device_id", "channel", "shop", "shop_key", "shop_info", "account_name", "source_task_id", "legacy_source_id", "channel_task", "prepared_upstream_task_id"}:
                     raise ValueError("输出只能写入业务参数，不能覆盖关联或路由字段")
                 upstream_payload = dict(upstream.payload if upstream.payload is not None else upstream_app.get("default_payload") or {})
                 # 配置由网关持有，Worker 执行时只收到上游自己的业务参数。
