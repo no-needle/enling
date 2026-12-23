@@ -114,14 +114,15 @@
 
       <section v-if="!restoreConfigOnRefresh && (isWindows || isDocker)" class="update-section">
         <header class="section-head">
-          <span class="section-title">Server 定时更新</span>
-          <span class="section-hint">每天按北京时间检查发布分支</span>
+          <span class="section-title">Server 更新</span>
+          <el-button type="primary" :disabled="!canStartServer" :loading="saving"
+            @click="start('server')">立即更新 Server</el-button>
         </header>
         <el-form label-position="top" @submit.prevent="saveSchedule">
-          <el-form-item label="启用">
+          <el-form-item label="定时更新">
             <el-switch v-model="schedule.enabled" />
           </el-form-item>
-          <el-form-item label="触发时间">
+          <el-form-item label="北京时间">
             <el-time-picker v-model="schedule.time" format="HH:mm" value-format="HH:mm" :clearable="false" />
           </el-form-item>
           <el-form-item v-if="isWindows && schedule.enabled" label="Server 代码目录">
@@ -132,6 +133,8 @@
             最近触发 {{ state.schedule.last_started }}
           </span>
         </el-form>
+        <p class="empty-hint">更新时暂停全部领单，等待在跑任务结束。定时更新到点后最多补跑 30 分钟。</p>
+        <p v-if="state.schedule_hint" class="section-hint">{{ state.schedule_hint }}</p>
       </section>
 
       <section v-if="!restoreConfigOnRefresh && (showPhase || hasWorkers)" class="update-section progress-section">
@@ -217,8 +220,8 @@
         <el-button v-if="showPhase && state.phase === 'blocked'" :loading="saving" :disabled="!!refreshError" @click="submit('retry', { batch: state.batch })">
           {{ state.scope === 'server' ? '重试 Server' : '重试' }}
         </el-button>
-        <el-button v-if="!exclusive && !restoreConfigOnRefresh" type="primary" :loading="saving" :disabled="!canStart" @click="start">
-          {{ scope === 'server' ? '暂停领单并更新 Server' : '更新 Worker' }}
+        <el-button v-if="scope === 'worker' && !exclusive && !restoreConfigOnRefresh" type="primary" :loading="saving" :disabled="!canStart" @click="start('worker')">
+          更新 Worker
         </el-button>
       </div>
     </template>
@@ -293,10 +296,11 @@ const isWindows = computed(() => deployment.value.mode === 'windows')
 // 代理执行 Git 或 Docker 时暂停轮询，用阶段提示替代普通的离线状态。
 const hostUpdateRunning = computed(() => isDocker.value && ['server_check', 'server_restart'].includes(state.value.phase))
 // 与发起更新接口的前置检查一致，避免用过期的状态发起维护。
-const canStart = computed(() => !saving.value && !exclusive.value && !restoreConfigOnRefresh.value && !refreshError.value && (
-  scope.value === 'worker' ? selected.value.length > 0 && selected.value.every(id => selectableIds.value.includes(id))
-    : !serverActive.value && (isWindows.value || isDocker.value && deployment.value.agentOnline && Boolean(deployment.value.revision))
-))
+const ready = computed(() => !saving.value && !exclusive.value && !restoreConfigOnRefresh.value && !refreshError.value)
+const canStartServer = computed(() => ready.value && !serverActive.value
+  && (isWindows.value || isDocker.value && deployment.value.agentOnline && Boolean(deployment.value.revision)))
+const canStart = computed(() => ready.value && selected.value.length > 0
+  && selected.value.every(id => selectableIds.value.includes(id)))
 const canAbort = computed(() => {
   if (!showPhase.value || !phaseActive.value) return false
   // Docker 预检只检查并拉取仓库引用，宿主机尚未收到重建命令，可以结束维护。
@@ -393,6 +397,7 @@ async function submit(action, body) {
   saving.value = true
   try {
     await managedUpdate(action, body)
+    if (action === 'schedule') ElMessage.success('Server 定时设置已保存')
     if (action === 'start' && body.scope === 'worker') selected.value = []
   } catch (error) {
     const detail = error.response?.data?.detail
@@ -452,10 +457,17 @@ async function confirmStopped(task) {
   await submit('confirm-stopped', { task_id: task.task_id, consumer: task.consumer, queue: task.queue })
 }
 
-async function start() {
-  if (!canStart.value) return
+async function start(updateScope) {
+  // 立即更新独立于 Worker 勾选和定时开关，确认后只提交 Server 或 Worker 其中一项。
+  const allowed = updateScope === 'server' ? canStartServer : canStart
+  if (!allowed.value) return
+  if (updateScope === 'server' && isWindows.value && scope.value !== 'server') {
+    scope.value = 'server'
+    ElMessage.info('请核对 Server 代码目录，再点击立即更新')
+    return
+  }
   const mode = deployment.value.mode
-  const updateScope = scope.value
+  const initialScope = scope.value
   const workers = updateScope === 'worker'
     ? Object.fromEntries(selected.value.map((id) => [id, { ...configFor(id) }])) : {}
   // Docker Server 的仓库与 Compose 参数由宿主机管理，接口约定此处传 null。
@@ -469,11 +481,11 @@ async function start() {
   try {
     await ElMessageBox.confirm(updateScope === 'server'
       ? '将暂停全部新任务领取，正在运行的任务会先执行完毕。'
-      : '所选 Worker 各自完成手头任务后更新，可同时进行。', '开始更新')
+      : '所选 Worker 各自完成手头任务后更新，可同时进行。', updateScope === 'server' ? '立即更新 Server' : '开始更新')
   } catch {
     return
   }
-  if (!canStart.value || deployment.value.mode !== mode || scope.value !== updateScope
+  if (!allowed.value || deployment.value.mode !== mode || scope.value !== initialScope
     || (updateScope === 'worker' && (Object.keys(workers).length !== selected.value.length
       || selected.value.some(id => !Object.hasOwn(workers, id))))) {
     ElMessage.warning('更新条件已变化，请查看当前状态')

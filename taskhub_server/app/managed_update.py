@@ -44,6 +44,20 @@ def docker_revision():
     return revision if re.fullmatch(r"[0-9a-f]{40}", revision) else ""
 
 
+def _due_date(schedule, now):
+    """按北京时间给最近一次计划留 30 分钟补跑窗口，跨午夜按原计划日去重。"""
+    hour, minute = map(int, schedule["time"].split(":"))
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target > now:
+        target -= timedelta(days=1)
+    day = target.date().isoformat()
+    # 当分钟保存仍允许触发，之后才新建的计划从下一次开始，避免保存即停单。
+    if (now - target >= timedelta(minutes=30) or schedule.get("last_started") == day
+            or schedule.get("configured_at", 0) >= target.timestamp() + 60):
+        return None
+    return day
+
+
 def read(conn):
     row = conn.execute("SELECT state_json FROM managed_update WHERE id=1").fetchone()
     state = json.loads(row[0]) if row else {}
@@ -394,14 +408,14 @@ class Coordinator:
             if not _server_active(state) and state.get("schedule", {}).get("enabled"):
                 schedule = state["schedule"]
                 now = datetime.now(timezone(timedelta(hours=8)))
-                today = now.date().isoformat()
+                due_day = _due_date(schedule, now)
                 mode = deployment_mode()
-                if (now.strftime("%H:%M") == schedule["time"] and schedule.get("last_started") != today
+                if (due_day
                         and mode == schedule["mode"] and (mode != "docker" or docker_ready)):
                     server = schedule.get("server")
                     if mode == "windows":
                         server = {**server, "service": os.getenv("TASKHUB_UPDATE_RESTART_TASK", "").strip()}
-                    start(db.conn, server, {}, mode=mode, scope="server", scheduled_date=today)
+                    start(db.conn, server, {}, mode=mode, scope="server", scheduled_date=due_day)
                     return
             current = state.get("phase")
             docker = state.get("server_mode") == "docker"

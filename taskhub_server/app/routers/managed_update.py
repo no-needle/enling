@@ -134,6 +134,25 @@ def status(request: Request):
         if state["deployment_mode"] == "docker":
             state["server_revision"] = update.docker_revision()
             state["docker_agent_online"] = _docker_agent_online(request.app)
+        # 仅在状态响应中解释等待原因，避免每两秒写入数据库。
+        schedule = state.get("schedule") or {}
+        if schedule.get("enabled"):
+            now = update.datetime.now(update.timezone(update.timedelta(hours=8)))
+            if schedule["mode"] != state["deployment_mode"]:
+                state["schedule_hint"] = "部署方式已变化，请重新保存定时设置"
+            elif update._due_date(schedule, now):
+                if state["server_active"]:
+                    state["schedule_hint"] = "计划已到点，等待当前 Server 维护结束"
+                elif schedule["mode"] == "docker" and not state.get("docker_agent_online"):
+                    state["schedule_hint"] = "计划已到点，等待宿主机代理上线"
+                elif schedule["mode"] == "docker" and not state.get("server_revision"):
+                    state["schedule_hint"] = "计划已到点，当前镜像缺少版本标识"
+                else:
+                    state["schedule_hint"] = "计划已到点，等待启动"
+            elif (now.strftime("%H:%M") > schedule["time"]
+                  and schedule.get("last_started") != now.date().isoformat()):
+                # 旧配置没有保存时间，只展示可证实的事实，不推断代理离线或执行失败。
+                state["schedule_hint"] = "今天的计划时间已过，未记录定时启动。下次将于明天尝试。"
     return state
 
 
@@ -147,12 +166,16 @@ def save_schedule(request: Request, body: ServerSchedule):
     db = request.app.state.db
     with db.lock:
         state = update.read(db.conn)
+        previous = state.get("schedule") or {}
+        # 修改时间后同日可按新时间执行。重复保存同一计划不能重置去重日期。
+        unchanged = previous.get("time") == body.time and previous.get("mode") == mode
         state["schedule"] = {
             "enabled": body.enabled,
             "time": body.time,
             "mode": mode,
             "server": {"path": body.server.path} if mode == "windows" and body.server else None,
-            "last_started": state.get("schedule", {}).get("last_started"),
+            "last_started": previous.get("last_started") if unchanged else None,
+            "configured_at": previous.get("configured_at", 0) if unchanged and previous.get("enabled") else time.time(),
         }
         update.save(db.conn, state)
     return status(request)

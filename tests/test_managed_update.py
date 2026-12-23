@@ -139,9 +139,10 @@ def test_idle_workers_update_in_parallel_while_another_worker_runs(tmp_path, mon
 def test_daily_server_update_triggers_once_after_agent_is_ready(tmp_path, monkeypatch):
     monkeypatch.setenv("TASKHUB_SEED", "0")
     monkeypatch.setattr(update, "deployment_mode", lambda: "docker")
-    clock = SimpleNamespace(now=lambda tz: SimpleNamespace(
-        strftime=lambda fmt: "03:00", date=lambda: SimpleNamespace(isoformat=lambda: "2026-12-14"),
-    ))
+    # 模拟宿主机离线跨过触发分钟，恢复后应补跑一次。
+    actual = update.datetime
+    minute = 0
+    clock = SimpleNamespace(now=lambda tz: actual(2026, 12, 14, 3, minute, tzinfo=tz))
     monkeypatch.setattr(update, "datetime", clock)
     with TestClient(create_app(db_path=tmp_path / "hub.db")) as client:
         db = client.app.state.db
@@ -151,6 +152,7 @@ def test_daily_server_update_triggers_once_after_agent_is_ready(tmp_path, monkey
             coordinator = update.Coordinator()
             coordinator.tick(db)
             assert not update.paused(db.conn)
+            minute = 12
             coordinator.tick(db, docker_ready=True)
             state = update.read(db.conn)
             assert state["scope"] == "server"
@@ -162,6 +164,16 @@ def test_daily_server_update_triggers_once_after_agent_is_ready(tmp_path, monkey
             coordinator.tick(db, docker_ready=True)
             assert update.read(db.conn)["phase"] == "complete"
             assert update.paused(db.conn, "busy") and not update.paused(db.conn, "other")
+
+
+def test_server_schedule_window():
+    """跨午夜仍归属计划日，已执行、超时和事后新建的计划不能补跑。"""
+    now = update.datetime(2026, 12, 15, 0, 10, tzinfo=update.timezone(update.timedelta(hours=8)))
+    schedule = {"time": "23:55"}
+    assert update._due_date(schedule, now) == "2026-12-14"
+    assert not update._due_date(schedule, now + update.timedelta(minutes=16))
+    assert not update._due_date(dict(schedule, last_started="2026-12-14"), now)
+    assert not update._due_date(dict(schedule, configured_at=now.timestamp()), now)
 
 
 def test_docker_update_waits_for_host_deploy_and_fresh_worker_report(tmp_path, monkeypatch):
