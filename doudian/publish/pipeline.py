@@ -713,7 +713,38 @@ def _resolve_spec_values(group, values):
     return _SpecPlan(name, cp_id, tuple(fields))
 
 
-def _check_category_specs(body, name, values, images) -> _SpecPlan:
+def _wet_paper_specs(group, values, product):
+    """湿厕纸手动包用模板 83。优先使用在线模块及单位，缺少模板时仅复用同类目同属性的抓包结构。"""
+    rule = group["additions"]
+    if (str(rule.get("cp_id")) != "1870" or group.get("disabled") or group.get("hidden")
+            or group.get("available") is False or rule.get("support_diy") is False):
+        raise ValueError("当前湿厕纸包装规格不可用，请核对平台计量模板")
+    templates = rule.get("measure_templates")
+    if templates is None:
+        templates = [{"template_id": 83, "value_modules": [
+            {"module_id": 212},
+            {"module_id": 114, "suffix": "*", "unit_options": [{"label": "抽", "value": 150}]},
+            {"module_id": 213, "unit_options": [{"label": "包", "value": 121}]},
+        ]}]
+    # 计量模板的显示名可能随店铺变化，用编号识别，并复用单品模板的单位和范围校验。
+    selected = [dict(t, display_name="单品") for t in templates if str(t.get("template_id")) == "83"]
+    draws = _attr_text(product, "抽数")
+    rows = product.get("规格模板_list") or {}
+    parts = []
+    for raw in values:
+        match = re.fullmatch(r"([1-9]\d*)片([1-9]\d*)提", raw)
+        if not match or draws != match[1] + "抽":
+            raise ValueError(f"包装规格「{raw}」与飞书抽数不匹配，请核对每包抽数")
+        short = str((rows.get(raw) or {}).get("聚水潭_商品简称") or "")
+        packs = re.fullmatch(r"【?[^+＋*×】]+[*×]([1-9]\d*)包】?", short)
+        if not packs or packs[1] != match[2]:
+            raise ValueError(f"包装规格「{raw}」无法确认包数，请核对聚水潭商品简称")
+        parts.append(f"{raw}_{draws}_{packs[1]}包")
+    fields = _measured_package_values({"measure_templates": selected}, parts)
+    return _SpecPlan("包装规格", 1870, fields, str(group.get("id") or "10000"), include_default=False)
+
+
+def _check_category_specs(body, name, values, images, *, product=None) -> _SpecPlan:
     """先认最终类目的规格项，再校验整组数量、长度和图片。"""
     field = (body["data"].get("model") or {}).get("spec_detail") or {}
     rules = field.get("additions") or {}
@@ -741,6 +772,13 @@ def _check_category_specs(body, name, values, images) -> _SpecPlan:
     category = (body["data"].get("context") or {}).get("category_id") or _category_leaf(
         ((body["data"].get("model") or {}).get("goods_category") or {}).get("value") or {}
     )
+    # 仅处理湿厕纸的必填包装组，保留原始 values 供图片和 SKU 引用校验。
+    wet_paper = (str(category) == "1000004735" and product and values
+                 and (name in _COLOR_LABELS or name == "包装规格")
+                 and any(g.get("required") for g in groups.get("包装规格", []))
+                 and any(re.fullmatch(r"\d+片\d+提", v) for v in values))
+    if wet_paper:
+        name = "包装规格"
     shared_size = None
     if (str(category) == "1000009587" and name in _COLOR_LABELS and values
             and all(re.fullmatch(r"纱布护脐带1盒(?:\+(?:防水贴|碘伏棉签)[1-9]\d*盒)*", v) for v in values)
@@ -759,7 +797,8 @@ def _check_category_specs(body, name, values, images) -> _SpecPlan:
     if name in groups:
         if len(groups[name]) != 1:
             raise ValueError(f"当前类目销售规格「{name}」重名，无法唯一匹配")
-        plan = _resolve_spec_values(groups[name][0], values)
+        plan = (_wet_paper_specs(groups[name][0], values, product) if wet_paper
+                else _resolve_spec_values(groups[name][0], values))
     elif groups or (not items and not field.get("value") and rules.get("support_diy") is True
                     and "support_default" in rules):
         # 电动修甲刀没有预定义组，但明确下发自由组和默认占位权限。复用自建组路径，
@@ -1926,12 +1965,13 @@ def publish_product(
             spec_plan = _check_category_specs(
                 schema_body, original_spec_name, [str(s["name"]) for s in skus],
                 {str(s["name"]) for s in skus if s.get("_spec_path") and Path(s["_spec_path"]).is_file()},
+                product=product,
             )
             legacy_spec = spec_plan.cp_id is None and not spec_plan.custom_group
             if spec_plan.custom_group:
                 report["ok"].append(f"按飞书原名新建规格组「{spec_plan.name}」，共 {len(skus)} 个 SKU")
             elif spec_plan.measure_group_id is not None:
-                report["ok"].append(f"套餐类型已按单品计量模板填写 {len(spec_plan.values)} 个 SKU")
+                report["ok"].append(f"{spec_plan.name}已按单品计量模板填写 {len(spec_plan.values)} 个 SKU")
             elif spec_plan.cp_id is not None:
                 custom = sum(value["cpv_id"] == 0 for value in spec_plan.values)
                 report["ok"].append(

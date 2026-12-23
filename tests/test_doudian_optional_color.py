@@ -209,6 +209,26 @@ def _measured_package():
     return spec
 
 
+def test_wet_paper_package_matches_manual_submission():
+    """飞书的提数与商品简称中的包数相符时，保留原名绑图并生成结构化包装。"""
+    names = [f"100片{i}提" for i in (1, 2, 3)]
+    product = {"上架属性": {"抽数": "100抽"}, "规格模板_list": {
+        name: {"聚水潭_商品简称": f"【湿厕纸*{i}包】"} for i, name in enumerate(names, 1)}}
+    group = {"required": True, "id": "10000", "additions": {"name": "包装规格", "cp_id": 1870}}
+    body = {"data": {"context": {"category_id": "1000004735"}, "model": {"spec_detail": {"items": [group]}}}}
+    images = {name: f"https://example.org/{i}.jpg" for i, name in enumerate(names)}
+    plan = pipeline._check_category_specs(body, "颜色分类", names, images, product=product)
+    groups, ids = pipeline._build_publish_specs(plan, [{"name": n} for n in names], images)
+    assert len(groups) == 1 and groups[0]["name"] == "包装规格"
+    for i, value in enumerate(groups[0]["spec_values"], 1):
+        assert value["name"] == f"100片{i}提100抽*{i}包"
+        assert value["img_url"] == images[names[i-1]] and value["id"] == ids[i-1]
+        assert value["measure_info"]["template_id"] == 83
+    product["规格模板_list"][names[0]]["聚水潭_商品简称"] = "【湿厕纸*2包】"
+    with pytest.raises(ValueError, match="包数"):
+        pipeline._check_category_specs(body, "颜色分类", names, images, product=product)
+
+
 def test_pad_requires_one_measured_group_and_allows_missing_sku_images():
     """护垫两次 getSchema 都禁止新增规格组，允许在既有套餐类型下添加计量值。"""
     group = _measured_package()["items"][1]
