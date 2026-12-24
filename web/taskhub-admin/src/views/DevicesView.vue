@@ -18,9 +18,10 @@
           <el-empty v-if="!cards.length && !loading" description="没有符合条件的设备" />
           <el-card v-for="row in cards" :key="row.device_id">
             <button class="device-snapshot" type="button" :disabled="!canPreview(row)" @click="openDesktop(row)">
-              <img v-if="snapshots[row.device_id]" :src="snapshots[row.device_id]" alt="远程桌面快照">
+              <img v-if="canPreview(row) && snapshots[row.device_id]" :src="snapshots[row.device_id]" alt="远程桌面快照">
               <span v-else>{{ canPreview(row) ? '等待桌面快照' : '远程桌面不可用' }}</span>
             </button>
+            <small v-if="canPreview(row) && confirmed[row.device_id]">画面确认于 {{ new Date(confirmed[row.device_id]).toLocaleTimeString() }}</small>
             <p>{{ row.display_name || row.device_id }} · {{ row.device_online ? '在线' : '离线' }}</p>
             <el-button link type="primary" :disabled="!row.running_tasks" @click="activeDevice = row.device_id">
               并发占用 {{ row.active_count ?? 0 }}/{{ row.max_concurrency ?? 3 }}
@@ -89,6 +90,11 @@
       @close="closeDesktop">
       <div ref="desktopPanel" v-loading="desktopLoading || (desktopUrl && !desktopSize && !desktopHelp)" class="desktop-frame-wrap">
         <div v-if="desktopSize && !desktopHelp" class="desktop-actions">
+          <el-radio-group v-model="quality" size="small" @change="sendQuality">
+            <el-radio-button value="fast">流畅</el-radio-button>
+            <el-radio-button value="normal">均衡</el-radio-button>
+            <el-radio-button value="fine">高清</el-radio-button>
+          </el-radio-group>
           <el-button size="small" @click="toggleDesktopFullscreen">
             {{ desktopFullscreen ? '退出全屏' : '全屏' }}
           </el-button>
@@ -154,7 +160,7 @@ import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive,
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { createDevice, deleteDevice, listDevices, openDeviceDesktop, updateDevice } from '../api'
 import { formatDateTime } from '../utils/datetime'
-import { hasPerm } from '../auth'
+import { getJwt, hasPerm } from '../auth'
 import CatalogGrid from '../components/CatalogGrid.vue'
 import ManagedUpdateDialog from './ManagedUpdateDialog.vue'
 
@@ -171,7 +177,7 @@ const deviceFilters = [
   { key: 'device_online', label: '在线状态', options: [{ value: true, label: '在线' }, { value: false, label: '离线' }] },
 ]
 const pageRows = ref([])
-const visibleIds = computed(() => JSON.stringify(pageRows.value.map(row => row.device_id)))
+const visibleIds = computed(() => JSON.stringify(pageRows.value.filter(canPreview).map(row => [row.device_id, row.mesh_node_id])))
 const deviceView = ref('list')
 const snapshots = reactive(Object.create(null))
 const snapshotUrl = ref('')
@@ -201,7 +207,61 @@ function shouldCapture() {
   return snapshotActive && deviceView.value === 'cards' && !desktopVisible.value && !document.hidden
 }
 
-async function refreshSnapshots() {
+const confirmed = reactive(Object.create(null))
+const streamed = Object.create(null)
+let feed, retryTimer, fallbackTimer, expiryTimer
+function resetFeed() {
+  clearTimeout(retryTimer)
+  clearInterval(fallbackTimer)
+  clearInterval(expiryTimer)
+  finishSnapshot?.()
+  if (feed) {
+    feed.onclose = null
+    feed.close()
+    feed = null
+  }
+}
+
+// 仅订阅当前页。旧设备等一个采集周期后再尝试 MeshCentral，避免每轮重复建连。
+function refreshSnapshots() {
+  if (!shouldCapture()) return resetFeed()
+  if (fallbackTimer) return
+  const ids = pageRows.value.filter(canPreview).map(row => row.device_id)
+  if (!ids.length) return
+  function connect() {
+    const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/ws/previews')
+    feed = ws
+    ws.onopen = () => ws.send(JSON.stringify({ ids, token: getJwt() }))
+    ws.onmessage = ({ data }) => {
+      if (ws !== feed || !shouldCapture()) return
+      const { device, image, at } = JSON.parse(data)
+      if (!ids.includes(device) || !Number.isFinite(at)) return
+      if (image?.startsWith('data:image/jpeg;base64,')) snapshots[device] = image
+      if (snapshots[device]) {
+        confirmed[device] = at * 1000
+        streamed[device] = Date.now()
+      }
+    }
+    ws.onclose = () => {
+      if (ws === feed && shouldCapture()) retryTimer = setTimeout(connect, 10000)
+    }
+  }
+  connect()
+  fallbackTimer = setTimeout(() => {
+    void legacySnapshots()
+    fallbackTimer = setInterval(legacySnapshots, 30000)
+  }, 12000)
+  expiryTimer = setInterval(() => {
+    for (const id of Object.keys(confirmed)) {
+      if (Date.now() - (streamed[id] || confirmed[id]) > 60000) {
+        delete snapshots[id]
+        delete confirmed[id]
+      }
+    }
+  }, 3000)
+}
+
+async function legacySnapshots() {
   if (!shouldCapture()) {
     finishSnapshot?.()
     return
@@ -211,6 +271,7 @@ async function refreshSnapshots() {
   const requestedIds = visibleIds.value
   try {
     for (const row of pageRows.value.filter(canPreview)) {
+      if (Date.now() - streamed[row.device_id] < 15000) continue
       if (!shouldCapture() || requestedIds !== visibleIds.value) break
       try {
         const url = await openDeviceDesktop(row.device_id, { preview: true })
@@ -225,7 +286,11 @@ async function refreshSnapshots() {
           }
           snapshotUrl.value = url
         })
-        if (image) snapshots[row.device_id] = image
+        if (image && shouldCapture() && Date.now() - (streamed[row.device_id] || 0) >= 15000) {
+          snapshots[row.device_id] = image
+          delete streamed[row.device_id]
+          confirmed[row.device_id] = Date.now()
+        }
       } catch {
         // 单个节点签发失败不影响其他卡片。
       }
@@ -237,10 +302,21 @@ async function refreshSnapshots() {
 }
 // 只在当前页的设备集合变化时换一批快照，心跳刷新不重复签发桌面会话。
 watch(visibleIds, () => {
-  finishSnapshot?.()
+  resetFeed()
+  for (const id of Object.keys(snapshots)) {
+    delete snapshots[id]
+    delete confirmed[id]
+    delete streamed[id]
+  }
   void refreshSnapshots()
 })
 const desktopVisible = ref(false)
+watch(desktopVisible, refreshSnapshots)
+const quality = ref('fast')
+function sendQuality() {
+  if (desktopUrl.value) desktopFrame.value?.contentWindow?.postMessage(
+    { type: 'taskhub:quality', mode: quality.value }, new URL(desktopUrl.value).origin)
+}
 const desktopLoading = ref(false)
 const desktopTitle = ref('')
 const desktopUrl = ref('')
@@ -365,6 +441,7 @@ function syncDesktopFullscreen() {
 }
 
 function requestDesktopSize() {
+  sendQuality()
   if (desktopUrl.value) {
     desktopFrame.value?.contentWindow?.postMessage('taskhub:desktop-size-request', new URL(desktopUrl.value).origin)
   }
@@ -435,6 +512,7 @@ async function onDelete(row) {
 
 function startPoll() {
   stopPoll()
+  document.addEventListener('visibilitychange', refreshSnapshots)
   // 与 Worker 心跳间隔对齐，静默刷新在线状态
   pollTimer = setInterval(async () => {
     await load({ silent: true })
@@ -443,6 +521,7 @@ function startPoll() {
 }
 
 function stopPoll() {
+  document.removeEventListener('visibilitychange', refreshSnapshots)
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
@@ -468,14 +547,14 @@ onActivated(() => {
 
 onDeactivated(() => {
   snapshotActive = false
-  finishSnapshot?.()
+  resetFeed()
   closeDesktop()
   stopPoll()
 })
 
 onUnmounted(() => {
   snapshotActive = false
-  finishSnapshot?.()
+  resetFeed()
   window.removeEventListener('message', receiveSnapshot)
   document.removeEventListener('fullscreenchange', syncDesktopFullscreen)
   clearTimeout(desktopReadyTimer)
@@ -517,6 +596,7 @@ onUnmounted(() => {
 }
 .desktop-actions {
   display: flex;
+  gap: 12px;
   justify-content: flex-end;
   padding: 4px 8px;
   background: #f3f4f6;

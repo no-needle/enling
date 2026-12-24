@@ -56,6 +56,7 @@ from apps.registry import (
 )
 
 from .heartbeat import HeartbeatReporter
+from .preview import _start_preview
 from .managed_update import UpdateAgent
 from .task_logs import TaskLogHandler, TaskLogSpool
 
@@ -512,6 +513,7 @@ def run_worker(
     pending = set()
     parallel = False
     hb.start()
+    preview_stop = _start_preview(client, did)
     try:
         with ThreadPoolExecutor(max_workers=capacity, thread_name_prefix="dispatch") as pool:
             while True:
@@ -571,6 +573,7 @@ def run_worker(
                     process_one_dispatch, client, raw, log=log, log_spool=log_spool, isolate=True,
                 ))
     finally:
+        preview_stop.set()
         hb.stop()
         if log_spool:
             log_spool.close()

@@ -31,7 +31,7 @@ from . import managed_update as update_state
 from .managed_update import Coordinator, deployment_mode, docker_revision
 from .seed import maybe_seed
 from .server_log import capture_server_log
-from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, settings_api, tasks, ws
+from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, preview, settings_api, tasks, ws
 from .routers import managed_update
 
 _log = logging.getLogger("taskhub_server")
@@ -208,6 +208,7 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
     app.include_router(tasks.router)
     app.include_router(dispatch.router)
     app.include_router(heartbeat.router)
+    app.include_router(preview.router)
     app.include_router(managed_update.admin)
     app.include_router(managed_update.worker)
     app.include_router(auth_api.router)
