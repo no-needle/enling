@@ -31,6 +31,38 @@ def _take(client, device):
     return client.get("/dispatch/next", params={"device_id": device, "timeout": 0})
 
 
+def test_collection_dispatch_and_fanout(hub):
+    """验证实际路由、临时凭据、同账号互斥、幂等确认和两个独立下游。"""
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        catalog.create_shop(db.conn, name="快手测试店", channel="快手", shop_key="ks")
+        for device in ("box-a", "box-b"):
+            catalog.create_device(db.conn, device_id=device)
+        catalog.create_account(db.conn, "ks", account_name="员工", password="mock-password",
+                               phone="13800000000", login_device_ids=["box-a", "box-b"])
+        db.conn.commit()
+    request = {"job": "kwaixiaodian_video_collect", "shop_key": "ks", "payload": {}}
+    created = client.post(ENDPOINT, json=request)
+    assert created.status_code == 200, created.text
+    assert "mock-password" not in created.text
+    assert _take(client, "other").status_code == 204
+    claim = _take(client, "box-a").json()
+    assert claim["report_result"] and claim["payload"]["shop_info"]["accounts"][0]["password"] == "mock-password"
+    assert client.post(ENDPOINT, json=request).status_code == 200
+    assert _take(client, "box-b").status_code == 204
+    result = {"batch_id": "a"*32, "shop_key": "ks", "total": 5}
+    done = _ack(client, claim, ok=True, result=result)
+    children = done["payload"]["downstream_task_ids"]
+    assert len(children) == 2
+    assert children == _ack(client, claim, ok=True, result=result)["payload"]["downstream_task_ids"]
+    for job in children:
+        child = _take(client, "other").json()
+        assert child["job"] in children
+        assert "shop_info" not in child["payload"] and child["payload"]["batch_id"] == result["batch_id"]
+    assert _take(client, "other").status_code == 204
+
+
 def _ack(client, claim, **outcome):
     return client.post("/dispatch/ack", json={
         "task_id": claim["task_id"], "leased_until": claim["leased_until"],

@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import task_logs
+from apps.collection_jobs import BROWSER_COLLECTORS, COLLECTION_JOBS, COLLECTORS, CONSUMERS, JOB_CHANNELS
 from .db import (
     STATUS_FAIL,
     STATUS_IMPORTED,
@@ -535,6 +536,18 @@ def create_dispatch_task(
         expire_preset=expire_preset,
     )
     body = dict(payload or {})
+    if job in COLLECTION_JOBS:
+        # 不信任从历史任务复制来的身份。飞书只读快照，不应持有快手账号和设备限制。
+        for field in ("shop_info", "accounts", "password", "login_id", "phone", "downstream_task_ids"):
+            body.pop(field, None)
+        sk = sk or str(body.get("shop_key") or "").strip()
+        if not sk:
+            raise ValueError("采集或同步任务必须选择店铺")
+        body["shop_key"] = sk
+        if job in CONSUMERS:
+            an = ""
+            body.pop("account_name", None)
+            body.pop("子账号", None)
     if not sk and job == "tmall_publish":
         # 历史渠道任务可能只有店名。创建下游时补上正式路由键。
         info = body.get("shop_info")
@@ -555,6 +568,16 @@ def create_dispatch_task(
         if shop.get("channel"):
             body.setdefault("销售渠道", shop["channel"])
         # 只选店铺时，单一启用账号可确定登录身份。多账号不能随意挑第一条。
+        if job in COLLECTION_JOBS and shop["channel"] not in JOB_CHANNELS[job]:
+            raise ValueError("店铺渠道与采集应用不匹配")
+        if job in COLLECTORS:
+            an = an or _publish_account_name(body, shop)
+            if not an:
+                raise ValueError("请明确选择一个启用的采集账号")
+            body["account_name"] = body["子账号"] = an
+            for flag in COLLECTORS[job]["children"]:
+                if not isinstance(body.setdefault(flag, True), bool):
+                    raise ValueError(f"{flag} 必须是布尔值")
         if not an and job in {"doudian_publish", "tmall_publish", "pdd_publish"}:
             an = _publish_account_name(body, shop)
         if an:
@@ -576,7 +599,8 @@ def create_dispatch_task(
             body.setdefault("account_name", an)
         # 无论 payload 是否已带 shop_info（飞书准备/渠道复制快照），都按库刷新密码。
         # 否则账号后补密码时旧任务仍空密码，会误走短信登录。
-        _enrich_payload_shop_credentials(conn, body, shop_key=sk, account_name=an)
+        if job not in COLLECTION_JOBS:
+            _enrich_payload_shop_credentials(conn, body, shop_key=sk, account_name=an)
     elif an:
         raise ValueError("指定账号时必须同时选择店铺")
 
@@ -1059,7 +1083,7 @@ def _json_has_device(conn, column: str, device_sql: str = "?") -> str:
 DOUDIAN_REVIEW_JOB = "doudian_publish_check"
 _REVIEW_INTERVAL = timedelta(seconds=30)
 _PUBLISH_JOBS = ("doudian_publish", "tmall_publish", "pdd_publish")
-_BROWSER_JOBS = _PUBLISH_JOBS
+_BROWSER_JOBS = _PUBLISH_JOBS + BROWSER_COLLECTORS
 
 
 def _saturated_jobs(conn, device_id: str) -> tuple[list[str], bool, bool]:
@@ -1124,6 +1148,12 @@ def take_dispatch_task(
             available += " AND job IN (" + ",".join("?" for _ in _BROWSER_JOBS) + ")"
             blocked.extend(_BROWSER_JOBS)
         route_allowed = _json_has_device(conn, "device_ids_json")
+        # 同一平台账号跨设备互斥，放在 LIMIT 前，避免首条被占用阻塞其他账号。
+        for collector in COLLECTORS:
+            available += """ AND (job <> ? OR NOT EXISTS (
+                SELECT 1 FROM dispatch_tasks busy WHERE busy.status=? AND busy.job=?
+                AND busy.shop_key=dispatch_tasks.shop_key AND busy.account_name=dispatch_tasks.account_name))"""
+            blocked.extend((collector, STATUS_RUNNING, collector))
         account_allowed = _json_has_device(conn, "account.login_device_ids_json", "device.device_id")
         array_length = "JSON_LENGTH" if getattr(conn, "dialect", "") == "mysql" else "json_array_length"
         for _ in range(8):
@@ -1185,7 +1215,7 @@ def take_dispatch_task(
                     body = json.loads(row["payload_json"] or "{}")
                 except json.JSONDecodeError:
                     body = {}
-                changed = isinstance(body, dict) and _enrich_payload_shop_credentials(
+                changed = row["job"] not in COLLECTION_JOBS and isinstance(body, dict) and _enrich_payload_shop_credentials(
                     conn,
                     body,
                     shop_key=str(row["shop_key"] or ""),
@@ -1273,6 +1303,9 @@ def _output_fields(value):
 
 def _business_output(job, body, result, ok):
     """流程执行成功与商品审核通过是两个独立结论。禁止把完整账号或浏览器报告当成输出。"""
+    if job in COLLECTION_JOBS:
+        return {"执行结果": COLLECTION_JOBS[job]["name"] + ("成功" if ok else "失败"),
+                **{k: result[k] for k in ("batch_id", "total", "counts", "created", "updated", "dry_run") if k in result}}
     if job == "feishu_prepare_product":
         product = result.get("task_param")
         if not ok:
@@ -1414,7 +1447,8 @@ def ack_dispatch_task(
         body = json.loads(row["payload_json"] or "{}")
         config = body.get("_downstream_config") if isinstance(body, dict) else None
         is_preparation = row["job"] == "feishu_prepare_product"
-        if config or is_preparation:
+        collector = COLLECTORS.get(row["job"])
+        if config or is_preparation or collector:
             # 同一 run_id 在续租后仍可创建下游；没有 run_id 的旧调用继续核对租约快照。
             same_run = bool(run_id) and latest and latest["id"] == run_id
             if not same_run and (
@@ -1428,6 +1462,33 @@ def ack_dispatch_task(
                 out = get_dispatch_by_id(conn, tid)
                 conn.commit()
                 return out
+        if collector and ok and not skipped and not config:
+            # 同一事务内完成父任务和扇出。只传服务端登记的路由与批次，禁止继承登录凭据。
+            batch = result.get("batch_id") if isinstance(result, dict) else None
+            if (not isinstance(batch, str) or len(batch) != 32
+                    or any(c not in "0123456789abcdef" for c in batch)
+                    or result.get("shop_key") != row["shop_key"]):
+                ok, error = False, "采集回执缺少有效批次或店铺不一致"
+            elif not isinstance(body.get("downstream_task_ids", {}), dict):
+                ok, error = False, "采集任务关联信息格式错误"
+            else:
+                children = {}
+                for flag, job in collector["children"].items():
+                    if body.get(flag) is not True:
+                        continue
+                    app = get_app_by_job(conn, job)
+                    if not app or not app["enabled"]:
+                        continue
+                    downstream = create_dispatch_task(
+                        conn, job=job, shop_key=row["shop_key"], priority=row["priority"],
+                        env_packages=app["env_packages"],
+                        payload={"upstream_task_id": tid, "batch_id": batch,
+                                 "dry_run": bool(body.get("dry_run") or app["default_payload"].get("dry_run"))},
+                    )
+                    children[job] = downstream["task_id"]
+                body["downstream_task_ids"] = children
+                conn.execute("UPDATE dispatch_tasks SET payload_json=? WHERE task_id=?",
+                             (json.dumps(body, ensure_ascii=False), tid))
         # 通过租约和批次校验后再写，和本轮回报同事务提交。重排前也要保存本次查询。
         if latest and not skipped and isinstance(result, dict):
             output = _business_output(row["job"], body, result, ok)

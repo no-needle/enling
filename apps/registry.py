@@ -82,5 +82,7 @@ def ensure_builtin_jobs_loaded() -> None:
     from .feishu import prepare_product as _prepare_product  # noqa: F401
 
     from . import tmall_publish as _tmall_publish  # noqa: F401
+    # 入口导入时只注册任务，真正执行时才加载快手及数据库依赖。
+    from . import kwaixiaodian_video_collect, feishu_kwai_video_sync, feishu_kwai_delivery_check  # noqa: F401
 
     _ = _doudian_publish

@@ -21,6 +21,12 @@ def maybe_seed(conn: sqlite3.Connection, *, enable_examples: bool = True) -> Non
 
     # 应用 / 设备 / 店铺目录始终保证示例底数（与是否 seed 任务无关）
     store.ensure_default_apps(conn)
+    # 生产环境关闭示例数据时仍注册采集应用，不覆盖管理员调整过的并发和开关。
+    for job, rule in store.COLLECTION_JOBS.items():
+        if not store.get_app_by_job(conn, job):
+            store.create_app(conn, job_name=job, display_name=rule["name"],
+                             env_packages=[rule["env"]], max_concurrency=rule["limit"],
+                             default_payload={flag: True for flag in rule.get("children", {})})
     # 清掉历史默认里的 do_submit/force_republish，避免下游被默认为试跑。
     store.scrub_doudian_publish_run_flags(conn)
     # 内置准备任务由网关执行。按应用名补登记，已有部署也能在应用管理中看到。

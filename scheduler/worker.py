@@ -184,9 +184,10 @@ _local_resources: set[str] = set()
 
 @contextmanager
 def _local_slot(job, task_id, renew):
+    from apps.collection_jobs import BROWSER_COLLECTORS
     keys = {"task:" + task_id}
     # 与网关的浏览器互斥范围一致。抖店审核走 HTTP，只需防止同一任务重复执行。
-    if job in {"doudian_publish", "tmall_publish", "pdd_publish"}:
+    if job in {"doudian_publish", "tmall_publish", "pdd_publish", *BROWSER_COLLECTORS}:
         keys.add("automation_chrome")
     while True:
         with _local_condition:

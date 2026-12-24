@@ -1,0 +1,4 @@
+{
+  "job": "kwaixiaodian_video_collect",
+  "payload": {"sync_video": false, "check_delivery": false}
+}

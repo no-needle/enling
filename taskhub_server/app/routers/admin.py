@@ -1239,6 +1239,16 @@ def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpd
             current["run_device_id"] = row["device_ids"]
         else:
             # 普通编辑不允许从 JSON 注入或删除网关维护的关联配置。
+            if row["job"] in store.COLLECTION_JOBS:
+                # 任务编辑只改采集范围和同步选项，身份与父子关系由调度器控制。
+                for key in ("shop_info", "accounts", "password", "login_id", "phone", "account_name",
+                            "子账号", "shop_key", "downstream_task_ids"):
+                    editable.pop(key, None)
+                    if key in current:
+                        editable[key] = current[key]
+                for flag in store.COLLECTORS.get(row["job"], {}).get("children", {}):
+                    if not isinstance(editable.setdefault(flag, current.get(flag, True)), bool):
+                        raise HTTPException(400, f"{flag} 必须是布尔值")
             for key in ("_downstream_config", "downstream_task_id", "upstream_task_id"):
                 editable.pop(key, None)
                 if key in current:

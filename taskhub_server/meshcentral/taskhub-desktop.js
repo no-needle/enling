@@ -8,6 +8,12 @@ if (location.pathname.endsWith('/sharing')
     const area = document.getElementById('deskarea3x')
     const snapshot = new URLSearchParams(location.search).get('taskhub_snapshot') === '1'
     let parentOrigin
+    // 内网窗口定期汇报 MeshCentral 的已连接状态，父页可在中途断线时切换入口。
+    if (!snapshot && location.origin === 'https://10.1.0.43:19443') {
+      setInterval(() => {
+        if (parentOrigin === 'https://taskhub.waai.space' && window.desktop?.State === 3) reportSize()
+      }, 1500)
+    }
     // MeshCentral 1.3.2 用 1024 表示原始尺寸，帧间隔单位为毫秒。
     // 调整远端编码，避免只缩小本地画布却仍传输完整桌面。
     const profiles = { fast: [30, 512, 67], normal: [55, 768, 50], fine: [80, 1024, 40] }
@@ -31,6 +37,7 @@ if (location.pathname.endsWith('/sharing')
       if (!parentOrigin || !canvas || !area) return
       window.parent.postMessage({
         type: 'taskhub:desktop-size',
+        connected: window.desktop?.State === 3,
         width: canvas.width,
         height: canvas.height,
         chromeHeight: window.innerHeight - area.clientHeight,

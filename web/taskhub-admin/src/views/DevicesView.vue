@@ -390,7 +390,22 @@ async function load({ silent = false } = {}) {
   }
 }
 
-async function openDesktop(row) {
+// 固定可信入口，探测请求不携带分享票据。浏览器拒绝本地网络权限时沿用原 HTTPS 地址。
+const lanSite = 'https://10.1.0.43:19443'
+async function canReachLan() {
+  if (location.origin !== 'https://taskhub.waai.space') return false
+  try {
+    const response = await fetch(lanSite + '/taskhub-probe', {
+      signal: AbortSignal.timeout(2000), credentials: 'omit', redirect: 'error',
+      cache: 'no-store', referrerPolicy: 'no-referrer',
+    })
+    return response.ok && (await response.text()).trim() === 'ok'
+  } catch {
+    return false
+  }
+}
+
+async function openDesktop(row, publicOnly = false) {
   finishSnapshot?.()
   const request = ++desktopRequest
   clearTimeout(desktopReadyTimer)
@@ -403,12 +418,21 @@ async function openDesktop(row) {
   desktopLoading.value = true
   desktopVisible.value = true
   try {
-    const url = await openDeviceDesktop(row.device_id)
+    const [url, reachable] = await Promise.all([openDeviceDesktop(row.device_id), !publicOnly && canReachLan()])
     if (request === desktopRequest) {
-      desktopUrl.value = url
-      // 浏览器内部的证书错误页无法跨域读取，以桌面尺寸回报确认嵌入成功。
+      const share = new URL(url)
+      const local = reachable && share.origin === 'https://mesh.waai.space' && share.pathname === '/sharing'
+      desktopTitle.value += local ? ' · 内网' : ' · 公网'
+      desktopUrl.value = local ? lanSite + share.pathname + share.search + share.hash : url
+      // 内网首次连接失败时复用刚签发的票据，避免重复申请。
       desktopReadyTimer = setTimeout(() => {
-        if (request === desktopRequest && !desktopSize.value) desktopHelp.value = true
+        if (request !== desktopRequest || desktopSize.value) return
+        if (!local) return void (desktopHelp.value = true)
+        desktopTitle.value = `远程桌面 · ${row.display_name || row.device_id} · 公网`
+        desktopUrl.value = url
+        desktopReadyTimer = setTimeout(() => {
+          if (request === desktopRequest && !desktopSize.value) desktopHelp.value = true
+        }, 10000)
       }, 8000)
     }
   } catch (e) {
@@ -451,10 +475,18 @@ function receiveDesktopSize(event) {
   if (!desktopVisible.value || !desktopUrl.value || event.source !== desktopFrame.value?.contentWindow
     || event.origin !== new URL(desktopUrl.value).origin || event.data?.type !== 'taskhub:desktop-size') return
   const { width, height, chromeHeight } = event.data
+  if (desktopSite.value === lanSite && !event.data.connected) return
   if (![width, height, chromeHeight].every(Number.isFinite) || width < 160 || height < 120
     || width > 16384 || height > 16384 || chromeHeight < 0 || chromeHeight > 120) return
   desktopSize.value = { width, height, chromeHeight }
   clearTimeout(desktopReadyTimer)
+  // 长会话的原票据可能已过期。丢失多次心跳后重新申请一次公网连接。
+  if (desktopSite.value === lanSite) {
+    const request = desktopRequest
+    desktopReadyTimer = setTimeout(() => {
+      if (request === desktopRequest && desktopVisible.value) void openDesktop(desktopDevice.value, true)
+    }, 10000)
+  }
 }
 
 function updateViewport() {
@@ -553,6 +585,7 @@ onDeactivated(() => {
 })
 
 onUnmounted(() => {
+  desktopRequest += 1
   snapshotActive = false
   resetFeed()
   window.removeEventListener('message', receiveSnapshot)

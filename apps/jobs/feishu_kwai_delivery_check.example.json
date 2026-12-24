@@ -1,0 +1,4 @@
+{
+  "job": "feishu_kwai_delivery_check",
+  "payload": {"shop_key": "example", "mode": "full", "dry_run": true}
+}

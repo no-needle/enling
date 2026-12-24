@@ -338,7 +338,7 @@
             />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="form.shop_key" :label="form.downstream_job ? '下游账号' : '账号'">
+        <el-form-item v-if="form.shop_key && !form.job?.startsWith('feishu_kwai_')" :label="form.downstream_job ? '下游账号' : '账号'">
           <el-select
             v-model="form.account_name"
             clearable
@@ -506,6 +506,8 @@
             <div class="mapping-hint">上方填写从上游结果取哪个字段，这里填写写入下游参数 JSON 的键名（默认 task_param）。</div>
           </el-form-item>
         </template>
+        <el-alert v-if="form.job === 'kwaixiaodian_video_collect'" :closable="false" type="info"
+          title="选择快手店铺和员工账号。默认采集前天、昨天并触发两个飞书任务。仅采集请把 sync_video 和 check_delivery 都设为 false。补采请填写 start_date 和 end_date（YYYY-MM-DD）。" />
         <el-form-item label="任务参数 JSON" required>
           <el-input v-model="form.payload_text" type="textarea" :rows="10" />
         </el-form-item>

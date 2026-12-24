@@ -87,7 +87,10 @@
           />
         </el-form-item>
         <el-form-item label="渠道">
-          <el-input v-model="shopForm.channel" placeholder="抖音" />
+          <el-select v-model="shopForm.channel" filterable allow-create default-first-option
+            @change="value => { if (value === '快手') shopForm.platform = 'kwaixiaodian' }">
+            <el-option v-for="value in ['快手', '抖音', '拼多多', '天猫']" :key="value" :value="value" />
+          </el-select>
         </el-form-item>
         <el-form-item label="平台">
           <el-input v-model="shopForm.platform" placeholder="doudian" />

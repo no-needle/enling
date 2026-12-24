@@ -63,7 +63,23 @@ async def dispatch_next(
             route_device = (task.get("device_id") or "").strip()
             payload = dict(task.get("payload") or {})
             has_downstream = bool(payload.pop("_downstream_config", None))
-            report_result = has_downstream or defer_review or task["job"] in {
+            if task["job"] in store.COLLECTION_JOBS:
+                payload["shop_key"] = task["shop_key"]
+                payload.pop("shop_info", None)
+            if task["job"] in store.COLLECTORS:
+                # 事件发布后才构建本次 HTTP 响应的凭据，避免密码进入任务表、历史输出或推送。
+                payload["task_id"] = task["task_id"]
+                with db.lock:
+                    store._enrich_payload_shop_credentials(
+                        db.conn, payload, shop_key=task["shop_key"], account_name=task["account_name"])
+                info = payload.get("shop_info") or {}
+                if info.get("channel") not in store.COLLECTORS[task["job"]]["channels"]:
+                    payload.pop("shop_info", None)
+                else:
+                    info["accounts"] = [a for a in info["accounts"]
+                                        if a["enabled"] and a["account_name"] == task["account_name"]
+                                        and (not a["login_device_ids"] or device_id in a["login_device_ids"])]
+            report_result = has_downstream or defer_review or task["job"] in store.COLLECTION_JOBS or task["job"] in {
                 "feishu_prepare_product", "doudian_publish", store.DOUDIAN_REVIEW_JOB,
             }
             if payload.get("prepared_upstream_task_id") and payload.get("task_param"):
@@ -128,10 +144,19 @@ def dispatch_ack(request: Request, body: AckBody):
         child_id = (row or {}).get("payload", {}).get("downstream_task_id")
         # 重复确认或本轮失败时，已有下游仍可查询，但无需再次广播创建事件。
         child = store.get_dispatch_by_id(db.conn, child_id) if child_id and child_id != previous_child else None
+        # 多下游独立唤醒，重复确认不重复广播。
+        new_children = []
+        if row and row["job"] in store.COLLECTORS:
+            old = before["payload"].get("downstream_task_ids") or {}
+            for job, tid in (row["payload"].get("downstream_task_ids") or {}).items():
+                if tid != old.get(job):
+                    new_children.append(store.get_dispatch_by_id(db.conn, tid))
     if row:
         publish_task_event(kind="task_updated", task=row)
     if child:
         publish_task_event(kind="task_created", task=child)
+    for created in new_children:
+        publish_task_event(kind="task_created", task=created)
     return row or {"task_id": body.task_id, "ok": body.ok}
 
 
