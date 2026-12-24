@@ -14,6 +14,22 @@ from PIL import Image
 from taskhub_server.app.routers import preview
 
 
+def test_preview_uses_https_backup_only(monkeypatch):
+    """主调度走内网 HTTP 时，截图只能交给已配置的 HTTPS 客户端。"""
+    from scheduler import preview as worker
+
+    thread = MagicMock()
+    monkeypatch.setattr(worker.threading, "Thread", thread)
+    monkeypatch.setattr(worker, "os", MagicMock(name="windows", getenv=lambda k, default: "x" * 32))
+    worker.os.name = "nt"
+    client = MagicMock(base_url="http://internal", _backup=None)
+    worker._start_preview(client, "one")
+    thread.assert_not_called()
+    client._backup = MagicMock(base_url="https://example.org")
+    worker._start_preview(client, "one")
+    assert thread.call_args.kwargs["args"][0] is client._backup
+
+
 def test_worker_waits_for_demand_and_skips_duplicate(monkeypatch):
     """空闲仅探测，收到订阅才传图，相同画面不重复上传。"""
     from scheduler import preview as worker

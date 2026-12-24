@@ -51,8 +51,12 @@ def _preview_loop(client, device, stop, key):
 def _start_preview(client, device):
     stop = threading.Event()
     key = os.getenv("TASKHUB_UPDATE_WORKER_KEY", "").strip()
-    if (os.name == "nt" and len(key) >= 24 and os.getenv("TASKHUB_PREVIEW", "1") != "0"
-            and client.base_url.startswith("https://")):
+    if os.name == "nt" and len(key) >= 24 and os.getenv("TASKHUB_PREVIEW", "1") != "0":
+        # 内网调度常用 HTTP。仅预览选用已配置的同一网关 HTTPS 备用线路，不改变领单路径。
+        if not getattr(client, "base_url", "").startswith("https://"):
+            client = getattr(client, "_backup", None)
+        if not getattr(client, "base_url", "").startswith("https://"):
+            return stop
         threading.Thread(target=_preview_loop, args=(client, device, stop, key),
                          name="desktop-preview", daemon=True).start()
     return stop
