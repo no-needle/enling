@@ -164,6 +164,13 @@ MYSQL_TABLE_DEFINITIONS = {
         value_json LONGTEXT NOT NULL DEFAULT ('{}'),
         updated_at VARCHAR(64) NOT NULL
     """,
+    "workflow_members": """
+        task_id VARCHAR(64) NOT NULL, run_key VARCHAR(64) NOT NULL,
+        workflow_id VARCHAR(64) NOT NULL, workflow_name VARCHAR(255) NOT NULL,
+        upstream_task_id VARCHAR(64) NOT NULL, PRIMARY KEY(task_id, run_key),
+        INDEX idx_workflow_members(workflow_id),
+        FOREIGN KEY (task_id) REFERENCES dispatch_tasks(task_id) ON DELETE CASCADE
+    """,
     "dispatch_log_runs": """
         id VARCHAR(64) NOT NULL PRIMARY KEY,
         task_id VARCHAR(64) NOT NULL,

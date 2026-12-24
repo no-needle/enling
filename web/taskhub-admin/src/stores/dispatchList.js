@@ -36,7 +36,10 @@ function readSnapshot() {
   }
 }
 
-const snapshot = readSnapshot()
+// 组列表包含同一周期任务的多轮记录，不能复用按 task_id 去重的普通列表快照。
+export const grouped = ref(true)
+const cached = readSnapshot()
+const snapshot = cached?.grouped === grouped.value ? cached : null
 const snapshotFilter = snapshot?.filter || {}
 
 export const rows = ref(snapshot?.items || [])
@@ -81,6 +84,11 @@ function sameFilter(a, b) {
 function slimRow(row) {
   return {
     task_id: row.task_id,
+    workflow_id: row.workflow_id,
+    workflow_name: row.workflow_name,
+    upstream_task_id: row.upstream_task_id,
+    historical: row.historical,
+    shop_key: row.shop_key,
     status: row.status,
     job: row.job,
     device_id: row.device_id || '',
@@ -110,6 +118,7 @@ function writeSnapshot() {
     sessionStorage.setItem(
       SNAPSHOT_KEY,
       JSON.stringify({
+        grouped: grouped.value,
         saved_at: Date.now(),
         page: page.value,
         total: total.value,
@@ -189,6 +198,8 @@ export function applyWsEvent(msg) {
     wsOk.value = true
     return
   }
+  // 一个分支变更会影响整组进度、排序和分页，合并推送后静默补查。
+  if (grouped.value && msg.type.startsWith('task_')) return scheduleSocketRefresh()
   if (msg.type === 'task_resync' || msg.type === 'task_batch') {
     scheduleSocketRefresh()
     return
@@ -336,6 +347,7 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
   try {
     // FastAPI 接收重复的同名参数。URLSearchParams 可避开 Axios 默认的 job[] 数组写法。
     const params = new URLSearchParams({ limit: size, offset: (targetPage - 1) * size })
+    if (grouped.value) params.set('grouped', 'true')
     if (query.q) params.set('q', query.q)
     for (const key of multiKeys) {
       for (const value of query[key]) params.append(key, value)
@@ -353,7 +365,13 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
     const keepRows = quiet && samePage
     Object.assign(appliedFilter, query)
     page.value = targetPage
-    let next = mergeIncomingRows((data.items || []).filter(item => !samePage || !removedDuringRefresh?.has(item.task_id)), keepRows)
+    // 同一计划的 task_id 可跨组重复。用组合键复用行对象，保留静默刷新期间的勾选。
+    const groupKey = row => [row.workflow_id, row.task_id].join('/')
+    const existing = grouped.value && keepRows ? new Map(rows.value.map(row => [groupKey(row), row])) : null
+    let next = grouped.value ? data.items.map(item => {
+      const local = existing?.get(groupKey(item))
+      return local ? patchRow(local, item) : item
+    }) : mergeIncomingRows((data.items || []).filter(item => !samePage || !removedDuringRefresh?.has(item.task_id)), keepRows)
     // 请求发出后实时插入的新任务可能不在旧响应里。仅保留仍可见且响应缺失的行，后续补查校准总数。
     if (samePage && createdDuringRefresh?.size) {
       const returned = new Set(next.map(row => row.task_id))
@@ -365,7 +383,7 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
     else if (next.length !== rows.value.length || next.some((item, i) => item !== rows.value[i])) {
       rows.value.splice(0, rows.value.length, ...next)
     }
-    total.value = Math.max(data.total, next.length)
+    total.value = grouped.value ? data.total : Math.max(data.total, next.length)
     syncError.value = ''
     retryDelay = 0
     pageSize.value = size

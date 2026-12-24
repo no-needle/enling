@@ -24,7 +24,7 @@ from typing import AsyncIterator
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import store, task_logs
+from . import store, task_logs, settings
 from .db import Database, server_config
 from .events import get_event_hub, redis_settings
 from . import managed_update as update_state
@@ -54,6 +54,12 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
         try:
             with db.lock:
                 maybe_seed(db.conn, enable_examples=db.backend == "sqlite")
+                # 只在首次升级时恢复旧关系。与调度使用同一个写锁，避免多个服务同时迁移。
+                db.conn.execute("BEGIN IMMEDIATE")
+                if not settings.get_setting(db.conn, "workflow_migration_v1"):
+                    store._restore_workflows(db.conn)
+                    settings.set_setting(db.conn, "workflow_migration_v1", {"done": True})
+                db.conn.commit()
             # 显式注入 SQLite 文件的测试与真实 Redis 服务隔离。
             config = server_config() if db.backend == "mysql" else {}
             url, channel = redis_settings(config)

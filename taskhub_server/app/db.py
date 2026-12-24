@@ -169,6 +169,12 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_product_link
             ON product_tasks(channel, shop, link_no);
 
+        CREATE TABLE IF NOT EXISTS workflow_members (
+            task_id TEXT NOT NULL REFERENCES dispatch_tasks(task_id) ON DELETE CASCADE,
+            run_key TEXT NOT NULL, workflow_id TEXT NOT NULL, workflow_name TEXT NOT NULL,
+            upstream_task_id TEXT NOT NULL, PRIMARY KEY(task_id, run_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_workflow_members ON workflow_members(workflow_id);
         CREATE TABLE IF NOT EXISTS dispatch_tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id TEXT NOT NULL UNIQUE,

@@ -56,10 +56,32 @@ def test_collection_dispatch_and_fanout(hub):
     children = done["payload"]["downstream_task_ids"]
     assert len(children) == 2
     assert children == _ack(client, claim, ok=True, result=result)["payload"]["downstream_task_ids"]
+    # 子任务命中时，按组分页也必须同时返回采集入口和另一个分支。
+    group = client.get(ENDPOINT, params={"grouped": True, "limit": 1, "job": next(iter(children))}).json()
+    assert group["total"] == 1 and len(group["items"]) == 3
+    wid = group["items"][0]["workflow_id"]
+    assert wid.startswith("wf-") and all(item["workflow_id"] == wid for item in group["items"])
+    assert len(client.get(ENDPOINT, params={"grouped": True, "q": wid}).json()["items"]) == 3
     for job in children:
         child = _take(client, "other").json()
         assert child["job"] in children
         assert "shop_info" not in child["payload"] and child["payload"]["batch_id"] == result["batch_id"]
+        _ack(client, child, ok=job != next(iter(children)), error="测试失败")
+    assert _take(client, "other").status_code == 204
+    # 模拟旧数据库只有参数里的双向关系，恢复之后仍能按组操作。
+    with db.lock:
+        db.conn.execute("DELETE FROM workflow_members")
+        store._restore_workflows(db.conn)
+        store._restore_workflows(db.conn)
+        db.conn.commit()
+    restored = client.get(ENDPOINT, params={"grouped": True, "job": next(iter(children))}).json()
+    assert restored["total"] == 1 and len(restored["items"]) == 3
+    wid = restored["items"][0]["workflow_id"]
+    batch = ENDPOINT + "/batch"
+    retried = client.post(batch, json={"workflow_id": wid, "action": "resume"}).json()
+    assert retried["ok_ids"] == [next(iter(children.values()))]
+    assert client.post(batch, json={"workflow_id": wid, "action": "resume"}).status_code == 409
+    assert client.post(batch, json={"workflow_id": wid, "action": "cancel"}).json()["ok_ids"] == retried["ok_ids"]
     assert _take(client, "other").status_code == 204
 
 
@@ -437,6 +459,14 @@ def test_recurring_publish_creates_one_review_per_pending_run(hub):
         assert "downstream_task_id" not in check["payload"]
         _ack(client, check, ok=True, result={})
     assert len(client.get(ENDPOINT).json()["items"]) == 3
+    grouped = client.get(ENDPOINT, params={"grouped": True}).json()
+    assert grouped["total"] == 3 and len(grouped["items"]) == 5
+    roots = [s for s in grouped["items"] if s["historical"]]
+    assert len({r["workflow_id"] for r in roots}) == 3
+    assert all(r["status"] == "成功" for r in roots)
+    assert client.post(ENDPOINT + "/batch", json={
+        "workflow_id": roots[0]["workflow_id"], "action": "cancel",
+    }).status_code == 409
 
 
 def test_disabled_review_job_keeps_original_synchronous_verification(hub):

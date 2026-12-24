@@ -983,6 +983,7 @@ def admin_requeue_product(request: Request, task_id: str):
 def admin_list_dispatch(
     request: Request,
     response: Response,
+    grouped: bool = False,
     # FastAPI 通过 Query 读取同名参数，旧版单值 URL 仍按一个选项处理。
     device_id: list[str] | None = Query(None),
     status: list[str] | None = Query(None),
@@ -994,7 +995,7 @@ def admin_list_dispatch(
     db = _db(request)
     with db.lock:
         items, total = store.list_dispatch_tasks(
-            db.conn,
+            db.conn, grouped=grouped,
             device_id=device_id,
             status=status,
             job=job,
@@ -1004,7 +1005,7 @@ def admin_list_dispatch(
         )
     response.headers["Cache-Control"] = "no-store"
     request.state.dispatch_list_count = len(items)
-    return {"items": items, "total": total, "has_more": offset + len(items) < total}
+    return {"items": items, "total": total, "has_more": offset + (limit if grouped else len(items)) < total}
 
 
 def _resolve_dispatch_shop(conn, body: AdminCreateDispatch, payload: dict) -> str:
@@ -1173,20 +1174,41 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
 )
 def admin_batch_dispatch(request: Request, body: AdminBatchDispatch):
     db = _db(request)
-    with db.lock:
-        _guard_update_running_tasks(db.conn, body.task_ids)
+    with db.lock, db.session() as conn:
+        if body.workflow_id:
+            # 与领取和回报串行核对，拒绝客户端传来的成员清单，避免重试时重复触发成功的分支。
+            if body.action not in ("resume", "cancel") or body.task_ids:
+                raise HTTPException(400, "任务组仅支持重试失败步骤或取消未完成步骤")
+            conn.execute("BEGIN IMMEDIATE")
+            members = conn.execute("""
+                SELECT t.task_id, t.status, t.error, w.run_key FROM workflow_members w
+                JOIN dispatch_tasks t ON t.task_id=w.task_id
+                LEFT JOIN dispatch_log_runs r ON r.id=w.run_key AND r.task_id=t.task_id
+                WHERE w.workflow_id=? AND (w.run_key='' OR (r.id IS NOT NULL AND r.finished_at IS NULL))
+            """, (body.workflow_id,)).fetchall()
+            if body.action == "resume":
+                body.task_ids = [r["task_id"] for r in members
+                                 if r["status"] == STATUS_FAIL and r["error"] != "cancelled" and not r["run_key"]]
+            else:
+                body.task_ids = [r["task_id"] for r in members if r["status"] in
+                                 (STATUS_SCHEDULED, STATUS_RUNNING, STATUS_PAUSED, STATUS_QUEUED, "等待重试")
+                                 and r["error"] != "cancel_requested"]
+            if not body.task_ids:
+                raise HTTPException(409, "该组已无可操作步骤，请刷新")
+        _guard_update_running_tasks(conn, body.task_ids)
         if body.action.strip().lower() == "resume" and any(
-            (store.get_dispatch_by_id(db.conn, task_id) or {}).get("job") == "legacy_channel_copy"
+            (store.get_dispatch_by_id(conn, task_id) or {}).get("job") == "legacy_channel_copy"
             for task_id in body.task_ids
         ):
             raise HTTPException(409, "选中的任务包含待配置的渠道副本，请查看任务参数中的暂停原因")
         try:
             result = store.batch_dispatch(
-                db.conn, action=body.action, task_ids=body.task_ids
+                conn, action=body.action, task_ids=body.task_ids
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        db.conn.commit()
+        if body.workflow_id and result["fail_count"]:
+            raise HTTPException(409, "任务状态已变化，请刷新后重试")
     publish_task_event(
         kind="task_batch",
         extra={"action": body.action, "result": result},

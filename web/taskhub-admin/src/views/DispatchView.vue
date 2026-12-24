@@ -5,7 +5,7 @@
         <el-input
           v-model="filter.q"
           clearable
-          placeholder="任务 ID、错误、任务参数等"
+          :placeholder="grouped ? '组号、任务 ID、错误、参数' : '任务 ID、错误、任务参数'"
         />
       </el-form-item>
       <el-form-item label="应用">
@@ -38,6 +38,7 @@
       <span class="ws-status" :title="syncError" :class="wsOk && !syncError ? 'on' : 'off'">
         {{ syncError ? '同步重试' : wsOk ? '实时连接' : '实时断开' }}
       </span>
+      <el-switch v-model="grouped" active-text="任务组" inactive-text="普通列表" @change="switchView" />
       <span>已选 {{ selected.length }} 条</span>
       <el-button
         size="small"
@@ -64,15 +65,34 @@
       ref="taskTable"
       height="100%"
       scrollbar-always-on
-      :data="rows"
-      row-key="task_id"
+      :data="visibleRows"
+      :span-method="workflowSpan"
+      :row-key="row => row.workflow_id ? row.workflow_id + '/' + row.task_id : row.task_id"
       v-loading="loading"
       :empty-text="hasActiveFilter ? '没有符合当前筛选条件的任务' : '暂无任务'"
       border
       stripe
       @selection-change="onSel"
     >
-      <el-table-column type="selection" width="42" />
+      <el-table-column type="selection" width="42" :selectable="row => !row.header && !row.historical" />
+      <el-table-column v-if="grouped" label="关系" width="82">
+        <template #default="{ row }">
+          <div v-if="row.header" class="workflow">
+            <el-button link type="primary" @click="toggleGroup(row.workflow_id)">
+              {{ expanded.has(row.workflow_id) ? '收起 ▾' : '展开 ▸' }} {{ row.workflow_name }}
+            </el-button>
+            <span>{{ row.shop_key }}</span>
+            <el-tag size="small" :type="row.failed.length ? 'danger' : row.active ? 'warning' : 'info'">{{ row.status }}</el-tag>
+            <span>已结束 {{ row.finished }}/{{ row.count }}</span>
+            <code>{{ row.workflow_id }}</code>
+            <template v-if="hasPerm('dispatch:write')">
+              <el-button v-if="row.failed.length" link type="primary" @click="groupAction(row, 'resume')">重试失败步骤</el-button>
+              <el-button v-if="row.active" link type="danger" @click="groupAction(row, 'cancel')">取消整组</el-button>
+            </template>
+          </div>
+          <span v-else>{{ row.upstream_task_id ? '↳ 下游' : row.workflow_id ? '入口' : '独立' }}</span>
+        </template>
+      </el-table-column>
       <!-- 分页请求的偏移量加上当前行位置，翻页后继续编号。 -->
       <el-table-column type="index" :index="(page - 1) * pageSize + 1" label="序号" width="70" align="center" />
       <el-table-column prop="task_id" label="task_id" min-width="150" />
@@ -145,7 +165,8 @@
       </el-table-column>
       <el-table-column label="参数" min-width="160">
         <template #default="{ row }">
-          <button type="button" class="json-preview" aria-label="查看任务详情" @click.stop="viewPayload(row.task_id)">
+          <span v-if="row.historical" class="muted">历史批次</span>
+          <button v-else type="button" class="json-preview" aria-label="查看任务详情" @click.stop="viewPayload(row.task_id)">
             <code>{{ shortJson(row.payload) }}</code>
           </button>
         </template>
@@ -163,7 +184,9 @@
       </el-table-column>
       <el-table-column label="操作" width="115" fixed="right">
         <template #default="{ row }">
-          <el-dropdown trigger="hover" placement="bottom-start" :show-timeout="100" :hide-timeout="180"
+          <span v-if="row.header" />
+          <el-button v-else-if="row.historical" link @click="openTaskRuns(row)">历史记录</el-button>
+          <el-dropdown v-else trigger="hover" placement="bottom-start" :show-timeout="100" :hide-timeout="180"
             :persistent="false" popper-class="dispatch-actions-popper">
             <span class="dispatch-action-trigger" aria-label="任务操作">
               <el-button
@@ -530,6 +553,7 @@ import { ElMessage, ElMessageBox } from 'element-plus' // 展示操作结果和�
 import { hasPerm } from '../auth'
 import JsonNode from '../components/JsonNode.vue'
 import {
+  grouped,
   allApps,
   applyTaskResponse,
   applyWsEvent,
@@ -1394,6 +1418,57 @@ async function onDelete(row) {
   }
 }
 
+// 折叠状态按组号保存，后台刷新和同一计划的不同轮次不会互相覆盖。
+const expanded = reactive(new Set())
+function switchView() {
+  selected.value = []
+  taskTable.value?.clearSelection()
+  rows.value = []
+  load()
+}
+function toggleGroup(id) {
+  if (expanded.has(id)) expanded.delete(id)
+  else expanded.add(id)
+}
+function workflowSpan({ row, columnIndex }) {
+  // 合并说明栏到错误列，保留固定操作列和勾选列的位置。
+  if (!row.header || columnIndex === 0) return
+  if (columnIndex === 1) return [1, 14]
+  if (columnIndex < 15) return [0, 0]
+}
+const visibleRows = computed(() => {
+  if (!grouped.value) return rows.value
+  const groups = new Map()
+  for (const step of rows.value) {
+    const key = step.workflow_id || step.task_id
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key).push(step)
+  }
+  return [...groups.values()].flatMap(steps => {
+    const first = steps[0]
+    if (!first.workflow_id) return steps
+    const failed = steps.filter(s => s.status === '失败' && s.error !== 'cancelled' && !s.historical)
+    const finished = steps.filter(s => ['成功', '失败', '已跳过', '已取消', '超时'].includes(s.status)).length
+    const active = steps.some(s => !s.historical && ['计划中', '排队中', '执行中', '已暂停', '等待重试', '重启中'].includes(s.status))
+    const status = steps.some(s => s.status === '失败' && s.error !== 'cancelled' || s.status === '超时') ? '有失败'
+      : finished < steps.length ? '进行中' : steps.some(s => s.error === 'cancelled' || s.status === '已取消') ? '已取消' : '已完成'
+    const header = { ...first, header: true, error: '', task_id: '', failed, active, finished, count: steps.length, status }
+    return expanded.has(first.workflow_id) ? [header, ...steps] : [header]
+  })
+})
+async function groupAction(row, action) {
+  try {
+    const prompt = action === 'resume' ? '仅重试失败步骤？' + publishWarning(row.failed)
+      : row.schedule_type === 'cron' && !row.historical ? '取消本轮及后续定时计划？' : '取消本组所有未完成步骤？'
+    await ElMessageBox.confirm(prompt, row.workflow_name)
+    const result = await batchDispatch({ action, workflow_id: row.workflow_id })
+    ElMessage.success('已处理 ' + result.ok_count + ' 个步骤')
+    scheduleSocketRefresh()
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(error?.response?.data?.detail || '操作失败')
+  }
+}
+
 async function batch(action) {
   const ids = selected.value.map((r) => r.task_id)
   const labels = {
@@ -1474,6 +1549,8 @@ onUnmounted(() => {
 .queue-help { cursor: help; }
 .queue-detail { max-height: 320px; overflow: auto; overflow-wrap: anywhere; }
 .queue-device { padding: 6px 0; border-top: 1px solid var(--el-border-color-lighter); }
+.workflow { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+.workflow code { color: #64748b; }
 .task-pagination {
   display: flex;
   flex: none;

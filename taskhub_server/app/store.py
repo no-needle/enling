@@ -491,6 +491,70 @@ def _publish_account_name(payload, shop):
     return name or (enabled[0] if len(enabled) == 1 else "")
 
 
+# 关系只由服务端在创建和回报事务中登记。用户编辑参数或复制任务时不能借此加入其他组。
+# 普通任务重试沿用组号，周期入口按日志批次分组，便于上一轮的飞书任务跨轮继续执行。
+def _start_workflow(conn, tid, job, body, run_key=""):
+    if job in COLLECTORS:
+        name = COLLECTORS[job]["name"]
+    elif job == "feishu_prepare_product":
+        name = f"飞书准备与商品上架 · {body.get('platform', '')}"
+    elif body.get("_downstream_config"):
+        name = f"{job} 联动任务"
+    elif job == "doudian_publish":
+        name = "抖店上架与审核"
+    else:
+        return
+    wid = f"wf-{utc_now():%Y%m%d}-{uuid.uuid4().hex[:16]}"
+    conn.execute("INSERT INTO workflow_members VALUES (?,?,?,?,?)", (tid, run_key, wid, name[:255], ""))
+
+
+def _link_workflow(conn, parent, child, latest):
+    tid = parent["task_id"]
+    key = latest["id"] if parent["schedule_type"] == "cron" and latest else ""
+    # 兼容升级前已排队的入口。下游本身也可能具有派生能力，始终继承最初的组号。
+    if not conn.execute("SELECT 1 FROM workflow_members WHERE task_id=? AND run_key=?", (tid, key)).fetchone():
+        _start_workflow(conn, tid, parent["job"], json.loads(parent["payload_json"]), key)
+    conn.execute("DELETE FROM workflow_members WHERE task_id=?", (child,))
+    conn.execute("""INSERT INTO workflow_members
+        SELECT ?, '', workflow_id, workflow_name, ? FROM workflow_members WHERE task_id=? AND run_key=?""",
+        (child, tid, tid, key))
+
+
+def _restore_workflows(conn):
+    # 旧周期计划只留最后一次下游编号，不能据此推断历史批次。普通任务按创建顺序恢复多级关系。
+    parents = conn.execute("""
+        SELECT task_id, job, schedule_type, payload_json FROM dispatch_tasks
+        WHERE schedule_type <> 'cron' AND instr(payload_json, '"downstream_task_id') > 0
+        ORDER BY id
+    """).fetchall()
+    for parent in parents:
+        try:
+            body = json.loads(parent["payload_json"])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(body, dict):
+            continue
+        branches = body.get("downstream_task_ids")
+        children = list(branches.values()) if isinstance(branches, dict) else []
+        children.append(body.get("downstream_task_id"))
+        for child in children:
+            if not isinstance(child, str) or not child or child == parent["task_id"]:
+                continue
+            # 仅双向引用且未分组的子任务可恢复，不按店铺、时间或批次猜测关系。
+            target = conn.execute("""
+                SELECT payload_json FROM dispatch_tasks t WHERE task_id=? AND schedule_type <> 'cron'
+                AND NOT EXISTS (SELECT 1 FROM workflow_members w WHERE w.task_id=t.task_id)
+            """, (child,)).fetchone()
+            if not target:
+                continue
+            try:
+                payload = json.loads(target["payload_json"])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(payload, dict) and payload.get("upstream_task_id") == parent["task_id"]:
+                _link_workflow(conn, parent, child, None)
+
+
 def create_dispatch_task(
     conn: sqlite3.Connection,
     *,
@@ -644,6 +708,8 @@ def create_dispatch_task(
             now,
         ),
     )
+    if kind != "cron":
+        _start_workflow(conn, tid, job, body)
     return get_dispatch_by_id(conn, tid) or {"task_id": tid}
 
 
@@ -1215,6 +1281,8 @@ def take_dispatch_task(
                     body = json.loads(row["payload_json"] or "{}")
                 except json.JSONDecodeError:
                     body = {}
+                if row["schedule_type"] == "cron":
+                    _start_workflow(conn, tid, row["job"], body, run_id)
                 changed = row["job"] not in COLLECTION_JOBS and isinstance(body, dict) and _enrich_payload_shop_credentials(
                     conn,
                     body,
@@ -1485,6 +1553,7 @@ def ack_dispatch_task(
                         payload={"upstream_task_id": tid, "batch_id": batch,
                                  "dry_run": bool(body.get("dry_run") or app["default_payload"].get("dry_run"))},
                     )
+                    _link_workflow(conn, row, downstream["task_id"], latest)
                     children[job] = downstream["task_id"]
                 body["downstream_task_ids"] = children
                 conn.execute("UPDATE dispatch_tasks SET payload_json=? WHERE task_id=?",
@@ -1579,6 +1648,7 @@ def ack_dispatch_task(
                         target_payload.pop("do_submit", None)
                         target_payload.pop("force_republish", None)
                     downstream = create_dispatch_task(conn, **{**target, "payload": target_payload})
+                    _link_workflow(conn, row, downstream["task_id"], latest)
                     body["downstream_task_id"] = downstream["task_id"]
                     conn.execute(
                         "UPDATE dispatch_tasks SET payload_json = ? WHERE task_id = ?",
@@ -1654,9 +1724,55 @@ def _filter_values(value: str | list[str] | None) -> list[str]:
     return list(dict.fromkeys(item.strip() for item in values if item.strip()))
 
 
+# 先对命中的组号分页，再读取整组。周期入口展示该轮执行记录，避免把下一轮计划当成上轮状态。
+_WORKFLOW_SOURCE = f"""
+    SELECT d.*, w.workflow_id, w.workflow_name, w.upstream_task_id, w.run_key,
+           COALESCE(w.workflow_id,d.task_id) AS group_key,
+           COALESCE(history.status,d.status) AS step_status, history.device_id AS past_device,
+           history.started_at AS past_start, history.finished_at AS past_end,
+           history.output_summary AS past_summary
+    FROM ({_DISPATCH_WITH_TIMING}) AS d
+    LEFT JOIN workflow_members w ON w.task_id=d.task_id
+    LEFT JOIN dispatch_log_runs history ON history.id=w.run_key AND history.task_id=d.task_id
+"""
+
+
+def _workflow_page(conn, where, args, limit, offset):
+    source = f"({_WORKFLOW_SOURCE}) AS steps"
+    # 默认实时刷新只按索引中的任务号和组号计数，不为全表逐条读取参数、路由和最近日志。
+    index = source if where else """(
+        SELECT t.id, COALESCE(w.workflow_id,t.task_id) AS group_key, r.started_at AS past_start
+        FROM dispatch_tasks t LEFT JOIN workflow_members w ON w.task_id=t.task_id
+        LEFT JOIN dispatch_log_runs r ON r.id=w.run_key
+    ) AS steps"""
+    keys = f"SELECT group_key, MAX(id) AS last_id, MAX(past_start) AS stamp FROM {index}{where} GROUP BY group_key"
+    total = conn.execute(f"SELECT COUNT(*) AS total FROM ({keys}) AS hits", args).fetchone()["total"]
+    page = conn.execute(f"{keys} ORDER BY last_id DESC, stamp DESC, group_key LIMIT ? OFFSET ?",
+                        (*args, limit, offset)).fetchall()
+    groups = {r["group_key"]: [] for r in page}
+    if not groups:
+        return [], total
+    marks = ",".join("?" for _ in groups)
+    for row in conn.execute(f"SELECT * FROM {source} WHERE group_key IN ({marks}) ORDER BY id", tuple(groups)):
+        data = _row_to_dict(row)
+        if data["run_key"]:
+            data.update(status=data["step_status"], started_at=data["past_start"], finished_at=data["past_end"],
+                        executed_device_id=data["past_device"], output_run_id=data["run_key"],
+                        output_summary=data["past_summary"], next_run_at=None, duration_sec=None)
+            if data["past_end"] is not None:
+                # 计划参数会在下一轮被覆盖，历史行不展示当前轮次的下游和凭据。
+                data.update(payload_json="{}", error="", consumer="", duration_sec=max(0, data["past_end"] - data["past_start"]))
+        item = _dispatch_public(data)
+        item.update(workflow_id=data["workflow_id"], workflow_name=data["workflow_name"],
+                    upstream_task_id=data["upstream_task_id"], historical=bool(data["run_key"] and data["past_end"] is not None))
+        groups[data["group_key"]].append(item)
+    return [step for members in groups.values() for step in members], total
+
+
 def list_dispatch_tasks(
     conn: sqlite3.Connection,
     *,
+    grouped: bool = False,
     device_id: str | list[str] | None = None,
     status: str | list[str] | None = None,
     job: str | list[str] | None = None,
@@ -1681,6 +1797,8 @@ def list_dispatch_tasks(
     # 同列的选项用 IN 取并集，不同列通过下面的 AND 一起生效。
     state = ("CASE WHEN status = '执行中' AND error = 'cancel_requested' THEN '取消中' "
              "WHEN status = '执行中' AND error = 'restart_requested' THEN '重启中' ELSE status END")
+    if grouped:
+        state = state.replace("status", "step_status")
     for column, values in ((state, _filter_values(status)), ("job", _filter_values(job))):
         if values:
             marks = ",".join("?" for _ in values)
@@ -1690,11 +1808,16 @@ def list_dispatch_tasks(
         # 准备任务的记录 ID 在 source，下游可能在 task_param 或更深层。
         # SQLite 和 MySQL 都支持 INSTR，直接查完整参数，并将 % 和下划线视为普通字符。
         fields = ("task_id", "job", "device_id", "executed_device_id", "error", "payload_json")
+        if grouped:
+            fields += ("workflow_id", "workflow_name")
         clauses.append("(" + " OR ".join(
             f"INSTR(LOWER({field}), LOWER(?)) > 0" for field in fields
         ) + ")")
         args.extend([q.strip()] * len(fields))
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    if grouped:
+        where = where.replace("executed_device_id", "COALESCE(past_device,executed_device_id)")
+        return _workflow_page(conn, where, args, limit, offset)
     # 只有按设备或关键词查找时，计数才需要关联最近一次执行记录。
     source = f"({_DISPATCH_WITH_TIMING}) AS task_rows" if devices or (q and q.strip()) else "dispatch_tasks"
     total = conn.execute(
@@ -1844,12 +1967,13 @@ def cancel_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | 
         UPDATE dispatch_tasks
         SET status = ?, error = 'cancelled', manual_run = 0,
             consumer = '', leased_until = NULL, updated_at = ?
-        WHERE task_id = ? AND status IN (?, ?, ?, ?)
+        WHERE task_id = ? AND status IN (?, ?, ?, ?, ?)
         """,
         (
             STATUS_FAIL,
             now,
             task_id,
+            STATUS_PREP_RETRY,
             STATUS_SCHEDULED,
             STATUS_QUEUED,
             STATUS_RUNNING,

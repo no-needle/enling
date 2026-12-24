@@ -16,6 +16,22 @@ const store = await import('../src/stores/dispatchList.js')
 hooks.deregister()
 delete globalThis.listForTest
 
+test('默认按组计数，同一计划不同轮次的记录互不覆盖', async () => {
+  assert.equal(store.grouped.value, true)
+  const query = store.loadPage(1)
+  const req = pending.shift()
+  assert.equal(req.params.get('grouped'), 'true')
+  req.resolve({ items: [
+    { task_id: 'root', workflow_id: 'a' }, { task_id: 'child', workflow_id: 'a' },
+    { task_id: 'root', workflow_id: 'b' },
+  ], total: 2 })
+  await query
+  assert.equal(store.total.value, 2)
+  assert.equal(store.rows.value.length, 3)
+  // 余下用例覆盖切回普通列表后的推送与筛选。
+  store.grouped.value = false
+})
+
 test('兼容旧的单值筛选，清空时不发送空参数，空数组不视为筛选条件', async () => {
   const initial = store.loadPage(1, { job: 'alpha', device_id: 'A', status: '成功' })
   const req = pending.shift()
