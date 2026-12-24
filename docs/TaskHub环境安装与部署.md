@@ -805,7 +805,7 @@ curl.exe -fsS -H 'Host: mesh.example.internal' http://127.0.0.1:18443/health.ash
    ```
 
 2. 从一台 Windows Worker 确认实际 MeshCentral 域名可解析、443 可访问，Mesh Agent 服务在运行，节点在正确设备组内上线。另在 TaskHub 核对 Scheduler 心跳。
-3. 用具备设备读取和管理权限的 TaskHub 账号，验证已绑定测试设备的「远程连接」能在设备页内自动连接，键鼠和全屏可用。浏览器网络面板应显示相应桌面 WebSocket 握手返回 `101`，卡片快照可取得并约每 30 秒刷新。另用缺少对应权限的账号确认服务端拒绝签发。排查时只记录状态码，分享链接包含临时凭据。
+3. 用具备设备读取和管理权限的 TaskHub 账号，验证已绑定测试设备的「远程连接」能在设备页内自动连接，键鼠和全屏可用。浏览器网络面板应显示相应桌面 WebSocket 握手返回 `101`，卡片可收到桌面快照，按下方说明核对确认时间。另用缺少对应权限的账号确认服务端拒绝签发。排查时只记录状态码，分享链接包含临时凭据。
 4. Agent 上线但桌面打不开时，核对 Server 访问 MeshCentral 的 HTTPS、专用账号的目标组分享权限及 TaskHub 节点 ID。浏览器若拒绝嵌入，再检查 `allowedFramingOrigins`、安全 Cookie 和浏览器的跨站 Cookie 策略。Agent 一直离线时，检查 Nginx 和隧道的 WebSocket、`certUrl` 读取的证书和 Agent 安装包使用的入口。Nginx 证书续签后同样验收 Agent 重连和桌面签发，确保 MeshCentral 已加载更新后的外层证书。
 
 #### 迁移、备份与恢复 MeshCentral
@@ -914,7 +914,15 @@ NODE_EXTRA_CA_CERTS=D:/MeshCentral/mesh-ca.crt
 原生联调时，将仓库里的 `taskhub_server/meshcentral/taskhub-desktop.js` 放到 MeshCentral 域的 `webPublicPath/scripts/custom.js`。已有自定义脚本时合并内容。生产 MeshCentral 镜像已包含这段脚本。重启相关服务后，用拥有设备读取和管理权限的 TaskHub 账号验收。
 
 - 点「远程连接」，在设备页内自动连接桌面，验证键鼠和全屏。
-- 切换「卡片」，确认已绑定设备能取得快照，每 30 秒发起新一轮；点击快照可进入操作会话。
+- 切换「卡片」，检查画面确认时间。点击快照进入远控，用「流畅 / 均衡 / 高清」切换清晰度，确认点击位置与画面一致。
+
+#### 桌面快照和远控提速
+
+1. 更新 Server、Web 和 Windows Worker。启用 Redis，管理端和 Worker 通过 HTTPS 访问同一 TaskHub。复用设备更新密钥，确认设备已启用、绑定 Mesh 节点，且调度器运行在已登录用户的交互桌面。只给需要看桌面的人员授予设备读取和管理权限。
+2. 画质按钮依赖新版 MeshCentral 自定义脚本。常规 Server 更新不会重建 MeshCentral。安排维护窗口，使用生产部署原有的 Compose 参数单独执行 docker compose @taskhubStack up -d --build --no-deps --wait meshcentral，期间远控会断开。流畅模式默认半分辨率，均衡为 75%，高清为原始分辨率。
+3. 查看卡片时，浏览器通过 /api/ws/previews 订阅当前页。Worker 空闲约每 8 秒检查需求，收到需求后约每 3 秒采集主屏，静止时仅确认摘要。离开卡片后最后一位观看者的租约约 12 秒过期。Redis 最新一帧保留 60 秒，持久化文件和备份也可能包含屏幕内容。请提前告知设备使用者，避免展示敏感信息。Worker 设置 TASKHUB_PREVIEW=0 并重启可关闭主动上传，仍可使用原有 Mesh 预览。12 秒未收到快照时，页面尝试旧方式，此后每 30 秒重试。
+4. 内网优先可在内网 DNS 把 Mesh 域名解析到局域网反向代理，VNT 客户端解析到 VNT 可达的代理地址，外网保持原解析。先确认代理在 443 提供该域名的有效证书、正确转发 WebSocket 并保留现有访问控制。若 43 只有 18443 端口，不能只改 DNS。先在一台操作机和一台 Worker 验证域名、证书、连接和延迟，失败时撤销内网解析。此方案仍通过 MeshCentral 中继，不保证点对点连接。
+
 - Edge 提示页面不可用时，先直接访问 MeshCentral 根地址确认测试证书，再核对 TaskHub 来源白名单。重新连接会签发新的短时会话。
 
 ## 更新后的测试要点
