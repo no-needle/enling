@@ -1488,7 +1488,13 @@ def _validate_fanout(conn, job, body):
     if not isinstance(cfg, dict) or job in COLLECTION_JOBS or body.get("_downstream_config"):
         raise ValueError("拆分规则不能与内置采集或单下游配置混用")
     if not isinstance(cfg.get("field"), str) or not all(cfg["field"].split(".")):
-        raise ValueError("fanout.field 请填写结果中的列表路径")
+        raise ValueError("fanout.field 请填写结果字段路径")
+    if cfg.get("mode", "list") not in ("list", "pages"):
+        raise ValueError("任务裂变方式无效")
+    if cfg.get("mode") == "pages":
+        start = cfg.get("start_page", 1)
+        if type(start) is not int or start not in (1, 2) or cfg.get("key"):
+            raise ValueError("按总页数裂变时从第 1 或第 2 页开始，以页码去重")
     if not isinstance(cfg.get("key", ""), str):
         raise ValueError("fanout.key 应为业务唯一字段路径")
     if not isinstance(cfg.get("after", []), list):
@@ -1536,9 +1542,18 @@ def _spawn_steps(conn, row, body, latest, result, collector):
             items = items.get(key) if isinstance(items, dict) else None
         target, after = cfg["job"], cfg.get("after", [])
         batch = uuid.uuid4().hex
-    if not isinstance(items, list):
+    # 总页数由入口查询返回。页码天然唯一，range 按需产生页号，避免预先复制整份列表。
+    by_page = not collector and cfg.get("mode") == "pages"
+    if by_page:
+        if isinstance(items, str) and items.strip().isdecimal():
+            items = int(items.strip())
+        if type(items) is not int or items < 0:
+            raise ValueError("总页数字段必须是非负整数，请核对结果路径")
+        total_pages = items
+        items = range(cfg.get("start_page", 1), total_pages + 1)
+    elif not isinstance(items, list):
         raise ValueError("拆分结果必须是数组")
-    if collector:
+    elif collector:
         # 分页业务键为日期和页码，重复回报相同页只创建一次，冲突则整批拒绝。
         pages = {}
         for item in items:
@@ -1562,6 +1577,9 @@ def _spawn_steps(conn, row, body, latest, result, collector):
         if not app or not app["enabled"]:
             raise ValueError("子任务应用未启用")
         for index, item in enumerate(items):
+            # 统一通过 item 交付，索引从零开始，实际页码独立于索引。
+            if by_page:
+                item = {"page": item, "total_pages": total_pages}
             # 每个元素单独放入 item。只允许服务端附加拆分标记，避免任意列表内容控制执行流程。
             params = {**app["default_payload"], **common, "item": item, "item_index": index, "_split": True}
             if "fanout" in params or "_downstream_config" in params:

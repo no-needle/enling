@@ -622,3 +622,19 @@ def test_large_workflow_pages(hub, monkeypatch):
     monkeypatch.setattr(api.session, "get", lambda *a, **kw: {"items":[{}], "has_more":True, "page_token":"same"})
     with pytest.raises(ValueError, match="游标"):
         api.list_records("test", "table", max_pages=None)
+
+
+@pytest.mark.parametrize("start,total,count", [(1,100,100),(2,"100",99),(2,1,0),(1,0,0)])
+def test_page_fanout(hub, start, total, count):
+    """首页只探测页数时完整派发，已入库时跳过首页。"""
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        store.create_app(db.conn, job_name="fetch_page")
+        db.conn.commit()
+    cfg = {"mode":"pages", "field":"data.pages", "start_page":start, "job":"fetch_page"}
+    client.post(ENDPOINT, json={"job":"feishu_query_records","payload":{"fanout":cfg}})
+    _ack(client, _take(client,"a").json(), ok=True, result={"data":{"pages":total}})
+    result = client.get(ENDPOINT, params={"job":"fetch_page","limit":100}).json()
+    assert result["total"] == count
+    assert sorted(row["payload"]["item"]["page"] for row in result["items"]) == list(range(start,int(total)+1))

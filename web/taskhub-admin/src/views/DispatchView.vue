@@ -516,18 +516,33 @@
             <div class="mapping-hint">上方填写从上游结果取哪个字段，这里填写写入下游参数 JSON 的键名（默认 task_param）。</div>
           </el-form-item>
         </template>
-        <el-form-item v-if="!form.upstream_job && !form.downstream_job && form.job !== 'kwaixiaodian_video_collect'" label="按列表拆分">
+        <el-form-item v-if="!form.upstream_job && !form.downstream_job && form.job !== 'kwaixiaodian_video_collect'" label="任务裂变">
           <el-switch v-model="form.split" />
         </el-form-item>
         <template v-if="form.split">
-          <el-form-item label="结果列表路径" required>
+          <el-form-item label="裂变方式">
+            <el-radio-group v-model="form.splitMode">
+              <el-radio-button value="list">按列表</el-radio-button>
+              <el-radio-button value="pages">按总页数</el-radio-button>
+            </el-radio-group>
+          </el-form-item>
+          <template v-if="form.splitMode === 'pages'">
+            <el-form-item label="总页数路径" required>
+              <el-input v-model.trim="form.pageField" placeholder="例如 data.total_pages，填写总页数字段路径" />
+            </el-form-item>
+            <el-form-item label="起始页">
+              <el-checkbox v-model="form.skipFirst">入口已保存第一页，从第 2 页开始</el-checkbox>
+              <div>总计 100 页时生成 {{ form.skipFirst ? 99 : 100 }} 个子任务，子任务从 item.page 读取页码。</div>
+            </el-form-item>
+          </template>
+          <el-form-item v-else label="结果列表路径" required>
             <el-input v-model.trim="form.splitField" placeholder="例如 data.records 或 items" />
           </el-form-item>
-          <el-form-item label="唯一字段">
+          <el-form-item v-if="form.splitMode === 'list'" label="唯一字段">
             <el-input v-model.trim="form.splitKey" placeholder="例如 record_id，留空按完整内容去重" />
           </el-form-item>
           <el-form-item label="子任务应用" required>
-            <el-select v-model="form.splitJob" filterable placeholder="每个对象交给一个子任务，参数名为 item">
+            <el-select v-model="form.splitJob" filterable placeholder="选择执行每个子任务的应用">
               <el-option v-for="app in splitApps" :key="app.job_name" :label="app.display_name || app.job_name" :value="app.job_name" />
             </el-select>
           </el-form-item>
@@ -873,7 +888,7 @@ const form = reactive({
   env_packages_text: '',
   priority: 0,
   assign_device: false,
-  split: false, splitField: 'items', splitKey: '', splitJob: '', splitAfter: [],
+  split: false, splitMode: 'list', pageField: 'total_pages', skipFirst: false, splitField: 'items', splitKey: '', splitJob: '', splitAfter: [],
   upstream_job: '',
   downstream_job: '',
   downstream_device_ids: [],
@@ -1190,7 +1205,7 @@ function onSel(rowsSel) {
 // 首页按内置规则处理。通用列表入口只允许选择其它已启用应用。
 const splitApps = computed(() => apps.value.filter(a => a.job_name !== form.job))
 function onAppChange(jobName) {
-  Object.assign(form, { split: false, splitJob: '', splitAfter: [], splitField: 'items', splitKey: '' })
+  Object.assign(form, { split: false, splitMode: 'list', pageField: 'total_pages', skipFirst: false, splitJob: '', splitAfter: [], splitField: 'items', splitKey: '' })
   if (jobName === 'kwaixiaodian_video_collect') form.downstream_job = ''
   if (jobName === 'feishu_query_records' && !form.upstream_job && !form.downstream_job) {
     form.split = true
@@ -1277,11 +1292,17 @@ async function onCreate() {
     return
   }
   if (form.split) {
-    if (!form.splitField || !form.splitJob || !payload || Array.isArray(payload) || typeof payload !== 'object') {
-      ElMessage.warning('请填写结果列表路径、子任务应用和有效的 JSON 对象')
+    // 分开保存两种路径，切换到分页时不携带列表的去重键。
+    const pages = form.splitMode === 'pages'
+    const field = pages ? form.pageField : form.splitField
+    if (!field || !form.splitJob || !payload || Array.isArray(payload) || typeof payload !== 'object') {
+      ElMessage.warning('请填写结果字段路径、子任务应用和有效的 JSON 对象')
       return
     }
-    payload.fanout = { field: form.splitField, key: form.splitKey, job: form.splitJob, after: form.splitAfter }
+    payload.fanout = {
+      field, job: form.splitJob, after: form.splitAfter,
+      ...(pages ? { mode: 'pages', start_page: form.skipFirst ? 2 : 1 } : { key: form.splitKey }),
+    }
   }
   if (!form.job?.trim()) {
     ElMessage.error('请选择应用')
