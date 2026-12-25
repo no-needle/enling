@@ -35,6 +35,7 @@ def db(monkeypatch):
     conn.row_factory = sqlite3.Row
     conn.create_function("NOW", 0, lambda: "2026-01-01")
     sql = (Path(repo.__file__).parents[2] / "common/collection/sql/schema.sql").read_text(encoding="utf-8-sig")
+    sql = sql[sql.index("CREATE TABLE IF NOT EXISTS collect_batches"):]
     sql = re.sub(r" ENGINE=.*?;", ";", sql)
     sql = re.sub(r"INDEX \w+\([^)]*\),?", "", sql)
     sql = re.sub(r"UNIQUE KEY \w+", "UNIQUE", sql)

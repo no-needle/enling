@@ -17,7 +17,7 @@ def _write_video(cur, batch, shop, day, number, rows, task_id):
     save_records(cur, batch, f"{day}:{number}",
                  (([r["视频ID"], r["商品ID"]], r) for r in rows),
                  platform="kwaixiaodian", data_type="video", scope_key=shop, business_date=day,
-                 task_id=task_id, device_id=os.getenv("DEVICE_ID"), part_type="page" if number else "day")
+                 task_id=task_id, schema_version=1, device_id=os.getenv("DEVICE_ID"), part_type="page" if number else "day")
 
 
 def _plan_pages(cur, batch, items, days, total):

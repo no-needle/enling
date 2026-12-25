@@ -49,3 +49,12 @@ rows = read_latest(cur, platform="bi", data_type="sales", scope_key="示例项�
 ```
 
 同批同分片重试直接返回首次成功条数。分页失败时保留 running 批次，查看 failed_parts 并重试原页。若来源总数已变化，重新采集整轮。飞书新增结果不明时保留 sending，下一次按业务键确认目标记录后补记 complete，未查到时拦截重复新增。
+
+## 字段登记
+
+执行 schema.sql 后，在同一库执行 [kwai_video_v1.sql](sql/kwai_video_v1.sql) 登记快手视频 v1。新来源每个版本登记一条 collect_schemas，按 platform、data_type、schema_version 关联 collect_data。schema_json 的 properties 说明字段，required 列出必须出现的键，数组用 items 描述元素。字段必须出现和允许空值分别定义。变更时新增版本，保留历史定义。当前登记表用于查询和核对，写入端不自动逐字段校验。
+
+```sql
+SELECT description, schema_json FROM collect_schemas
+WHERE platform='kwaixiaodian' AND data_type='video' AND schema_version=1;
+```

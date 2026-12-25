@@ -28,3 +28,16 @@ def test_latest_snapshot_is_scoped_and_includes_empty_batches():
     assert db.execute("SELECT * FROM collect_latest ORDER BY business_date").fetchall() == [
         ("new", 2, "[1]"), ("first", 3, "[]")]
     db.close()
+
+
+def test_video_schema_matches_collector():
+    import json  # 直接解析部署脚本中的登记内容，核对字段漂移。
+    from datetime import date  # 固定报表日期，避免依赖系统时间。
+    from kwaixiaodian.collect.video import _fields
+
+    seed = (Path(__file__).resolve().parents[1] / "common/collection/sql/kwai_video_v1.sql").read_text(encoding="utf-8-sig")
+    schema, _ = json.JSONDecoder().raw_decode(seed[seed.index("{"):])
+    row = _fields(dict(photoId=1, itemId=2, promoterId=3, timeMillis=1000,
+                       data=[{"value": i} for i in range(10)]), date(2026, 1, 1))
+    assert set(schema["properties"]) == set(row) == set(schema["required"])
+    assert all(field["description"] and field["type"] for field in schema["properties"].values())

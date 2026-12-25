@@ -1,4 +1,19 @@
 -- 在选定的采集库内执行。范围字段区分大小写，业务日期采用来源报表的日期。
+-- 每个平台的数据类型按版本登记一份 JSON Schema，保留历史定义供旧快照解析。
+CREATE TABLE IF NOT EXISTS collect_schemas (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  platform VARCHAR(64) NOT NULL,
+  data_type VARCHAR(64) NOT NULL,
+  schema_version INT UNSIGNED NOT NULL,
+  description VARCHAR(255) NOT NULL,
+  schema_json JSON NOT NULL,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  UNIQUE KEY by_version(platform,data_type,schema_version),
+  CHECK (schema_version > 0),
+  CHECK (JSON_TYPE(schema_json)='OBJECT' AND JSON_CONTAINS_PATH(schema_json,'one','$.type')=1
+         AND JSON_UNQUOTE(JSON_EXTRACT(schema_json,'$.type')) IN ('object','array'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE TABLE IF NOT EXISTS collect_batches (
   id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   batch_id CHAR(32) NOT NULL UNIQUE,
