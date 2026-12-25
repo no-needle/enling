@@ -25,7 +25,7 @@
 {
   "job": "doudian_publish",
   "prepare_feishu": true,
-  "account_name": "<TaskHub 店铺管理中配置的登录账号>",
+  "account_name": "<TaskHub 账号管理中配置的登录账号>",
   "assign_device": true,
   "device_id": "<已绑定的 Worker 设备 ID>",
   "schedule_type": "immediate",

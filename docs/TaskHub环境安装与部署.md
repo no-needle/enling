@@ -163,7 +163,7 @@ DEVICE_ID=<本机唯一编号>
 ```
 
 - **飞书准备与素材下载**填写 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`，授权目标表和附件。三平台共用准备流程，核对[抖店模板](../doudian/.env.example)里的 `DOUDIAN_FEISHU_*`。
-- **商品上架与回写**填写业务库 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`。按需复制 [抖店](../doudian/.env.example)、[天猫](../tmall/.env.example)、[拼多多](../pdd/.env.example) 模板到同目录 `.env`。在店铺管理启用账号，检查登录设备限制。新机单独登录，不复制其他设备的会话。
+- **商品上架与回写**填写业务库 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`。按需复制 [抖店](../doudian/.env.example)、[天猫](../tmall/.env.example)、[拼多多](../pdd/.env.example) 模板到同目录 `.env`。在账号管理启用账号，检查登录设备限制。新机单独登录，不复制其他设备的会话。
 - **浏览器和接码**默认 `CHROME_CDP=http://127.0.0.1:9222`，找不到 Chrome 时填 `CHROME_PATH`。按接码方式选配 `SMS_*`、`FNYUNHAO_*`、`JFBYM_TOKEN`。仅查飞书无需启动浏览器。
 - **运维**需要桌面时[安装 Agent](#安装并绑定-mesh-agent)。自动更新需每台独立的 `TASKHUB_UPDATE_WORKER_KEY`，与 Server 的 `TASKHUB_UPDATE_WORKER_KEYS` 对应。本机配置发布分支、`TASKHUB_UPDATE_RESTART_TASK` 和[重启方式](#接入-windows-worker)。不要分发管理员密码和 JWT 密钥。
 
