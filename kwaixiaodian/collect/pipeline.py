@@ -8,7 +8,7 @@ from ..browser.auth import _login, _session_path
 from .video import _collect_day
 
 
-def _fetch(info, days, log):
+def _fetch(info, days, log, *, reader=_collect_day, cached_only=False):
     accounts = [a for a in info["accounts"] if a.get("enabled")]
     if len(accounts) != 1:
         raise ValueError("请选择一个启用的快手员工账号")
@@ -23,6 +23,9 @@ def _fetch(info, days, log):
     refreshed = False
     client = KwaixiaodianClient(timeout=float(os.getenv("KWAI_REQUEST_TIMEOUT", "30")))
     try:
+        # 并发页只读取首页建立的会话，避免多进程同时登录、抢占浏览器或发验证码。
+        if cached_only and not path.is_file():
+            raise ValueError("首页会话不存在，请在原设备重新登录快手")
         if not path.is_file():
             log.info("步骤:首次登录快手生意通")
             _login(account, info["name"], path)
@@ -31,15 +34,15 @@ def _fetch(info, days, log):
         for day in days:
             log.info("步骤:采集合作短视频 日期=%s", day)
             try:
-                rows = _collect_day(client, day)
+                rows = reader(client, day)
             except (PhotoListError, requests.HTTPError, requests.JSONDecodeError) as exc:
-                if refreshed or (isinstance(exc, requests.HTTPError) and exc.response.status_code not in (401, 403)):
+                if cached_only or refreshed or (isinstance(exc, requests.HTTPError) and exc.response.status_code not in (401, 403)):
                     raise
                 log.info("步骤:刷新快手会话后重查当日数据")
                 _login(account, info["name"], path)
                 refreshed = True
                 client.load_session(path)
-                rows = _collect_day(client, day)
+                rows = reader(client, day)
             log.info("步骤:已校验合作视频 日期=%s 数量=%d", day, len(rows))
             yield day, rows
     finally:

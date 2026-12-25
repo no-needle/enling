@@ -88,7 +88,7 @@ class BitableClient:
         *,
         page_size: int = 100,
         filter: str | None = None,
-        max_pages: int = 100,
+        max_pages: int | None = 100,
     ) -> list[dict[str, Any]]:
         """分页拉取全部记录（受 max_pages 保护），返回 items 列表。
 
@@ -97,7 +97,11 @@ class BitableClient:
         """
         items: list[dict[str, Any]] = []
         page_token: str | None = None
-        for _ in range(max_pages):
+        # None 表示跟随飞书游标直到最后一页。保留旧调用的页数边界。
+        seen = set()
+        pages = 0
+        while max_pages is None or pages < max_pages:
+            pages += 1
             params: dict[str, Any] = {"page_size": page_size}
             if page_token:
                 params["page_token"] = page_token
@@ -111,11 +115,18 @@ class BitableClient:
             )
             data = self._parse(resp)
             chunk = data.get("items") or []
+            if max_pages is None and not isinstance(data.get("items", []), list):
+                raise ValueError("飞书返回的记录列表格式错误")
             if isinstance(chunk, list):
                 items.extend(chunk)
             if not data.get("has_more"):
                 break
             page_token = data.get("page_token") or None
+            if max_pages is None:
+                # 游标异常时禁止将残缺列表交给下游，也避免无限请求同一页。
+                if not isinstance(page_token, str) or not page_token or page_token in seen:
+                    raise ValueError("飞书分页游标缺失或重复，请重新查询")
+                seen.add(page_token)
             if not page_token:
                 break
         return items

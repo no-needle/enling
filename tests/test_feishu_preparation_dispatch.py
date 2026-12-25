@@ -49,7 +49,8 @@ def test_collection_dispatch_and_fanout(hub):
     assert _take(client, "other").status_code == 204
     claim = _take(client, "box-a").json()
     assert claim["report_result"] and claim["payload"]["shop_info"]["accounts"][0]["password"] == "mock-password"
-    assert client.post(ENDPOINT, json=request).status_code == 200
+    repeated = client.post(ENDPOINT, json=request).json()
+    assert repeated["task_id"] == claim["task_id"] and repeated["deduplicated"]
     assert _take(client, "box-b").status_code == 204
     result = {"batch_id": "a"*32, "shop_key": "ks", "total": 5}
     done = _ack(client, claim, ok=True, result=result)
@@ -492,3 +493,132 @@ def test_review_pending_after_sixty_checks(hub, seen):
     done = _ack(client, claim, ok=True, result={"review_retry": retry})
     assert done["payload"]["review_retry"] == retry
     assert done["status"] == "计划中" and done["output_summary"] == "审核中"
+
+
+def test_object_fanout_barrier(hub):
+    """飞书查询只返回数组，失败步骤重试前汇总应用不可领取。"""
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        for name in ("query_rows", "handle_row", "summarize"):
+            store.create_app(db.conn, job_name=name, max_concurrency=3)
+        db.conn.commit()
+    cfg = {"job": "handle_row", "key": "id", "field": "data.records", "after": ["summarize"]}
+    assert client.post(ENDPOINT, json={"job": "query_rows", "payload": {"fanout": cfg}}).status_code == 200
+    root = _take(client, "a").json()
+    assert root["report_result"] and "fanout" not in root["payload"]
+    result = {"data": {"records": [{"id": 1}, {"id": 2}, {"id": 1}]}}
+    done = _ack(client, root, ok=True, result=result)
+    assert done["status"] == "成功", done
+    assert len(done["payload"]["downstream_task_ids"]) == 3
+    assert _ack(client, root, ok=True, result=result)["payload"]["downstream_task_ids"] == done["payload"]["downstream_task_ids"]
+    repeated = client.post(ENDPOINT, json={"job": "query_rows", "payload": {"fanout": cfg}}).json()
+    assert repeated["task_id"] == root["task_id"] and repeated["deduplicated"]
+    first, second = [_take(client, d).json() for d in ("a", "b")]
+    assert {i["payload"]["item"]["id"] for i in (first, second)} == {1, 2}
+    _ack(client, second, ok=True)
+    _ack(client, first, ok=False, error="模拟失败")
+    assert _take(client, "c").status_code == 204
+    wid = client.get(ENDPOINT, params={"grouped": True}).json()["items"][0]["workflow_id"]
+    assert client.post(ENDPOINT+"/batch", json={"action":"resume","workflow_id":wid}).json()["ok_ids"] == [first["task_id"]]
+    retry = _take(client, "a").json()
+    _ack(client, retry, ok=True)
+    _ack(client, retry, ok=True)
+    summary = _take(client, "a").json()
+    assert summary["job"] == "summarize" and summary["payload"]["batch_id"] == first["payload"]["batch_id"]
+    assert _take(client, "b").status_code == 204
+
+
+def test_kwai_page_retry_and_join(hub):
+    """快手首页固定会话设备，最后一页重试成功才放行两个飞书应用。"""
+    client, clock = hub
+    db = client.app.state.db
+    with db.lock:
+        catalog.create_shop(db.conn, name="快手测试店", channel="快手", shop_key="ks")
+        catalog.create_account(db.conn, "ks", account_name="员工", password="fake", phone="13800000000")
+        db.conn.commit()
+    assert client.post(ENDPOINT, json={"job":"kwaixiaodian_video_collect","shop_key":"ks"}).status_code == 200
+    root = _take(client, "a").json()
+    assert root["payload"]["_paginate"]
+    receipt = {"batch_id": "b"*32, "shop_key":"ks"}
+    result = {**receipt, "items":[{"day":"2025-01-01","number":n,"size":100,"total":240} for n in (2,3,2)]}
+    done = _ack(client, root, ok=True, result=result)
+    assert done["status"] == "成功", done
+    assert _take(client, "b").status_code == 204
+    pages = [_take(client, "a").json() for _ in range(2)]
+    for page in pages:
+        assert page["job"] == "kwaixiaodian_video_page"
+        assert page["payload"]["shop_info"]["accounts"][0]["password"] == "fake"
+    def finish(page):
+        item = page["payload"]["item"]
+        _ack(client, page, ok=True, result={**receipt,"day":item["day"],"page":item["number"]})
+    finish(pages[1])
+    _ack(client, pages[0], ok=False, error="网络异常")
+    assert _take(client, "b").status_code == 204
+    clock[0] += timedelta(seconds=11)
+    finish(_take(client, "a").json())
+    assert {_take(client, "b").json()["job"] for _ in range(2)} == {"feishu_kwai_video_sync","feishu_kwai_delivery_check"}
+
+
+def test_split_cron_no_overlap(hub):
+    """同一计划只发一份，上一轮未完成不能再次领取，下一轮用新的批次。"""
+    client, clock = hub
+    db = client.app.state.db
+    with db.lock:
+        store.create_app(db.conn, job_name="handle_record")
+        db.conn.commit()
+    request = {"workflow_name":" 每日订单 ", "job":"feishu_query_records", "schedule_type":"cron", "schedule_expr":"*/5 * * * *",
+               "payload":{"fanout":{"field":"items","job":"handle_record","key":"record_id"}}}
+    root = client.post(ENDPOINT, json=request).json()
+    assert client.post(ENDPOINT, json=request).json()["task_id"] == root["task_id"]
+    clock[0] += timedelta(minutes=5)
+    result = {"items":[{"record_id":"abc"}]}
+    _ack(client, _take(client, "a").json(), ok=True, result=result)
+    child = _take(client, "b").json()
+    clock[0] += timedelta(minutes=5)
+    assert _take(client, "a").status_code == 204
+    _ack(client, child, ok=True)
+    _ack(client, _take(client, "a").json(), ok=True, result=result)
+    assert _take(client, "b").json()["payload"]["batch_id"] != child["payload"]["batch_id"]
+
+    # 两轮共用计划名称，按组号检索和改名仅影响对应轮次。
+    wid = root["workflow_id"]
+    def search(term, grouped=True):
+        return client.get(ENDPOINT, params={"workflow":term,"grouped":grouped}).json()["total"]
+    assert search("订单") == 2
+    assert search(wid.upper()) == 1
+    assert search(wid, False) == 2
+    assert client.post(ENDPOINT+"/batch",json={"workflow_id":wid,"action":"rename","workflow_name":"首轮"}).status_code == 200
+    assert search("首轮", False) == 2
+    assert search("每日订单") == 1
+
+
+def test_large_workflow_pages(hub, monkeypatch):
+    """用模拟飞书分页验证超过两千条时服务端完整派发，并拦截重复游标。"""
+    from common.feishu.bitable import BitableClient  # 复用真实分页逻辑，仅替换网络层。
+
+    api = BitableClient(app_id="test", app_secret="test")
+    monkeypatch.setattr(api, "_headers", lambda: {})
+    monkeypatch.setattr(api, "_parse", lambda response: response)
+
+    def page(url, params, **kwargs):
+        start = int(params.get("page_token", 0))
+        end = min(2001, start + params["page_size"])
+        return {"items": [{"record_id": str(i)} for i in range(start, end)],
+                "has_more": end < 2001, "page_token": str(end)}
+
+    monkeypatch.setattr(api.session, "get", page)
+    items = api.list_records("test", "table", page_size=500, max_pages=None)
+    assert len(items) == 2001
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        store.create_app(db.conn, job_name="handle_record")
+        db.conn.commit()
+    client.post(ENDPOINT, json={"job":"feishu_query_records", "workflow_name":"大批量",
+        "payload":{"fanout":{"field":"items","job":"handle_record","key":"record_id"}}})
+    _ack(client, _take(client, "a").json(), ok=True, result={"items":items})
+    assert client.get(ENDPOINT, params={"workflow":"大批量","job":"handle_record"}).json()["total"] == 2001
+    monkeypatch.setattr(api.session, "get", lambda *a, **kw: {"items":[{}], "has_more":True, "page_token":"same"})
+    with pytest.raises(ValueError, match="游标"):
+        api.list_records("test", "table", max_pages=None)

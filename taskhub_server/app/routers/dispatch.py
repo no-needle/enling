@@ -63,23 +63,30 @@ async def dispatch_next(
             route_device = (task.get("device_id") or "").strip()
             payload = dict(task.get("payload") or {})
             has_downstream = bool(payload.pop("_downstream_config", None))
+            # 只有网关解释编排配置。旧 Worker 仍可返回完整批次，不能通过回报指定下游应用。
+            split = payload.pop("fanout", None)
+            payload.pop("_workflow_name", None)
+            payload.pop("_split", None)
+            payload.pop("_waiting", None)
+            if task["job"] in store.COLLECTORS:
+                payload["_paginate"] = bool(store.COLLECTORS[task["job"]].get("page_job") and not has_downstream)
             if task["job"] in store.COLLECTION_JOBS:
                 payload["shop_key"] = task["shop_key"]
                 payload.pop("shop_info", None)
-            if task["job"] in store.COLLECTORS:
+            if task["job"] in store.COLLECTORS or task["job"] in store.PAGE_JOBS:
                 # 事件发布后才构建本次 HTTP 响应的凭据，避免密码进入任务表、历史输出或推送。
                 payload["task_id"] = task["task_id"]
                 with db.lock:
                     store._enrich_payload_shop_credentials(
                         db.conn, payload, shop_key=task["shop_key"], account_name=task["account_name"])
                 info = payload.get("shop_info") or {}
-                if info.get("channel") not in store.COLLECTORS[task["job"]]["channels"]:
+                if info.get("channel") not in store.COLLECTION_JOBS[task["job"]]["channels"]:
                     payload.pop("shop_info", None)
                 else:
                     info["accounts"] = [a for a in info["accounts"]
                                         if a["enabled"] and a["account_name"] == task["account_name"]
                                         and (not a["login_device_ids"] or device_id in a["login_device_ids"])]
-            report_result = has_downstream or defer_review or task["job"] in store.COLLECTION_JOBS or task["job"] in {
+            report_result = bool(split) or task["job"] == "feishu_query_records" or has_downstream or defer_review or task["job"] in store.COLLECTION_JOBS or task["job"] in {
                 "feishu_prepare_product", "doudian_publish", store.DOUDIAN_REVIEW_JOB,
             }
             if payload.get("prepared_upstream_task_id") and payload.get("task_param"):
@@ -146,7 +153,7 @@ def dispatch_ack(request: Request, body: AckBody):
         child = store.get_dispatch_by_id(db.conn, child_id) if child_id and child_id != previous_child else None
         # 多下游独立唤醒，重复确认不重复广播。
         new_children = []
-        if row and row["job"] in store.COLLECTORS:
+        if row and (row["job"] in store.COLLECTORS or row["payload"].get("fanout")):
             old = before["payload"].get("downstream_task_ids") or {}
             for job, tid in (row["payload"].get("downstream_task_ids") or {}).items():
                 if tid != old.get(job):

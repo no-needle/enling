@@ -174,6 +174,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
             run_key TEXT NOT NULL, workflow_id TEXT NOT NULL, workflow_name TEXT NOT NULL,
             upstream_task_id TEXT NOT NULL, PRIMARY KEY(task_id, run_key)
         );
+        CREATE INDEX IF NOT EXISTS idx_workflow_parent ON workflow_members(upstream_task_id);
         CREATE INDEX IF NOT EXISTS idx_workflow_members ON workflow_members(workflow_id);
         CREATE TABLE IF NOT EXISTS dispatch_tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

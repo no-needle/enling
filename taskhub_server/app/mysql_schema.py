@@ -203,6 +203,10 @@ def init_mysql_schema(conn: "MySQLConnection") -> None:
     # 才能通过 SELECT ... FOR UPDATE 锁定一个确定存在的主键。
     for table, columns in MYSQL_TABLE_DEFINITIONS.items():
         conn.execute(f"CREATE TABLE IF NOT EXISTS `{table}` ({columns}) {_TABLE_OPTIONS}")
+    # 定时轮次与重复创建检查都按入口查找子任务，旧库同步补索引。
+    if not conn.execute("SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() "
+                        "AND table_name='workflow_members' AND index_name='idx_workflow_parent'").fetchone():
+        conn.execute("CREATE INDEX idx_workflow_parent ON workflow_members(upstream_task_id)")
     # 两列分别检查，部署中断后再次启动仍能补齐历史表结构。
     for column, kind in (("output_summary", "VARCHAR(128)"), ("output_json", "MEDIUMTEXT")):
         if conn.execute(

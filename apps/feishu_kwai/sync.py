@@ -6,7 +6,20 @@ import os  # 各工作表的配置来自业务环境。
 from common.envload import load_envs
 from common.runlog import get_logger
 from common.taskhub.lease import ensure_lease
-from .fields import _changes, _deliveries, _text
+from .fields import _changes, _deliveries, _text, _key
+
+
+def _reserve_creates(conn, cur, table, shop, part):
+    # 外部请求与 MySQL 不能在同一事务提交。先持久化唯一键，结果未知时宁可等待核对，
+    # 也不因超时或飞书列表暂未可见而再次新增。正常重跑会先从飞书读到记录并转为比对更新。
+    keys = [hashlib.sha256(repr((table, shop, *_key(row["fields"]))).encode()).hexdigest() for row in part]
+    marks = ",".join("%s" for _ in keys)
+    cur.execute(f"SELECT write_key FROM kwai_feishu_creates WHERE write_key IN ({marks})", tuple(keys))
+    existing = cur.fetchone()
+    if existing:
+        raise RuntimeError(f"飞书新增已有发送记录但列表未查到，请核对后处理，写入编号 {existing['write_key']}")
+    cur.executemany("INSERT INTO kwai_feishu_creates(write_key) VALUES(%s)", [(key,) for key in keys])
+    conn.commit()
 
 
 def _sync(payload, delivery):
@@ -26,7 +39,7 @@ def _sync(payload, delivery):
     api = BitableClient(app_id=os.environ["FEISHU_APP_ID"], app_secret=os.environ["FEISHU_APP_SECRET"])
     lock = "kwai:" + hashlib.sha256(table.encode()).hexdigest()[:48]
     log = get_logger("feishu_kwai_delivery_check" if delivery else "feishu_kwai_video_sync")
-    with MysqlClient().connection() as (_, cur):
+    with MysqlClient().connection() as (conn, cur):
         # GET_LOCK 随 MySQL 连接关闭释放，多台 Worker 同步同表时避免重复新增。
         cur.execute("SELECT GET_LOCK(%s,30) AS acquired", (lock,))
         if cur.fetchone()["acquired"] != 1:
@@ -54,6 +67,8 @@ def _sync(payload, delivery):
                 for i in range(0, len(items), 100):
                     part = items[i:i+100]
                     ensure_lease()
+                    if items is creates:
+                        _reserve_creates(conn, cur, table, shop, part)
                     result = method(token, table, part)
                     if len(result.get("records") or []) != len(part):
                         raise RuntimeError("飞书返回条数与请求不一致，请核对后重试")

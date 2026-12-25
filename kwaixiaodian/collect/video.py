@@ -55,6 +55,21 @@ def _page(client, day, number, size):
             time.sleep(2**attempt)
 
 
+def _read_page(client, day, number, size, expected=None):
+    # 快手返回 total 为记录数。末页可不足一页，其他页提前截断会让汇总静默丢数据。
+    data = _page(client, day, number, size)
+    total = int(data["total"])
+    items = data["data"]
+    if total < 0 or (expected is not None and total != expected):
+        raise ValueError("快手总数发生变化，请重新采集整批")
+    if not isinstance(items, list) or len(items) != min(size, total - (number - 1) * size):
+        raise ValueError("快手分页条数异常")
+    rows = [_fields(item, day) for item in items]
+    if len({(r["视频ID"], r["商品ID"]) for r in rows}) != len(rows):
+        raise ValueError("快手分页重复")
+    return total, rows
+
+
 def _collect_day(client, day):
     size = max(1, min(100, int(os.getenv("KWAI_PAGE_SIZE", "100"))))
     rows = {}

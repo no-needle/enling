@@ -16,7 +16,7 @@ const multiKeys = ['job', 'device_id', 'status']
 
 // 旧缓存和路由单选值是字符串。每次查询都复制成独立数组，避免编辑表单影响已发出的请求。
 function normalizeFilter(query = {}) {
-  const result = { q: String(query.q || '').trim() }
+  const result = { workflow: String(query.workflow || '').trim(), q: String(query.q || '').trim() }
   for (const key of multiKeys) {
     const values = Array.isArray(query[key]) ? query[key] : [query[key]]
     result[key] = [...new Set(values.map(value => String(value || '').trim()).filter(Boolean))]
@@ -73,11 +73,11 @@ let started = false
 let linkedFilter = null
 
 function filterActive(query = appliedFilter) {
-  return Boolean(query.q) || multiKeys.some(key => query[key].length > 0)
+  return Boolean(query.q || query.workflow) || multiKeys.some(key => query[key].length > 0)
 }
 
 function sameFilter(a, b) {
-  return a.q === b.q && multiKeys.every(key =>
+  return a.workflow === b.workflow && a.q === b.q && multiKeys.every(key =>
     a[key].length === b[key].length && a[key].every(value => b[key].includes(value)))
 }
 
@@ -199,7 +199,7 @@ export function applyWsEvent(msg) {
     return
   }
   // 一个分支变更会影响整组进度、排序和分页，合并推送后静默补查。
-  if (grouped.value && msg.type.startsWith('task_')) return scheduleSocketRefresh()
+  if ((grouped.value || appliedFilter.workflow) && msg.type.startsWith('task_')) return scheduleSocketRefresh()
   if (msg.type === 'task_resync' || msg.type === 'task_batch') {
     scheduleSocketRefresh()
     return
@@ -348,6 +348,7 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
     // FastAPI 接收重复的同名参数。URLSearchParams 可避开 Axios 默认的 job[] 数组写法。
     const params = new URLSearchParams({ limit: size, offset: (targetPage - 1) * size })
     if (grouped.value) params.set('grouped', 'true')
+    if (query.workflow) params.set('workflow', query.workflow)
     if (query.q) params.set('q', query.q)
     for (const key of multiKeys) {
       for (const value of query[key]) params.append(key, value)

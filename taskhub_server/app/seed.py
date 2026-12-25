@@ -27,6 +27,9 @@ def maybe_seed(conn: sqlite3.Connection, *, enable_examples: bool = True) -> Non
             store.create_app(conn, job_name=job, display_name=rule["name"],
                              env_packages=[rule["env"]], max_concurrency=rule["limit"],
                              default_payload={flag: True for flag in rule.get("children", {})})
+    if not store.get_app_by_job(conn, "feishu_query_records"):
+        store.create_app(conn, job_name="feishu_query_records", display_name="飞书列表查询",
+                         env_packages=["apps/feishu"], default_payload={"skip_empty": True})
     # 清掉历史默认里的 do_submit/force_republish，避免下游被默认为试跑。
     store.scrub_doudian_publish_run_flags(conn)
     # 内置准备任务由网关执行。按应用名补登记，已有部署也能在应用管理中看到。

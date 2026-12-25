@@ -984,6 +984,7 @@ def admin_list_dispatch(
     request: Request,
     response: Response,
     grouped: bool = False,
+    workflow: str | None = None,
     # FastAPI 通过 Query 读取同名参数，旧版单值 URL 仍按一个选项处理。
     device_id: list[str] | None = Query(None),
     status: list[str] | None = Query(None),
@@ -995,7 +996,7 @@ def admin_list_dispatch(
     db = _db(request)
     with db.lock:
         items, total = store.list_dispatch_tasks(
-            db.conn, grouped=grouped,
+            db.conn, grouped=grouped, workflow=workflow,
             device_id=device_id,
             status=status,
             job=job,
@@ -1162,10 +1163,37 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
                 )
             else:
                 row = store.create_dispatch_task(conn, **downstream)
+            # 复用已有任务时保留原名称，避免重复提交改变其他人的工作流。
+            name = body.workflow_name.strip()
+            if name and not row.get("deduplicated"):
+                tid = row["task_id"]
+                member = conn.execute("SELECT workflow_id FROM workflow_members WHERE task_id=? AND run_key=''", (tid,)).fetchone()
+                if not member:
+                    store._start_workflow(conn, tid, row["job"], {"_workflow_name": name})
+                    member = conn.execute("SELECT workflow_id FROM workflow_members WHERE task_id=? AND run_key=''", (tid,)).fetchone()
+                _rename_workflow(conn, member["workflow_id"], name)
+                row.update(workflow_id=member["workflow_id"], workflow_name=name)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-    publish_task_event(kind="task_created", task=row)
+    if not row.get("deduplicated"):
+        publish_task_event(kind="task_created", task=row)
     return row
+
+
+def _rename_workflow(conn, wid, name):
+    # 工作流名称在每条成员记录中保存，整组更新才能让所有步骤同时命中搜索。
+    root = conn.execute("""
+        SELECT t.task_id,t.schedule_type,t.payload_json,w.run_key FROM workflow_members w
+        JOIN dispatch_tasks t ON t.task_id=w.task_id WHERE w.workflow_id=? AND w.upstream_task_id=''
+    """, (wid,)).fetchone()
+    if not conn.execute("SELECT 1 FROM workflow_members WHERE workflow_id=?", (wid,)).fetchone():
+        raise HTTPException(404, "工作流不存在")
+    conn.execute("UPDATE workflow_members SET workflow_name=? WHERE workflow_id=?", (name, wid))
+    # 尚未运行的计划需要保留后续轮次的名字，已执行的轮次只改本组。
+    if root and root["schedule_type"] == "cron" and not root["run_key"]:
+        payload = json.loads(root["payload_json"])
+        payload["_workflow_name"] = name
+        conn.execute("UPDATE dispatch_tasks SET payload_json=? WHERE task_id=?", (json.dumps(payload, ensure_ascii=False), root["task_id"]))
 
 
 @router.post(
@@ -1174,6 +1202,15 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
 )
 def admin_batch_dispatch(request: Request, body: AdminBatchDispatch):
     db = _db(request)
+    if body.action == "rename":
+        name = body.workflow_name.strip()
+        if not name or not body.workflow_id or body.task_ids:
+            raise HTTPException(400, "请指定一个工作流并填写名称")
+        with db.lock, db.session() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _rename_workflow(conn, body.workflow_id, name)
+        publish_task_event(kind="task_batch", extra={"action": "rename"})
+        return {"workflow_id": body.workflow_id, "workflow_name": name}
     with db.lock, db.session() as conn:
         if body.workflow_id:
             # 与领取和回报串行核对，拒绝客户端传来的成员清单，避免重试时重复触发成功的分支。
@@ -1191,7 +1228,7 @@ def admin_batch_dispatch(request: Request, body: AdminBatchDispatch):
                                  if r["status"] == STATUS_FAIL and r["error"] != "cancelled" and not r["run_key"]]
             else:
                 body.task_ids = [r["task_id"] for r in members if r["status"] in
-                                 (STATUS_SCHEDULED, STATUS_RUNNING, STATUS_PAUSED, STATUS_QUEUED, "等待重试")
+                                 (STATUS_SCHEDULED, STATUS_RUNNING, STATUS_PAUSED, STATUS_QUEUED, "等待重试", "等待上游")
                                  and r["error"] != "cancel_requested"]
             if not body.task_ids:
                 raise HTTPException(409, "该组已无可操作步骤，请刷新")
@@ -1235,6 +1272,8 @@ def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpd
             raise HTTPException(409, "任务已更新，请重新打开参数窗口")
 
         current = row["payload"]
+        if current.get("_split") or current.get("_waiting"):
+            raise HTTPException(409, "拆分参数由本轮入口生成，请重试原任务或重新发起采集")
         source = current.get("channel_task")
         editable = dict(body.payload)
         if row["job"] in (FEISHU_PREP_JOB, PREPARE_PRODUCT_JOB):
@@ -1271,7 +1310,7 @@ def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpd
                 for flag in store.COLLECTORS.get(row["job"], {}).get("children", {}):
                     if not isinstance(editable.setdefault(flag, current.get(flag, True)), bool):
                         raise HTTPException(400, f"{flag} 必须是布尔值")
-            for key in ("_downstream_config", "downstream_task_id", "upstream_task_id"):
+            for key in ("_workflow_name", "_split", "_waiting", "_paginate", "fanout", "_downstream_config", "downstream_task_id", "upstream_task_id"):
                 editable.pop(key, None)
                 if key in current:
                     editable[key] = current[key]

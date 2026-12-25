@@ -85,6 +85,7 @@ class AdminCreateDispatch(BaseModel):
     - ``payload``：任务参数（原样交给 run_job）
     """
 
+    workflow_name: str = Field(default="", max_length=255)
     job: str
     payload: dict[str, Any] = Field(default_factory=dict)
     env_packages: list[str] = Field(default_factory=list)
@@ -174,6 +175,7 @@ class AdminBatchDispatch(BaseModel):
     action: str
     task_ids: list[str] = Field(default_factory=list)
     workflow_id: str = ""
+    workflow_name: str = Field(default="", max_length=255)
 
 
 class _DeviceAddressBody(BaseModel):

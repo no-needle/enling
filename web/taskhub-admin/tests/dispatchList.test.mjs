@@ -18,8 +18,9 @@ delete globalThis.listForTest
 
 test('默认按组计数，同一计划不同轮次的记录互不覆盖', async () => {
   assert.equal(store.grouped.value, true)
-  const query = store.loadPage(1)
+  const query = store.loadPage(1, { workflow: '  每日订单  ' })
   const req = pending.shift()
+  assert.equal(req.params.get('workflow'), '每日订单')
   assert.equal(req.params.get('grouped'), 'true')
   req.resolve({ items: [
     { task_id: 'root', workflow_id: 'a' }, { task_id: 'child', workflow_id: 'a' },
@@ -188,7 +189,7 @@ test('总览入口只应用链接条件并从第一页查询，返回普通菜�
   req.resolve({ items: [{ task_id: 'new' }], total: 1 })
   await overview
   assert.equal(req.params.get('offset'), '0')
-  assert.deepEqual({ ...store.filter }, { q: '', job: ['demo'], device_id: [], status: ['失败'] })
+  assert.deepEqual({ ...store.filter }, { workflow: '', q: '', job: ['demo'], device_id: [], status: ['失败'] })
   Object.assign(store.filter, { status: ['成功', '执行中'] })
   const changed = store.load()
   pending.shift().resolve({ items: [{ task_id: 'now' }], total: 1 })

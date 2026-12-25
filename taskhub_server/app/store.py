@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import task_logs
-from apps.collection_jobs import BROWSER_COLLECTORS, COLLECTION_JOBS, COLLECTORS, CONSUMERS, JOB_CHANNELS
+from apps.collection_jobs import BROWSER_COLLECTORS, COLLECTION_JOBS, COLLECTORS, CONSUMERS, JOB_CHANNELS, PAGE_JOBS
 from .db import (
     STATUS_FAIL,
     STATUS_IMPORTED,
@@ -494,11 +494,19 @@ def _publish_account_name(payload, shop):
 # 关系只由服务端在创建和回报事务中登记。用户编辑参数或复制任务时不能借此加入其他组。
 # 普通任务重试沿用组号，周期入口按日志批次分组，便于上一轮的飞书任务跨轮继续执行。
 def _start_workflow(conn, tid, job, body, run_key=""):
-    if job in COLLECTORS:
+    if body.get("_workflow_name"):
+        name = body["_workflow_name"]
+        # 首次领取把计划预留的组号转给本轮，后续轮次各自生成独立组号。
+        if run_key and conn.execute(
+            "UPDATE workflow_members SET run_key=? WHERE task_id=? AND run_key=''",
+            (run_key, tid),
+        ).rowcount:
+            return
+    elif job in COLLECTORS:
         name = COLLECTORS[job]["name"]
     elif job == "feishu_prepare_product":
         name = f"飞书准备与商品上架 · {body.get('platform', '')}"
-    elif body.get("_downstream_config"):
+    elif body.get("_downstream_config") or body.get("fanout"):
         name = f"{job} 联动任务"
     elif job == "doudian_publish":
         name = "抖店上架与审核"
@@ -555,6 +563,33 @@ def _restore_workflows(conn):
                 _link_workflow(conn, parent, child, None)
 
 
+# 仅拆分流程的子任务含 item_count。上一轮未收尾时不重复派发下一轮。
+_ACTIVE_STEPS = """
+    SELECT 1 FROM workflow_members w JOIN dispatch_tasks child ON child.task_id=w.task_id
+    WHERE w.upstream_task_id=dispatch_tasks.task_id
+    AND json_extract(child.payload_json, '$.item_count') IS NOT NULL
+    AND child.status IN ('等待上游','计划中','排队中','执行中','已暂停','等待重试')
+"""
+
+
+def _existing_entry(conn, job, shop, account, kind, expr, body):
+    # 管理端创建事务已持有写锁。排除运行时补充的凭据和执行设备，保留业务日期和筛选差异。
+    def identity(data):
+        return {k: v for k, v in data.items() if k not in {
+            "_workflow_name", "shop_info", "downstream_task_ids", "task_id", "run_device_id", "子账号", "account_name"}}
+
+    candidates = conn.execute(f"""
+        SELECT task_id,payload_json FROM dispatch_tasks
+        WHERE job=? AND shop_key=? AND account_name=? AND schedule_type=? AND schedule_expr=?
+        AND (status IN ('计划中','排队中','执行中','已暂停','等待重试') OR EXISTS ({_ACTIVE_STEPS}))
+        ORDER BY id DESC
+    """, (job, shop, account, kind, expr.strip())).fetchall()
+    for candidate in candidates:
+        if identity(json.loads(candidate["payload_json"])) == identity(body):
+            return dict(get_dispatch_by_id(conn, candidate["task_id"]), deduplicated=True)
+    return None
+
+
 def create_dispatch_task(
     conn: sqlite3.Connection,
     *,
@@ -572,6 +607,7 @@ def create_dispatch_task(
     expires_at: str | None = None,
     expire_in_sec: int | None = None,
     expire_preset: str | None = None,
+    _derived: bool = False,
 ) -> dict[str, Any]:
     """创建调度任务。
 
@@ -600,6 +636,13 @@ def create_dispatch_task(
         expire_preset=expire_preset,
     )
     body = dict(payload or {})
+    if not _derived:
+        if job in PAGE_JOBS:
+            raise ValueError("分页应用只允许由采集任务自动创建")
+        for field in ("_workflow_name", "_split", "_waiting", "_paginate"):
+            body.pop(field, None)
+        if "fanout" in body:
+            _validate_fanout(conn, job, body)
     if job in COLLECTION_JOBS:
         # 不信任从历史任务复制来的身份。飞书只读快照，不应持有快手账号和设备限制。
         for field in ("shop_info", "accounts", "password", "login_id", "phone", "downstream_task_ids"):
@@ -680,6 +723,10 @@ def create_dispatch_task(
         kind = "once_at"
     elif kind in ("cron", "crontab"):
         kind = "cron"
+    if not _derived and (job in COLLECTORS or body.get("fanout")):
+        existing = _existing_entry(conn, job, sk, an, kind, schedule_expr or "", body)
+        if existing:
+            return existing
     conn.execute(
         """
         INSERT INTO dispatch_tasks(
@@ -708,7 +755,7 @@ def create_dispatch_task(
             now,
         ),
     )
-    if kind != "cron":
+    if kind != "cron" and not _derived:
         _start_workflow(conn, tid, job, body)
     return get_dispatch_by_id(conn, tid) or {"task_id": tid}
 
@@ -1228,6 +1275,7 @@ def take_dispatch_task(
                 SELECT * FROM dispatch_tasks
                 WHERE status = ?
                   AND job NOT IN ('doudian_prepare_feishu', 'legacy_channel_copy')
+                  AND (schedule_type <> 'cron' OR NOT EXISTS ({_ACTIVE_STEPS}))
                   {available}
                   AND (device_id = '' OR device_id = ?)
                   AND (device_ids_json = '[]' OR {route_allowed})
@@ -1371,9 +1419,14 @@ def _output_fields(value):
 
 def _business_output(job, body, result, ok):
     """流程执行成功与商品审核通过是两个独立结论。禁止把完整账号或浏览器报告当成输出。"""
+    if job == "feishu_query_records":
+        return {"执行结果": "飞书查询完成" if ok else "飞书查询失败", "查询条数": result.get("total"),
+                "已生成任务数": len(body.get("downstream_task_ids", {})) if ok else 0}
+    if body.get("fanout") and ok:
+        return {"执行结果": "已生成子任务", "任务数": len(body.get("downstream_task_ids", {}))}
     if job in COLLECTION_JOBS:
         return {"执行结果": COLLECTION_JOBS[job]["name"] + ("成功" if ok else "失败"),
-                **{k: result[k] for k in ("batch_id", "total", "counts", "created", "updated", "dry_run") if k in result}}
+                **{k: result[k] for k in ("batch_id", "total", "counts", "day", "page", "created", "updated", "dry_run") if k in result}}
     if job == "feishu_prepare_product":
         product = result.get("task_param")
         if not ok:
@@ -1427,6 +1480,143 @@ def _business_output(job, body, result, ok):
             product.get("链接编号") if isinstance(product, dict) else None
         )
     return {"执行结果": label, **output}
+
+
+def _validate_fanout(conn, job, body):
+    # 只有管理员配置应用名。查询回包只能提供业务值，不能通过对象字段覆盖账号或调度参数。
+    cfg = body["fanout"]
+    if not isinstance(cfg, dict) or job in COLLECTION_JOBS or body.get("_downstream_config"):
+        raise ValueError("拆分规则不能与内置采集或单下游配置混用")
+    if not isinstance(cfg.get("field"), str) or not all(cfg["field"].split(".")):
+        raise ValueError("fanout.field 请填写结果中的列表路径")
+    if not isinstance(cfg.get("key", ""), str):
+        raise ValueError("fanout.key 应为业务唯一字段路径")
+    if not isinstance(cfg.get("after", []), list):
+        raise ValueError("fanout.after 应为应用名数组")
+    jobs = [cfg.get("job"), *cfg.get("after", [])]
+    for target in jobs:
+        if not isinstance(target, str) or target in PAGE_JOBS or target == job:
+            raise ValueError("拆分目标应用无效")
+        app = get_app_by_job(conn, target)
+        if not app or not app["enabled"]:
+            raise ValueError(f"拆分目标应用未启用：{target}")
+    if len(set(jobs)) != len(jobs):
+        raise ValueError("拆分和汇总应用不能重复")
+
+
+def _unique_items(items, key):
+    # 同一轮相同记录只生成一次。业务键相同而内容冲突时停止，避免任意覆盖一个版本。
+    unique = {}
+    for item in items:
+        value = item
+        if key:
+            for part in key.split("."):
+                value = value.get(part) if isinstance(value, dict) else None
+            if type(value) not in (str, int) or not str(value).strip():
+                raise ValueError("列表元素缺少有效业务唯一键")
+        identity = str(value).strip() if key else json.dumps(item, sort_keys=True, ensure_ascii=False)
+        if identity in unique and unique[identity] != item:
+            raise ValueError("列表中同一个业务键出现不同内容，请核对来源")
+        unique[identity] = item
+    return list(unique.values())
+
+
+def _spawn_steps(conn, row, body, latest, result, collector):
+    # 首页与下游共用一个事务。cron 的 task_id 不变，关联时按本轮 run_id 找独立任务组。
+    if collector:
+        items = result.get("items", [])
+        target = collector.get("page_job")
+        after = [job for flag, job in collector["children"].items() if body.get(flag) is True]
+        batch = result["batch_id"]
+    else:
+        _validate_fanout(conn, row["job"], body)
+        cfg = body["fanout"]
+        items = result
+        for key in cfg["field"].split("."):
+            items = items.get(key) if isinstance(items, dict) else None
+        target, after = cfg["job"], cfg.get("after", [])
+        batch = uuid.uuid4().hex
+    if not isinstance(items, list):
+        raise ValueError("拆分结果必须是数组")
+    if collector:
+        # 分页业务键为日期和页码，重复回报相同页只创建一次，冲突则整批拒绝。
+        pages = {}
+        for item in items:
+            if (not isinstance(item, dict) or not isinstance(item.get("day"), str)
+                    or any(type(item.get(k)) is not int for k in ("number", "size", "total"))
+                    or not 1 <= item["size"] <= 100 or item["number"] < 2
+                    or (item["number"] - 1) * item["size"] >= item["total"]):
+                raise ValueError("采集分页参数无效")
+            key = (item["day"], item["number"])
+            if pages.setdefault(key, item) != item:
+                raise ValueError("同一天同一分页的参数冲突")
+        items = list(pages.values())
+    else:
+        items = _unique_items(items, cfg.get("key"))
+    if not items and body.get("skip_empty") is True and (not collector or not result.get("total")):
+        after = []
+    children = {}
+    common = {"upstream_task_id": row["task_id"], "batch_id": batch, "item_count": len(items)}
+    if items:
+        app = get_app_by_job(conn, target)
+        if not app or not app["enabled"]:
+            raise ValueError("子任务应用未启用")
+        for index, item in enumerate(items):
+            # 每个元素单独放入 item。只允许服务端附加拆分标记，避免任意列表内容控制执行流程。
+            params = {**app["default_payload"], **common, "item": item, "item_index": index, "_split": True}
+            if "fanout" in params or "_downstream_config" in params:
+                raise ValueError("子任务默认参数不可嵌套拆分规则")
+            task = create_dispatch_task(
+                conn, job=target, payload=params, priority=row["priority"], _derived=True,
+                shop_key=row["shop_key"], account_name=row["account_name"],
+                device_ids=[row["consumer"]] if collector else body.get("run_device_id", []),
+                env_packages=app["env_packages"], expires_at=row["expires_at"])
+            _link_workflow(conn, row, task["task_id"], latest)
+            children[f"{target}#{index+1}"] = task["task_id"]
+    for job in after:
+        app = get_app_by_job(conn, job)
+        if not app or not app["enabled"]:
+            continue
+        params = {**app["default_payload"], **common}
+        if collector:
+            params["dry_run"] = bool(body.get("dry_run") or params.get("dry_run"))
+        if "fanout" in params or "_downstream_config" in params:
+            raise ValueError("汇总应用不能嵌套拆分规则")
+        if items:
+            params["_waiting"] = True
+        task = create_dispatch_task(conn, job=job, shop_key=row["shop_key"], priority=row["priority"],
+                                    env_packages=app["env_packages"], payload=params, _derived=True)
+        child = task["task_id"]
+        _link_workflow(conn, row, child, latest)
+        if items:
+            conn.execute("UPDATE dispatch_tasks SET status=? WHERE task_id=?", (STATUS_WAIT_UPSTREAM, child))
+        children[job] = child
+    body["downstream_task_ids"] = children
+    conn.execute("UPDATE dispatch_tasks SET payload_json=? WHERE task_id=?",
+                 (json.dumps(body, ensure_ascii=False), row["task_id"]))
+
+
+def _release_after(conn, tid, body, now):
+    # ACK 写锁串行化最后两个回报。本次成功尚未写入，计入当前项，缺失或删除的子任务不能算成功。
+    # 在数据库中计数，避免每完成一页都把所有对象的业务内容传回 Server。
+    relation = """
+        FROM workflow_members own
+        JOIN workflow_members w ON w.workflow_id=own.workflow_id AND w.upstream_task_id=own.upstream_task_id
+        JOIN dispatch_tasks task ON task.task_id=w.task_id WHERE own.task_id=? AND own.run_key=''
+        AND json_extract(task.payload_json, '$.batch_id')=?
+    """
+    args = (tid, body["batch_id"])
+    done = conn.execute("SELECT COUNT(*) AS n " + relation +
+                        " AND json_extract(task.payload_json, '$._split') IS NOT NULL AND task.status=?",
+                        (*args, STATUS_OK)).fetchone()["n"]
+    if done + 1 != body["item_count"]:
+        return
+    for member in conn.execute("SELECT task.task_id,task.payload_json " + relation + " AND task.status=?",
+                               (*args, STATUS_WAIT_UPSTREAM)).fetchall():
+        params = json.loads(member["payload_json"])
+        if params.pop("_waiting", False):
+            conn.execute("UPDATE dispatch_tasks SET status=?,updated_at=?,payload_json=? WHERE task_id=? AND status=?",
+                         (STATUS_QUEUED, now, json.dumps(params, ensure_ascii=False), member["task_id"], STATUS_WAIT_UPSTREAM))
 
 
 def ack_dispatch_task(
@@ -1516,7 +1706,7 @@ def ack_dispatch_task(
         config = body.get("_downstream_config") if isinstance(body, dict) else None
         is_preparation = row["job"] == "feishu_prepare_product"
         collector = COLLECTORS.get(row["job"])
-        if config or is_preparation or collector:
+        if config or is_preparation or collector or body.get("fanout") or body.get("_split"):
             # 同一 run_id 在续租后仍可创建下游；没有 run_id 的旧调用继续核对租约快照。
             same_run = bool(run_id) and latest and latest["id"] == run_id
             if not same_run and (
@@ -1530,34 +1720,37 @@ def ack_dispatch_task(
                 out = get_dispatch_by_id(conn, tid)
                 conn.commit()
                 return out
-        if collector and ok and not skipped and not config:
-            # 同一事务内完成父任务和扇出。只传服务端登记的路由与批次，禁止继承登录凭据。
+        if body.get("_split"):
+            if skipped:
+                ok, skipped, error = False, False, "子任务跳过，不能视为采集成功"
+            if ok and row["job"] in PAGE_JOBS:
+                if not isinstance(result, dict) or any(result.get(k) != v for k, v in {
+                    "batch_id": body["batch_id"], "shop_key": row["shop_key"],
+                    "day": body["item"]["day"], "page": body["item"]["number"],
+                }.items()):
+                    ok, error = False, "分页回执与当前任务不匹配"
+            if ok:
+                _release_after(conn, tid, body, now)
+            elif row["job"] in PAGE_JOBS and body.get("_retries", 0) < 3:
+                body["_retries"] = body.get("_retries", 0) + 1
+                return _reschedule_dispatch(conn, tid, body, latest, finished,
+                                            finished + timedelta(seconds=10 * body["_retries"]), error)
+        if (collector or body.get("fanout")) and ok and not skipped and not config:
             batch = result.get("batch_id") if isinstance(result, dict) else None
-            if (not isinstance(batch, str) or len(batch) != 32
-                    or any(c not in "0123456789abcdef" for c in batch)
-                    or result.get("shop_key") != row["shop_key"]):
+            if collector and (not isinstance(batch, str) or len(batch) != 32
+                              or any(c not in "0123456789abcdef" for c in batch)
+                              or result.get("shop_key") != row["shop_key"]):
                 ok, error = False, "采集回执缺少有效批次或店铺不一致"
-            elif not isinstance(body.get("downstream_task_ids", {}), dict):
-                ok, error = False, "采集任务关联信息格式错误"
             else:
-                children = {}
-                for flag, job in collector["children"].items():
-                    if body.get(flag) is not True:
-                        continue
-                    app = get_app_by_job(conn, job)
-                    if not app or not app["enabled"]:
-                        continue
-                    downstream = create_dispatch_task(
-                        conn, job=job, shop_key=row["shop_key"], priority=row["priority"],
-                        env_packages=app["env_packages"],
-                        payload={"upstream_task_id": tid, "batch_id": batch,
-                                 "dry_run": bool(body.get("dry_run") or app["default_payload"].get("dry_run"))},
-                    )
-                    _link_workflow(conn, row, downstream["task_id"], latest)
-                    children[job] = downstream["task_id"]
-                body["downstream_task_ids"] = children
-                conn.execute("UPDATE dispatch_tasks SET payload_json=? WHERE task_id=?",
-                             (json.dumps(body, ensure_ascii=False), tid))
+                # 子任务参数校验失败时回滚整组派生，但仍然记录本次入口失败，避免残留部分任务。
+                conn.execute("SAVEPOINT split_tasks")
+                try:
+                    _spawn_steps(conn, row, body, latest, result, collector)
+                except ValueError as exc:
+                    conn.execute("ROLLBACK TO SAVEPOINT split_tasks")
+                    ok, error = False, str(exc)
+                finally:
+                    conn.execute("RELEASE SAVEPOINT split_tasks")
         # 通过租约和批次校验后再写，和本轮回报同事务提交。重排前也要保存本次查询。
         if latest and not skipped and isinstance(result, dict):
             output = _business_output(row["job"], body, result, ok)
@@ -1773,6 +1966,7 @@ def list_dispatch_tasks(
     conn: sqlite3.Connection,
     *,
     grouped: bool = False,
+    workflow: str | None = None,
     device_id: str | list[str] | None = None,
     status: str | list[str] | None = None,
     job: str | list[str] | None = None,
@@ -1782,6 +1976,14 @@ def list_dispatch_tasks(
 ) -> tuple[list[dict[str, Any]], int]:
     clauses: list[str] = []
     args: list[Any] = []
+    if workflow and workflow.strip():
+        # 同一个输入框按名称或组号匹配。普通列表用 EXISTS 保持周期入口每条计划仅出现一次。
+        match = "(INSTR(LOWER(workflow_name), LOWER(?)) > 0 OR INSTR(LOWER(workflow_id), LOWER(?)) > 0)"
+        if grouped:
+            clauses.append(match)
+        else:
+            clauses.append(f"EXISTS (SELECT 1 FROM workflow_members wf WHERE wf.task_id=task_rows.task_id AND {match})")
+        args.extend([workflow.strip()] * 2)
     devices = _filter_values(device_id)
     if devices:
         # 设备可能是单个指定值、候选列表或实际领取设备。判断交集而不展开主表，避免重复计数。
@@ -1819,7 +2021,7 @@ def list_dispatch_tasks(
         where = where.replace("executed_device_id", "COALESCE(past_device,executed_device_id)")
         return _workflow_page(conn, where, args, limit, offset)
     # 只有按设备或关键词查找时，计数才需要关联最近一次执行记录。
-    source = f"({_DISPATCH_WITH_TIMING}) AS task_rows" if devices or (q and q.strip()) else "dispatch_tasks"
+    source = f"({_DISPATCH_WITH_TIMING}) AS task_rows" if devices or workflow or (q and q.strip()) else "dispatch_tasks"
     total = conn.execute(
         f"SELECT COUNT(*) AS total FROM {source}{where}", args
     ).fetchone()["total"]
@@ -1835,6 +2037,10 @@ def requeue_dispatch_by_id(
 ) -> dict[str, Any] | None:
     """重启任务。已成功的上游只有在下游不存在时才能再次排队。"""
     previous = get_dispatch_by_id(conn, task_id)
+    if previous and (previous["payload"].get("_waiting") or
+                     (previous["status"] == STATUS_OK and (previous["payload"].get("_split")
+                                                          or previous["payload"].get("downstream_task_ids")))):
+        return previous
     if previous and previous["job"] in ("legacy_channel_copy", "doudian_prepare_feishu"):
         return previous
     now = _now()
@@ -1898,7 +2104,7 @@ def run_now_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] |
     """
     current = get_dispatch_by_id(conn, task_id)
     # 手动执行仅让本次领取提前，仍须遵守账号、设备、并发和上下游约束。
-    if not current or current["job"] in ("legacy_channel_copy", "doudian_prepare_feishu"):
+    if not current or current["payload"].get("_waiting") or current["job"] in ("legacy_channel_copy", "doudian_prepare_feishu"):
         return current
     if current["status"] == STATUS_OK:
         current = requeue_dispatch_by_id(conn, task_id)
@@ -1967,12 +2173,13 @@ def cancel_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | 
         UPDATE dispatch_tasks
         SET status = ?, error = 'cancelled', manual_run = 0,
             consumer = '', leased_until = NULL, updated_at = ?
-        WHERE task_id = ? AND status IN (?, ?, ?, ?, ?)
+        WHERE task_id = ? AND status IN (?, ?, ?, ?, ?, ?)
         """,
         (
             STATUS_FAIL,
             now,
             task_id,
+            STATUS_WAIT_UPSTREAM,
             STATUS_PREP_RETRY,
             STATUS_SCHEDULED,
             STATUS_QUEUED,

@@ -8,6 +8,9 @@
           :placeholder="grouped ? '组号、任务 ID、错误、参数' : '任务 ID、错误、任务参数'"
         />
       </el-form-item>
+      <el-form-item label="工作流">
+        <el-input v-model="filter.workflow" clearable placeholder="名称或 ID" />
+      </el-form-item>
       <el-form-item label="应用">
         <el-select v-model="filter.job" multiple clearable filterable collapse-tags collapse-tags-tooltip
           :reserve-keyword="false" placeholder="全部应用">
@@ -86,6 +89,7 @@
             <span>已结束 {{ row.finished }}/{{ row.count }}</span>
             <code>{{ row.workflow_id }}</code>
             <template v-if="hasPerm('dispatch:write')">
+              <el-button link type="primary" @click="renameWorkflow(row)">改名</el-button>
               <el-button v-if="row.failed.length" link type="primary" @click="groupAction(row, 'resume')">重试失败步骤</el-button>
               <el-button v-if="row.active" link type="danger" @click="groupAction(row, 'cancel')">取消整组</el-button>
             </template>
@@ -106,6 +110,9 @@
       <el-table-column label="应用" width="140">
         <template #default="{ row }">
           <div>{{ appDisplayName(row.job) }}</div>
+          <div v-if="row.payload?._split" class="muted">
+            {{ row.job === 'kwaixiaodian_video_page' ? row.payload.item.day + ' 第' + row.payload.item.number + '页' : '第 ' + (row.payload.item_index + 1) + ' 项' }}
+          </div>
           <div v-if="appDisplayName(row.job) !== row.job" class="muted">{{ row.job }}</div>
         </template>
       </el-table-column>
@@ -325,6 +332,9 @@
 
     <el-dialog v-model="showCreate" title="创建任务" width="640px" destroy-on-close>
       <el-form label-width="120px">
+        <el-form-item label="工作流名称">
+          <el-input v-model="form.workflow_name" maxlength="255" clearable placeholder="可选，留空沿用原有分组规则" />
+        </el-form-item>
         <el-form-item label="应用" required>
           <el-select
             v-model="form.job"
@@ -476,7 +486,7 @@
             <code>{{ cronExpression }}</code>
           </el-form-item>
         </template>
-        <el-form-item v-if="!form.downstream_job" label="上游应用">
+        <el-form-item v-if="!form.downstream_job && !form.split" label="上游应用">
           <el-select v-model="form.upstream_job" clearable filterable placeholder="可选，成功后创建当前任务"
             @change="form.upstream_result_key = (form.upstream_job === 'feishu_prepare_product') ? 'task_param' : ''">
             <el-option
@@ -506,7 +516,28 @@
             <div class="mapping-hint">上方填写从上游结果取哪个字段，这里填写写入下游参数 JSON 的键名（默认 task_param）。</div>
           </el-form-item>
         </template>
-        <el-form-item v-if="!form.upstream_job" label="下游应用">
+        <el-form-item v-if="!form.upstream_job && !form.downstream_job && form.job !== 'kwaixiaodian_video_collect'" label="按列表拆分">
+          <el-switch v-model="form.split" />
+        </el-form-item>
+        <template v-if="form.split">
+          <el-form-item label="结果列表路径" required>
+            <el-input v-model.trim="form.splitField" placeholder="例如 data.records 或 items" />
+          </el-form-item>
+          <el-form-item label="唯一字段">
+            <el-input v-model.trim="form.splitKey" placeholder="例如 record_id，留空按完整内容去重" />
+          </el-form-item>
+          <el-form-item label="子任务应用" required>
+            <el-select v-model="form.splitJob" filterable placeholder="每个对象交给一个子任务，参数名为 item">
+              <el-option v-for="app in splitApps" :key="app.job_name" :label="app.display_name || app.job_name" :value="app.job_name" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="全部成功后">
+            <el-select v-model="form.splitAfter" multiple clearable filterable placeholder="可选择多个汇总应用">
+              <el-option v-for="app in splitApps" :key="app.job_name" :disabled="app.job_name === form.splitJob" :label="app.display_name || app.job_name" :value="app.job_name" />
+            </el-select>
+          </el-form-item>
+        </template>
+        <el-form-item v-if="!form.upstream_job && !form.split && form.job !== 'kwaixiaodian_video_collect'" label="下游应用">
           <el-select v-model="form.downstream_job" clearable filterable placeholder="可选，当前任务成功后创建">
             <el-option v-for="app in apps" :key="app.job_name" :label="optionLabel(app.display_name, app.job_name)" :value="app.job_name" />
           </el-select>
@@ -530,7 +561,7 @@
           </el-form-item>
         </template>
         <el-alert v-if="form.job === 'kwaixiaodian_video_collect'" :closable="false" type="info"
-          title="选择快手店铺和员工账号。默认采集前天、昨天并触发两个飞书任务。仅采集请把 sync_video 和 check_delivery 都设为 false。补采请填写 start_date 和 end_date（YYYY-MM-DD）。" />
+          title="选择快手店铺和员工账号。默认采集前天、昨天的首页，剩余页自动拆分，全部成功后才执行两个飞书任务。仅采集请把 sync_video 和 check_delivery 都设为 false。补采请填写 start_date 和 end_date（YYYY-MM-DD）。" />
         <el-form-item label="任务参数 JSON" required>
           <el-input v-model="form.payload_text" type="textarea" :rows="10" />
         </el-form-item>
@@ -837,10 +868,12 @@ async function loadFilterDevices(open) {
   }
 }
 const form = reactive({
+  workflow_name: '',
   job: '',
   env_packages_text: '',
   priority: 0,
   assign_device: false,
+  split: false, splitField: 'items', splitKey: '', splitJob: '', splitAfter: [],
   upstream_job: '',
   downstream_job: '',
   downstream_device_ids: [],
@@ -1154,7 +1187,15 @@ function onSel(rowsSel) {
   selected.value = rowsSel
 }
 
+// 首页按内置规则处理。通用列表入口只允许选择其它已启用应用。
+const splitApps = computed(() => apps.value.filter(a => a.job_name !== form.job))
 function onAppChange(jobName) {
+  Object.assign(form, { split: false, splitJob: '', splitAfter: [], splitField: 'items', splitKey: '' })
+  if (jobName === 'kwaixiaodian_video_collect') form.downstream_job = ''
+  if (jobName === 'feishu_query_records' && !form.upstream_job && !form.downstream_job) {
+    form.split = true
+    form.splitKey = 'record_id'
+  }
   const prepJobs = ['doudian_publish', 'pdd_publish', 'tmall_publish']
   if (!prepJobs.includes(jobName) && form.upstream_job === 'feishu_prepare_product') {
     form.upstream_job = ''
@@ -1181,7 +1222,8 @@ async function openCreate() {
     // 准备应用只作上游，不作为独立执行应用创建。
     apps.value = appItems.filter(
       (app) =>
-        app.job_name !== 'doudian_prepare_feishu'
+        app.job_name !== 'kwaixiaodian_video_page'
+        && app.job_name !== 'doudian_prepare_feishu'
         && app.job_name !== 'feishu_prepare_product',
     )
     shops.value = shopItems
@@ -1233,6 +1275,13 @@ async function onCreate() {
   } catch {
     ElMessage.error('任务参数不是合法 JSON')
     return
+  }
+  if (form.split) {
+    if (!form.splitField || !form.splitJob || !payload || Array.isArray(payload) || typeof payload !== 'object') {
+      ElMessage.warning('请填写结果列表路径、子任务应用和有效的 JSON 对象')
+      return
+    }
+    payload.fanout = { field: form.splitField, key: form.splitKey, job: form.splitJob, after: form.splitAfter }
   }
   if (!form.job?.trim()) {
     ElMessage.error('请选择应用')
@@ -1310,7 +1359,8 @@ async function onCreate() {
   }
   creating.value = true
   try {
-    await createDispatch({
+    const created = await createDispatch({
+      workflow_name: form.workflow_name.trim(),
       job: downstreamJob || form.job.trim(),
       payload: downstreamPayload,
       env_packages: downstreamJob ? [] : form.env_packages_text
@@ -1328,7 +1378,9 @@ async function onCreate() {
       prepare_feishu: upstreamJob === 'feishu_prepare_product',
       upstream,
     })
-    ElMessage.success('已创建')
+    form.workflow_name = ''
+    if (created.deduplicated) ElMessage.info('已存在相同任务，沿用 ' + created.task_id)
+    else ElMessage.success('已创建')
     showCreate.value = false
     scheduleSocketRefresh()
   } catch (e) {
@@ -1449,13 +1501,27 @@ const visibleRows = computed(() => {
     if (!first.workflow_id) return steps
     const failed = steps.filter(s => s.status === '失败' && s.error !== 'cancelled' && !s.historical)
     const finished = steps.filter(s => ['成功', '失败', '已跳过', '已取消', '超时'].includes(s.status)).length
-    const active = steps.some(s => !s.historical && ['计划中', '排队中', '执行中', '已暂停', '等待重试', '重启中'].includes(s.status))
+    const active = steps.some(s => !s.historical && ['计划中', '等待上游', '排队中', '执行中', '已暂停', '等待重试', '重启中'].includes(s.status))
     const status = steps.some(s => s.status === '失败' && s.error !== 'cancelled' || s.status === '超时') ? '有失败'
       : finished < steps.length ? '进行中' : steps.some(s => s.error === 'cancelled' || s.status === '已取消') ? '已取消' : '已完成'
     const header = { ...first, header: true, error: '', task_id: '', failed, active, finished, count: steps.length, status }
     return expanded.has(first.workflow_id) ? [header, ...steps] : [header]
   })
 })
+// 组号是稳定标识，改名只影响所选轮次，避免同名计划被一起修改。
+async function renameWorkflow(row) {
+  try {
+    const { value } = await ElMessageBox.prompt('已运行的定时工作流只修改本轮名称', '工作流改名', {
+      inputValue: row.workflow_name,
+      inputValidator: text => !!text?.trim() && text.trim().length <= 255 || '请输入 1 至 255 个字符',
+    })
+    await batchDispatch({ action: 'rename', workflow_id: row.workflow_id, workflow_name: value.trim() })
+    scheduleSocketRefresh()
+  } catch (error) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(error?.response?.data?.detail || '改名失败')
+  }
+}
+
 async function groupAction(row, action) {
   try {
     const prompt = action === 'resume' ? '仅重试失败步骤？' + publishWarning(row.failed)
@@ -1652,7 +1718,7 @@ onUnmounted(() => {
 }
 .toolbar {
   display: grid;
-  grid-template-columns: minmax(0, 1.5fr) repeat(3, minmax(0, 1fr)) auto;
+  grid-template-columns: minmax(0, 1.5fr) repeat(4, minmax(0, 1fr)) auto;
   gap: 10px 16px;
   margin-bottom: 12px;
 }
@@ -1678,7 +1744,7 @@ onUnmounted(() => {
 .toolbar, .batch-bar { flex: none; }
 .batch-bar :deep(.el-button + .el-button) { margin-left: 0; }
 @media (max-width: 1260px) {
-  .toolbar { grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)); }
+  .toolbar { grid-template-columns: minmax(0, 1.4fr) repeat(4, minmax(0, 1fr)); }
   .query-actions { grid-column: 1 / -1; }
 }
 @media (max-width: 940px) {

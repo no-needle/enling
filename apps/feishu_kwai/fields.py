@@ -24,7 +24,17 @@ def _changes(rows, records):
                 raise ValueError("飞书存在同日同视频同商品的重复记录，请先核对")
             existing[key] = record
     creates, updates = [], []
+    seen = {}
     for row in rows:
+        # 同一批请求内的新记录还不在飞书读取结果中，必须额外按业务键判重。
+        key = _key(row)
+        if not all(key):
+            raise ValueError("视频、商品或采集日期缺失，无法安全写入")
+        if key in seen:
+            if seen[key] != row:
+                raise ValueError("同一视频同日商品有冲突数据，请重新采集")
+            continue
+        seen[key] = row
         fields = dict(row)
         for k in ("视频链接", "商品链接"):
             if fields[k]:

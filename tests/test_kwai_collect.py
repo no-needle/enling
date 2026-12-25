@@ -43,6 +43,9 @@ def test_idempotent_sync_and_delivery_window():
     new, changes = _changes([row], [])
     assert not changes and new[0]["fields"]["视频ID"] == "1234567890123456789"
     assert _changes([row], new) == ([], [])
+    assert _changes([row, dict(row)], []) == (new, [])
+    with pytest.raises(ValueError, match="冲突"):
+        _changes([row, {**row, "成交金额": 99}], [])
     fields = {"平台": "快手", "交付状态": "待交付", "达人ID_商品ID": "3_2",
               "订单审核时间": row["发布日期"] - 30 * 86400000}
     records = [{"record_id": "x", "fields": fields}]
@@ -131,12 +134,12 @@ def test_feishu_sync_without_login(monkeypatch, dry):
     from kwaixiaodian.collect import repository
 
     cur = MagicMock()
-    cur.fetchone.return_value = {"acquired": 1}
+    cur.fetchone.side_effect = [{"acquired": 1}, None]
     api = MagicMock()
     api.list_records.return_value = []
     api.batch_create_records.return_value = {"records": [{}]}
     monkeypatch.setattr(sync, "load_envs", lambda *_: None)
-    monkeypatch.setattr(db, "MysqlClient", lambda: SimpleNamespace(connection=lambda: nullcontext((None, cur))))
+    monkeypatch.setattr(db, "MysqlClient", lambda: SimpleNamespace(connection=lambda: nullcontext((MagicMock(), cur))))
     monkeypatch.setattr(bitable, "BitableClient", lambda **kw: api)
     monkeypatch.setattr(repository, "read_snapshots", lambda *args: [_fields(_item(1), DAY)])
     for key in ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "KWAI_VIDEO_APP_TOKEN", "KWAI_VIDEO_TABLE_ID"):
@@ -146,3 +149,32 @@ def test_feishu_sync_without_login(monkeypatch, dry):
     assert result["created"] == 1 and api.batch_create_records.call_count == int(not dry)
     if not dry:
         assert api.batch_create_records.call_args.args[2][0]["fields"]["店铺编号"] == "shop"
+
+
+def test_page_and_create_guard():
+    from unittest.mock import MagicMock  # 模拟首次占位和回报丢失后的再次提交。
+    from apps.feishu_kwai.sync import _reserve_creates
+    from kwaixiaodian.collect.video import _read_page
+    client = SimpleNamespace(photo_list=lambda **kw: {"data":{"total":3,"data":[_item(3)]}})
+    total, rows = _read_page(client, DAY, 2, 2, 3)
+    assert total == 3 and len(rows) == 1
+    with pytest.raises(ValueError, match="总数"):
+        _read_page(client, DAY, 2, 2, 4)
+    conn, cur = MagicMock(), MagicMock()
+    cur.fetchone.side_effect = [None, {"write_key":"test"}]
+    part = [{"fields":rows[0]}]
+    _reserve_creates(conn, cur, "table", "shop", part)
+    with pytest.raises(RuntimeError, match="已有发送记录"):
+        _reserve_creates(conn, cur, "table", "shop", part)
+    assert conn.commit.call_count == cur.executemany.call_count == 1
+
+
+def test_query_field_allowlist(monkeypatch):
+    from apps.feishu import query_records
+    monkeypatch.setattr(query_records, "load_envs", lambda *_: None)
+    for name in ("FEISHU_APP_ID","FEISHU_APP_SECRET","FEISHU_QUERY_APP_TOKEN","FEISHU_QUERY_TABLE_ID"):
+        monkeypatch.setenv(name, "example")
+    monkeypatch.setenv("FEISHU_QUERY_FIELDS", "单号")
+    rows = [{"record_id":"one","fields":{"单号":"x","其它":"仅留在飞书"}}]
+    monkeypatch.setattr(query_records, "BitableClient", lambda **kw: SimpleNamespace(list_records=lambda *a, **k:rows))
+    assert query_records._query({})["items"] == [{"record_id":"one","fields":{"单号":"x"}}]

@@ -13,6 +13,14 @@ CREATE TABLE IF NOT EXISTS kwai_collect_batches (
   INDEX kwai_by_shop(shop_key,status,seq)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- 同一页重试只记一次，页回执和视频快照在同一事务内提交。
+CREATE TABLE IF NOT EXISTS kwai_collect_pages (
+  batch_id CHAR(32) NOT NULL,
+  business_date DATE NOT NULL,
+  page_no INT NOT NULL,
+  PRIMARY KEY(batch_id,business_date,page_no)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS kwai_video_snapshots (
   batch_id CHAR(32) NOT NULL,
   business_date DATE NOT NULL,
@@ -21,4 +29,10 @@ CREATE TABLE IF NOT EXISTS kwai_video_snapshots (
   fields_json JSON NOT NULL,
   PRIMARY KEY(batch_id,business_date,video_id,item_id),
   INDEX kwai_by_day(business_date,batch_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 在飞书新增请求前占用业务键，超时或进程退出后不盲目再次新增。
+CREATE TABLE IF NOT EXISTS kwai_feishu_creates (
+  write_key CHAR(64) PRIMARY KEY,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
