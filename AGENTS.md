@@ -117,6 +117,17 @@ from dotenv import load_dotenv
    - 拟议签名与调用方影响（谁会 import、是否破坏兼容）
 3. **未获同意**：只在业务 / `apps` 侧做局部实现，或停下来等回复；不得擅自扩大公共 API 面。
 
+## 采集结果统一入库（硬性要求）
+
+所有平台新增或改造的数据采集流程（含快手小店、边界 BI、抖音千川）必须先将采集结果写入统一 MySQL 采集库，再由独立下游任务读取。不得只返回任务输出、只写本地文件或直接写飞书来代替入库。此规则适用于采集结果，不改变调度、登录会话等其他业务数据的存储方式。
+
+1. **统一库和接口**。开发前先读[采集库接入说明](common/collection/README.md)和[建表 SQL](common/collection/sql/schema.sql)。复用 `common.db.MysqlClient`，库名取根 `.env` 的 `MYSQL_COLLECTION_DATABASE`（推荐 `taskhub_data`）。采集明细必须通过 `common.collection.repository.save_records` 写入 `collect_data`，禁止按平台另建结果表或重复实现仓储。新流程缺少库名时明确报错。仅保留快手未配置时已有的旧表兼容路径，已配置后连接失败不得静默切回旧库。
+2. **一条业务记录一行**。`data` 直接保存 JSON 对象或数组，禁止二次序列化或把整页独立记录打包成一行。明确 `platform`、`data_type`、`scope_key`、`business_date` 和稳定的 `business_key`。不同店铺、租户或筛选范围必须隔离。长编号用字符串，禁止将账号密码、令牌、Cookie 或整份任务参数写入采集库。
+3. **批次和分片防重**。每轮创建独立的 `collect_batches` 批次，单页也要有 `collect_parts` 回执。同轮分片重试必须复用 `batch_id` 和 `part_key`。明细、分片回执和计数在同一事务提交，异常回滚。跨页业务键重复必须报错，禁止忽略冲突或覆盖历史批次。
+4. **完整后再读取**。所有分片成功并核对预期条数后才能标记 `complete`。下游快照通过 `read_latest` 读取 `collect_latest`，失败或未完成的批次不得覆盖旧快照。完整空批次必须覆盖对应日期旧结果。增量采集使用 `incremental`，不得当作完整快照。
+5. **下游写入防重**。飞书等外部同步使用 `collect_sync_records`，按目标类型、目标编号和业务键去重。新增前先提交占位，结果未知时先回查目标，禁止盲目重复新增。
+6. **交付验证**。必须补测重复执行、跨分片重复、失败回滚、空快照和范围隔离。涉及外部同步时还要验证回执丢失后的重试。公共接口能力不足时，按上节要求先确认再扩展。
+
 ## 项目结构约定
 
 ```text
@@ -126,6 +137,7 @@ kwaixiaodian/          # 业务库：快手小店 SYT（docs/ + session/）
 tmall/                 # 业务库：天猫/千牛（docs/ + session/）
 apps/                  # 任务入口（JOB_NAME + run(payload)）
 common/                # 公共能力命名空间
+  collection/          # 所有平台统一采集入库、分片防重和完整快照读取
   feishu/              # 飞书鉴权 + 多维表 + 素材下载
   browser/             # Cookie/CDP/网络监听
   db/                  # MySQL

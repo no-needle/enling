@@ -6,9 +6,36 @@ import json  # MySQL JSON 保留数值与长字符串的类型。
 import uuid  # 跨设备生成唯一批次号。
 from pathlib import Path  # 通过模块路径定位随包发布的 SQL。
 
+from common.collection.repository import read_latest, save_records
 from common.db import MysqlClient
 from common.taskhub.lease import ensure_lease
 from .video import _days, _read_page
+
+
+def _write_video(cur, batch, shop, day, number, rows, task_id):
+    # 分片键包含日期，多个业务日都有第 1 页。账号只用于登录，业务范围按店铺隔离。
+    save_records(cur, batch, f"{day}:{number}",
+                 (([r["视频ID"], r["商品ID"]], r) for r in rows),
+                 platform="kwaixiaodian", data_type="video", scope_key=shop, business_date=day,
+                 task_id=task_id, device_id=os.getenv("DEVICE_ID"), part_type="page" if number else "day")
+
+
+def _plan_pages(cur, batch, items, days, total):
+    # 先将所有合法页登记，避免子任务误传页码或数量让批次提前完成。
+    if items:
+        cur.executemany("INSERT INTO collect_parts(batch_id,part_key,part_type,part_params,status) "
+                        "VALUES(%s,%s,'page',%s,'pending')",
+                        [(batch, f"{i['day']}:{i['number']}", json.dumps(i)) for i in items])
+    cur.execute("UPDATE collect_batches SET expected_count=%s,total_parts=%s WHERE batch_id=%s "
+                "AND status='running' AND success_parts=%s AND actual_count<=%s",
+                (total, len(days)+len(items), batch, len(days), total))
+    if cur.rowcount != 1:
+        raise ValueError("采集日期或条数不完整")
+    if not items:
+        cur.execute("UPDATE collect_batches SET status='complete',finished_at=NOW() WHERE batch_id=%s "
+                    "AND actual_count=expected_count", (batch,))
+        if cur.rowcount != 1:
+            raise ValueError("实收条数与计划不一致")
 
 
 def _save_page(payload, log):
@@ -21,17 +48,48 @@ def _save_page(payload, log):
         return _read_page(client, current, number, page["size"], page["total"])[1]
 
     def recorded(cur):
+        if database:
+            cur.execute("SELECT p.status,p.part_params FROM collect_parts p JOIN collect_batches b "
+                        "ON b.batch_id=p.batch_id WHERE p.batch_id=%s AND p.part_key=%s "
+                        "AND b.platform='kwaixiaodian' AND b.data_type='video' AND b.scope_key=%s",
+                        (batch, f"{day}:{number}", info["shop_key"]))
+            planned = cur.fetchone()
+            if not planned or json.loads(planned["part_params"] or "null") != page:
+                raise ValueError("分页参数与采集计划不一致")
+            return planned["status"] == "complete"
         cur.execute("SELECT 1 FROM kwai_collect_pages WHERE batch_id=%s AND business_date=%s AND page_no=%s",
                     (batch, day, number))
         return bool(cur.fetchone())
 
-    db = MysqlClient()
+    database = os.getenv("MYSQL_COLLECTION_DATABASE", "").strip()
+    db = MysqlClient(database=database or None)
     receipt = {"ok": True, "batch_id": batch, "shop_key": info["shop_key"], "page": number,
                "day": day.isoformat(), "total": min(page["size"], page["total"] - (number-1)*page["size"])}
     # 数据提交后若网关回报丢失，直接重放回执，无需依赖快手会话仍然有效。
     with db.connection() as (_, cur):
         if recorded(cur):
             return receipt
+    if database:
+        try:
+            [(day, rows)] = _fetch(info, [day], log, reader=read, cached_only=True)
+            ensure_lease()
+            with db.connection() as (conn, cur):
+                _write_video(cur, batch, info["shop_key"], day, number, rows, payload.get("task_id"))
+                ensure_lease()
+                conn.commit()
+        except Exception as exc:
+            # 子任务可单独重试。失败分片保留在原计划，批次继续等待，不能覆盖并发成功回执。
+            with db.connection() as (conn, cur):
+                cur.execute("SELECT status FROM collect_batches WHERE batch_id=%s FOR UPDATE", (batch,))
+                if cur.fetchone()["status"] == "running":
+                    cur.execute("UPDATE collect_parts SET status='failed',error_message=%s,retry_count=retry_count+1 "
+                                "WHERE batch_id=%s AND part_key=%s AND status!='complete'",
+                                (type(exc).__name__, batch, f"{day}:{number}"))
+                    cur.execute("UPDATE collect_batches SET failed_parts=(SELECT COUNT(*) FROM collect_parts "
+                                "WHERE batch_id=%s AND status='failed') WHERE batch_id=%s", (batch, batch))
+                    conn.commit()
+            raise
+        return receipt
     [(day, rows)] = _fetch(info, [day], log, reader=read, cached_only=True)
     ensure_lease()
     with db.connection() as (conn, cur):
@@ -69,19 +127,26 @@ def save_batch(info, days, task_id, log, *, paginate=False):
     from .pipeline import _fetch
 
     batch = uuid.uuid4().hex
-    db = MysqlClient()
+    database = os.getenv("MYSQL_COLLECTION_DATABASE", "").strip()
+    db = MysqlClient(database=database or None)
     sql = Path(__file__).resolve().parents[1] / "sql/video.sql"
     with db.connection() as (conn, cur):
-        # 允许管理员预建表后只给采集账号读写权限，正常运行不重复申请 DDL。
-        cur.execute("SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=DATABASE() "
-                    "AND table_name IN ('kwai_collect_batches','kwai_video_snapshots','kwai_collect_pages','kwai_feishu_creates')")
-        if cur.fetchone()["n"] != 4:
-            for statement in sql.read_text(encoding="utf-8").split(";"):
-                if statement.strip():
-                    cur.execute(statement)
-        cur.execute("INSERT INTO kwai_collect_batches(batch_id,shop_key,task_id,start_date,end_date,status) "
-                    "VALUES(%s,%s,%s,%s,%s,'running')",
-                    (batch, info["shop_key"], task_id, days[0], days[-1]))
+        if database:
+            cur.execute("INSERT INTO collect_batches(batch_id,platform,data_type,scope_key,shop_key,"
+                        "job_name,root_task_id,start_date,end_date) VALUES(%s,'kwaixiaodian','video',"
+                        "%s,%s,'kwaixiaodian_video_collect',%s,%s,%s)",
+                        (batch, info["shop_key"], info["shop_key"], task_id, days[0], days[-1]))
+        else:
+            # 允许管理员预建表后只给采集账号读写权限，正常运行不重复申请 DDL。
+            cur.execute("SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema=DATABASE() "
+                        "AND table_name IN ('kwai_collect_batches','kwai_video_snapshots','kwai_collect_pages','kwai_feishu_creates')")
+            if cur.fetchone()["n"] != 4:
+                for statement in sql.read_text(encoding="utf-8").split(";"):
+                    if statement.strip():
+                        cur.execute(statement)
+            cur.execute("INSERT INTO kwai_collect_batches(batch_id,shop_key,task_id,start_date,end_date,status) "
+                        "VALUES(%s,%s,%s,%s,%s,'running')",
+                        (batch, info["shop_key"], task_id, days[0], days[-1]))
         conn.commit()
     counts = {}
     options = {}
@@ -99,28 +164,34 @@ def save_batch(info, days, task_id, log, *, paginate=False):
         for day, rows in _fetch(info, days, log, **options):
             ensure_lease()
             with db.connection() as (conn, cur):
-                _insert_rows(cur, batch, day, rows)
+                if database:
+                    _write_video(cur, batch, info["shop_key"], day, 1 if paginate else 0, rows, task_id)
+                else:
+                    _insert_rows(cur, batch, day, rows)
                 conn.commit()
             counts.setdefault(day.isoformat(), len(rows))
         total = sum(counts.values())
-        if paginate and any(n > size for n in counts.values()):
-            ensure_lease()
-            with db.connection() as (conn, cur):
-                cur.execute("UPDATE kwai_collect_batches SET total_count=%s WHERE batch_id=%s", (total, batch))
-                conn.commit()
-            # 业务脚本决定如何拆分。网关只遍历对象数组，无需知道总数、日期和分页协议。
-            items = [{"day": day, "number": number, "size": size, "total": count}
-                     for day, count in counts.items() for number in range(2, (count + size - 1) // size + 1)]
-            return {"ok": True, "batch_id": batch, "shop_key": info["shop_key"], "counts": counts,
-                    "total": total, "items": items}
+        items = [{"day": day, "number": number, "size": size, "total": count}
+                 for day, count in counts.items() for number in range(2, (count + size - 1) // size + 1)] if paginate else []
         ensure_lease()
         with db.connection() as (conn, cur):
-            cur.execute("UPDATE kwai_collect_batches SET status='complete',finished_at=NOW(),total_count=%s "
-                        "WHERE batch_id=%s", (total, batch))
+            if database:
+                _plan_pages(cur, batch, items, days, total)
+            elif items:
+                cur.execute("UPDATE kwai_collect_batches SET total_count=%s WHERE batch_id=%s", (total, batch))
+            else:
+                cur.execute("UPDATE kwai_collect_batches SET status='complete',finished_at=NOW(),total_count=%s "
+                            "WHERE batch_id=%s", (total, batch))
+            ensure_lease()
             conn.commit()
+        if items:
+            return {"ok": True, "batch_id": batch, "shop_key": info["shop_key"], "counts": counts,
+                    "total": total, "items": items}
     except Exception:
         with db.connection() as (conn, cur):
-            cur.execute("UPDATE kwai_collect_batches SET status='failed',finished_at=NOW() WHERE batch_id=%s", (batch,))
+            table = "collect_batches" if database else "kwai_collect_batches"
+            cur.execute(f"UPDATE {table} SET status='failed',finished_at=NOW() WHERE batch_id=%s "
+                        "AND status='running'", (batch,))
             conn.commit()
         raise
     return {"ok": True, "batch_id": batch, "shop_key": info["shop_key"], "counts": counts, "total": total}
@@ -128,6 +199,15 @@ def save_batch(info, days, task_id, log, *, paginate=False):
 
 def read_snapshots(cur, shop, payload, delivery):
     """按批次窗口、指定日期或全店历史读取各日最新有效快照。"""
+
+    if os.getenv("MYSQL_COLLECTION_DATABASE", "").strip():
+        window = {}
+        if not delivery and payload.get("batch_id"):
+            window["batch_id"] = payload["batch_id"]
+        elif not delivery or payload.get("start_date") or payload.get("end_date"):
+            days = _days(payload)
+            window.update(start_date=days[0], end_date=days[-1])
+        return read_latest(cur, platform="kwaixiaodian", data_type="video", scope_key=shop, **window)
 
     # 全量核验可匹配更早发布的视频。视频同步只处理指定批次或日期。
     params = [shop]
