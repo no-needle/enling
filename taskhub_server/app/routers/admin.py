@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from common.taskhub import TaskHubClient, TaskHubError
 
-from ..auth import _is_super_admin, require_admin, require_perm
+from ..auth import _is_super_admin, require_admin, require_any_perm, require_perm
 from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_IMPORTED, STATUS_PAUSED, STATUS_QUEUED, STATUS_RUNNING, STATUS_SCHEDULED
 from ..events import get_event_hub, publish_task_event
 from ..mesh_desktop import desktop_url
@@ -33,6 +33,7 @@ from ..models import (
     AdminCreateDevice,
     AdminCreateDispatch,
     AdminCreateProduct,
+    AdminCreateChannel,
     AdminCreateShop,
     AdminImportProduct,
     AdminUpdateAccount,
@@ -41,7 +42,7 @@ from ..models import (
     AdminUpdateDispatchPayload,
     AdminUpdateShop,
 )
-from .. import catalog, logs_view, managed_update, store, task_logs
+from .. import catalog, logs_view, managed_update, settings, store, task_logs
 from . import server_memory
 
 router = APIRouter(
@@ -327,6 +328,49 @@ def admin_delete_device(request: Request, device_id: str):
     return {"ok": True, "device_id": device_id}
 
 
+def _channel_directory(conn):
+    """合并内置渠道、独立登记的渠道和旧店铺，目录只返回名称及平台，不读取账号。"""
+    platforms = {name: target[1] for name, target in LEGACY_CHANNEL_JOBS.items()}
+    platforms["快手"] = "kwaixiaodian"
+    saved = settings.get_setting(conn, "shop_channels") or {}
+    for name, platform in saved.items():
+        platforms.setdefault(name, platform)
+    # 历史店铺可能误留默认平台，多个平台有冲突时要求新店自行填写。
+    previous = {}
+    for row in conn.execute("SELECT DISTINCT channel, platform FROM shops").fetchall():
+        name = row["channel"].strip()
+        if name:
+            previous.setdefault(name, set()).add(row["platform"].strip())
+    for name, values in previous.items():
+        platforms.setdefault(name, next(iter(values)) if len(values) == 1 else "")
+    return platforms
+
+
+@router.get("/channels", dependencies=[Depends(require_any_perm("shop:read", "product:read", "shop:write"))])
+def admin_list_channels(request: Request):
+    db = _db(request)
+    with db.lock:
+        return {"items": [{"name": name, "platform": platform, "publish_job": LEGACY_CHANNEL_JOBS.get(name, ("",))[0]}
+                          for name, platform in _channel_directory(db.conn).items()]}
+
+
+@router.post("/channels", dependencies=[Depends(require_perm("shop:write"))])
+def admin_create_channel(request: Request, body: AdminCreateChannel):
+    name, platform = body.name.strip(), body.platform.strip()
+    if not name or not name.isprintable() or not platform.isprintable():
+        raise HTTPException(400, "请填写有效渠道名称，名称和平台不能包含控制字符")
+    db = _db(request)
+    # 沿用全站配置表，独立于店铺生命周期。写锁覆盖查重和保存，避免并发新增互相覆盖。
+    with db.lock, db.session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if name.casefold() in {item.casefold() for item in _channel_directory(conn)}:
+            raise HTTPException(409, "渠道已存在，请直接选择")
+        saved = settings.get_setting(conn, "shop_channels") or {}
+        saved[name] = platform
+        settings.set_setting(conn, "shop_channels", saved)
+    return {"name": name, "platform": platform, "publish_job": ""}
+
+
 @router.get("/shops", dependencies=[Depends(require_perm("shop:read"))])
 def admin_list_shops(request: Request, enabled_only: bool = Query(False)):
     db = _db(request)
@@ -344,7 +388,7 @@ def admin_create_shop(request: Request, body: AdminCreateShop):
                 name=body.name,
                 shop_key=body.shop_key,
                 channel=body.channel,
-                platform=body.platform,
+                platform=body.platform.strip() or _channel_directory(db.conn).get(body.channel.strip(), ""),
                 note=body.note,
                 enabled=body.enabled,
             )
@@ -1037,6 +1081,13 @@ def _resolve_dispatch_shop(conn, body: AdminCreateDispatch, payload: dict) -> st
 
     channel = unique("渠道", ("channel", "销售渠道"), body.channel)
     name = unique("店铺名称", ("shop", "shop_name", "销售店铺"), body.shop, body.shop_name)
+    # 仅传编号时也核对上架渠道，避免自建渠道店铺的账号被发送到其他平台。
+    if publish and key and not channel:
+        registered = catalog.get_shop_by_key(conn, key)
+        if registered and registered["channel"]:
+            target = _channel_publish_target(registered["channel"])
+            if not target or target[0] != body.job:
+                raise ValueError("店铺渠道与上架应用不匹配")
     if not channel or not (name or key):
         if body.channel.strip() or body.shop.strip() or body.shop_name.strip():
             raise ValueError("按店名选店时请同时填写渠道和店铺名称")

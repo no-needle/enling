@@ -214,6 +214,13 @@ class AdminUpdateDevice(_DeviceAddressBody):
     enabled: bool | None = None
 
 
+class AdminCreateChannel(BaseModel):
+    """只登记业务分类，平台标识不授予任何执行权限。"""
+
+    name: str = Field(max_length=64)
+    platform: str = Field(default="", max_length=64)
+
+
 class AdminCreateShop(BaseModel):
     name: str
     shop_key: str = ""

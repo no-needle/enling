@@ -1,11 +1,12 @@
 <template>
   <div class="management-page">
-    <CatalogGrid title="店铺" :rows="rows" :loading="loading" row-key="shop_key"
+    <CatalogGrid title="账号组" :rows="rows" :loading="loading" row-key="shop_key"
       :search-fields="['shop_key', 'name', 'channel', 'platform', 'note']"
-      :selectors="[{ key: 'channel', label: '渠道', allowCreate: true }, { key: 'shop_key', name: 'shopLabel', label: '店铺' }]"
-      placeholder="搜索店铺编号、名称、渠道或平台">
+      :selectors="[{ key: 'channel', label: '渠道', allowCreate: true }, { key: 'shop_key', name: 'shopLabel', label: '账号组' }]"
+      placeholder="搜索账号组编号、名称、渠道或平台">
       <template #actions>
-        <el-button type="success" @click="openCreateShop">添加店铺</el-button>
+        <el-button v-if="hasPerm('shop:write')" @click="openChannel">新增渠道</el-button>
+        <el-button type="success" @click="openCreateShop">添加账号组</el-button>
         <el-button @click="load">刷新</el-button>
       </template>
       <el-table-column type="expand">
@@ -52,10 +53,10 @@
           </div>
         </template>
       </el-table-column>
-      <el-table-column prop="shop_key" label="shop_key" width="140" />
-      <el-table-column prop="name" label="店铺名" min-width="140" />
-      <el-table-column prop="channel" label="渠道" width="90" />
-      <el-table-column prop="platform" label="平台" width="100" />
+      <el-table-column prop="shop_key" label="分组编号" width="140" />
+      <el-table-column prop="name" label="账号组名称" min-width="140" />
+      <el-table-column prop="channel" label="渠道" min-width="118" show-overflow-tooltip />
+      <el-table-column prop="platform" label="平台" min-width="118" show-overflow-tooltip />
       <el-table-column label="账号数" width="90">
         <template #default="{ row }">{{ (row.accounts || []).length }}</template>
       </el-table-column>
@@ -74,12 +75,28 @@
       </el-table-column>
     </CatalogGrid>
 
-    <el-dialog v-model="shopShow" :title="shopEditing ? '编辑店铺' : '添加店铺'" width="520px">
-      <el-form label-width="100px">
-        <el-form-item label="店铺名" required>
-          <el-input v-model="shopForm.name" placeholder="同一渠道内唯一，不同渠道可同名" />
+    <el-dialog v-model="channelShow" title="新增渠道" width="min(440px, 94vw)">
+      <el-form label-width="90px" @submit.prevent="saveChannel">
+        <el-form-item label="渠道名称" required>
+          <el-input v-model.trim="channelForm.name" maxlength="64" placeholder="例如 视频号" />
         </el-form-item>
-        <el-form-item label="shop_key">
+        <el-form-item label="平台标识">
+          <el-input v-model.trim="channelForm.platform" maxlength="64" placeholder="可选，例如 weixin" />
+        </el-form-item>
+        <el-alert type="info" :closable="false" title="渠道用于区分店铺、BI 等业务账号，新增渠道不会自动接入上架流程。" />
+      </el-form>
+      <template #footer>
+        <el-button @click="channelShow = false">取消</el-button>
+        <el-button type="primary" :loading="creatingChannel" @click="saveChannel">保存渠道</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="shopShow" :title="shopEditing ? '编辑账号组' : '添加账号组'" width="520px">
+      <el-form label-width="100px">
+        <el-form-item label="账号组名称" required>
+          <el-input v-model="shopForm.name" placeholder="填写店铺名或 BI 业务名称，同渠道内唯一" />
+        </el-form-item>
+        <el-form-item label="分组编号">
           <el-input
             v-model="shopForm.shop_key"
             :disabled="shopEditing"
@@ -88,12 +105,12 @@
         </el-form-item>
         <el-form-item label="渠道">
           <el-select v-model="shopForm.channel" filterable allow-create default-first-option
-            @change="value => { if (value === '快手') shopForm.platform = 'kwaixiaodian' }">
-            <el-option v-for="value in ['快手', '抖音', '拼多多', '天猫']" :key="value" :value="value" />
+            @change="selectChannel">
+            <el-option v-for="item in channels" :key="item.name" :value="item.name" />
           </el-select>
         </el-form-item>
         <el-form-item label="平台">
-          <el-input v-model="shopForm.platform" placeholder="doudian" />
+          <el-input v-model="shopForm.platform" placeholder="可选，随渠道自动填写" />
         </el-form-item>
         <el-form-item label="备注">
           <el-input v-model="shopForm.note" type="textarea" :rows="2" />
@@ -110,7 +127,7 @@
 
     <el-dialog v-model="accShow" :title="accEditing ? '编辑账号' : '添加账号'" width="480px">
       <el-form label-width="100px">
-        <el-form-item label="店铺">
+        <el-form-item label="账号组">
           <el-input :model-value="accShopKey" disabled />
         </el-form-item>
         <el-form-item label="账号" required>
@@ -167,9 +184,12 @@ defineOptions({ name: 'ShopsView' })
 
 import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { hasPerm } from '../auth'
 import CatalogGrid from '../components/CatalogGrid.vue'
 import {
   createAccount,
+  createChannel,
+  listChannels,
   createShop,
   deleteAccount,
   deleteShop,
@@ -184,6 +204,37 @@ const saving = ref(false)
 const rows = ref([])
 const devices = ref([])
 const loadingDevices = ref(false)
+
+const channels = ref([])
+const channelShow = ref(false)
+const creatingChannel = ref(false)
+const channelForm = reactive({ name: '', platform: '' })
+
+function openChannel() {
+  Object.assign(channelForm, { name: '', platform: '' })
+  channelShow.value = true
+}
+
+function selectChannel(name) {
+  // 切换到未关联平台的渠道时必须清空旧值，避免沿用上一家店的平台。
+  shopForm.platform = channels.value.find(item => item.name === name)?.platform || ''
+}
+
+async function saveChannel() {
+  if (creatingChannel.value) return
+  if (!channelForm.name.trim()) return ElMessage.warning('请填写渠道名称')
+  creatingChannel.value = true
+  try {
+    const created = await createChannel({ ...channelForm })
+    channels.value.push(created)
+    channelShow.value = false
+    ElMessage.success('渠道已新增，可在添加账号组时选择')
+  } catch (error) {
+    ElMessage.error(error?.response?.data?.detail || '新增渠道失败')
+  } finally {
+    creatingChannel.value = false
+  }
+}
 
 const shopShow = ref(false)
 const shopEditing = ref(false)
@@ -234,7 +285,9 @@ async function load() {
   loading.value = true
   try {
     // 渠道只拼进筛选和确认文案，编辑、保存仍使用原始店名和固定编号。
-    rows.value = (await listShops()).map(shop => ({
+    const [shops, items] = await Promise.all([listShops(), listChannels()])
+    channels.value = items
+    rows.value = shops.map(shop => ({
       ...shop,
       shopLabel: `${shop.channel || '未填渠道'} · ${shop.name}`,
     }))
@@ -269,7 +322,7 @@ function openEditShop(row) {
 
 async function onSaveShop() {
   if (!shopForm.name.trim()) {
-    ElMessage.error('请填写店铺名')
+    ElMessage.error('请填写账号组名称')
     return
   }
   saving.value = true
@@ -297,7 +350,7 @@ async function onSaveShop() {
 
 async function onDeleteShop(row) {
   try {
-    await ElMessageBox.confirm(`删除店铺 ${row.shopLabel}（${row.shop_key}）及其账号？`, '确认', {
+    await ElMessageBox.confirm(`删除账号组 ${row.shopLabel}（${row.shop_key}）及其账号？`, '确认', {
       type: 'warning',
     })
     await deleteShop(row.shop_key)

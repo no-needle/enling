@@ -638,3 +638,29 @@ def test_page_fanout(hub, start, total, count):
     result = client.get(ENDPOINT, params={"job":"fetch_page","limit":100}).json()
     assert result["total"] == count
     assert sorted(row["payload"]["item"]["page"] for row in result["items"]) == list(range(start,int(total)+1))
+
+
+def test_channel_directory(hub):
+    """渠道可以先于店铺存在，历史渠道也能被发现，新增渠道不继承抖店平台。"""
+    client, _ = hub
+    endpoint = "/api/admin/channels"
+    shops = "/api/admin/shops"
+    data = {"name":" 新渠道 ", "platform":"new_channel"}
+    assert client.post(endpoint, json=data).status_code == 200
+    assert client.post(endpoint, json=data).status_code == 409
+    assert client.post(endpoint, json={"name":"抖音"}).status_code == 409
+    assert client.post(endpoint, json={"name":"  "}).status_code == 400
+    assert client.post(shops, json={"name":"测试店","channel":"历史渠道"}).status_code == 200
+    directory = {i["name"]:i["platform"] for i in client.get(endpoint).json()["items"]}
+    assert directory["新渠道"] == "new_channel"
+    assert "历史渠道" in directory
+    assert directory["快手"] == "kwaixiaodian"
+    row = client.post(shops, json={"name":"测试店","channel":"新渠道"}).json()
+    assert row["platform"] == "new_channel"
+    # 只传账号组编号也要阻断不匹配的上架任务，避免把跨平台账号交给错误脚本。
+    wrong = client.post(ENDPOINT, json={"job":"doudian_publish","shop_key":row["shop_key"]})
+    assert wrong.status_code == 400 and "渠道" in wrong.json()["detail"]
+    task = client.post("/api/admin/product-tasks", json={"channel":"新渠道","shop":"测试店"})
+    assert task.status_code == 200 and task.json()["channel"] == "新渠道"
+    assert client.delete(shops + "/" + row["shop_key"]).status_code in (200,204)
+    assert "新渠道" in {i["name"] for i in client.get(endpoint).json()["items"]}

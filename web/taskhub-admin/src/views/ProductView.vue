@@ -49,7 +49,7 @@
     >
       <el-table-column type="selection" width="48" :selectable="canJoin" />
       <el-table-column prop="task_id" label="task_id" min-width="150" />
-      <el-table-column prop="channel" label="渠道" width="90" />
+      <el-table-column prop="channel" label="渠道" min-width="118" show-overflow-tooltip />
       <el-table-column prop="shop" label="店铺" min-width="140" />
       <el-table-column prop="link_no" label="链接编号" width="130" />
       <el-table-column prop="record_id" label="record_id" width="120" />
@@ -87,6 +87,8 @@
             <el-option v-for="item in channels" :key="item" :label="item" :value="item" />
           </el-select>
         </el-form-item>
+        <el-alert v-if="form.channel && !channelDirectory.some(item => item.name === form.channel && item.publish_job)"
+          title="此渠道可入队，尚未接入自动上架流程。" type="info" :closable="false" />
         <el-form-item label="店铺" required>
           <el-select v-model="form.shop" clearable filterable allow-create default-first-option :disabled="!form.channel"
             placeholder="请选择店铺" style="width: 100%">
@@ -121,6 +123,7 @@ import {
   createProduct,
   importProductTasks,
   listProduct,
+  listChannels,
   listShops,
   requeueProduct,
 } from '../api'
@@ -150,7 +153,8 @@ const form = reactive({
 
 // 店铺目录仅用于补全筛选项，历史队列仍可手动输入已移除的渠道或店铺。
 const directory = ref([])
-const channels = computed(() => [...new Set(['抖音', '拼多多', '天猫',
+const channelDirectory = ref([])
+const channels = computed(() => [...new Set([...channelDirectory.value.map(item => item.name),
   ...directory.value.map(item => item.channel?.trim()).filter(Boolean)])])
 
 function shopNames(channel) {
@@ -159,11 +163,11 @@ function shopNames(channel) {
 }
 
 async function loadDirectory() {
-  if (!hasPerm('shop:read')) return
   try {
-    directory.value = await listShops()
+    channelDirectory.value = await listChannels()
+    if (hasPerm('shop:read')) directory.value = await listShops()
   } catch {
-    ElMessage.warning('店铺目录加载失败，查询时可手动输入店铺名')
+    ElMessage.warning('渠道或店铺目录加载失败，查询时可手动输入店铺名')
   }
 }
 
@@ -207,8 +211,9 @@ async function joinTasks(tasks) {
       : await importProductTasks({ task_ids })
     // unsupported：渠道不在抖音/拼多多/天猫映射里；skipped：重复或不可用。
     const notes = []
-    if (skipped) notes.push(`跳过 ${skipped} 条重复或不可用的任务`)
-    if (unsupported) notes.push(`${unsupported} 条渠道未支持（已暂停）`)
+    const otherSkipped = legacy.value ? skipped : skipped - unsupported
+    if (otherSkipped > 0) notes.push(`跳过 ${otherSkipped} 条重复或不可用的任务`)
+    if (unsupported) notes.push(`${unsupported} 条未接入上架流程（${legacy.value ? '已暂停' : '已跳过'}）`)
     if (notes.length) {
       ElMessage.warning(`已加入 ${imported} 条，${notes.join('，')}`)
     } else {

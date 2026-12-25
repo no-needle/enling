@@ -277,6 +277,17 @@ export async function deleteDevice(deviceId) {
   return data
 }
 
+// 渠道先于账号组创建，队列只需读取目录，不依赖店铺账号权限。
+export async function listChannels() {
+  const { data } = await client().get('/api/admin/channels')
+  return data.items
+}
+
+export async function createChannel(body) {
+  const { data } = await client().post('/api/admin/channels', body)
+  return data
+}
+
 export async function listShops(params = {}) {
   const { data } = await client().get('/api/admin/shops', { params })
   return data.items || []

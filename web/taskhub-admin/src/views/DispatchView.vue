@@ -354,17 +354,17 @@
         <el-form-item v-if="!form.downstream_job" label="env_packages">
           <el-input v-model="form.env_packages_text" placeholder="选应用后自动填充，可改" />
         </el-form-item>
-        <el-form-item :label="form.downstream_job ? '下游店铺' : '店铺'">
+        <el-form-item :label="form.downstream_job ? '下游账号组' : '账号组'">
           <el-select
             v-model="form.shop_key"
             clearable
             filterable
-            placeholder="可选；写入销售店铺等到参数"
+            placeholder="可选，选择店铺或 BI 等业务账号组"
             style="width: 100%"
             @change="onShopChange"
           >
             <el-option
-              v-for="s in shops"
+              v-for="s in compatibleShops"
               :key="s.shop_key"
               :label="`${s.name} (${s.channel || s.shop_key})`"
               :value="s.shop_key"
@@ -1037,7 +1037,7 @@ function displayPayload(payload) {
 const formattedPayload = computed(() => {
   const payload = detailPayload.value
   if (!payload.legacy_source_id || payload.shop_info) return JSON.stringify(displayPayload(payload), null, 2)
-  // 历史副本没有店铺快照，详情按当前店铺管理的数据补齐 JSON。
+  // 历史副本没有店铺快照，详情按当前账号管理的数据补齐 JSON。
   return JSON.stringify(displayPayload({
     ...payload,
     task_id: detailTask.value.task_id,
@@ -1203,6 +1203,23 @@ function onSel(rowsSel) {
 }
 
 // 首页按内置规则处理。通用列表入口只允许选择其它已启用应用。
+// 通用应用保留所有渠道，已有平台脚本仅列出自身可处理的店铺。
+const compatibleShops = computed(() => {
+  const job = form.downstream_job || form.job
+  const channel = { doudian_publish: '抖音', pdd_publish: '拼多多', tmall_publish: '天猫' }[job]
+  if (channel) return shops.value.filter(shop => !shop.channel || shop.channel === channel)
+  if (job === 'kwaixiaodian_video_collect' || job?.startsWith('feishu_kwai_')) {
+    return shops.value.filter(shop => ['快手', '快手小店'].includes(shop.channel))
+  }
+  return shops.value
+})
+watch(compatibleShops, choices => {
+  if (form.shop_key && !choices.some(shop => shop.shop_key === form.shop_key)) {
+    form.shop_key = ''
+    onShopChange()
+  }
+})
+
 const splitApps = computed(() => apps.value.filter(a => a.job_name !== form.job))
 function onAppChange(jobName) {
   Object.assign(form, { split: false, splitMode: 'list', pageField: 'total_pages', skipFirst: false, splitJob: '', splitAfter: [], splitField: 'items', splitKey: '' })
