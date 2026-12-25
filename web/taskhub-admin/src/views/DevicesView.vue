@@ -16,8 +16,8 @@
       <template v-if="deviceView === 'cards'" #cards="{ rows: cards }">
         <div class="device-cards" v-loading="loading">
           <el-empty v-if="!cards.length && !loading" description="没有符合条件的设备" />
-          <el-card v-for="row in cards" :key="row.device_id">
-            <button class="device-snapshot" type="button" :disabled="!canPreview(row)" @click="openDesktop(row)">
+          <el-card v-for="row in cards" :key="row.device_id" class="device-tile" shadow="never">
+            <button class="device-snapshot" type="button" :disabled="!canPreview(row) || !row.mesh_node_id" @click="openDesktop(row)">
               <img v-if="canPreview(row) && snapshots[row.device_id]" :src="snapshots[row.device_id]" alt="远程桌面快照">
               <span v-else>{{ canPreview(row) ? '等待桌面快照' : '远程桌面不可用' }}</span>
             </button>
@@ -187,7 +187,7 @@ let snapshotRunning = false
 let finishSnapshot
 
 function canPreview(row) {
-  return hasPerm('device:write') && row.enabled && Boolean(row.mesh_node_id)
+  return hasPerm('device:write') && row.enabled
 }
 
 function requestSnapshot() {
@@ -271,6 +271,8 @@ async function legacySnapshots() {
   const requestedIds = visibleIds.value
   try {
     for (const row of pageRows.value.filter(canPreview)) {
+      // 只有已绑定远控的设备能使用旧版 iframe 回退。
+      if (!row.mesh_node_id) continue
       if (Date.now() - streamed[row.device_id] < 15000) continue
       if (!shouldCapture() || requestedIds !== visibleIds.value) break
       try {
@@ -605,6 +607,9 @@ onUnmounted(() => {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
   gap: 12px;
 }
+.device-tile.el-card { border: 0; background: transparent; }
+.device-tile :deep(.el-card__body) { padding: 0; }
+.device-snapshot:disabled { cursor: default; }
 .device-snapshot {
   display: grid;
   place-items: center;

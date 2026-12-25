@@ -58,7 +58,11 @@ def test_preview_upload(monkeypatch):
     monkeypatch.setattr(preview, "_keys", lambda: {"worker": key})
     cache = MagicMock()
     monkeypatch.setattr(preview, "_cache", lambda: (cache, "test:"))
-    monkeypatch.setattr(preview.catalog, "get_device", lambda *a: {"enabled": True, "mesh_node_id": "node"})
+    # 未安装远控代理的 Worker 也能通过自己的设备密钥上传缩略图。
+    row = {"device_id": "worker", "enabled": True, "mesh_node_id": ""}
+    monkeypatch.setattr(preview.catalog, "get_device", lambda *a: row)
+    monkeypatch.setattr(preview.catalog, "list_devices", lambda conn, enabled_only: [row] if enabled_only else [])
+    assert preview._allowed(app.state.db, {"worker", "unknown"}) == ["worker"]
     url = "/api/heartbeat/preview?device=worker"
     assert client.post(url).status_code == 403
     client.headers.update({"X-Update-Key": key})
@@ -90,6 +94,11 @@ def test_stream_only_sends_changed_images(monkeypatch):
     pipe.execute.return_value = [True, (b"digest", b"103")]
     assert list(preview._frames(["one"], seen)) == [{"device": "one", "at": 103}]
     cache.hmget.assert_called_once()
+    pipe.execute.return_value = [True, (None, None)]
+    assert not list(preview._frames(["one"], seen))
+    pipe.execute.return_value = [True, (b"digest", b"170")]
+    assert "image" in list(preview._frames(["one"], seen))[0]
+    assert cache.hmget.call_count == 2
 
 
 def test_preview_requires_management_login(monkeypatch):

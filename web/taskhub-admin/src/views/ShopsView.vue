@@ -2,7 +2,7 @@
   <div class="management-page">
     <CatalogGrid title="账号组" :rows="rows" :loading="loading" row-key="shop_key"
       :search-fields="['shop_key', 'name', 'channel', 'platform', 'note']"
-      :selectors="[{ key: 'channel', label: '渠道', allowCreate: true }, { key: 'shop_key', name: 'shopLabel', label: '账号组' }]"
+      :selectors="selectors"
       placeholder="搜索账号组编号、名称、渠道或平台">
       <template #actions>
         <el-button v-if="hasPerm('shop:write')" @click="openChannel">新增渠道</el-button>
@@ -106,7 +106,7 @@
         <el-form-item label="渠道">
           <el-select v-model="shopForm.channel" filterable allow-create default-first-option
             @change="selectChannel">
-            <el-option v-for="item in channels" :key="item.name" :value="item.name" />
+            <el-option v-for="item in channels" :key="item.name" :label="item.name" :value="item.name" />
           </el-select>
         </el-form-item>
         <el-form-item label="平台">
@@ -206,6 +206,12 @@ const devices = ref([])
 const loadingDevices = ref(false)
 
 const channels = ref([])
+// 表格在初始化时保留筛选字段引用，通过 getter 让异步加载和新建的空渠道也能显示。
+const selectors = [
+  { key: 'channel', label: '渠道', allowCreate: true,
+    get options() { return channels.value.map(({ name }) => ({ label: name, value: name })) } },
+  { key: 'shop_key', name: 'shopLabel', label: '账号组' },
+]
 const channelShow = ref(false)
 const creatingChannel = ref(false)
 const channelForm = reactive({ name: '', platform: '' })
@@ -230,6 +236,7 @@ async function saveChannel() {
     channelShow.value = false
     ElMessage.success('渠道已新增，可在添加账号组时选择')
   } catch (error) {
+    if (error?.response?.status === 409) await load()
     ElMessage.error(error?.response?.data?.detail || '新增渠道失败')
   } finally {
     creatingChannel.value = false

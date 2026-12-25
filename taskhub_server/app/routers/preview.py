@@ -38,9 +38,10 @@ def _cache():
 
 
 def _allowed(db, ids):
+    # 预览由已认证 Worker 主动上传，Mesh 节点只用于交互式远控。
     with db.lock:
         return [r["device_id"] for r in catalog.list_devices(db.conn, enabled_only=True)
-                if r["device_id"] in ids and r["mesh_node_id"]]
+                if r["device_id"] in ids]
 
 
 def _save(db, device, digest, image):
@@ -50,7 +51,7 @@ def _save(db, device, digest, image):
         return {"active": False}
     with db.lock:
         row = catalog.get_device(db.conn, device)
-    if not row or not row["enabled"] or not row["mesh_node_id"]:
+    if not row or not row["enabled"]:
         return {"active": False}
     if image:
         if hashlib.sha256(image).hexdigest() != digest:
@@ -98,7 +99,11 @@ def _frames(ids, seen):
         pipe.set(key + ":watch", "1", ex=12).hmget(key, "digest", "at")
     metadata = pipe.execute()[1::2]
     for device, (digest, at) in zip(ids, metadata):
-        if not digest or not at or seen.get(device) == (digest, at):
+        if not digest or not at:
+            # 缓存过期时页面也可能已清空旧图，静止桌面恢复后仍需重发完整首帧。
+            seen.pop(device, None)
+            continue
+        if seen.get(device) == (digest, at):
             continue
         item = {"device": device, "at": int(at)}
         if seen.get(device, (None,))[0] != digest:
