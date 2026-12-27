@@ -23,6 +23,7 @@ const router = createRouter({
     { path: '/dispatch', name: 'dispatch', component: DispatchView, meta: { perm: 'dispatch:read' } },
     { path: '/product', name: 'product', component: ProductView, meta: { perm: 'product:read' } },
     { path: '/logs', name: 'logs', component: LogsView, meta: { perm: 'log:read' } },
+    { path: '/server-settings', component: () => import('./views/ServerSettings.vue'), meta: { perm: 'user:admin' } },
     { path: '/users', name: 'users', component: UsersView, meta: { perm: 'user:admin' } },
     { path: '/roles', name: 'roles', component: RolesView, meta: { perm: 'role:admin' } },
     { path: '/iam', redirect: '/users' },

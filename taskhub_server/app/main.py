@@ -24,6 +24,9 @@ from typing import AsyncIterator
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import server_options  # 在路由及数据库导入前加载控制台保存的配置。
+server_options._apply()
+
 from . import store, task_logs, settings
 from .db import Database, server_config
 from .events import get_event_hub, redis_settings

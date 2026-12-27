@@ -102,3 +102,24 @@ python -m scheduler --max-tasks 1 --once-empty-exit
 ```bash
 python -m pytest tests/test_taskhub_lease_and_ack.py tests/test_managed_update.py -q
 ```
+
+## Windows 调度中心
+
+企业账户在官网应用中心下载 Enling-Server-Setup.exe，核对 SHA-256 后按企业软件策略安装。当前为未签名 x64 版。安装器在当前用户的 LocalAppData 下创建 Enling/Server，数据库和配置独立存放于 Enling/ServerData。升级前停止服务，备份整个 ServerData 目录和外部数据库。程序目录与执行器独立。
+
+1. 打开「恩零调度中心」，在本机浏览器创建 admin 密码，至少 12 位。保持控制台打开，按 Ctrl+C 停止。默认地址为 http://127.0.0.1:8088 。
+2. 用管理员账号进入「服务器配置」。设备接入前设置自己的随机网关令牌（至少 32 位）与设备密钥映射（JSON 对象，设备编号映射至至少 24 位的密钥）。保存后退出并重开服务。请单独保管密钥，接口不会回显。
+3. 局域网可改为指定 IPv4 或 0.0.0.0，防火墙只放行受信任网段。跨网络访问请配置 HTTPS 反向代理。生产环境建议使用独立 MySQL 和 Redis。切换数据库不会搬迁数据，首次连接新目标时按提示提供空库初始化密码，现有用户密码不变。
+4. 管理员必须同时拥有用户和角色管理权限。界面保存值在下一次启动时优先于同名环境变量，一般字段清空可恢复外部配置，密钥留空保留原值。配置文件含明文密钥，只向服务运行账号开放。若错误配置导致无法启动，停止服务并恢复备份的 server.json。源码部署默认写 taskhub_server/data/server.json，Docker 使用持久卷 /var/lib/taskhub/server.json，可通过 ENLING_SERVER_CONFIG 指定其他路径。文件位置、可执行文件路径、重启任务等宿主机设置继续由部署者控制。
+
+### 从源码构建
+
+使用官方 Windows x64 CPython 3.14。先在 web/taskhub-admin 运行 npm ci 与 npm run build，然后回仓库根目录准备轮子和打包。构建机需 Pillow 生成图标，系统 .NET Framework 编译安装向导。FastAPI 和 Uvicorn 提供服务，websockets 支持实时通知，httpx 配合 TestClient 检查离线安装，python-multipart 处理表单数据。
+
+```powershell
+$base = 'C:\Python314'
+& "$base\python.exe" -I -m pip download --only-binary=:all: -d .tmp/setup-wheels fastapi uvicorn websockets PyJWT redis pymysql httpx python-multipart requests Pillow cryptography python-dotenv
+python -m scripts.build_server --python-home $base
+```
+
+构建过程自动执行两轮独立安装、登录、权限、配置保存及前端加载验证。成品位于 dist/setup/Enling-Server-Setup.exe。当前安装版使用前台进程，未注册系统服务，更新时手动覆盖安装。

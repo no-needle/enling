@@ -10,6 +10,7 @@ services:
     environment:
       # 默认复用环境里的 MySQL 连接，可按项覆盖。调度库名独立，避免写进业务库。
       TASKHUB_DB_BACKEND: ${TASKHUB_DB_BACKEND:-mysql}
+      ENLING_SERVER_CONFIG: /var/lib/taskhub/server.json
       TASKHUB_DB_PATH: /var/lib/taskhub/hub.db
       TASKHUB_MYSQL_HOST: ${TASKHUB_MYSQL_HOST:-${MYSQL_HOST:-mysql}}
       TASKHUB_MYSQL_PORT: ${TASKHUB_MYSQL_PORT:-${MYSQL_PORT:-3306}}

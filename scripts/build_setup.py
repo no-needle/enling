@@ -21,7 +21,7 @@ DESKTOP = ["requests==2.32.5", "python-dotenv==1.1.1", "cryptography==49.0.0", "
 OFFLINE = ["Pillow==12.2.0", "openpyxl==3.1.5", "et_xmlfile==2.0.0"]
 
 
-def _payload(base, wheels, stage):
+def _runtime(base, wheels, stage):
     runtime = stage / "runtime"
     runtime.mkdir(parents=True)
     for name in ("python.exe", "pythonw.exe", "python314.dll", "python3.dll", "vcruntime140.dll",
@@ -37,6 +37,11 @@ def _payload(base, wheels, stage):
     subprocess.run([exe, "-I", "-m", "ensurepip", "--default-pip"], check=True)
     pip = [exe, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-cache-dir"]
     flags = ["--no-index", "--find-links", str(wheels), "--only-binary=:all:"]
+    return pip, flags
+
+
+def _payload(base, wheels, stage):
+    pip, flags = _runtime(base, wheels, stage)
     subprocess.run([*pip, "install", *flags, "--no-compile", *DESKTOP], check=True)
     subprocess.run([*pip, "download", *flags, "--no-deps", "-d", stage / ".venv/plugin-wheels", *OFFLINE], check=True)
     # 复用轻量版发布清单，避免两个入口的更新公钥或版本号出现偏差。
@@ -46,14 +51,18 @@ def _payload(base, wheels, stage):
                 continue
             archive.extract(name, stage)
     shutil.copyfile(ROOT / "scripts/verify_install.py", stage / "verify_install.py")
+    _icon(stage)
+    (stage / "desktop.install").write_text("Enling Desktop", encoding="ascii")
+
+
+def _icon(stage):
     icon = Image.new("RGB", (256,256), "#315bff")
     font = ImageFont.truetype("arialbd.ttf", 154)
     ImageDraw.Draw(icon).text((128,130), "N⁰", fill="white", font=font, anchor="mm")
     icon.save(stage / "enling.ico")
-    (stage / "desktop.install").write_text("Enling Desktop", encoding="ascii")
 
 
-def _setup(base, wheels, out):
+def _setup(base, wheels, out, *, payload=_payload, name="Enling-Setup.exe", source=None):
     out.mkdir(exist_ok=True, parents=True)
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     # 使用较短的工作目录，避免 .NET Framework 在超长的用户临时目录中解压失败。
@@ -61,25 +70,25 @@ def _setup(base, wheels, out):
     with TemporaryDirectory(dir=ROOT / ".tmp") as temp:
         folder = Path(temp)
         stage = folder / "payload"
-        _payload(base, wheels, stage)
+        payload(base, wheels, stage)
         bundle = folder / "payload.zip"
         with ZipFile(bundle, "w", ZIP_DEFLATED) as archive:
             for file in stage.rglob("*"):
                 if file.is_file() and "__pycache__" not in file.parts and file.suffix != ".pyc" and file.parent != stage / "runtime/Scripts":
                     archive.write(file, file.relative_to(stage))
-        setup = folder / "Enling-Setup.exe"
+        setup = folder / name
         subprocess.run([compiler, "/nologo", "/target:winexe", "/platform:x64", "/optimize+", "/codepage:65001",
                         "/reference:System.IO.Compression.dll", "/reference:System.Windows.Forms.dll",
                         "/reference:System.Drawing.dll", "/reference:Microsoft.CSharp.dll",
                         "/win32icon:" + str(stage / "enling.ico"), "/resource:" + str(bundle) + ",payload",
-                        "/out:" + str(setup), ROOT / "scripts/EnlingSetup.cs"], check=True)
+                        "/out:" + str(setup), source or ROOT / "scripts/EnlingSetup.cs"], check=True)
         # 验证路径只解压到临时目录并运行自检，不创建桌面快捷方式或写入用户配置。
         result = subprocess.run([setup, "/verify"], cwd=folder, timeout=240)
         if result.returncode:
             failure = folder / "verify-error.txt"
             raise RuntimeError(failure.read_text(encoding="utf8") if failure.exists() else "安装器自检失败")
         setup.replace(out / setup.name)
-    return out / "Enling-Setup.exe"
+    return out / name
 
 
 if __name__ == "__main__":

@@ -9,10 +9,12 @@ from __future__ import annotations
 import json  # 批量解析网关配置表中的 JSON，避免每次列表刷新都逐店查询。
 
 # FastAPI 负责路由、权限检查和错误状态码。
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 # Pydantic 在写库前限制批量操作范围并校验输入。
 from pydantic import BaseModel, Field
 
+from .. import server_options
+from ..db import server_config
 from ..auth import require_perm, require_token
 from .. import catalog, store, settings as hub_settings
 
@@ -197,3 +199,23 @@ def _report_refusal(request: Request, body: _ModeChange):
     if not body.browser or not body.shop.strip() or body.shop_ids:
         raise HTTPException(400, "仅支持单店上报通道拒绝")
     return _change_modes(request, body, "automatic")
+# 服务器配置可更换网关和签名密钥，因此只允许已登录的双权限管理员，设备令牌不能代理操作。
+async def _server_admin(principal=Depends(require_perm("user:admin","role:admin"))):
+    if principal.get("auth_type") != "jwt":
+        raise HTTPException(403, "请使用管理员账号登录")
+
+@admin_router.get("/server", dependencies=[Depends(_server_admin)])
+def _server_options(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return server_options._view(server_config())
+
+@admin_router.put("/server", dependencies=[Depends(_server_admin)])
+def _save_options(body: dict):
+    try:
+        server_options._save(body)
+    except ValueError:
+        raise HTTPException(422, "请检查地址、端口、时间和密钥格式") from None
+    except OSError:
+        raise HTTPException(503, "服务器配置目录不可写") from None
+    return {"restart": True}
+

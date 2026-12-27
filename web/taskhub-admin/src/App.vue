@@ -15,6 +15,7 @@
           <el-menu-item v-if="can('dispatch:read')" index="/dispatch">任务管理</el-menu-item>
           <el-menu-item v-if="can('product:read')" index="/product">渠道队列（兼容）</el-menu-item>
           <el-menu-item v-if="can('log:read')" index="/logs">运行日志</el-menu-item>
+          <el-menu-item v-if="can('user:admin') && can('role:admin')" index="/server-settings">服务器配置</el-menu-item>
           <el-menu-item v-if="can('user:admin')" index="/users">用户管理</el-menu-item>
           <el-menu-item v-if="can('role:admin')" index="/roles">角色权限</el-menu-item>
         </el-menu>
@@ -99,6 +100,7 @@ const pageTitle = computed(() => {
   if (route.path.startsWith('/dispatch')) return '任务管理'
   if (route.path.startsWith('/product')) return '渠道队列（兼容）'
   if (route.path.startsWith('/logs')) return '运行日志'
+  if (route.path === '/server-settings') return '服务器配置'
   if (route.path.startsWith('/users')) return '用户管理'
   if (route.path.startsWith('/roles')) return '角色权限'
   return '总览'

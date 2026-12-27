@@ -70,3 +70,5 @@ market.env
 
 # 拼多多采集导出包含店铺经营数据，禁止随代码和镜像发布。
 pdd/crawler/exports/
+
+taskhub_server/data/server.json
