@@ -1,0 +1,8 @@
+FROM nling-site:account-v1 AS dependencies
+FROM python:3.13-slim
+COPY --from=dependencies /usr/local/ /usr/local/
+WORKDIR /app
+COPY enling_plugins.py enling_runtime.py ./
+COPY distribution.py market_server.py market_ops.py ./taskhub_server/
+USER 10001:10001
+CMD ["python","-m","uvicorn","taskhub_server.market_server:app","--host","0.0.0.0","--port","8192","--no-access-log"]

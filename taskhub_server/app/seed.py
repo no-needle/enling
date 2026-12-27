@@ -30,6 +30,10 @@ def maybe_seed(conn: sqlite3.Connection, *, enable_examples: bool = True) -> Non
     if not store.get_app_by_job(conn, "feishu_query_records"):
         store.create_app(conn, job_name="feishu_query_records", display_name="飞书列表查询",
                          env_packages=["apps/feishu"], default_payload={"skip_empty": True})
+    # 只登记请求触发的应用，启动时不创建任务，避免误发商品。
+    if not store.get_app_by_job(conn, "feishu_link_split"):
+        store.create_app(conn, job_name="feishu_link_split", display_name="飞书链接裂变",
+                         default_payload={"record_id": ""}, max_concurrency=1)
     # 清掉历史默认里的 do_submit/force_republish，避免下游被默认为试跑。
     store.scrub_doudian_publish_run_flags(conn)
     # 内置准备任务由网关执行。按应用名补登记，已有部署也能在应用管理中看到。

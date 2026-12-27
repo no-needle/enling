@@ -1580,6 +1580,7 @@ def publish_product(
     execute_js: ExecuteJs | None = None,
     refresh_sign: RefreshSign | None = None,
     do_submit: bool = True,
+    browser_submit: bool = False,
     include_sku_pic: bool = False,
     report_dir: str | Path | None = None,
     limits: dict[str, int] | None = None,
@@ -1854,13 +1855,13 @@ def publish_product(
         return report
 
     # 影刀 process46 检查整个目录，且比例无像素偏差，上传上限不影响校验范围。
-    aspect_errors = validate_main_image_aspects(pc_paths=pc, phone_paths=phone, tol=0)
+    aspect_errors = validate_main_image_aspects(pc_paths=pc, phone_paths=phone, white_paths=white, tol=0)
     spec_files = list_images(asset / folders["spec"])
     aspect_errors.extend(_spec_image_size_errors(spec_files))
     if aspect_errors:
         report["block"].extend(aspect_errors)
         report["hint"] = (
-            "请将电脑端主图和规格图裁成 1:1，手机端主图裁成 3:4 后再上架"
+            "请将电脑端主图、白底图和规格图裁成 1:1，手机端主图裁成 3:4 后再上架"
         )
         dump_report(report, out_dir)
         return report
@@ -2411,7 +2412,43 @@ def publish_product(
         dump_report(report, out_dir)
         return report
 
+    def _web_form():
+        # 两种提交使用同一次核对的类目、规格和素材，路径只在内存中交给当前任务。
+        groups = [g for g in spec_detail if not g.get("is_default")]
+        return dict(
+            title=title, short=(model.get("short_product_name") or {}).get("value"),
+            category=goods_cat, freight=expect_freight, spec=spec_plan.name,
+            skus=[{**sku, "name": value["name"]}
+                  for sku, value in zip(skus, groups[0]["spec_values"], strict=True)],
+            pc=list(map(str, pc_limit)), phone=list(map(str, phone[:int(lim["phone"])])),
+            white=list(map(str, white[:int(lim["white"])])), detail=list(map(str, detail[:int(lim["detail"])])),
+            days=model["delivery_delay_day"]["value"], reduce_type=model["reduce_type"]["value"],
+            properties={d["label"]: [v["value_name"] for v in category_properties.get(d["id"], [])
+                                     if v.get("value_name")] for d in definitions},
+            groups=groups, complex_spec=len(groups) != 1 or spec_plan.measure_group_id is not None,
+            size_id=(model.get("size_info_template_id") or {}).get("value"),
+            size_required=bool(size_img or size_info_already_filled(product) or spec_plan.shared_size),
+        )
+
+    if browser_submit:
+        # 仅复用前面的表单准备，不对已降级店铺再次调用商品创建接口。
+        report["publish_mode"] = "browser"
+        dump_report(report, out_dir)
+        report["_web_form"] = _web_form()
+        return report
+
     # ---- 6) 提交 ----
+    # 只观察本次提交的原始业务响应，异常文案可能丢掉已创建的商品 ID。
+    from ._browser_publish import _channel_refused
+    refused = False
+
+    def _observe_submit(script):
+        nonlocal refused
+        refused = False
+        raw = execute_js(script)
+        refused = _channel_refused(raw)
+        return raw
+
     def _submit_once(*, tag_suffix: str = "") -> None:
         """执行一次 addWithSchema，成功写商品 ID，失败写入 block。"""
         from common.taskhub.lease import ensure_lease
@@ -2420,7 +2457,7 @@ def publish_product(
         if execute_js is not None:
             resp = add_with_schema_via_browser(
                 pub,
-                execute_js,
+                _observe_submit,
                 model=model,
                 context=schema_ctx,
                 category_id=str(leaf_id),
@@ -2456,7 +2493,7 @@ def publish_product(
         report["hint"] = "提交失败：检查类目必填属性；确认发布页仍打开 / 签未过期"
 
     # 部分类目接口拒 sku_pic（10013）；去掉后重试一次，避免整单失败。
-    if sku_images and any(
+    if not refused and sku_images and any(
         _looks_like_sku_pic_unsupported(message)
         for message in (report.get("block") or [])
     ):
@@ -2487,4 +2524,7 @@ def publish_product(
     apply_risk_flags(report)
 
     dump_report(report, out_dir)
+    if refused and report.get("risk_blocked") and not report.get("商品ID") and not report.get("add_resp"):
+        # 页面需要本机素材和最终类目，仅在内存中传递，不把这些路径发送到网关。
+        report["_web_form"] = _web_form()
     return report

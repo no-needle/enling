@@ -1,4 +1,4 @@
-# MySQL 在远程时，只为 TaskHub 启动本机 Redis。Server 用 Compose 服务名 redis 访问。
+# MySQL 在远程时，只为恩零启动本机 Redis。Server 用 Compose 服务名 redis 访问。
 services:
   redis:
     image: redis:7.4-alpine

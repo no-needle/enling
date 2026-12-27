@@ -1,0 +1,43 @@
+services:
+  market:
+    build:
+      context: .
+      dockerfile: Dockerfile.market
+    image: enling-market:v2
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    env_file: ./market.env
+    environment:
+      ENLING_MARKET_DIR: /data
+      ENLING_PLUGIN_PUBLIC_KEY: /trust/public.pem
+    volumes:
+      - ./data:/data
+      - ./trust:/trust:ro
+      - ./releases:/releases:ro
+    networks: [gateway]
+  operations:
+    image: enling-market:v2
+    command: ["python","-m","uvicorn","taskhub_server.market_ops:app","--host","0.0.0.0","--port","8193","--no-access-log"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    env_file: ./ops.env
+    environment:
+      ENLING_MARKET_DIR: /data
+      ENLING_PLUGIN_PUBLIC_KEY: /trust/public.pem
+    volumes:
+      - ./data:/data
+      - ./trust:/trust:ro
+    networks: [ops]
+networks:
+  ops:
+    external: true
+    name: enling_private
+  gateway:
+    external: true
+    name: deploy_myapi_net

@@ -1,7 +1,7 @@
 <!-- 应用、设备、店铺接口返回完整目录。统一在本地筛选再分页，输入关键词无需重新请求服务端。 -->
 <template>
   <div class="catalog-toolbar">
-    <el-input v-model="keyword" clearable :aria-label="'搜索' + title" :placeholder="placeholder" />
+    <el-input v-model="keyword" :prefix-icon="Search" clearable :aria-label="'搜索' + title" :placeholder="placeholder" />
     <el-select v-for="field in selectorOptions" :key="field.key" v-model="selected[field.key]"
       multiple filterable clearable collapse-tags collapse-tags-tooltip :reserve-keyword="false"
       :allow-create="field.allowCreate" default-first-option :aria-label="field.label"
@@ -31,6 +31,8 @@
 </template>
 
 <script setup>
+// Element Plus 的搜索图标区分自由输入框和右侧筛选器，不改变已有关键词匹配规则。
+import { Search } from '@element-plus/icons-vue'
 // Vue 负责将搜索条件、完整目录和当前页联动，KeepAlive 缓存时每个页面各自保留选择。
 import { computed, reactive, ref, watch } from 'vue'
 

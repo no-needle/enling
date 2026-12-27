@@ -1,6 +1,6 @@
-# TaskHub 多平台自动化
+# 恩零多平台自动化
 
-TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链。生产使用 Docker Compose 部署 Server 和管理端，独立 Windows Worker 执行浏览器任务。管理后台、Worker 和飞书工作流经外层 Nginx 和内网穿透访问同一个 HTTPS 入口。 [生产管理后台](https://taskhub.waai.space/)
+恩零将飞书商品资料、设备调度和平台上架串成一条任务链。生产使用 Docker Compose 部署 Server 和管理端，独立 Windows Worker 执行浏览器任务。管理后台、Worker 和飞书工作流经外层 Nginx 和内网穿透访问同一个 HTTPS 入口。 [生产管理后台](https://taskhub.waai.space/)
 
 开发 Server 复用根 `.env` 的 MySQL，可配置旧队列的 Redis 服务。自动化测试使用独立 SQLite。生产调度状态保存到 MySQL 专用库，Redis 负责实时通知和唤醒领单。
 
@@ -12,7 +12,7 @@ TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链
 - **升级和排障** → [批次更新](docs/TaskHub环境安装与部署.md#发起批次) · [排队和设备诊断](docs/TaskHub环境安装与部署.md#checks)
 - **本地开发和测试** → [开发 MySQL、Redis 与测试 SQLite](docs/TaskHub环境安装与部署.md#开发环境) · [网关与鉴权](taskhub_server/README.md)
 
-- **运营建任务**见 [飞书工作流创建 TaskHub 任务](docs/飞书工作流创建TaskHub任务.md) 和 [任务节点与上下游协议](docs/任务节点与上下游协议.md)。
+- **运营建任务**见 [飞书工作流创建恩零任务](docs/飞书工作流创建TaskHub任务.md) 和 [任务节点与上下游协议](docs/任务节点与上下游协议.md)。
 - **开发新任务**见 [RPA 脚本开发配置指南](docs/爬虫与RPA脚本开发配置指南.md) 和 [公共模块使用手册](docs/公共模块使用手册.md)。想先了解各模块职责，可读 [项目模块总览](docs/模块功能与使用手册.md)。
 - **平台入口**可查 [抖店](doudian/docs/README.md)、[天猫](tmall/docs/PUBLISH.md)、[拼多多](pdd/docs/README.md)、[边界 BI](bianjie/docs/README.md) 和 [快手小店](kwaixiaodian/docs/README.md)。
 
@@ -24,7 +24,7 @@ TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链
 - `web/taskhub-admin/` 提供 Vue 管理页面，容器生产环境通过 Nginx 同源访问 API。
 - `scheduler/` 是 Windows Worker 的常驻入口，负责设备心跳、领取、续租和回报。
 - `apps/` 封装可调度的飞书准备与上架任务。各平台目录保存登录、素材和业务接口实现。
-- `common/` 提供飞书、MySQL、浏览器、接码、日志和 TaskHub 客户端等公共能力。
+- `common/` 提供飞书、MySQL、浏览器、接码、日志和恩零客户端等公共能力。
 
 ## 同一设备并行准备和上架
 
@@ -49,3 +49,7 @@ TaskHub 将飞书商品资料、设备调度和平台上架串成一条任务链
 本地常用测试入口为 `python -m pytest -q`。数据库、设备和平台的正式验收分别按生产部署和业务指南执行，已有平台命令应先核对是否会写飞书、上传素材或保存商品。
 
 仓库的 [开发约定](AGENTS.md) 涵盖公共模块修改、凭据和 Git 工作流；[风控说明](docs/风控说明.md) 用于理解现有业务调用的限制。`docs/superpowers/specs/` 中的设计稿，以及按日期保存的开发记录，按历史背景查阅。生产运行参数以[当前生产手册](docs/TaskHub环境安装与部署.md#server)和仓库实际配置为准。
+
+## 恩零 Windows 桌面执行器
+
+参考[客户端安装与设备绑定](docs/轻量执行器.md)和[企业套件发布](docs/恩零插件入门.md)。Windows x64 离线安装器内置 Python 和依赖，ZIP 版在安装时下载依赖。桌面端使用 pystray（系统托盘）和 Pillow（图标），使用 Python 自带的 tkinter（桌面表单）、winreg（当前用户启动项）和 msvcrt（单实例锁），不向服务器引入桌面依赖。

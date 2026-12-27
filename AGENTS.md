@@ -69,9 +69,9 @@ from dotenv import load_dotenv
 | `pytest` | 单元测试 |
 | `responses` | mock HTTP，单测不打外网 |
 | `pymysql` | MySQL；公共 `common.db` 包 |
-| `redis` | TaskHub Server 的任务事件通知和领单唤醒 |
+| `redis` | 恩零 Server 的任务事件通知和领单唤醒 |
 | `numpy` / `opencv-python-headless` | 本地双缺口滑块图像匹配（`common.captcha`） |
-| `PyJWT` | TaskHub 管理端登录 `access_token`（HS256） |
+| `PyJWT` | 恩零管理端登录 `access_token`（HS256） |
 | `fastapi` / `uvicorn` | `taskhub_server` 双队列网关 + JWT/RBAC + WebSocket |
 
 ### 标准库
@@ -180,6 +180,13 @@ tmall/.tmall_session.json              # 天猫 Cookie，gitignore
 - Session / 设备库含敏感标识：只写本地、不进仓库、日志里脱敏
 - 风控与规避：见 `docs/风控说明.md`；优先 Session 复用、稳定 deviceId、biplugs 默认间隔 1s；`100013`/`9901` 不靠客户端硬刚
 - 词根全量循环 / 写飞书表：未完成前不要在业务里假定已接通
+
+## 上架应用降级管理
+
+- 添加和编辑应用时只允许 `doudian_publish`、`pdd_publish`、`tmall_publish` 配置降级开关。开启后才显示店铺降级入口，按应用和同渠道店铺 ID 隔离，关闭时保留选择。拼多多、天猫目前只保存配置，不改变提交流程。
+- 网关状态复用 `hub_settings`。禁止把动态模式写入任务快照、应用默认参数或店铺通用属性。已配置网关时不得静默回退到本机。
+- 抖店管理页、CLI、自动上报共用渠道设置逻辑。切换仅影响后续选路，不能清理回执、重发商品或跳过验证。平台要求验证、禁止发布、提交结果未知时停止自动重提。
+- 改动须覆盖跨设备读写、同名跨渠道隔离、权限、批量原子性、解除降级后回执保留。操作、升级和离线兼容详见 [抖店上架流程](doudian/docs/PUBLISH_FLOW.md)。
 
 ## 拼多多（pdd）
 

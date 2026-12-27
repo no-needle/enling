@@ -287,6 +287,9 @@ def process_one_dispatch(
     task_log = None
     lease_state = {"until": raw.get("leased_until"), "lost": False, "renew": None}
     run_id = str(raw.get("run_id") or "").strip()
+    if job == "feishu_link_split":
+        # 只信任领单信封，覆盖外部请求可能夹带的父任务身份。
+        payload = {**payload, "_split_lease": {"task_id": task_id, "run_id": run_id}}
     lease_token = activate_lease(lease_state)
 
     def _renew_lease(*, required=False) -> None:
@@ -399,7 +402,7 @@ def process_one_dispatch(
             # ——这恰恰是「平台已受理、发布流程走完」的正常终态，不是异常。
             #
             # 拿它当待核验的后果：整单明明 ``submitted=True``、``job ok=True``，
-            # taskhub 里却被标成「已跳过 / 提交结果待核验，请查询原商品，勿重发」。
+            # 恩零里却被标成「已跳过 / 提交结果待核验，请查询原商品，勿重发」。
             #
             # 现在交给 ``verify.ok`` 统一判断：``verify_published`` 内部已经区分了
             # online / pending(allow_pending) / submitted(allow_pending) / offline / unknown，
@@ -486,6 +489,8 @@ def run_worker(
     ensure_run_log("scheduler")
     log = get_logger("scheduler")
     client = hub or _worker_gateway()
+    from .plugin_agent import PluginAgent
+    plugin_agent = PluginAgent(client, did)
     update_agent = UpdateAgent(client, did)
     if update_agent.key:
         # 维护期间需要及时回报预检和重启结果。
@@ -537,6 +542,7 @@ def run_worker(
                     break
                 if not pending:
                     try:
+                        plugin_agent.poll()
                         if update_agent.poll() is True:
                             # 此时所有任务都已回报，退出循环后依次关闭线程池、心跳和日志。
                             restart_requested = True

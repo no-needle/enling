@@ -5,9 +5,21 @@ import pytest  # pytest 参数化覆盖发布前的拒绝条件。
 from apps.tmall_publish import (
     AutoPublishError,
     _apply_publish_freight,
+    _apply_sku_package_spec,
     _publish_detail_paths,
     _verify_publish_shop,
 )
+
+
+@pytest.mark.parametrize("column_name", ["skuParam_p-122276080", "p-122276080"])
+def test_care_pad_sku_package_spec_uses_schema_option(column_name):
+    option = {"text": "包装规格", "value": 23585536770}
+    schema = {"window_json": {"components": {"sku": {"props": {"columns": {
+        column_name: {"name": column_name, "label": "规格类型", "dataSource": [option]},
+    }}}}}}
+    rows = [{"props": [{"text": name}]} for name in ("10片", "20片", "30片")]
+    _apply_sku_package_spec(schema, {"sku": rows}, ["待产用品", "看护垫/一次性床垫"])
+    assert [row["skuParam_p-122276080"] for row in rows] == [option] * 3
 
 
 @pytest.mark.parametrize("actual", ["其他店铺", ""])

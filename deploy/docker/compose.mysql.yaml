@@ -1,4 +1,4 @@
-# 需要在 TaskHub 项目内托管 MySQL 时单独加载；可与中枢 Redis 一起使用。
+# 需要在恩零项目内托管 MySQL 时单独加载；可与中枢 Redis 一起使用。
 services:
   mysql:
     image: mysql:8.4

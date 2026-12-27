@@ -3,7 +3,7 @@
 
 职责
 ----
-按本机 ``DEVICE_ID`` 从 TaskHub 调度队列取消息（``job`` + ``payload``），
+按本机 ``DEVICE_ID`` 从恩零调度队列取消息（``job`` + ``payload``），
 交给 ``apps.run_job`` 执行，再 ack。与抖店业务商品队列（channel/shop）分离。
 
 用法::

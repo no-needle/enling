@@ -1,0 +1,11 @@
+{
+  "shop_id": "SHOP_ID",
+  "business_date": "2026-12-26",
+  "scopes": ["stable_cost", "whole_shop", "product"],
+  "dry_run": true,
+  "login": {
+    "account": "TEST_SHOP_ACCOUNT",
+    "password": "TEST_SHOP_PASSWORD",
+    "session_path": "pdd/.pdd_sessions/pdd_test_shop.json"
+  }
+}

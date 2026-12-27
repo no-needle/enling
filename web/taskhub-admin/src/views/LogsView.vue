@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="workspace">
     <el-form :inline="true" class="toolbar">
       <el-form-item label="应用目录">
         <el-select
@@ -151,14 +151,15 @@ onMounted(loadApps)
 }
 .log-box {
   margin: 0;
-  height: 520px;
+  height: clamp(300px, 58dvh, 900px);
   overflow: auto;
-  background: #1e1e1e;
-  color: #d4d4d4;
+  background: #101828;
+  color: #dbe6fc;
   padding: 12px;
-  border-radius: 4px;
+  border-radius: 10px;
+  font-family: Consolas, monospace;
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.75;
   white-space: pre-wrap;
   word-break: break-all;
 }

@@ -26,6 +26,7 @@ from apps.feishu.prepare_product import JOB_NAME as PREPARE_PRODUCT_JOB
 
 from ..store import create_feishu_preparation
 from ..models import (
+    WorkflowPlan,
     AdminBatchDispatch,
     AdminCopyLegacyProduct,
     AdminCreateAccount,
@@ -43,7 +44,7 @@ from ..models import (
     AdminUpdateShop,
 )
 from .. import catalog, logs_view, managed_update, settings, store, task_logs
-from . import server_memory
+from . import server_memory, settings_api
 
 router = APIRouter(
     prefix="/api/admin",
@@ -143,7 +144,8 @@ def admin_list_apps(
     """应用目录；创建任务时应选 enabled 应用。"""
     db = _db(request)
     with db.lock:
-        return {"items": store.list_apps(db.conn, enabled_only=bool(enabled_only))}
+        return {"items": [settings_api._app_mode(db.conn, row)
+                          for row in store.list_apps(db.conn, enabled_only=bool(enabled_only))]}
 
 
 def _check_app_capacity_storage(db, value: int | None) -> None:
@@ -159,10 +161,13 @@ def _check_app_capacity_storage(db, value: int | None) -> None:
 def admin_create_app(request: Request, body: AdminCreateApp):
     db = _db(request)
     _check_app_capacity_storage(db, body.max_concurrency)
-    with db.lock:
+    settings_api._validate_mode(body.job_name, body.downgrade_enabled)
+    # 应用和降级开关一起提交，避免并发设备读到只保存了一半的配置。
+    with db.lock, db.session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         try:
             row = store.create_app(
-                db.conn,
+                conn,
                 job_name=body.job_name,
                 display_name=body.display_name,
                 description=body.description,
@@ -173,7 +178,7 @@ def admin_create_app(request: Request, body: AdminCreateApp):
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        db.conn.commit()
+        row = settings_api._app_mode(conn, row, bool(body.downgrade_enabled))
     return row
 
 
@@ -181,9 +186,12 @@ def admin_create_app(request: Request, body: AdminCreateApp):
 def admin_update_app(request: Request, job_name: str, body: AdminUpdateApp):
     db = _db(request)
     _check_app_capacity_storage(db, body.max_concurrency)
-    with db.lock:
+    settings_api._validate_mode(job_name, body.downgrade_enabled)
+    # 应用和降级开关一起提交，避免并发设备读到只保存了一半的配置。
+    with db.lock, db.session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = store.update_app(
-            db.conn,
+            conn,
             job_name,
             display_name=body.display_name,
             description=body.description,
@@ -194,18 +202,24 @@ def admin_update_app(request: Request, job_name: str, body: AdminUpdateApp):
         )
         if not row:
             raise HTTPException(404, "app not found")
-        db.conn.commit()
+        row = settings_api._app_mode(conn, row, body.downgrade_enabled)
     return row
 
 
 @router.delete("/apps/{job_name}", dependencies=[Depends(require_perm("app:write"))])
 def admin_delete_app(request: Request, job_name: str):
     db = _db(request)
-    with db.lock:
-        ok = store.delete_app(db.conn, job_name)
+    # 应用和降级开关一起提交，避免并发设备读到只保存了一半的配置。
+    with db.lock, db.session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        ok = store.delete_app(conn, job_name)
         if not ok:
             raise HTTPException(404, "app not found")
-        db.conn.commit()
+        if job_name in settings_api._CHANNELS:
+            # 应用名含下划线，精确比较前缀，避免 LIKE 通配符误删相似键。
+            prefix = f"{job_name}:mode:"
+            conn.execute("DELETE FROM hub_settings WHERE `key` = ? OR substr(`key`,1,?) = ?",
+                         (f"{job_name}:downgrade", len(prefix), prefix))
     return {"ok": True, "job_name": job_name}
 
 
@@ -247,7 +261,7 @@ def admin_remote_desktop(
 ):
     """生成指定设备的桌面入口，实际会话由 MeshCentral 校验。"""
     if principal.get("auth_type") != "jwt":
-        raise HTTPException(403, "远程连接需要登录 TaskHub 管理后台")
+        raise HTTPException(403, "远程连接需要登录恩零管理后台")
     db = _db(request)
     with db.lock:
         device = catalog.get_device(db.conn, device_id)
@@ -1127,8 +1141,133 @@ def _resolve_dispatch_shop(conn, body: AdminCreateDispatch, payload: dict) -> st
     return shop["shop_key"]
 
 
+def _reuse_link_split(conn, payload):
+    """在创建接口已有的写事务中按飞书模板查重，保留原任务编号和历次执行记录。"""
+    rid = str(payload.get("record_id") or payload.get("记录id") or "").strip()
+    if not rid or (payload.get("记录id") and str(payload["记录id"]).strip() != rid):
+        raise ValueError("请提供唯一的飞书模板记录 ID")
+    # 飞书记录 ID 区分大小写。MySQL 默认排序规则可能忽略大小写，需显式按字节比较。
+    def field(name):
+        path = f"""json_extract(payload_json, '$."{name}"')"""
+        if getattr(conn, "dialect", "") == "mysql":
+            # 在 NULLIF 之前转换，避免生产库连接与 JSON 字段的排序规则不同而报 1267。
+            return f"CAST(JSON_UNQUOTE({path}) AS BINARY)"
+        return path
+
+    key = f"TRIM(COALESCE(NULLIF({field('record_id')}, ''), {field('记录id')}))"
+    # 旧数据中可能有多条同模板任务。优先保护正在运行的任务，其次看最新一次触发，
+    # 防止更早的失败记录覆盖后续成功。定时计划、组合任务和人工取消的任务不自动重启。
+    previous = conn.execute(f"""
+        SELECT task_id,status,error FROM dispatch_tasks
+        WHERE job='feishu_link_split' AND schedule_type='immediate' AND {key}=?
+          AND json_extract(payload_json, '$._downstream_config') IS NULL
+          AND json_extract(payload_json, '$.upstream_task_id') IS NULL
+        ORDER BY CASE WHEN status=? THEN 0 WHEN status IN (?, '等待重试') THEN 1 ELSE 2 END, id DESC
+        LIMIT 1
+    """, (rid, STATUS_RUNNING, STATUS_QUEUED)).fetchone()
+    if not previous:
+        return None
+    tid = previous["task_id"]
+    if previous["status"] in (STATUS_RUNNING, STATUS_QUEUED, "等待重试"):
+        return dict(store.get_dispatch_by_id(conn, tid), deduplicated=True)
+    if previous["status"] == STATUS_FAIL and previous["error"] not in ("cancelled", "cancel_requested"):
+        row = store.requeue_dispatch_by_id(conn, tid)
+        if not row or row["status"] != STATUS_QUEUED:
+            raise ValueError("该模板原任务无法重新排队，请核对任务依赖")
+        return dict(row, retried=True)
+    return None
+
+
+@router.post("/dispatch/workflows", dependencies=[Depends(require_perm("dispatch:write"))])
+def _create_workflow(request: Request, body: WorkflowPlan):
+    """把静态插件依赖图一次性写进原调度队列，不另建执行器或轮询进程。"""
+    # 复用设备近期安装回执，不能只凭前端选择器判断插件已经就绪。
+    from .plugins import ready, _check_template
+
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "请填写工作流名称")
+    installed = ready()
+    if body.template:
+        _check_template(body, installed)
+    db = _db(request)
+    rows = []
+    with db.lock, db.session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for number, step in enumerate(body.steps, 1):
+            app = store.get_app_by_job(conn, step.job)
+            if not app or not app["enabled"]:
+                raise HTTPException(400, f"步骤 {number} 的应用未启用")
+            if len(set(step.after)) != len(step.after) or any(n < 1 or n >= number for n in step.after):
+                raise HTTPException(400, f"步骤 {number} 只能依赖不重复的在前步骤")
+            version = step.payload.get("_plugin_version")
+            if not any(r["id"] == step.job and r["version"] == version and
+                       (not step.device or step.device == r["device"]) for r in installed):
+                raise HTTPException(409, f"步骤 {number} 没有匹配该版本的执行设备")
+            # 控制字段由服务端生成，禁止通过业务参数嵌套旧的裂变或下游协议。
+            if any((k.startswith("_") and k != "_plugin_version") or k in
+                   {"fanout", "downstream_task_id", "downstream_task_ids", "upstream_task_id", "channel_task"}
+                   for k in step.payload):
+                raise HTTPException(400, f"步骤 {number} 包含调度保留字段")
+            parents = [rows[n-1]["task_id"] for n in step.after]
+            params = dict(step.payload, _dag={"number": number, "after": step.after, "parents": parents})
+            if body.template:
+                # 保留不可变的模板引用，发布新版时不改变历史任务的依赖关系。
+                params["_dag"]["template"] = body.template
+            if parents:
+                params["_waiting"] = True
+            row = store.create_dispatch_task(conn, job=step.job, payload=params, device_id=step.device,
+                                             env_packages=app["env_packages"], _derived=True)
+            tid = row["task_id"]
+            if not rows:
+                store._start_workflow(conn, tid, step.job, {"_workflow_name": name})
+                wid = conn.execute("SELECT workflow_id FROM workflow_members WHERE task_id=?", (tid,)).fetchone()["workflow_id"]
+            else:
+                # 旧列表用第一个上游定位，完整汇合条件则由 _dag.parents 保存。
+                conn.execute("INSERT INTO workflow_members VALUES (?,?,?,?,?)",
+                             (tid, "", wid, name, parents[0] if parents else ""))
+            if parents:
+                conn.execute("UPDATE dispatch_tasks SET status=? WHERE task_id=?", (store.STATUS_WAIT_UPSTREAM, tid))
+                row["status"] = store.STATUS_WAIT_UPSTREAM
+            rows.append(row)
+    for row in rows:
+        publish_task_event(kind="task_created", task=row)
+    return {"workflow_id": wid, "task_ids": [r["task_id"] for r in rows]}
+
+
 @router.post("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:write"))])
 def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
+    return _create_dispatch(request, body)
+
+
+def _split_parent_and_receipt(conn, split, ref):
+    """在同一写锁内核验租约、查重和入队，避免两个并发请求各创建一次。"""
+    parent = conn.execute("SELECT * FROM dispatch_tasks WHERE task_id=?", (split.task_id,)).fetchone()
+    latest = conn.execute(f"SELECT id FROM dispatch_log_runs WHERE task_id=? ORDER BY {task_logs.LATEST_RUN_ORDER} LIMIT 1",
+                          (split.task_id,)).fetchone()
+    now = store._now()
+    if (not parent or parent["job"] != "feishu_link_split" or parent["status"] != STATUS_RUNNING
+            or not latest or latest["id"] != split.run_id or (parent["leased_until"] or "") <= now
+            or parent["error"] in ("cancel_requested", "restart_requested")
+            or (parent["expires_at"] and parent["expires_at"] <= now)):
+        raise HTTPException(409, "裂变任务租约已失效")
+    # 兼容旧 Worker 的回执。只按准备任务的 source 精确匹配，避免误认上架任务。
+    field = "json_extract(payload_json, '$.source.record_id')"
+    if getattr(conn, "dialect", "") == "mysql":
+        field = f"CAST(JSON_UNQUOTE({field}) AS BINARY)"
+    hits = conn.execute(f"SELECT task_id,payload_json FROM dispatch_tasks WHERE job=? AND {field}=? LIMIT 2",
+                        (PREPARE_PRODUCT_JOB, split.record_id)).fetchall()
+    if hits:
+        source = json.loads(hits[0]["payload_json"])["source"]
+        if len(hits) != 1 or any(source.get(k) != v for k, v in ref.items()):
+            raise HTTPException(409, "裂变明细已有冲突任务，请核对队列")
+        return parent, hits[0]["task_id"], latest
+    if split.lookup_only:
+        raise HTTPException(409, "派发回执未知，请核对队列 " + split.link_no)
+    return parent, None, latest
+
+
+def _create_dispatch(request, body, *, split=None):
     db = _db(request)
     if body.job in (FEISHU_PREP_JOB, PREPARE_PRODUCT_JOB):
         raise HTTPException(400, "飞书上架数据准备需要配置下游，请在上游应用中选择")
@@ -1142,6 +1281,10 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
     recurring = body.schedule_type.strip().lower() in ("cron", "crontab")
     with db.lock, db.session() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if split:
+            parent, existing, latest = _split_parent_and_receipt(conn, split, body.payload)
+            if existing:
+                return {"task_id": existing, "deduplicated": True}
         app = store.get_app_by_job(conn, body.job)
         if not app or not app.get("enabled"):
             raise HTTPException(
@@ -1212,11 +1355,17 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
                     platform=PREPARE_FEISHU_JOBS[body.job],
                     **downstream,
                 )
+                if split:
+                    store._link_workflow(conn, parent, row["task_id"], latest)
             else:
-                row = store.create_dispatch_task(conn, **downstream)
+                row = None
+                if body.job == "feishu_link_split" and body.schedule_type.strip().lower() == "immediate":
+                    row = _reuse_link_split(conn, payload)
+                if row is None:
+                    row = store.create_dispatch_task(conn, **downstream)
             # 复用已有任务时保留原名称，避免重复提交改变其他人的工作流。
             name = body.workflow_name.strip()
-            if name and not row.get("deduplicated"):
+            if name and not row.get("deduplicated") and not row.get("retried"):
                 tid = row["task_id"]
                 member = conn.execute("SELECT workflow_id FROM workflow_members WHERE task_id=? AND run_key=''", (tid,)).fetchone()
                 if not member:
@@ -1227,7 +1376,7 @@ def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
     if not row.get("deduplicated"):
-        publish_task_event(kind="task_created", task=row)
+        publish_task_event(kind="task_updated" if row.get("retried") else "task_created", task=row)
     return row
 
 
@@ -1247,12 +1396,56 @@ def _rename_workflow(conn, wid, name):
         conn.execute("UPDATE dispatch_tasks SET payload_json=? WHERE task_id=?", (json.dumps(payload, ensure_ascii=False), root["task_id"]))
 
 
+def _delete_workflows(conn, workflow_ids):
+    """按完整组号删除。与任务领取使用同一把写锁，任一组状态变化则回滚整批。"""
+    ids = list(dict.fromkeys(workflow_ids))
+    if not ids or any(not wid.strip() for wid in ids):
+        raise HTTPException(400, "请指定有效任务组")
+    conn.execute("BEGIN IMMEDIATE")
+    marks = ",".join("?" for _ in ids)
+    members = conn.execute(f"""
+        SELECT w.workflow_id, w.task_id, w.run_key, t.status, r.finished_at,
+               EXISTS (SELECT 1 FROM workflow_members x WHERE x.task_id=w.task_id
+                       AND x.workflow_id<>w.workflow_id) AS shared
+        FROM workflow_members w JOIN dispatch_tasks t ON t.task_id=w.task_id
+        LEFT JOIN dispatch_log_runs r ON r.id=w.run_key AND r.task_id=w.task_id
+        WHERE w.workflow_id IN ({marks})
+    """, tuple(ids)).fetchall()
+    if {row["workflow_id"] for row in members} != set(ids):
+        raise HTTPException(409, "任务组已变化，请刷新后重试")
+    tasks = []
+    for row in members:
+        if row["run_key"]:
+            # 定时计划的每轮共用 task_id。历史组只移除本轮关联，保留入口、日志和其他轮次。
+            if row["finished_at"] is None:
+                raise HTTPException(409, "定时轮次尚未结束或无法确认状态，未删除任何任务组")
+            continue
+        if row["shared"] or row["status"] in (STATUS_RUNNING, "取消中", "重启中"):
+            raise HTTPException(409, "存在执行中或共享的任务，请等待任务结束后重试，未删除任何任务组")
+        tasks.append(row["task_id"])
+    _guard_update_running_tasks(conn, tasks)
+    # 先移除本轮关系，普通任务和专属下游沿用单任务删除规则，运行日志由外键级联清理。
+    conn.execute(f"DELETE FROM workflow_members WHERE workflow_id IN ({marks})", tuple(ids))
+    for tid in tasks:
+        if not store.delete_dispatch(conn, tid):
+            raise HTTPException(409, "任务状态已变化，未删除任何任务组")
+    return {"action": "delete", "ok_count": len(ids), "fail_count": 0,
+            "workflow_ids": ids, "deleted_tasks": len(tasks)}
+
+
 @router.post(
     "/dispatch-tasks/batch",
     dependencies=[Depends(require_perm("dispatch:write"))],
 )
 def admin_batch_dispatch(request: Request, body: AdminBatchDispatch):
     db = _db(request)
+    if body.workflow_ids or (body.workflow_id and body.action == "delete"):
+        if body.action != "delete" or body.task_ids or (body.workflow_id and body.workflow_ids):
+            raise HTTPException(400, "整组删除不能混传任务号或其他操作")
+        with db.lock, db.session() as conn:
+            result = _delete_workflows(conn, body.workflow_ids or [body.workflow_id])
+        publish_task_event(kind="task_batch", extra={"action": "delete", "result": result})
+        return result
     if body.action == "rename":
         name = body.workflow_name.strip()
         if not name or not body.workflow_id or body.task_ids:
@@ -1323,6 +1516,8 @@ def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpd
             raise HTTPException(409, "任务已更新，请重新打开参数窗口")
 
         current = row["payload"]
+        if current.get("_dag") or "_dag" in body.payload:
+            raise HTTPException(409, "工作流参数已锁定，请重新创建工作流")
         if current.get("_split") or current.get("_waiting"):
             raise HTTPException(409, "拆分参数由本轮入口生成，请重试原任务或重新发起采集")
         source = current.get("channel_task")

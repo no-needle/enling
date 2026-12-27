@@ -411,6 +411,30 @@ def test_optional_color_omitted_without_losing_skus(tmp_path, monkeypatch, names
         assert sale["fix_duration"] == {"selected": True, "option_id": "90"}
         assert sale["supply_day_return_selector"]["option_id"] == "7-1"
         assert model["reduce_type"]["value"] == "2"
+
+        # 复用相同素材跑一遍网页现签失败分支，确认默认占位组不会被当成第二维。
+        monkeypatch.setattr(pipeline, "get_schema_via_browser", pub.get_schema)
+        monkeypatch.setattr(pipeline, "get_freight_template_list_via_browser", pub.get_freight_template_list)
+
+        def refuse(publisher, execute, **kwargs):
+            execute("模拟提交")
+            raise RuntimeError("非官方途径发品")
+
+        monkeypatch.setattr(pipeline, "add_with_schema_via_browser", refuse)
+        packet = {"status": 200, "text": json.dumps({"code": 10013, "msg": "非官方途径发品"})}
+        blocked = pipeline.publish_product(product, client=Mock(), asset_dir=tmp_path, report_dir=tmp_path,
+                                           do_submit=True, include_sku_pic=True, execute_js=lambda _: packet)
+        assert blocked["risk_blocked"] and not blocked["_web_form"]["complex_spec"]
+        assert [s["name"] for s in blocked["_web_form"]["skus"]] == list(names)
+        # 处于降级状态时连首次接口创建都不能执行，表单仍要包含所有 SKU。
+        submit = Mock(side_effect=AssertionError("降级后禁止调用创建接口"))
+        monkeypatch.setattr(pipeline, "add_with_schema_via_browser", submit)
+        web = pipeline.publish_product(product, client=Mock(), asset_dir=tmp_path, report_dir=tmp_path,
+                                       do_submit=True, browser_submit=True, include_sku_pic=True,
+                                       execute_js=lambda _: packet)
+        submit.assert_not_called()
+        assert not web["block"] and web["publish_mode"] == "browser"
+        assert [s["name"] for s in web["_web_form"]["skus"]] == list(names)
     assert set(properties) == ({"12", "14"} if len(names) == 1 else {"12"})
     if len(names) == 1:
         assert properties["14"] == [{"value_id": "9", "value_name": "是"}]

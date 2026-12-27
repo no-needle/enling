@@ -1,0 +1,25 @@
+{
+  "id": "plugin_goods_overview",
+  "name": "商品总览报表校验",
+  "version": "1.0.0",
+  "entry": "main:run",
+  "api": 1,
+  "dependencies": [
+    "openpyxl==3.1.5",
+    "et_xmlfile==2.0.0"
+  ],
+  "fields": [
+    {
+      "key": "file",
+      "label": "报表相对路径",
+      "kind": "text",
+      "hint": "例如 12月/商品总览.xlsx"
+    },
+    {
+      "key": "expected",
+      "label": "预期商品数",
+      "kind": "text",
+      "hint": "填写来源平台显示的总数"
+    }
+  ]
+}

@@ -64,7 +64,7 @@ from typing import Any
 
 # 不该进仓库的文件模式。
 # 这些都是本仓库真实出现过的噪音：
-#   ``*.bak-*``      —— taskhub 数据库备份（hub.db.bak-20261205）
+#   ``*.bak-*``      —— 恩零数据库备份（hub.db.bak-20261205）
 #   ``*.db``         —— SQLite 运行期数据，每跑一次都变
 #   ``.tmp/``        —— pdd 的抓包/报告/素材缓存，体积大且含 Cookie
 #   ``logs/``        —— 运行日志

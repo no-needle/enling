@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""TaskHub 存储入口与本地 SQLite 建表。
+"""恩零存储入口与本地 SQLite 建表。
 
 知识点
 ------
@@ -465,7 +465,7 @@ class Database:
             # 持有此锁的连接同时执行写事务。旧连接掉线后，其他进程才能接管。
             acquired = conn.execute(MYSQL_SERVER_LOCK_SQL).fetchone()
             if not acquired or acquired[0] != 1:
-                raise RuntimeError("此 MySQL 调度库已由另一个 TaskHub Server 使用")
+                raise RuntimeError("此 MySQL 调度库已由另一个恩零 Server 使用")
         except BaseException:
             conn.close()
             raise

@@ -8,7 +8,7 @@
 
 生产上架和会话刷新由独立 Windows Worker 执行。Worker 根 `.env` 配置 `TASKHUB_*`、`DEVICE_ID` 和按需使用的 `MYSQL_*`，`pdd/.env` 配置店铺目录和会话相关参数。各账号 Chrome、CDP 端口、会话文件和素材保留在 Worker 本机。
 
-Worker 经 TaskHub 生产 HTTPS 入口领单，配置 MySQL 接码时从业务短信表读取验证码。任务事件由 TaskHub Server 转发。 [生产入口](https://taskhub.waai.space/) · [TaskHub Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server) · [拼多多目录与流程](DIRECTORY-FLOW.md)
+Worker 经恩零生产 HTTPS 入口领单，配置 MySQL 接码时从业务短信表读取验证码。任务事件由恩零 Server 转发。 [生产入口](https://taskhub.waai.space/) · [恩零 Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server) · [拼多多目录与流程](DIRECTORY-FLOW.md)
 
 ## 按飞书店铺名称刷新会话
 

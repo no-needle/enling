@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""离线把 TaskHub 的 SQLite 库迁入专用 MySQL 8.4 数据库。
+"""离线把恩零的 SQLite 库迁入专用 MySQL 8.4 数据库。
 
-先停掉源端和目标端的 TaskHub 网关与后台进程。SQLite 写锁在 MySQL 提交前
+先停掉源端和目标端的恩零网关与后台进程。SQLite 写锁在 MySQL 提交前
 一直持有，SQLite backup API 将 WAL 中已提交的数据一起复制到自动清理的临时库。
 旧表升级只在临时库执行。目标端保持外键检查开启，所有业务行在同一个事务内导入。
 """
@@ -52,7 +52,7 @@ def _prepare_snapshot(snapshot: sqlite3.Connection) -> None:
         )
     }
     if not {"dispatch_tasks", "product_tasks"}.issubset(tables):
-        raise MigrationError("源文件缺少 TaskHub 队列表")
+        raise MigrationError("源文件缺少恩零队列表")
     if tables.difference(MYSQL_TABLE_DEFINITIONS):
         raise MigrationError("SQLite 源库存在未定义迁移规则的表")
     if snapshot.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
@@ -84,9 +84,9 @@ def _target_tables(conn: "MySQLConnection") -> set[str]:
     ).fetchall()
     for table, engine, collation in rows:
         if table not in MYSQL_TABLE_DEFINITIONS and table != _LOCK_TABLE:
-            raise MigrationError("MySQL 目标库存在非 TaskHub 表，请使用专用数据库")
+            raise MigrationError("MySQL 目标库存在非恩零表，请使用专用数据库")
         if engine != "InnoDB" or collation != MYSQL_COLLATION:
-            raise MigrationError(f"MySQL 表 {table} 的存储引擎或排序规则不符合 TaskHub 表结构")
+            raise MigrationError(f"MySQL 表 {table} 的存储引擎或排序规则不符合恩零表结构")
         tables.add(table)
     return tables
 
@@ -105,7 +105,7 @@ def _restore_sequences(snapshot: sqlite3.Connection, conn: "MySQLConnection") ->
     # ALTER 会隐式提交，须在持有会话锁且目标为空时执行，再开始数据事务。
     for table, seq in snapshot.execute("SELECT name, seq FROM sqlite_sequence"):
         if "AUTO_INCREMENT" not in MYSQL_TABLE_DEFINITIONS.get(table, ""):
-            raise MigrationError("SQLite 自增记录与 TaskHub 表结构不一致")
+            raise MigrationError("SQLite 自增记录与恩零表结构不一致")
         if not isinstance(seq, int) or not 0 <= seq < 2**63 - 1:
             raise MigrationError(f"表 {table} 的 SQLite 自增序列超出可迁移范围")
         conn.execute(f"ALTER TABLE {_identifier(table)} AUTO_INCREMENT = {seq + 1}")
@@ -149,7 +149,7 @@ def _copy_table(snapshot: sqlite3.Connection, conn: "MySQLConnection", table: st
 def _import_snapshot(snapshot: sqlite3.Connection, conn: "MySQLConnection") -> dict[str, int]:
     result = conn.execute(MYSQL_SERVER_LOCK_SQL).fetchone()
     if result is None or result[0] != 1:
-        raise MigrationError("MySQL 目标库正在被 TaskHub 使用，请先停止网关或其他迁移进程")
+        raise MigrationError("MySQL 目标库正在被恩零使用，请先停止网关或其他迁移进程")
     _assert_empty(conn, _target_tables(conn))
     # DDL 会隐式提交，放在数据导入事务外。失败重试时可复用已建好的空表。
     init_mysql_schema(conn)
@@ -205,8 +205,8 @@ def migrate(source_path: Path) -> dict[str, int]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="在 TaskHub 网关停机后将 SQLite 迁入空 MySQL 库")
-    parser.add_argument("--source", type=Path, required=True, help="已有的 TaskHub SQLite 文件")
+    parser = argparse.ArgumentParser(description="在恩零网关停机后将 SQLite 迁入空 MySQL 库")
+    parser.add_argument("--source", type=Path, required=True, help="已有的恩零 SQLite 文件")
     args = parser.parse_args(argv)
     try:
         counts = migrate(args.source)

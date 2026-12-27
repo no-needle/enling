@@ -1,12 +1,12 @@
 # kwaixiaodian — 快手小店生意通客户端
 
-TaskHub 通过员工账号登录生意通，按天采集合作视频。旧的手工 Cookie 导入命令仍可用于调试。
+恩零通过员工账号登录生意通，按天采集合作视频。旧的手工 Cookie 导入命令仍可用于调试。
 
 ## 生产运行
 
 ### 首次使用
 
-1. 更新 Server、Web 及可领单的 Worker，重启 Server 后会补登记首页、分页和两个飞书应用。Worker 依赖沿用根目录 `requirements.txt`，采集设备需要已登录 Windows 桌面并安装 Chrome。根目录 `.env` 沿用 TaskHub 和 `MYSQL_*` 配置，采集选项见 [业务配置示例](../.env.example)。
+1. 更新 Server、Web 及可领单的 Worker，重启 Server 后会补登记首页、分页和两个飞书应用。Worker 依赖沿用根目录 `requirements.txt`，采集设备需要已登录 Windows 桌面并安装 Chrome。根目录 `.env` 沿用恩零和 `MYSQL_*` 配置，采集选项见 [业务配置示例](../.env.example)。
 2. 在「账号管理」添加账号组，选择快手，账号组名称填写生意通显示的完整店名。添加员工账号，填写登录手机号、密码和允许登录的设备。账号栏可填员工名称，登录优先使用手机号，手机号为空时取账号栏。任务 JSON 不填密码。
 3. 在「任务管理」新增「快手合作视频采集」，选店铺。只有一个启用账号时可留空账号，有多个时指定一个。第一次建议只采集，把参数设为下方内容。
 
@@ -55,7 +55,7 @@ TaskHub 通过员工账号登录生意通，按天采集合作视频。旧的手
 
 在 [采集配置](../../apps/collection_jobs.py) 登记渠道、环境目录、并发、是否需要浏览器及下游开关，按 [任务注册表](../../apps/registry.py) 注册入口。采集成功返回 `ok`、`shop_key`、32 位小写十六进制 `batch_id` 和统计信息。网关核对本轮租约，按配置分发批次。各平台自行处理登录和数据结构。当前采集任务按应用、店铺和账号互斥，使用浏览器的任务还会占用本机的浏览器执行位。
 
-TaskHub 负责调度，由独立 Worker 经生产 HTTPS 入口领取和回报任务。生意通客户端的 Cookie 导入和协作查询使用本地会话与平台 HTTP 接口。 [生产入口](https://taskhub.waai.space/) · [TaskHub Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server)
+恩零负责调度，由独立 Worker 经生产 HTTPS 入口领取和回报任务。生意通客户端的 Cookie 导入和协作查询使用本地会话与平台 HTTP 接口。 [生产入口](https://taskhub.waai.space/) · [恩零 Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server)
 
 ## Session 文件
 

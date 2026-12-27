@@ -16,7 +16,7 @@ def desktop_url(base, node, *, preview=False):
     try:
         result = subprocess.run(
             ["node", cli, "DeviceSharing", "--url", "wss://" + base.removeprefix("https://"),
-             "--id", node, "--add", "TaskHub Desktop", "--duration", "5", "--type", "desktop",
+             "--id", node, "--add", "恩零 Desktop", "--duration", "5", "--type", "desktop",
              "--consent", "notify", *(["--viewonly"] if preview else [])],
             capture_output=True, encoding="utf-8", errors="replace", timeout=15, check=False,
         )

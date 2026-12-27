@@ -66,6 +66,9 @@ def test_collection_dispatch_and_fanout(hub):
     for job in children:
         child = _take(client, "other").json()
         assert child["job"] in children
+        # 即使入口已完成，仍在执行的下游也必须拦截整组删除。
+        assert client.post(ENDPOINT + "/batch", json={"action": "delete", "workflow_id": wid}).status_code == 409
+        assert client.get(ENDPOINT).json()["total"] == 3
         assert "shop_info" not in child["payload"] and child["payload"]["batch_id"] == result["batch_id"]
         _ack(client, child, ok=job != next(iter(children)), error="测试失败")
     assert _take(client, "other").status_code == 204
@@ -84,6 +87,9 @@ def test_collection_dispatch_and_fanout(hub):
     assert client.post(batch, json={"workflow_id": wid, "action": "resume"}).status_code == 409
     assert client.post(batch, json={"workflow_id": wid, "action": "cancel"}).json()["ok_ids"] == retried["ok_ids"]
     assert _take(client, "other").status_code == 204
+    deleted = client.post(batch, json={"workflow_id": wid, "action": "delete"})
+    assert deleted.status_code == 200 and deleted.json()["deleted_tasks"] == 3
+    assert client.get(ENDPOINT, params={"grouped": True}).json()["total"] == 0
 
 
 def _ack(client, claim, **outcome):
@@ -91,6 +97,55 @@ def _ack(client, claim, **outcome):
         "task_id": claim["task_id"], "leased_until": claim["leased_until"],
         "run_id": claim["run_id"], **outcome,
     }).json()
+
+
+def test_pdd_daily_fanout_routes_each_item_to_shop_account_and_device(hub):
+    """每日利润计划一次领单展开多个单元，每个 item 独立路由且带店铺执行上下文。"""
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        catalog.create_shop(db.conn, name="拼多多测试店", channel="拼多多", shop_key="SHOP-A")
+        catalog.create_device(db.conn, device_id="box-a")
+        catalog.create_device(db.conn, device_id="box-b")
+        catalog.create_account(db.conn, "SHOP-A", account_name="pdd员工", password="mock-password",
+                               phone="13800000000", login_device_ids=["box-a"])
+        store.create_app(db.conn, job_name="pdd_daily_plan", env_packages=["pdd"], max_concurrency=1)
+        store.create_app(db.conn, job_name="pdd_daily_unit", env_packages=["pdd"], max_concurrency=3)
+        db.conn.commit()
+    fanout = {"job": "pdd_daily_unit", "field": "items"}
+    created = client.post(ENDPOINT, json={
+        "job": "pdd_daily_plan",
+        "payload": {"run_id": "RUN-1", "run_date": "2026-12-27", "fanout": fanout},
+    })
+    assert created.status_code == 200, created.text
+    root = _take(client, "a").json()
+    assert root["job"] == "pdd_daily_plan" and root["report_result"]
+    assert "fanout" not in root["payload"]
+    base = {"run_id": "RUN-1", "run_date": "2026-12-27", "shop_id": "SHOP-A", "shop_key": "SHOP-A"}
+    items = [
+        {**base, "unit_key": "RUN-1:SHOP-A:stable_cost_detail", "data_type": "stable_cost_detail",
+         "scope": "稳定成本推广", "device_id": "box-a", "account_note": "不是账号名"},
+        {**base, "unit_key": "RUN-1:SHOP-A:product_summary", "data_type": "product_summary",
+         "scope": "商品总成交", "device_id": "box-a", "account_note": "不是账号名"},
+    ]
+    done = _ack(client, root, ok=True, result={"ok": True, "items": items})
+    assert done.get("status") == "成功", done.get("error") or done
+    children = done["payload"]["downstream_task_ids"]
+    assert len(children) == 2
+    assert _take(client, "box-b").status_code == 204
+    seen = []
+    for _ in range(2):
+        child = _take(client, "box-a").json()
+        assert child["job"] == "pdd_daily_unit"
+        assert child["payload"]["item"] in items
+        assert "fanout" not in child["payload"]
+        assert child["payload"]["shop_info"]["shop_key"] == "SHOP-A"
+        account = child["payload"]["shop_info"]["accounts"][0]
+        assert account["account_name"] == "pdd员工" and account["password"] == "mock-password"
+        seen.append(child["task_id"])
+        assert _ack(client, child, ok=True, result={"ok": True, "status": "成功"})["status"] == "成功"
+    assert set(seen) == set(children.values())
+    assert _take(client, "box-a").status_code == 204
 
 
 @pytest.fixture
@@ -469,6 +524,41 @@ def test_recurring_publish_creates_one_review_per_pending_run(hub):
         "workflow_id": roots[0]["workflow_id"], "action": "cancel",
     }).status_code == 409
 
+    # 删除历史轮次仅移除本轮关系和专属下游，不能级联删除周期入口及另外两轮。
+    wid = next(s["workflow_id"] for s in grouped["items"] if s["task_id"] in children)
+    deleted = client.post(ENDPOINT + "/batch", json={"action": "delete", "workflow_id": wid})
+    assert deleted.status_code == 200 and deleted.json()["deleted_tasks"] == 1
+    remaining = client.get(ENDPOINT, params={"grouped": True}).json()
+    assert remaining["total"] == 2 and all(r["workflow_id"] != wid for r in remaining["items"])
+    assert client.get(ENDPOINT).json()["total"] == 2
+
+
+def test_batch_delete_workflows_is_atomic(hub):
+    """选中同名的两个不同工作流，领取中的一组应阻止整批删除。"""
+    client, _ = hub
+    for name in ("甲", "乙", "丙"):
+        result = client.post(ENDPOINT, json={"job": "feishu_query_records", "workflow_name": "同名",
+                                             "payload": {"name": name}})
+        assert result.status_code == 200
+    groups = client.get(ENDPOINT, params={"grouped": True}).json()["items"]
+    ids = {g["task_id"]: g["workflow_id"] for g in groups}
+    assert len(set(ids.values())) == 3
+    claim = _take(client, "box-a").json()
+    running = ids.pop(claim["task_id"])
+    first, other = ids.values()
+    batch = ENDPOINT + "/batch"
+    body = {"action": "delete", "workflow_ids": [first, running]}
+    assert client.post(batch, json=body).status_code == 409
+    assert client.post(batch, json={**body, "task_ids": list(ids)}).status_code == 400
+    assert client.post(batch, json={**body, "workflow_ids": [first, "missing"]}).status_code == 409
+    assert client.get(ENDPOINT).json()["total"] == 3
+    _ack(client, claim, ok=True, result={})
+    result = client.post(batch, json=body)
+    assert result.status_code == 200 and result.json()["deleted_tasks"] == 2
+    remaining = client.get(ENDPOINT, params={"grouped": True}).json()["items"]
+    assert [r["workflow_id"] for r in remaining] == [other]
+    assert client.post(batch, json=body).status_code == 409
+
 
 def test_disabled_review_job_keeps_original_synchronous_verification(hub):
     """管理员暂时停用审核应用时不应交出尚未核验的回执。"""
@@ -664,3 +754,93 @@ def test_channel_directory(hub):
     assert task.status_code == 200 and task.json()["channel"] == "新渠道"
     assert client.delete(shops + "/" + row["shop_key"]).status_code in (200,204)
     assert "新渠道" in {i["name"] for i in client.get(endpoint).json()["items"]}
+
+
+def test_doudian_publish_modes_shared_by_workers(same_name_shops, monkeypatch):
+    """用临时网关验证两台设备、后台和 CLI 看到同一份状态，不连接外网。"""
+    from doudian.publish import auto  # 使用真实选路函数，仅替换 HTTP 传输。
+
+    client = same_name_shops
+    db = client.app.state.db
+    with db.lock:
+        another = catalog.create_shop(db.conn, name="另一店", channel="抖音")
+        db.conn.commit()
+    path = "/api/admin/settings/doudian-publish-modes"
+    items = client.get(path).json()["items"]
+    assert [x["name"] for x in items].count("测试旗舰店") == 1
+    assert all(not x["browser"] and "accounts" not in x for x in items)
+    ids = [x["id"] for x in items if x["name"] in ("测试旗舰店", "另一店")]
+    assert client.put(path, json={"shop_ids": ids + [99999], "browser": True}).status_code == 400
+    assert client.get(path).json()["items"] == items
+    assert client.put(path, json={"shop_ids": ids, "browser": True}).status_code == 200
+
+    class Worker:
+        def _call(self, method, url, params=None, body=None):
+            response = client.request(method, url, params=params, json=body)
+            response.raise_for_status()
+            return response.json()
+
+    monkeypatch.setattr(auto, "_mode_client", Worker)
+    assert auto._browser_mode("测试旗舰店")
+    auto._set_browser_mode("测试旗舰店", False)
+    assert not auto._browser_mode("测试旗舰店") and auto._browser_mode("另一店")
+    auto._set_browser_mode("测试旗舰店", True, automatic=True)
+    rows = {x["name"]: x for x in client.get(path).json()["items"]}
+    assert rows["测试旗舰店"]["source"] == "automatic" and rows["测试旗舰店"]["changed_at"]
+    assert rows["另一店"]["id"] == another["id"] and rows["另一店"]["source"] == "manual"
+    assert client.get(path, params={"shop": "无此店"}).status_code == 404
+    assert client.post("/api/worker/doudian-publish-modes",
+                       json={"shop": "测试旗舰店", "browser": False}).status_code == 400
+    monkeypatch.setenv("TASKHUB_TOKEN", "test-only")
+    assert client.get(path).status_code == 401
+    assert client.put(path, json={"shop_ids": ids, "browser": False}).status_code == 401
+
+
+@pytest.mark.parametrize("job,channel", [
+    ("doudian_publish", "抖音"), ("tmall_publish", "天猫"), ("pdd_publish", "拼多多"),
+])
+def test_publish_downgrade_switch_and_shop_scope(same_name_shops, job, channel):
+    """同名店铺按渠道隔离。关闭保留选择，删除再新建应用不继承旧选择。"""
+    client = same_name_shops
+    db = client.app.state.db
+    with db.lock:
+        catalog.create_shop(db.conn, name="测试旗舰店", channel="拼多多", shop_key="pdd-test")
+        db.conn.commit()
+    apps = "/api/admin/apps"
+    path = apps + "/" + job
+    modes = "/api/admin/settings/publish-modes/" + job
+    client.delete(path)
+    created = client.post(apps, json={"job_name": job, "downgrade_enabled": True})
+    assert created.json()["downgrade_enabled"] is True
+    assert client.put(path, json={"description": "改说明"}).json()["downgrade_enabled"] is True
+    items = client.get(modes).json()["items"]
+    selected = [row for row in items if row["name"] == "测试旗舰店"]
+    assert len(selected) == 1
+    with db.lock:
+        shops = catalog.list_shops(db.conn, with_accounts=False)
+    wrong = next(row["id"] for row in shops if row["channel"] != channel)
+    assert client.put(modes, json={"shop_ids": [wrong], "browser": True}).status_code == 400
+    change = {"shop_ids": [selected[0]["id"]], "browser": True}
+    assert client.put(modes, json=change).json()["items"][0]["browser"]
+    assert client.put(path, json={"downgrade_enabled": False}).status_code == 200
+    assert client.get(modes).json() == {"enabled": False, "items": []}
+    assert client.put(modes, json=change).status_code == 409
+    if job == "doudian_publish":
+        assert client.post("/api/worker/doudian-publish-modes",
+                           json={"shop": "测试旗舰店", "browser": True}).status_code == 409
+    assert not next(a for a in client.get(apps).json()["items"] if a["job_name"] == job)["downgrade_enabled"]
+    assert client.put(path, json={"downgrade_enabled": True}).status_code == 200
+    assert client.get(modes, params={"shop": "测试旗舰店"}).json()["items"][0]["browser"]
+    assert client.delete(path).status_code == 200
+    assert not client.post(apps, json={"job_name": job}).json()["downgrade_enabled"]
+    client.put(path, json={"downgrade_enabled": True})
+    assert not any(row["browser"] for row in client.get(modes).json()["items"])
+
+
+def test_non_publish_app_rejects_downgrade(hub):
+    client, _ = hub
+    apps = "/api/admin/apps"
+    assert client.post(apps, json={"job_name": "ordinary", "downgrade_enabled": True}).status_code == 400
+    assert client.post(apps, json={"job_name": "ordinary"}).status_code == 200
+    assert client.put(apps + "/ordinary", json={"downgrade_enabled": True}).status_code == 400
+    assert client.get("/api/admin/settings/publish-modes/ordinary").status_code == 400

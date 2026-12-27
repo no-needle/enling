@@ -806,6 +806,18 @@ def build_parser() -> argparse.ArgumentParser:
     model_p.add_argument("--product-id", default=None, help="指定抄运费的商品")
     _add_risk_arguments(model_p)
 
+    mode_p = sub.add_parser("publish-mode", help="管理指定店铺的上架渠道")
+    mode_p.add_argument("action", choices=("status", "downgrade", "reset"),
+                        help="status 查询，downgrade 手动降级为网页提交，reset 恢复 API 优先")
+    mode_p.add_argument("--shop", required=True, help="与上架任务完全一致的店铺全名")
+
+    recovery = sub.add_parser("publish-receipt", help="仅在原任务结束且人工核对后台之后处理网页占位")
+    recovery.add_argument("--shop", required=True)
+    recovery.add_argument("--record-id", required=True, help="飞书记录 ID")
+    decision = recovery.add_mutually_exclusive_group(required=True)
+    decision.add_argument("--product-id", help="已核对的商品 ID，重跑时只复查")
+    decision.add_argument("--confirm-not-created", action="store_true", help="确认未创建商品，允许重试")
+
     auto_p = sub.add_parser(
         "publish-auto",
         help="无影刀上架：飞书读参 + 下素材 + CDP 采签 + 提交",
@@ -813,7 +825,7 @@ def build_parser() -> argparse.ArgumentParser:
     auto_p.add_argument(
         "--record-id",
         default=None,
-        help="指定飞书上架商品表 record_id；不传则走 taskhub 取任务循环",
+        help="指定飞书上架商品表 record_id；不传则走恩零取任务循环",
     )
     auto_p.add_argument(
         "--cdp",
@@ -918,6 +930,41 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     session_file = Path(args.session) if args.session else _session_path()
+
+    if args.command == "publish-receipt":
+        from .publish import auto  # 只处理同店同记录的未知回执，不触发发布请求。
+
+        if not args.shop.strip() or not args.record_id.strip():
+            parser.error("请填写店铺全名和飞书记录 ID")
+        try:
+            auto._recover_browser_receipt(args.shop.strip(), args.record_id.strip(), args.product_id)
+        except auto.AutoPublishError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        except (auto.DbError, auto.FeishuLoadError, OSError) as exc:
+            print(f"处理回执失败（{type(exc).__name__}），请核对本机和飞书状态", file=sys.stderr)
+            return 1
+        print("已登记商品编号，重跑原任务只复查" if args.product_id else "已确认未创建，可重试原任务")
+        return 0
+
+    if args.command == "publish-mode":
+        from .publish import auto  # 使用与调度任务相同的店名规则和本机存储。
+
+        shop = args.shop.strip()
+        if not shop:
+            parser.error("请填写店铺全名")
+        # 手动和自动降级共用同一份店铺标记，重复设置不会反转状态，也不触碰商品回执。
+        try:
+            if args.action in ("downgrade", "reset"):
+                auto._set_browser_mode(shop, args.action == "downgrade")
+            selected = auto._browser_mode(shop)
+            mode = "应用降级已关闭" if selected is None else ("网页提交（已降级）" if selected else "API 优先")
+        except auto.AutoPublishError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        scope = "网关共享" if auto._mode_client() else "本机"
+        print(f"{shop} · {scope}后续任务 · {mode}")
+        return 0
 
     if args.command == "login":
         return cmd_login(args, session_file)

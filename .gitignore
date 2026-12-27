@@ -64,3 +64,9 @@ pdd/.tmp/.anti_content.json
 # MeshCentral CLI ÀëÏß°ü£¨69MB ¶ş½øÖÆ£¬±¾µØ docker build ÓÃ£¬²»½ø²Ö¿â£©
 _meshcentral-*.tgz
 /.superpowers/
+
+ops.env
+market.env
+
+# æ‹¼å¤šå¤šé‡‡é›†å¯¼å‡ºåŒ…å«åº—é“ºç»è¥æ•°æ®ï¼Œç¦æ­¢éšä»£ç å’Œé•œåƒå‘å¸ƒã€‚
+pdd/crawler/exports/

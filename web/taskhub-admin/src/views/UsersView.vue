@@ -1,7 +1,7 @@
 <template>
-  <div>
+  <div class="workspace">
     <div class="toolbar">
-      <el-button type="success" size="small" @click="openCreate">添加用户</el-button>
+      <el-button type="primary" size="small" @click="openCreate">添加用户</el-button>
       <span class="hint">账号仅能由管理员添加，不支持自助注册</span>
     </div>
     <el-table :data="users" v-loading="loading" border stripe style="margin-top: 10px">

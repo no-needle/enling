@@ -5,7 +5,8 @@
       :selectors="[{ key: 'job_name', name: 'display_name', label: '应用' }]"
       placeholder="搜索脚本、显示名、说明或环境包">
       <template #actions>
-        <el-button type="success" @click="openCreate">添加应用</el-button>
+        <PluginMarket v-if="hasPerm('user:admin') && hasPerm('role:admin')" @refresh="load" />
+        <el-button type="primary" @click="openCreate">添加应用</el-button>
         <el-button @click="load">刷新</el-button>
       </template>
       <el-table-column prop="job_name" label="job_name（脚本）" min-width="140" />
@@ -24,14 +25,25 @@
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="200" fixed="right">
+      <el-table-column label="应用降级" width="105" align="center">
         <template #default="{ row }">
+          <el-tag v-if="channels[row.job_name]" :type="row.downgrade_enabled ? 'success' : 'info'" size="small">
+            {{ row.downgrade_enabled ? '已开启' : '已关闭' }}
+          </el-tag>
+          <span v-else>—</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="操作" width="270" fixed="right">
+        <template #default="{ row }">
+          <el-button v-if="channels[row.job_name] && row.downgrade_enabled && hasPerm('shop:read')"
+            size="small" type="primary" plain @click="modeJob = row.job_name">店铺降级</el-button>
           <el-button size="small" @click="openEdit(row)">编辑</el-button>
           <el-button size="small" type="danger" @click="onDelete(row)">删除</el-button>
         </template>
       </el-table-column>
     </CatalogGrid>
 
+    <PublishModes v-if="modeJob" :job="modeJob" :channel="channels[modeJob]" @close="modeJob = ''" />
     <el-dialog
       v-model="showDialog"
       :title="editing ? '编辑应用' : '添加应用'"
@@ -68,6 +80,13 @@
             ? '所有设备共享该应用的名额。同一设备上三个平台合计最多执行一个上架任务。'
             : '填写正整数。例如填 30，所有设备合计最多同时执行 30 个该应用的任务。调低上限不会中断已领取的任务。' }}</div>
         </el-form-item>
+        <el-form-item v-if="browserJob" label="应用降级">
+          <el-switch v-model="form.downgrade_enabled" active-text="开启" inactive-text="关闭" />
+          <div class="limit-help">开启并保存后，可在应用列表的“店铺降级”中选择{{ channels[form.job_name.trim()] }}店铺。
+            关闭后保留已选店铺，重新开启会恢复原配置。
+            <strong v-if="form.job_name.trim() !== 'doudian_publish'">目前仅保存配置，暂不改变实际提交方式。</strong>
+          </div>
+        </el-form-item>
         <el-form-item label="启用">
           <el-switch v-model="form.enabled" />
         </el-form-item>
@@ -81,6 +100,7 @@
 </template>
 
 <script setup>
+import PluginMarket from './PluginMarket.vue'
 defineOptions({ name: 'AppsView' })
 
 import { computed, onMounted, reactive, ref } from 'vue'
@@ -88,6 +108,12 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { createApp, deleteApp, listApps, updateApp } from '../api'
 import CatalogGrid from '../components/CatalogGrid.vue'
 
+import { hasPerm } from '../auth'
+import PublishModes from './PublishModes.vue'
+
+// 只有已接入上架流程的三个脚本允许按店铺切换，审核、采集和准备任务不显示开关。
+const channels = { __proto__: null, doudian_publish: '抖音', pdd_publish: '拼多多', tmall_publish: '天猫' }
+const modeJob = ref('')
 const loading = ref(false)
 const saving = ref(false)
 const showDialog = ref(false)
@@ -101,10 +127,11 @@ const form = reactive({
   payload_text: '{\n  "mode": "once"\n}',
   max_concurrency: 1,
   enabled: true,
+  downgrade_enabled: false,
 })
 
 const browserJob = computed(() =>
-  ['doudian_publish', 'tmall_publish', 'pdd_publish'].includes(form.job_name.trim()))
+  Object.hasOwn(channels, form.job_name.trim()))
 
 
 function resetForm() {
@@ -115,6 +142,7 @@ function resetForm() {
   form.payload_text = '{\n  "mode": "once"\n}'
   form.max_concurrency = 1
   form.enabled = true
+  form.downgrade_enabled = false
 }
 
 function openCreate() {
@@ -132,6 +160,7 @@ function openEdit(row) {
   form.payload_text = JSON.stringify(row.default_payload || {}, null, 2)
   form.max_concurrency = row.max_concurrency || 1
   form.enabled = !!row.enabled
+  form.downgrade_enabled = !!row.downgrade_enabled
   showDialog.value = true
 }
 
@@ -173,6 +202,7 @@ async function onSave() {
     default_payload: payload,
     max_concurrency: form.max_concurrency,
     enabled: !!form.enabled,
+    ...(browserJob.value ? { downgrade_enabled: form.downgrade_enabled } : {}),
   }
   saving.value = true
   try {

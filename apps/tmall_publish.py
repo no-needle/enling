@@ -805,6 +805,50 @@ def _schema_components(schema) -> dict[str, Any]:
     return components if isinstance(components, dict) else {}
 
 
+def _apply_sku_package_spec(schema, form, category_path):
+    """看护垫按片数销售时，从当前发布页选项填入逐行 SKU 规格类型。"""
+    if not category_path or category_path[-1] != "看护垫/一次性床垫":
+        return
+
+    def find_field(node, name):
+        if isinstance(node, dict):
+            if node.get("name") == name and node.get("label") == "规格类型":
+                return node
+            children = node.values()
+        elif isinstance(node, list):
+            children = node
+        else:
+            return None
+        for child in children:
+            result = find_field(child, name)
+            if result is not None:
+                return result
+        return None
+
+    # SKU 按 skuParam_<属性名> 单独提交。优先使用 SKU 列的选项。
+    # 发布页只公开同 PID 的商品属性时，从该属性解析平台选项 ID。
+    field = "skuParam_p-122276080"
+    window = schema.get("window_json") or {}
+    column = find_field(window, field)
+    if column is None:
+        column = find_field(window, "p-122276080")
+    for row in form.get("sku") or []:
+        props = row.get("props") or []
+        name = str(props[0].get("text") or "").strip() if props else ""
+        if not name.endswith("片") or not name[:-1].strip().isdecimal() or row.get(field):
+            continue
+        # 10片、20片等表示包装内片数，对应「包装规格」。选项 ID 由类目配置提供。
+        option = next(
+            (item for item in (column or {}).get("dataSource", [])
+             if isinstance(item, dict) and item.get("text") == "包装规格"
+             and item.get("value") not in (None, "") and not item.get("disabled")),
+            None,
+        )
+        if option is None:
+            raise AutoPublishError(f"SKU「{name}」的规格类型缺少可用的「包装规格」选项")
+        row[field] = {"text": option["text"], "value": option["value"]}
+
+
 def _component_mobile_bonus(comp: Any) -> int:
     """组件 props 出现 3:4 / simplyImages 等时加分（不依赖 formValues 初值）。"""
     if not isinstance(comp, dict):
@@ -1218,7 +1262,7 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
     raw_shop = payload.get("shop_info")
     shop_info = raw_shop if isinstance(raw_shop, dict) else {}
     shop = _platform_shop_name(shop_info.get("name") or payload.get("shop"))
-    # 缺省模式与 TaskHub 的天猫应用配置一致。显式指定草稿时仍保留草稿行为。
+    # 缺省模式与恩零的天猫应用配置一致。显式指定草稿时仍保留草稿行为。
     submit_mode = str(payload.get("submit_mode") or "formal").strip()
     if submit_mode not in {"warehouse_draft", "formal"}:
         raise AutoPublishError(
@@ -1567,6 +1611,7 @@ def _run_publish(payload: dict[str, Any]) -> dict[str, Any]:
         if brand_id and (not isinstance(brand_option, dict) or str(brand_option.get("value")) != brand_id):
             raise AutoPublishError("发布表单返回的品牌 ID 与任务指定 brand_id 不一致")
         _bind_uploaded_sku_images(form_values, dict(zip(sku_paths, images["spec"], strict=True)))
+        _apply_sku_package_spec(schema, form_values, mapped.get("category_path"))
         _check_required_publish_attrs(schema, form_values)
         if mobile_slot is not None:
             mobile_field, mobile_shape, mobile_template = mobile_slot

@@ -1,4 +1,4 @@
-"""将 TaskHub 后台和 Uvicorn 错误写入管理页可读的轮转日志。"""
+"""将恩零后台和 Uvicorn 错误写入管理页可读的轮转日志。"""
 
 # contextlib：服务退出时移除文件处理器。
 from contextlib import contextmanager

@@ -1,4 +1,4 @@
-// 只在 TaskHub 发起的设备分享页自动连接，保留 MeshCentral 原有通知。
+// 只在恩零发起的设备分享页自动连接，保留 MeshCentral 原有通知。
 if (location.pathname.endsWith('/sharing')
   && new URLSearchParams(location.search).get('taskhub_autoconnect') === '1') {
   document.addEventListener('DOMContentLoaded', () => {

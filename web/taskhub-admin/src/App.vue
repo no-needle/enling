@@ -1,37 +1,34 @@
 <template>
   <router-view v-if="isLoginPage" />
-  <el-container v-else class="layout">
-    <el-aside width="200px" class="aside">
-      <div class="brand">TaskHub</div>
-      <el-menu
-        :default-active="route.path"
-        router
-        background-color="#1f2d3d"
-        text-color="#ffffff"
-        active-text-color="#ffffff"
-      >
-        <el-menu-item v-if="can('dashboard:read')" index="/">总览</el-menu-item>
-        <el-menu-item v-if="can('app:read')" index="/apps">应用管理</el-menu-item>
-        <el-menu-item v-if="can('device:read')" index="/devices">设备管理</el-menu-item>
-        <el-menu-item v-if="can('shop:read')" index="/shops">账号管理</el-menu-item>
-        <el-menu-item v-if="can('dispatch:read')" index="/dispatch">任务管理</el-menu-item>
-        <el-menu-item v-if="can('product:read')" index="/product">渠道队列（兼容）</el-menu-item>
-        <el-menu-item v-if="can('log:read')" index="/logs">运行日志</el-menu-item>
-        <el-menu-item v-if="can('user:admin')" index="/users">用户管理</el-menu-item>
-        <el-menu-item v-if="can('role:admin')" index="/roles">角色权限</el-menu-item>
-      </el-menu>
-    </el-aside>
-    <el-container>
-      <el-header class="header">
-        <span class="title">{{ pageTitle }}</span>
+  <el-container v-else class="layout" direction="vertical">
+    <header class="masthead">
+      <nav class="navigation" aria-label="主导航">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">N⁰</span>恩零
+        </div>
+        <!-- 横向菜单由 Element Plus 测量可用宽度，权限变化后多出的入口自动折叠。 -->
+        <el-menu mode="horizontal" :default-active="route.path" router>
+          <el-menu-item v-if="can('dashboard:read')" index="/">总览</el-menu-item>
+          <el-menu-item v-if="can('app:read')" index="/apps">应用管理</el-menu-item>
+          <el-menu-item v-if="can('device:read')" index="/devices">设备管理</el-menu-item>
+          <el-menu-item v-if="can('shop:read')" index="/shops">账号管理</el-menu-item>
+          <el-menu-item v-if="can('dispatch:read')" index="/dispatch">任务管理</el-menu-item>
+          <el-menu-item v-if="can('product:read')" index="/product">渠道队列（兼容）</el-menu-item>
+          <el-menu-item v-if="can('log:read')" index="/logs">运行日志</el-menu-item>
+          <el-menu-item v-if="can('user:admin')" index="/users">用户管理</el-menu-item>
+          <el-menu-item v-if="can('role:admin')" index="/roles">角色权限</el-menu-item>
+        </el-menu>
         <div class="account-menu">
           <span v-if="userName" class="user">{{ userName }}</span>
           <el-button size="small" @click="onLogout">退出</el-button>
         </div>
-      </el-header>
+      </nav>
+    </header>
+    <el-container direction="vertical">
+      <h1 v-if="route.path !== '/'" class="page-title">{{ pageTitle }}</h1>
       <el-main>
         <router-view v-slot="{ Component }">
-          <!-- 侧栏业务页缓存实例；切回菜单复用已有数据，避免每次 onMounted 重拉。 -->
+          <!-- 业务页缓存实例；切回菜单复用已有数据，避免每次 onMounted 重拉。 -->
           <KeepAlive
             :include="[
               'Overview',
@@ -121,7 +118,7 @@ body,
   margin: 0;
   height: 100%;
   font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-  background: #f5f7fa;
+  background: #f4f7fc;
 }
 .layout {
   /* 固定外框后由主区滚动。四个管理页只让表体滚动，工具栏和分页不依赖固定像素偏移。 */
@@ -154,60 +151,126 @@ body,
   height: 9px;
   z-index: 5;
 }
-.aside {
-  background: #1f2d3d;
-  color: #fff;
-  overflow: auto;
+/* 对齐迁移助手 web.html 的色板。变量挂在根节点，让传送到 body 的弹窗也沿用主题。 */
+:root {
+  --el-color-primary: #315bff;
+  --el-color-primary-dark-2: #174fe0;
+  --el-color-primary-light-3: #5284fa;
+  --el-color-primary-light-9: #edf3ff;
+  --el-text-color-primary: #101828;
+  --el-text-color-regular: #536580;
+  --el-text-color-secondary: #728098;
+  --el-border-color: #dce3ef;
+  --el-border-color-light: #e4eaf3;
+  --el-border-radius-base: 8px;
+  color: #101828;
+  font-variant-numeric: tabular-nums;
+  --el-color-primary-light-5: #97adff;
+  --el-color-primary-light-7: #c1ceff;
+  --el-color-primary-light-8: #d6deff;
+  --el-fill-color-lighter: #fafbfe;
 }
-.brand {
-  padding: 20px 16px;
-  font-size: 18px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+.masthead { background: #ffffffed; backdrop-filter: blur(18px); border-bottom: 1px solid #e4eaf3; }
+.navigation, .layout > .el-container { width: min(1340px, 93%); margin-inline: auto; }
+.navigation, .brand, .account-menu { display: flex; align-items: center; gap: 10px; }
+.navigation { gap: 24px; }
+/* 沿用 sb-to-c 官网的文字标识，导航与登录页共用同一组字体和颜色。 */
+.brand, .login-brand {
+  display: flex; align-items: center; gap: 9px; color: #101828;
+  font: 700 24px/1.2 Arial, "Microsoft YaHei", sans-serif;
+  letter-spacing: -.04em; white-space: nowrap;
 }
-.aside .el-menu {
-  border-right: none;
-  background: transparent;
+.brand-mark {
+  display: grid; place-items: center; background: #315bff; color: white;
+  width: 28px; height: 28px; border-radius: 8px;
+  font: bold 18px Arial; letter-spacing: -1px;
 }
-.aside .el-menu-item {
-  color: #ffffff !important;
+.login-brand .brand-mark { width: 40px; height: 40px; border-radius: 11px; font-size: 25px; }
+.navigation .el-menu {
+  flex: 1; min-width: 0; border: none;
+  --el-menu-horizontal-height: 70px;
+  --el-menu-text-color: #586781;
+  --el-menu-base-level-padding: 13px;
 }
-.aside .el-menu-item:hover,
-.aside .el-menu-item.is-active {
-  background-color: rgba(255, 255, 255, 0.12) !important;
-  color: #ffffff !important;
+.navigation .el-menu-item.is-active { font-weight: 600; border-bottom-width: 2px; }
+.user { max-width: 10em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; color: #536882; }
+.layout .el-main { padding: 0 0 20px; }
+.layout > .el-container { padding-top: 22px; }
+.page-title, .layout .overview .heading {
+  margin: 0 0 18px; font-size: 24px; line-height: 1.45;
+  color: #101828; letter-spacing: -.03em;
 }
-.header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  background: #fff;
-  border-bottom: 1px solid #ebeef5;
+.layout .overview .heading h1 { font-size: 26px; }
+.management-page, .workspace, body .el-dialog {
+  background: white; border: 1px solid #e4eaf3; border-radius: 15px;
+  box-shadow: 0 4px 14px #1c407006;
 }
-.title {
-  font-size: 16px;
-  font-weight: 600;
-}
-.account-menu {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  min-width: 0;
-}
-.header .title { white-space: nowrap; margin-right: 12px; }
-@media (max-width: 1050px) {
-  .layout > .aside { width: 154px; }
-  .layout .el-main { padding: 12px; }
-}
-@media (max-width: 760px) {
-  .layout > .aside { width: 116px; }
-  .aside .el-menu-item { padding-inline: 8px; font-size: 12px; }
-  .header { padding-inline: 10px; height: auto; min-height: 55px; flex-wrap: wrap; gap: 4px; padding-block: 6px; }
-  .header .account-menu { flex-wrap: wrap; }
-}
-.user {
+.management-page, .workspace { box-sizing: border-box; padding: 20px; }
+.layout .el-table {
+  --el-table-header-bg-color: #f7f9fd;
+  --el-table-header-text-color: #66758e;
+  --el-table-border-color: #edf0f6;
+  --el-table-row-hover-bg-color: #f8fbff;
+  --el-table-text-color: #20304a;
   font-size: 13px;
-  color: #606266;
-  margin-right: 4px;
+}
+.layout .el-pagination { flex-wrap: wrap; row-gap: 6px; }
+@media (max-width: 760px) {
+  .navigation { gap: 8px; }
+  .brand { font-size: 16px; gap: 6px; }
+  .user { display: none; }
+  .navigation .el-menu { --el-menu-horizontal-height: 56px; --el-menu-base-level-padding: 8px; }
+  .layout > .el-container { padding-top: 12px; }
+  .page-title, .layout .overview .heading { margin-bottom: 12px; font-size: 20px; }
+  .management-page, .workspace { padding: 12px; }
+  .workspace .toolbar, .log-toolbar { flex-wrap: wrap; gap: 8px; }
+  .workspace .el-form-item { max-width: 100%; margin-right: 0; }
+  .workspace .el-form-item__content { min-width: 0; }
+  .layout .catalog-toolbar > .el-input { width: 100%; }
+  .layout .catalog-actions { margin-left: 0; }
+}
+@media (max-width: 760px), (max-height: 600px) {
+  /* 小屏让主区也能滚动，筛选项换行后仍给表体留出可用空间。 */
+  .management-page { height: auto; min-height: 100%; }
+  .management-page > .grid-body { flex: 1 0 48dvh; min-height: 300px; }
+}
+.management-page > :is(.catalog-toolbar,.toolbar), .workspace > .toolbar {
+  padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid #edf0f6;
+}
+.layout .el-table th.el-table__cell { padding-block: 11px; color: #52617a; }
+.layout .el-table .cell { line-height: 1.6; }
+.layout .el-table .el-button.is-link { font-weight: 500; }
+.layout .el-pagination.is-background .el-pager li { border-radius: 7px; }
+body .el-dialog { max-width: 96vw; --el-dialog-padding-primary: 22px; }
+body .el-dialog__title { font-weight: 600; }
+body .el-dialog__footer { border-top: 1px solid #edf0f6; margin-top: 16px; }
+:where(.layout, .login-page, .el-dialog) button:focus-visible {
+  outline: 3px solid #91abff; outline-offset: 2px;
+}
+/* 仅在视图挂载时淡入，实时推送更新表格时不重放，也不改变缓存组件的身份。 */
+@keyframes reveal-view {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .access, .layout .el-main > :first-child { animation: reveal-view .24s ease-out; }
+  .navigation .el-menu-item { transition: color .16s, background-color .16s, border-color .18s; }
+  .el-button--primary:not(.is-link,.is-text), .overview button.metric {
+    transition: transform .18s, box-shadow .18s, background-color .18s, border-color .18s;
+  }
+  @media (hover: hover) {
+    .el-button--primary:not(.is-link,.is-text,.is-disabled,.is-loading):hover,
+    .layout .overview button.metric:enabled:hover {
+      transform: translateY(-2px); box-shadow: 0 7px 20px #153a821a;
+    }
+  }
+  .el-button--primary:enabled:active { transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .layout *, .login-page *, .el-dialog *, .el-overlay {
+    transition-duration: 0s !important; animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important; scroll-behavior: auto !important;
+  }
+  .layout .device-tile:hover { transform: none; }
 }
 </style>

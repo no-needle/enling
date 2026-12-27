@@ -11,7 +11,7 @@
           v-for="p in permCatalog"
           :key="p.code"
           :label="p.code"
-          style="width: 320px; margin: 4px 0"
+          class="permission"
         >
           {{ p.label }} ({{ p.code }})
         </el-checkbox>
@@ -81,16 +81,29 @@ onMounted(load)
   font-size: 13px;
 }
 .role-block {
-  margin-bottom: 24px;
-  padding-bottom: 16px;
-  border-bottom: 1px solid #ebeef5;
+  margin-bottom: 16px;
+  padding: 20px;
+  border-radius: 14px;
+  background: white;
+  border: 1px solid #e1e7f0;
+}
+.el-checkbox-group {
+  display: grid; gap: 6px 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+}
+.permission {
+  height: auto; margin: 0; padding: 9px; border-radius: 7px;
+  white-space: normal; overflow-wrap: anywhere;
+}
+.permission.is-checked { background: #f1f5ff; }
+.permission:hover { background: #eaf0ff;
 }
 .role-title {
   margin-bottom: 8px;
 }
 .muted {
   margin-left: 8px;
-  color: #909399;
+  color: #63738b;
   font-size: 12px;
 }
 </style>

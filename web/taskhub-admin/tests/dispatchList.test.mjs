@@ -8,7 +8,7 @@ globalThis.listForTest = params => new Promise((resolve, reject) => pending.push
 const hooks = registerHooks({
   resolve(name, context, next) {
     if (name !== '../api') return next(name, context)
-    const source = 'export const listDispatch=globalThis.listForTest, connectTaskSocket=()=>({}), fetchDispatch=null, listApps=async()=>[]'
+    const source = 'export const listDispatch=globalThis.listForTest, connectTaskSocket=()=>(globalThis.testSocket={}), fetchDispatch=null, listApps=async()=>[]'
     return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(source) }
   },
 })
@@ -46,6 +46,20 @@ test('兼容旧的单值筛选，清空时不发送空参数，空数组不视�
   await cleared
   assert.equal(store.hasActiveFilter.value, false)
   assert.deepEqual([...reset.params.keys()], ['limit', 'offset'])
+})
+
+test('首次连接补查缓存页，找回连接前已失败的飞书任务', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const initial = store.enterPage({ from: 'overview' })
+  pending.shift().resolve({ items: [{ task_id: 'old' }], total: 1 })
+  await initial
+  globalThis.testSocket.onopen()
+  t.mock.timers.tick(250)
+  assert.equal(store.loading.value, false)
+  pending.shift().resolve({ items: [{ task_id: 'split', job: 'feishu_link_split', status: '失败' }], total: 1 })
+  await Promise.resolve()
+  assert.equal(store.rows.value[0].task_id, 'split')
+  store.leavePage()
 })
 
 test('静默补查保留实时新增行，失败退避且恢复后清除提示', async t => {

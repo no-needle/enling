@@ -109,7 +109,7 @@ const devices = computed(() => stats.value?.devices)
 const segments = computed(() => {
   const { busy, online, enabled } = devices.value
   return [
-    { label: '运行中', value: busy, color: '#397cf3' },
+    { label: '运行中', value: busy, color: '#315bff' },
     { label: '空闲', value: online - busy, color: '#18b39b' },
     { label: '离线', value: enabled - online, color: '#dfe6f0' },
   ]
@@ -231,7 +231,7 @@ onUnmounted(stop)
   color: #1b2e47;
   font-size: 14px;
   font-variant-numeric: tabular-nums;
-  --accent: #286be6;
+  --accent: #315bff;
   --muted: #718096;
   --el-color-primary: var(--accent);
   max-width: 1650px;
@@ -273,7 +273,7 @@ button.metric { text-align: left; gap: 15px; transition: border-color .16s, box-
 button.metric:enabled:hover { border-color: var(--tone); box-shadow: 0 3px 10px #1e477a12; }
 .metric-icon { flex: none; width: 46px; height: 46px; display: grid; place-items: center; background: var(--tint); color: var(--tone); font-size: 25px; border-radius: 13px; }
 .amber { --tone: #dd8914; --tint: #fff4df; }
-.blue { --tone: #3478ed; --tint: #e9f1ff; }
+.blue { --tone: #315bff; --tint: #e9f1ff; }
 .green { --tone: #0ca586; --tint: #dff8f0; }
 .red { --tone: #ee5a53; --tint: #ffedeb; }
 .metric-text { font-size: 13px; color: #586982; }

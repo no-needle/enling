@@ -8,7 +8,7 @@
 
 在独立 Windows Worker 的仓库根目录安装依赖，将边界 BI 配置写入 `bianjie/.env`。需要从 Chrome 采集设备或导入会话时，在 Worker 本机操作。Session、设备库和浏览器数据均保存在该 Worker。
 
-Worker 经 TaskHub 生产 HTTPS 入口领取和回报任务。边界 BI 客户端直接调用平台 HTTP 接口，登录和词根查询使用平台会话。 [生产入口](https://taskhub.waai.space/) · [TaskHub Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server)
+Worker 经恩零生产 HTTPS 入口领取和回报任务。边界 BI 客户端直接调用平台 HTTP 接口，登录和词根查询使用平台会话。 [生产入口](https://taskhub.waai.space/) · [恩零 Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server)
 
 ## 环境变量（常用）
 
@@ -241,6 +241,54 @@ python -m bianjie verify dy-root \
   --demand-type 品类需求 --max-roots 5 --out verify_out.json
 ```
 
+## 商品总览每日全量采集
+
+调度任务名 `bianjie_goods_overview`。它先调用商品总览接口确认总条数，再创建官网“导出表格数据（含明细）”异步任务，轮询下载中心、下载完整 XLSX，逐行解析后写入**统一 MySQL 采集库**。结果不依赖本地文件长期保存，也不直接写飞书。
+
+前置配置：
+
+1. 根 `.env` 配置 `MYSQL_*` 和 `MYSQL_COLLECTION_DATABASE`（推荐 `taskhub_data`），建表脚本见 [`common/collection/sql/schema.sql`](../../common/collection/sql/schema.sql)。
+2. `bianjie/.env` 按需配置 `BIANJIE_SESSION_FILE`（默认 `bianjie/.bianjie_session.json`）和商品总览导出选项。采集直接复用已有 Session，**不会自动再登录把网页挤下线**；Cookie 从已登录浏览器导入，见上文“从浏览器导入 Session”。
+3. 账号须具有 32 家店铺和官方导出权限。导出中心的延时、下载链接有效期由平台控制；超时或 Session 失效时任务报错，不会把缺页或旧文件记成完整快照。
+
+在仓库根目录运行（默认取**北京时间昨日**）：
+
+```bash
+python -m apps apps/jobs/bianjie_goods_overview.example.json
+```
+
+补采指定业务日或重跑同一批，复制示例 job JSON 后填入：
+
+```json
+{"business_date": "2026-12-26", "batch_id": "可选，32位十六进制批次号"}
+```
+
+建议自动调度配置为每日运行一次全量 snapshot。首次运行会在任务回执里返回 `batch_id`；下载失败或入库中断后用同一 `batch_id` 重试，已成功的分片跳过，失败分片沿用原 `part_key` 重试。重试须保持同一业务日、店铺范围和分片大小；已 `complete` 的同批请求直接返回原回执，不再调用 BI。需要重新采一轮时不要传旧 `batch_id`，系统会生成新批。
+
+最小调用：
+
+```python
+from apps.bianjie_goods_overview import run
+
+receipt = run({})  # 生产建议由 scheduler / TaskHub 使用任务名 bianjie_goods_overview 调度
+```
+
+落库约定：
+
+| 项目 | 值 |
+|------|----|
+| `platform` / `data_type` | `bianjie` / `goods_overview` |
+| `schema_version` | `1`（488 个明细字段逐项登记，字段含义来自官方表头） |
+| `scope_key` | `all_shops:c0d6e862a9b5a029`（固定 32 店集合摘要；范围变化会产生新摘要） |
+| `business_date` | 统计日 `YYYY-MM-DD`，不是导出执行日 |
+| `business_key` | `[渠道, 店铺, 商品ID]`，同一份数据跨店/跨分片重复即报错 |
+| 一行 `data` | `product_id`、`product_name`、`channel`、`shop`、`fields`（键为 `A_商品id`、`EL_商品id` 等 488 列；长编号保留为字符串，空单元格保留 `null`、文本如 `--` 原样保留） |
+| 批次类型 | `snapshot`；每轮所有分片成功且实际条数等于接口 `total` 才 `complete` |
+
+接口 `total=0` 时仍写一个 `complete` 的空快照，让下游最新视图覆盖同日旧结果；非零导出缺行、重复、表头变化或下载内容不是 XLSX 时任务失败。官网格式若有变更，应新增解析器和 `schema_version`，不要覆盖历史 Schema。下游统一用 `common.collection.repository.read_latest(platform="bianjie", data_type="goods_overview", scope_key="all_shops:c0d6e862a9b5a029")` 读取最新完整快照。
+
+导出轮询默认最长 900 秒、每 5 秒查一次，可用 `BIANJIE_GOODS_EXPORT_TIMEOUT_SECONDS` / `BIANJIE_GOODS_EXPORT_POLL_SECONDS` 调整；入库默认每片 500 行，可用 `BIANJIE_GOODS_CHUNK_SIZE` 调整。Cookie、JWT、下载签名 URL 不写入批次参数、日志或采集数据。
+
 ## 代码调用
 
 ```python
@@ -272,6 +320,9 @@ roots = client2.root_key_list(
 | `crypto.py` | AES 密码/解密、`access-referer`（RSA） |
 | `demand.py` | 词根归类 / 关键词 / 商品 / 拼图 API |
 | `verify.py` | DY 单类目验证编排 |
+| `collect/export.py` | 官方商品总览导出：口径确认、异步任务、下载中心、文件下载 |
+| `collect/parser.py` / `collect/goods_overview_columns.py` | 488 列 XLSX 校验、逐行解析与字段目录 |
+| `collect/repository.py` / `collect/schema.py` | v1 Schema 登记、分片写入统一采集库、失败回执与同批重试 |
 | `device_store.py` / `device_collect.py` | 设备库与浏览器采集 |
 | `session_import.py` | 适配 `browser/` → `bianjie/.bianjie_session.json`（测试免 login） |
 | `cli.py` / `__main__.py` | `python -m bianjie ...` |
@@ -284,3 +335,4 @@ roots = client2.root_key_list(
 | `cryptography` | AES / RSA |
 | `python-dotenv` | 加载 `.env`（CLI） |
 | `playwright` | 可选，仅 `device collect` |
+| `openpyxl` | 只读官方导出的 XLSX 商品总览；测试中生成离线表格夹具 |

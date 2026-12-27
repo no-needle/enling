@@ -325,7 +325,7 @@ def _strip_channel_suffix(text: str) -> str:
 
 
 def _login_account_shop_stem(text: str) -> str:
-    """TaskHub 子账号常写成 ``店铺:角色``（如 ``哇爱旗舰店:数据员``）。
+    """恩零子账号常写成 ``店铺:角色``（如 ``哇爱旗舰店:数据员``）。
 
     Session 文件按店铺登记，冒号后的角色名不能进文件名；取出冒号前的店铺干名。
     """
@@ -407,7 +407,7 @@ def _resolve_account_alias(query: str) -> str:
         #    和别名（``pdd_哇爱-旗舰店``）本来就不是一个东西，所以必须反查。
         #
         #    **还要再试一次「剥掉渠道后缀 / 子账号干名」**：飞书「销售店铺」常写成
-        #    ``哇爱旗舰店_拼多多``；TaskHub 账号常写成 ``哇爱旗舰店:数据员``。
+        #    ``哇爱旗舰店_拼多多``；恩零账号常写成 ``哇爱旗舰店:数据员``。
         for probe in probes:
             target = probe.replace(" ", "").lower()
             for meta in store.list_accounts():

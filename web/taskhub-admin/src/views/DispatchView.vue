@@ -31,34 +31,43 @@
         </el-select>
       </el-form-item>
       <el-form-item class="query-actions">
-        <el-button type="primary" native-type="submit">查询</el-button>
+        <el-button type="primary" plain native-type="submit">查询</el-button>
         <el-button @click="resetFilters">清空筛选</el-button>
-        <el-button type="success" @click="openCreate">创建任务</el-button>
+        <el-button type="primary" @click="openCreate">创建任务</el-button>
       </el-form-item>
     </el-form>
 
     <div class="batch-bar">
+      <WorkflowBuilder v-if="hasPerm('dispatch:write')" @created="showWorkflow" />
       <span class="ws-status" :title="syncError" :class="wsOk && !syncError ? 'on' : 'off'">
         {{ syncError ? '同步重试' : wsOk ? '实时连接' : '实时断开' }}
       </span>
       <el-switch v-model="grouped" active-text="任务组" inactive-text="普通列表" @change="switchView" />
-      <span>已选 {{ selected.length }} 条</span>
-      <el-button
-        size="small"
-        type="primary"
-        :disabled="!selected.length"
-        @click="batch('run_now')"
-      >
-        批量立即执行
-      </el-button>
-      <el-button size="small" :disabled="!selected.length" @click="batch('pause')">批量暂停</el-button>
-      <el-button size="small" type="warning" :disabled="!selected.length" @click="batch('resume')">
-        批量重启
-      </el-button>
-      <el-button size="small" :disabled="!selected.length" @click="batch('cancel')">批量取消</el-button>
-      <el-button size="small" type="danger" :disabled="!selected.length" @click="batch('delete')">
-        批量删除
-      </el-button>
+      <template v-if="selectedGroups.length">
+        <span>已选 {{ selectedGroups.length }} 组</span>
+        <el-button size="small" @click="groupIds.clear()">清空选择</el-button>
+        <el-button type="danger" size="small" :loading="deletingGroups"
+          @click="deleteGroups(selectedGroups)">批量删除任务组</el-button>
+      </template>
+      <template v-else>
+        <span>已选 {{ selected.length }} 条</span>
+        <el-button
+          size="small"
+          type="primary"
+          :disabled="!selected.length"
+          @click="batch('run_now')"
+        >
+          批量立即执行
+        </el-button>
+        <el-button size="small" :disabled="!selected.length" @click="batch('pause')">批量暂停</el-button>
+        <el-button size="small" type="warning" :disabled="!selected.length" @click="batch('resume')">
+          批量重启
+        </el-button>
+        <el-button size="small" :disabled="!selected.length" @click="batch('cancel')">批量取消</el-button>
+        <el-button size="small" type="danger" :disabled="!selected.length" @click="batch('delete')">
+          批量删除
+        </el-button>
+      </template>
     </div>
 
     <el-alert v-if="listError" :title="listError" type="error" :closable="false" />
@@ -77,15 +86,38 @@
       stripe
       @selection-change="onSel"
     >
-      <el-table-column type="selection" width="42" :selectable="row => !row.header && !row.historical" />
-      <el-table-column v-if="grouped" label="关系" width="82">
+      <!-- 组号和任务号分开选择。收起时仍可删除整组，不能把组头的空任务号发送给单任务接口。 -->
+      <el-table-column v-if="grouped" width="46" align="center">
+        <template #header>
+          <el-checkbox v-if="groupHeaders.length" aria-label="全选本页任务组" title="全选本页任务组"
+            :disabled="!!selected.length || deletingGroups || !hasPerm('dispatch:write')"
+            :model-value="selectedGroups.length === groupHeaders.length"
+            :indeterminate="selectedGroups.length > 0 && selectedGroups.length < groupHeaders.length"
+            @change="selectPageGroups" />
+          <el-checkbox v-else aria-label="全选本页独立任务" :disabled="!visibleRows.length"
+            :model-value="!!visibleRows.length && selected.length === visibleRows.length"
+            :indeterminate="selected.length > 0 && selected.length < visibleRows.length"
+            @change="checked => selected = checked ? [...visibleRows] : []" />
+        </template>
+        <template #default="{ row }">
+          <el-checkbox v-if="row.header" :aria-label="'选择任务组 ' + row.workflow_name"
+            :disabled="!!selected.length || deletingGroups || !hasPerm('dispatch:write')"
+            :model-value="groupIds.has(row.workflow_id)"
+            @change="checked => checked ? groupIds.add(row.workflow_id) : groupIds.delete(row.workflow_id)" />
+          <el-checkbox v-else :aria-label="'选择任务 ' + row.task_id" :model-value="selected.includes(row)"
+            :disabled="row.historical || !!selectedGroups.length || deletingGroups"
+            @change="checked => selectStep(row, checked)" />
+        </template>
+      </el-table-column>
+      <el-table-column v-else type="selection" width="42" />
+      <el-table-column v-if="grouped" label="关系" width="118">
         <template #default="{ row }">
           <div v-if="row.header" class="workflow">
             <el-button link type="primary" @click="toggleGroup(row.workflow_id)">
               {{ expanded.has(row.workflow_id) ? '收起 ▾' : '展开 ▸' }} {{ row.workflow_name }}
             </el-button>
             <span>{{ row.shop_key }}</span>
-            <el-tag size="small" :type="row.failed.length ? 'danger' : row.active ? 'warning' : 'info'">{{ row.status }}</el-tag>
+            <el-tag size="small" :type="row.status === '已完成' ? 'success' : row.failed.length ? 'danger' : row.active ? 'warning' : 'info'">{{ row.status }}</el-tag>
             <span>已结束 {{ row.finished }}/{{ row.count }}</span>
             <code>{{ row.workflow_id }}</code>
             <template v-if="hasPerm('dispatch:write')">
@@ -93,6 +125,10 @@
               <el-button v-if="row.failed.length" link type="primary" @click="groupAction(row, 'resume')">重试失败步骤</el-button>
               <el-button v-if="row.active" link type="danger" @click="groupAction(row, 'cancel')">取消整组</el-button>
             </template>
+          </div>
+          <div v-else-if="row.payload?._dag">
+            步骤 {{ row.payload._dag.number }}
+            <small style="display:block;color:#53627a">{{ row.payload._dag.after.length ? '前置 '+row.payload._dag.after.join('、') : '入口' }}</small>
           </div>
           <span v-else>{{ row.upstream_task_id ? '↳ 下游' : row.workflow_id ? '入口' : '独立' }}</span>
         </template>
@@ -191,7 +227,10 @@
       </el-table-column>
       <el-table-column label="操作" width="115" fixed="right">
         <template #default="{ row }">
-          <span v-if="row.header" />
+          <span v-if="row.header">
+            <el-button v-if="hasPerm('dispatch:write')" link type="danger" :disabled="deletingGroups"
+              @click="deleteGroups([row])">删除整组</el-button>
+          </span>
           <el-button v-else-if="row.historical" link @click="openTaskRuns(row)">历史记录</el-button>
           <el-dropdown v-else trigger="hover" placement="bottom-start" :show-timeout="100" :hide-timeout="180"
             :persistent="false" popper-class="dispatch-actions-popper">
@@ -577,7 +616,8 @@
         </template>
         <el-alert v-if="form.job === 'kwaixiaodian_video_collect'" :closable="false" type="info"
           title="选择快手店铺和员工账号。默认采集前天、昨天的首页，剩余页自动拆分，全部成功后才执行两个飞书任务。仅采集请把 sync_video 和 check_delivery 都设为 false。补采请填写 start_date 和 end_date（YYYY-MM-DD）。" />
-        <el-form-item label="任务参数 JSON" required>
+        <PluginFields v-if="form.job?.startsWith('plugin_')" ref="pluginFields" :key="form.job" :job="form.job" :defaults="form.payload_text" />
+        <el-form-item v-else label="任务参数 JSON" required>
           <el-input v-model="form.payload_text" type="textarea" :rows="10" />
         </el-form-item>
       </el-form>
@@ -590,6 +630,8 @@
 </template>
 
 <script setup>
+import WorkflowBuilder from './WorkflowBuilder.vue'
+import PluginFields from './PluginFields.vue'
 /** 任务列表和关联任务共用详情弹窗，查看单条任务时保留当前筛选、页码和勾选。 */
 defineOptions({ name: 'DispatchView' })
 
@@ -645,6 +687,7 @@ import {
 
 const statuses = ['计划中', '等待上游', '等待重试', '排队中', '已暂停', '执行中', '取消中', '重启中', '成功', '已跳过', '失败']
 const creating = ref(false)
+const pluginFields = ref(null)
 const showCreate = ref(false)
 const showPayload = ref(false)
 const showTaskLog = ref(false)
@@ -1303,8 +1346,12 @@ function deviceHint(row) {
 async function onCreate() {
   let payload = {}
   try {
-    payload = JSON.parse(form.payload_text || '{}')
-  } catch {
+    if (form.job?.startsWith('plugin_')) {
+      if (!pluginFields.value) throw Error('插件配置尚未加载')
+      payload = pluginFields.value.payload(form.assign_device ? form.device_ids : [])
+    } else payload = JSON.parse(form.payload_text || '{}')
+  } catch (err) {
+    if (form.job?.startsWith('plugin_')) return ElMessage.error(err.message)
     ElMessage.error('任务参数不是合法 JSON')
     return
   }
@@ -1510,7 +1557,17 @@ async function onDelete(row) {
 
 // 折叠状态按组号保存，后台刷新和同一计划的不同轮次不会互相覆盖。
 const expanded = reactive(new Set())
+const groupIds = reactive(new Set())
+const deletingGroups = ref(false)
+function showWorkflow(id) {
+  // 清除旧页面条件并定位新组，避免被上次查询的设备或状态过滤掉。
+  Object.assign(filter,{workflow:id,q:'',job:[],device_id:[],status:[]})
+  grouped.value=true
+  expanded.add(id)
+  switchView()
+}
 function switchView() {
+  groupIds.clear()
   selected.value = []
   taskTable.value?.clearSelection()
   rows.value = []
@@ -1542,10 +1599,65 @@ const visibleRows = computed(() => {
     const active = steps.some(s => !s.historical && ['计划中', '等待上游', '排队中', '执行中', '已暂停', '等待重试', '重启中'].includes(s.status))
     const status = steps.some(s => s.status === '失败' && s.error !== 'cancelled' || s.status === '超时') ? '有失败'
       : finished < steps.length ? '进行中' : steps.some(s => s.error === 'cancelled' || s.status === '已取消') ? '已取消' : '已完成'
-    const header = { ...first, header: true, error: '', task_id: '', failed, active, finished, count: steps.length, status }
+    const running = steps.some(s => !s.historical && ['执行中', '取消中', '重启中'].includes(s.status))
+    const header = { ...first, header: true, running, error: '', task_id: '', failed, active, finished, count: steps.length, status }
     return expanded.has(first.workflow_id) ? [header, ...steps] : [header]
   })
 })
+const groupHeaders = computed(() => visibleRows.value.filter(row => row.header))
+const selectedGroups = computed(() => groupHeaders.value.filter(row => groupIds.has(row.workflow_id)))
+
+function selectPageGroups(checked) {
+  groupIds.clear()
+  if (checked) groupHeaders.value.forEach(row => groupIds.add(row.workflow_id))
+}
+
+function selectStep(row, checked) {
+  if (checked) selected.value.push(row)
+  else selected.value = selected.value.filter(item => item !== row)
+}
+
+// 分页和筛选后不能操作不可见的组。静默刷新按稳定组号保留选择，折叠后清除隐藏步骤。
+watch(visibleRows, current => {
+  if (!grouped.value) return
+  const visibleIds = new Set(current.filter(row => row.header).map(row => row.workflow_id))
+  for (const id of groupIds) if (!visibleIds.has(id)) groupIds.delete(id)
+  const steps = new Set(current.filter(row => !row.header && !row.historical))
+  selected.value = selected.value.filter(row => steps.has(row))
+})
+
+async function deleteGroups(groups) {
+  if (!groups.length || deletingGroups.value) return
+  if (groups.some(row => row.running)) {
+    ElMessage.warning('所选组内有执行中、取消中或重启中的任务，请等任务结束后再删除')
+    return
+  }
+  // 在弹窗出现前固定本次要删除的组号，实时刷新不能扩大删除范围。
+  const ids = groups.map(row => row.workflow_id)
+  const target = groups.length === 1 ? '「' + groups[0].workflow_name + '」（' + ids[0] + '）' : ids.length + ' 个任务组'
+  const note = groups.some(row => row.schedule_type === 'cron' && !row.historical)
+    ? '包含未执行的定时入口，删除后将停止该计划。' : ''
+  deletingGroups.value = true
+  try {
+    await ElMessageBox.confirm('确定删除' + target + '？组内任务及关联日志将一并删除，无法撤销。'
+      + note + '历史轮次保留定时计划及入口日志。', '删除任务组',
+      { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消', confirmButtonClass: 'el-button--danger' })
+    const result = await batchDispatch({ action: 'delete', workflow_ids: ids })
+    for (const id of ids) {
+      groupIds.delete(id)
+      expanded.delete(id)
+    }
+    ElMessage.success('已删除 ' + result.ok_count + ' 个任务组、' + result.deleted_tasks + ' 条任务')
+    scheduleSocketRefresh()
+  } catch (e) {
+    if (e === 'cancel' || e === 'close') return
+    ElMessage.error(e?.response?.data?.detail || '未确认删除结果，请刷新核对')
+    scheduleSocketRefresh()
+  } finally {
+    deletingGroups.value = false
+  }
+}
+
 // 组号是稳定标识，改名只影响所选轮次，避免同名计划被一起修改。
 async function renameWorkflow(row) {
   try {
@@ -1593,7 +1705,9 @@ async function batch(action) {
     // 表格按行对象维护勾选。仅取消服务端确认成功的项，保留失败项和请求期间新选的任务。
     const succeeded = new Set(res.ok_ids || [])
     for (const row of [...selected.value]) {
-      if (succeeded.has(row.task_id)) taskTable.value?.toggleRowSelection(row, false)
+      if (!succeeded.has(row.task_id)) continue
+      if (grouped.value) selectStep(row, false)
+      else taskTable.value?.toggleRowSelection(row, false)
     }
     ElMessage.success(`完成：成功 ${res.ok_count}，失败 ${res.fail_count}`)
     scheduleSocketRefresh()
@@ -1605,10 +1719,9 @@ async function batch(action) {
 
 onMounted(() => {
   pageVisible = true
-  // 只校准可见页中积压的任务，复用静默补查和退避机制，不打断勾选与编辑。
+  // 飞书触发的任务可能几秒就结束，即使本页没有排队记录也需要补查漏掉的推送。
   queueTimer = setInterval(() => {
-    if (pageVisible && !document.hidden && rows.value.some(row => row.status === '排队中'
-      && Date.now() - Date.parse(row.updated_at || row.created_at) >= 30000)) scheduleSocketRefresh()
+    if (pageVisible && !document.hidden) scheduleSocketRefresh()
   }, 30000)
   taskLogTimer = setInterval(() => {
     if (pageVisible) void readTaskLog({ quiet: true })

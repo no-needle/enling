@@ -1,6 +1,6 @@
 # db — 公共 MySQL 客户端
 
-提供业务 MySQL 查询、批量写入和关键词匹配 SQL。生产由 Windows Worker 读取接码或业务数据，抖店和天猫的发布任务可写入商品及规格结果。TaskHub Server 将任务、租约和权限写入独立 MySQL 调度库。 [Docker 生产部署](../../docs/TaskHub环境安装与部署.md#server)
+提供业务 MySQL 查询、批量写入和关键词匹配 SQL。生产由 Windows Worker 读取接码或业务数据，抖店和天猫的发布任务可写入商品及规格结果。恩零 Server 将任务、租约和权限写入独立 MySQL 调度库。 [Docker 生产部署](../../docs/TaskHub环境安装与部署.md#server)
 
 ## 环境变量
 

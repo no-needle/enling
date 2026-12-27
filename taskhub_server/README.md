@@ -1,8 +1,8 @@
-# TaskHub 双队列调度网关
+# 恩零双队列调度网关
 
-Docker Compose 运行 FastAPI Server 和 Nginx 管理前端。Server 将任务、租约、权限和更新批次保存到 MySQL 调度库，Redis 负责广播和唤醒领单。Redis 断开后仍可通过数据库领单，恢复时管理端补查当前页。 [TaskHub 生产部署与运维](../docs/TaskHub环境安装与部署.md#server)
+Docker Compose 运行 FastAPI Server 和 Nginx 管理前端。Server 将任务、租约、权限和更新批次保存到 MySQL 调度库，Redis 负责广播和唤醒领单。Redis 断开后仍可通过数据库领单，恢复时管理端补查当前页。 [恩零生产部署与运维](../docs/TaskHub环境安装与部署.md#server)
 
-Server 在中枢同一个 Docker 引擎里时可复用已有 `redis-net`。也可以使用远程 MySQL，在 TaskHub 的 Compose 项目中启动自己的 Redis。容器内运行 `python -m taskhub_server.check_redis` 可核对实际连接和订阅。
+Server 在中枢同一个 Docker 引擎里时可复用已有 `redis-net`。也可以使用远程 MySQL，在恩零的 Compose 项目中启动自己的 Redis。容器内运行 `python -m taskhub_server.check_redis` 可核对实际连接和订阅。
 
 本地测试用独立 SQLite，开发网关可复用根 `.env` 中的 MySQL 和旧队列 Redis。 [开发与生产环境边界](../docs/TaskHub环境安装与部署.md#开发环境)
 
@@ -80,7 +80,7 @@ SQLite 写事务使用 `BEGIN IMMEDIATE`，MySQL 写事务锁定调度库中的�
 
 [生产配置与验收](../docs/TaskHub环境安装与部署.md#可选-meshcentral) · [原生联调](../docs/TaskHub环境安装与部署.md#原生-windows-联调)
 
-在管理端「设备管理」填入 MeshCentral 节点 ID 后，拥有设备读取和管理权限的用户可打开远程桌面。Server 调用 MeshCtrl 签发目标设备的 5 分钟桌面分享链接。生产镜像内置远程桌面自动连接和快照脚本，MeshCentral 通过 `allowedFramingOrigins` 仅允许部署配置指定的 TaskHub 来源嵌入。跨站使用时核对会话 Cookie 的 SameSite 设置和浏览器的第三方 Cookie 策略。TaskHub 心跳与 Mesh Agent 在线状态需分别检查。
+在管理端「设备管理」填入 MeshCentral 节点 ID 后，拥有设备读取和管理权限的用户可打开远程桌面。Server 调用 MeshCtrl 签发目标设备的 5 分钟桌面分享链接。生产镜像内置远程桌面自动连接和快照脚本，MeshCentral 通过 `allowedFramingOrigins` 仅允许部署配置指定的恩零来源嵌入。跨站使用时核对会话 Cookie 的 SameSite 设置和浏览器的第三方 Cookie 策略。恩零心跳与 Mesh Agent 在线状态需分别检查。
 
 ## Worker 本地联调
 
@@ -95,7 +95,7 @@ SQLite 写事务使用 `BEGIN IMMEDIATE`，MySQL 写事务锁定调度库中的�
 python -m scheduler --max-tasks 1 --once-empty-exit
 ```
 
-`GET /dispatch/next` 的 `timeout` 控制空队列等待，支持 0 到 120 秒，默认 20 秒。Worker 通过 `--wait` 或 `SCHEDULER_WAIT_SECONDS` 配置该值。配置了设备更新密钥的 Worker 将等待上限缩短到 5 秒，以便及时处理维护指令。客户端 HTTP 超时为实际等待参数加 15 秒。生产两层 Nginx 的读取超时示例均为 180 秒，穿透也需要允许长轮询通过。HTTP 204 表示等待期间无可领任务。健康检查访问 `https://taskhub.waai.space/health`。 [TaskHub 客户端](../common/taskhub/README.md)
+`GET /dispatch/next` 的 `timeout` 控制空队列等待，支持 0 到 120 秒，默认 20 秒。Worker 通过 `--wait` 或 `SCHEDULER_WAIT_SECONDS` 配置该值。配置了设备更新密钥的 Worker 将等待上限缩短到 5 秒，以便及时处理维护指令。客户端 HTTP 超时为实际等待参数加 15 秒。生产两层 Nginx 的读取超时示例均为 180 秒，穿透也需要允许长轮询通过。HTTP 204 表示等待期间无可领任务。健康检查访问 `https://taskhub.waai.space/health`。 [恩零客户端](../common/taskhub/README.md)
 
 ## 单测
 

@@ -2,7 +2,7 @@
 
 本文按 2026-12-07 工作区源码整理。生产入口按当前单店通过设备调度器派发 `once` 的口径绘制。文件清单包含源码、配置示例、映射数据和说明文档。实际 Session、凭据、缓存和运行产物不在清单内。
 
-生产环境在 Docker Compose 内运行 TaskHub 服务和管理前端，Windows Worker 在本机运行调度器、浏览器和平台应用。安装与接入见 [TaskHub Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server)。
+生产环境在 Docker Compose 内运行恩零服务和管理前端，Windows Worker 在本机运行调度器、浏览器和平台应用。安装与接入见 [恩零 Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server)。
 
 ## 生产入口与旧队列
 
@@ -16,7 +16,7 @@
 
 ```mermaid
 flowchart TD
-    A["TaskHub 设备调度队列"] --> B["scheduler 按 DEVICE_ID 领取"]
+    A["恩零设备调度队列"] --> B["scheduler 按 DEVICE_ID 领取"]
     B --> C["apps.run_job 执行 pdd_publish"]
     C --> D["apps/pdd_publish.py 解析 once 参数"]
     D --> E{"已提供商品参数？"}

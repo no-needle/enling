@@ -129,6 +129,7 @@ def test_visible_detail_skips_review(monkeypatch):
 @pytest.fixture
 def submitted_product(tmp_path, monkeypatch):
     """用真实编排串起两轮执行，仅模拟浏览器、平台和存储接口。"""
+    monkeypatch.setattr(auto, "_mode_client", lambda: None)  # 隔离开发机上的真实网关。
     monkeypatch.setattr(auto, "repo_root", lambda: tmp_path)
     monkeypatch.setattr(auto, "_verify_publish_shop", MagicMock())
     monkeypatch.setattr(auto, "DoudianClient", MagicMock())
@@ -146,6 +147,112 @@ def submitted_product(tmp_path, monkeypatch):
     loader = MagicMock(app_token="test-app", product_table="test-table")
     loader.get_product_record.return_value = {"fields": {}}
     return product, loader
+
+
+def test_channel_switch_reuses_review_and_receipt(submitted_product, monkeypatch):
+    """模拟网页返回商品编号，核验中断后再执行也只能复查同一个商品。"""
+    from doudian.publish import _browser_publish as web
+
+    product, loader = submitted_product
+    browser = MagicMock()
+    auto.publish_product.return_value = {
+        "block": ["非官方途径"], "risk_blocked": True, "ok": [], "_web_form": {"title": "测试"},
+    }
+    submit = MagicMock(return_value="456")
+    monkeypatch.setattr(web, "_publish_page", submit)
+    check = MagicMock(side_effect=RuntimeError("模拟中断"))
+    monkeypatch.setattr(auto, "_verify_product_page", check)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="模拟中断"):
+            auto.publish_from_task_params(product, loader=loader, browser=browser)
+    assert check.call_count == 2
+    assert check.call_args.args[1]["商品ID"] == "456"
+    assert "_web_form" not in auto.publish_product.return_value
+    submit.assert_called_once()
+    auto.publish_product.assert_called_once()
+
+
+@pytest.mark.parametrize("body, expected", [
+    ({"code": 10013, "msg": "疑似通过非官方途径发品"}, True),
+    ({"code": 10013, "msg": "颜色分类不支持自定义"}, False),
+    ({"code": 10013, "msg": "非官方途径，请验证"}, False),
+    ({"code": 10013, "msg": "非官方途径", "data": {"product_id": "123"}}, False),
+    ({"code": 0, "msg": "非官方途径"}, False),
+])
+def test_browser_refusal_requires_unambiguous_response(body, expected):
+    import json  # 模拟网页 XHR 的响应文本。
+    from doudian.publish._browser_publish import _channel_refused
+
+    assert _channel_refused({"status": 200, "text": json.dumps(body)}) is expected
+    assert not _channel_refused({"status": 500, "text": json.dumps(body)})
+    assert not _channel_refused({"status": 200, "text": "not json"})
+
+
+def test_publish_header_excludes_badges():
+    from doudian.publish import _browser_publish as web
+
+    page = MagicMock()
+    def locate(selector):
+        loc = MagicMock()
+        loc.first = loc
+        loc.count.return_value = 0 if "captcha" in selector else 1
+        loc.inner_text.return_value = ("测试旗舰店" if "shopTitle" in selector and "userName" in selector
+                                       else "测试旗舰店\n旗舰店\n正常营业")
+        loc.all_inner_texts.return_value = [loc.inner_text.return_value]
+        return loc
+    page.locator.side_effect = locate
+    assert web.read_current_shop_name(page) == "测试旗舰店"
+    web._guard(page, "测试旗舰店")
+    with pytest.raises(ValueError, match="任务店铺=测试店，网页店铺=测试旗舰店"):
+        web._guard(page, "测试店")
+
+
+def test_publish_header_waits_for_stable_match(monkeypatch):
+    from doudian.publish import _browser_publish as web
+
+    page = MagicMock()
+    page.locator.return_value.count.return_value = 0
+    names = iter(["", "测试店", "其他店", "测试店", "测试店"])
+    monkeypatch.setattr(web, "read_current_shop_name", lambda _: next(names))
+    web._guard(page, "测试店")
+    assert page.wait_for_timeout.call_count == 4
+
+
+def test_browser_uncertain_click_blocks_replay(tmp_path, monkeypatch):
+    from doudian.publish import _browser_publish as web
+
+    page = MagicMock()
+    monkeypatch.setattr(web, "read_current_shop_name", lambda _: "测试店")
+    page.locator.return_value.count.return_value = 0
+    receipt = tmp_path / "receipt"
+    response = page.expect_response.return_value.__enter__.return_value.value
+    response.status = 200
+    response.json.return_value = {"code": 0, "data": {}}
+    with pytest.raises(ValueError, match="勿重复发布"):
+        web._submit_page(page, "测试店", receipt)
+    with pytest.raises(FileExistsError):
+        web._submit_page(page, "测试店", receipt)
+    assert receipt.read_text() == "browser-pending"
+    clicks = page.get_by_role.return_value.click.call_args_list
+    assert sum(not call.kwargs.get("trial") for call in clicks) == 1
+
+
+def test_browser_submit_requires_same_shop_and_positive_id(tmp_path, monkeypatch):
+    from doudian.publish import _browser_publish as web
+
+    page = MagicMock()
+    monkeypatch.setattr(web, "read_current_shop_name", lambda _: "测试店")
+    page.locator.return_value.count.return_value = 0
+    receipt = tmp_path / "receipt"
+    with pytest.raises(ValueError, match="店铺"):
+        web._submit_page(page, "测试店二店", receipt)
+    assert not receipt.exists()
+    page.expect_response.assert_not_called()
+    response = page.expect_response.return_value.__enter__.return_value.value
+    response.status = 200
+    response.json.return_value = {"code": 0, "data": {"product_id": "456"}}
+    assert web._submit_page(page, "测试店", receipt) == "456"
+    assert receipt.read_text() == "browser-pending"
 
 
 @pytest.mark.parametrize("reason", [
@@ -679,3 +786,184 @@ def test_review_rejected_without_reason():
     assert not auto._rejection_reason(None, client, "123")
     row["audit_time"] = 123
     assert "未提供" in auto._rejection_reason(None, client, "123")
+
+
+def test_manual_browser_mode_is_idempotent_and_shop_scoped(submitted_product, capsys):
+    """手动降级只切换本机指定店铺的渠道，不触发上架或清除待核验商品。"""
+    from doudian import cli  # 通过实际命令行入口检查持久化状态和查询输出。
+
+    _, loader = submitted_product
+    receipt = auto._pending_receipt_path(loader, "recTest", "测试店")
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_text("browser-pending", encoding="ascii")
+    for action in ("downgrade", "downgrade", "status", "reset"):
+        assert cli.main(["publish-mode", action, "--shop", "测试店"]) == 0
+        expected = action != "reset"
+        assert auto._browser_mode("测试店") == expected
+        assert ("网页提交" if expected else "API 优先") in capsys.readouterr().out
+        assert not auto._browser_mode("另一店")
+        assert receipt.read_text() == "browser-pending"
+    auto.publish_product.assert_not_called()
+
+
+def test_browser_mode_is_per_shop_and_reset_preserves_receipt(submitted_product, monkeypatch):
+    """同店第二单跳过接口提交，解除降级不能删除未确认的商品。"""
+    from doudian.publish import _browser_publish as web
+
+    product, loader = submitted_product
+    monkeypatch.setattr(web, "_publish_page", MagicMock(side_effect=ValueError("页面未就绪")))
+    auto.publish_product.side_effect = lambda *a, **k: {
+        "block": ["非官方途径"], "risk_blocked": True, "ok": [], "_web_form": {"title": "测试"},
+    }
+    for shop in ("测试店", "测试店", "另一店"):
+        auto.publish_from_task_params(product, loader=loader, browser=MagicMock(), shop=shop)
+    assert [c.kwargs["browser_submit"] for c in auto.publish_product.call_args_list] == [False, True, False]
+    receipt = auto._pending_receipt_path(loader, "recTest", "测试店")
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_text("browser-pending", encoding="ascii")
+    auto._set_browser_mode("测试店", False)
+    assert not auto._browser_mode("测试店") and auto._browser_mode("另一店")
+    assert receipt.read_text() == "browser-pending"
+
+
+def test_stale_snapshot_checks_browser_reservation(submitted_product):
+    """另一设备只拿到待上架快照时，也必须检查飞书上的网页占位。"""
+    product, loader = submitted_product
+    loader.get_product_record.return_value = {"fields": {"备注": auto._WEB_PENDING}}
+    with pytest.raises(auto.AutoPublishError, match="原设备"):
+        auto.publish_from_task_params(product, loader=loader, browser=MagicMock())
+    auto.publish_product.assert_not_called()
+    loader.update_publish_status.assert_not_called()
+
+
+def test_browser_reservation_is_before_click_and_blocks_other_workers(submitted_product, monkeypatch, tmp_path):
+    """原设备丢失响应时，另一设备不能从旧快照重发。"""
+    from doudian.publish import _browser_publish as web
+
+    product, loader = submitted_product
+    db, page = MagicMock(), MagicMock()
+    cursor = MagicMock()
+    monkeypatch.setattr(auto, "MysqlClient", lambda: db)
+    db.connection.return_value.__enter__.return_value = (None, cursor)
+    cursor.fetchone.return_value = {"acquired": 1}
+    receipt = auto._pending_receipt_path(loader, "recTest", "测试店")
+    monkeypatch.setattr(web, "_guard", MagicMock())
+    fields = loader.get_product_record.return_value["fields"]
+    loader.update_publish_status.side_effect = lambda rid, **kw: fields.update(备注=kw["remark"])
+    page.expect_response.return_value.__enter__.return_value.value.json.return_value = {"code": 0}
+    def click(**options):
+        if not options.get("trial"):
+            assert fields["备注"] == auto._WEB_PENDING
+            assert receipt.read_text() == "browser-pending"
+    page.get_by_role.return_value.click.side_effect = click
+    with pytest.raises(ValueError, match="未确认"):
+        web._submit_page(page, "测试店", receipt, {
+            "reserve": lambda: auto._reserve_browser(loader, "recTest", receipt)
+        })
+    other = tmp_path / "另一设备" / receipt.name
+    with pytest.raises(ValueError, match="原设备"):
+        web._submit_page(page, "测试店", other, {
+            "reserve": lambda: auto._reserve_browser(loader, "recTest", other)
+        })
+    assert not other.exists() and receipt.exists()
+    assert loader.update_publish_status.call_count == 1
+    assert sum(not c.kwargs.get("trial") for c in page.get_by_role.return_value.click.call_args_list) == 1
+
+
+@pytest.mark.parametrize("pid", ["456", None])
+def test_recovery_does_not_reset_shop(submitted_product, monkeypatch, pid):
+    from doudian import cli  # 走正式命令行解析，验证互斥的两种人工核对结果。
+
+    product, loader = submitted_product
+    db, cursor = MagicMock(), MagicMock()
+    monkeypatch.setattr(auto, "MysqlClient", lambda: db)
+    db.connection.return_value.__enter__.return_value = (None, cursor)
+    cursor.fetchone.return_value = {"acquired": 1}
+    monkeypatch.setattr(auto, "DoudianFeishuLoader", lambda: loader)
+    auto._set_browser_mode("测试店", True)
+    receipt = auto._pending_receipt_path(loader, "recTest", "测试店")
+    receipt.parent.mkdir(parents=True)
+    receipt.write_text("browser-pending", encoding="ascii")
+    loader.get_product_record.return_value["fields"]["备注"] = auto._WEB_PENDING
+    args = ["publish-receipt", "--shop", "测试店", "--record-id", "recTest"]
+    decision = ["--product-id", pid] if pid else ["--confirm-not-created"]
+    assert cli.main(args + decision) == 0
+    if pid:
+        assert receipt.read_text() == pid
+        loader.update_publish_status.assert_not_called()
+    else:
+        assert not receipt.exists()
+        loader.update_publish_status.assert_called_once()
+    assert auto._browser_mode("测试店")
+    assert cli.main(["publish-mode", "reset", "--shop", "测试店"]) == 0
+    assert not auto._browser_mode("测试店")
+    auto.publish_product.assert_not_called()
+
+
+def test_main_images_use_ordered_slots_and_require_new_preview():
+    from doudian.publish import _browser_publish as web
+
+    page, root, previews, slots = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    page.locator.return_value = root
+    slots.count.return_value = 3
+    previews.count.side_effect = [1, 2, 2, 3]
+    def locate(selector):
+        if selector == "主图槽位":
+            return slots
+        if "background-image" in selector:
+            return previews
+        locator = MagicMock()
+        locator.count.return_value = 0
+        return locator
+    root.locator.side_effect = locate
+    web._upload(page, "主图", "主图槽位", None, ["2.png", "3.png"], offset=1)
+    assert [c.args[0] for c in slots.nth.call_args_list] == [1, 2]
+    chosen = page.expect_file_chooser.return_value.__enter__.return_value.value.set_files
+    assert [c.args[0] for c in chosen.call_args_list] == ["2.png", "3.png"]
+    previews.count.side_effect = [0, 0]
+    with pytest.raises(ValueError, match="图片数量"):
+        web._upload(page, "主图", "主图槽位", None, ["4.png"])
+
+def test_browser_multi_group_uses_standard_measurement_and_shared_size(monkeypatch):
+    """第一组按规格名回读价格，第二组仅共享均码，不引入额外库存行。"""
+    from doudian.publish import _browser_publish as web
+
+    page, rows, option = MagicMock(), MagicMock(), MagicMock()
+    rows.count.return_value = 1
+    rows.filter.return_value.count.side_effect = [0, 0]
+    row = rows.filter.return_value
+    row.locator.return_value.input_value.side_effect = ["19.90", "10", "001"]
+    def locate(selector):
+        if selector.startswith("tr."):
+            return rows
+        if "menu-item" in selector:
+            return option
+        return MagicMock()
+    page.locator.side_effect = locate
+    web._fill_skus(page, {
+        "groups": [
+            {"name": "套餐", "spec_values": [{"name": "2包", "measure_info": {"template_id": 1}}]},
+            {"name": "尺码大小", "spec_values": [{"name": "均码"}]},
+        ],
+        "skus": [{"name": "2包", "price": 19.9, "stock": 10, "code": "001"}],
+    })
+    assert option.filter.return_value.click.call_count == 2
+    assert [call.args[0] for call in row.locator.return_value.fill.call_args_list] == ["19.9", "10", "001"]
+
+
+def test_disabled_downgrade_does_not_switch_after_refusal(submitted_product, monkeypatch):
+    """关闭应用降级时即便接口拒绝，也只保留拒绝报告。"""
+    from doudian.publish import _browser_publish as web
+
+    product, loader = submitted_product
+    client = MagicMock()
+    client._call.return_value = {"enabled": False, "items": [{"browser": False}]}
+    monkeypatch.setattr(auto, "_mode_client", lambda: client)
+    monkeypatch.setattr(web, "_publish_page", MagicMock())
+    auto.publish_product.return_value = {
+        "block": ["非官方途径"], "risk_blocked": True, "ok": [], "_web_form": {"title": "测试"},
+    }
+    result = auto.publish_from_task_params(product, loader=loader, browser=MagicMock())
+    assert result["risk_blocked"] and not auto.publish_product.call_args.kwargs["browser_submit"]
+    web._publish_page.assert_not_called()
+    assert client._call.call_count == 1

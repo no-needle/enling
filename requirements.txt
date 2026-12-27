@@ -21,7 +21,7 @@ opencv-python-headless>=4.8.0
 # 上架，随后被「高度应 1500px 以内」驳回。
 Pillow>=10.0.0
 
-# pymysql：MySQL 驱动，供 TaskHub 调度库和公共业务库使用。
+# pymysql：MySQL 驱动，供恩零调度库和公共业务库使用。
 pymysql>=1.1.0
 
 # redis：异步 Pub/Sub 传播任务变更，并唤醒队列长轮询。
@@ -38,7 +38,7 @@ PyJWT>=2.8.0
 # httpx: FastAPI TestClient 依赖（测 taskhub_server）。
 httpx>=0.27.0
 
-# openpyxl: 读取/生成抖音类目属性模板 XLSX（douyin_leimu）。
+# openpyxl：读取/生成抖音类目属性模板，并只读解析边界 BI 官方商品总览导出 XLSX。
 openpyxl>=3.1.0
 
 # pytest: 单元测试框架。运行: python -m pytest -v

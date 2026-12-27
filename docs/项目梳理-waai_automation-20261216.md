@@ -8,7 +8,7 @@
 
 ## 1. 一句话定位
 
-**TaskHub 多平台电商自动化上架系统**：把飞书多维表里的商品资料、管理后台配置和设备调度串成一条任务链，由部署在 Windows 机器上的 Worker 领取任务，自动完成抖店 / 天猫 / 拼多多三个平台的商品发布，并把结果回写飞书或业务 MySQL；另带边界 BI 查询、快手小店数据查询等运营辅助能力。
+**恩零多平台电商自动化上架系统**：把飞书多维表里的商品资料、管理后台配置和设备调度串成一条任务链，由部署在 Windows 机器上的 Worker 领取任务，自动完成抖店 / 天猫 / 拼多多三个平台的商品发布，并把结果回写飞书或业务 MySQL；另带边界 BI 查询、快手小店数据查询等运营辅助能力。
 
 - Server、管理前端、数据库跑在 Docker Compose（生产入口 `https://taskhub.waai.space/`）。
 - 实际业务执行在独立 Windows Worker：一个设备一个常驻 `scheduler`，启动浏览器 / 调平台接口。
@@ -22,7 +22,7 @@
 飞书多维表 / 飞书工作流
         │  商品资料、建任务、回写状态/商品ID
         ▼
-┌─────────────────────────── TaskHub Server（FastAPI，Docker）───────────────────────────┐
+┌─────────────────────────── 恩零 Server（FastAPI，Docker）───────────────────────────┐
 │  /dispatch/* 设备调度队列    /tasks/* 旧渠道兼容队列    /api/admin/* 管理接口             │
 │  JWT 登录 + RBAC 权限    WebSocket 任务事件    更新协调    可选 MeshCentral 远程桌面      │
 │  MySQL 调度库（状态主存储） + Redis Pub/Sub（通知与领单唤醒，断线仍可回库查）               │
@@ -49,11 +49,11 @@
 ## 3. 一次商品上架任务怎么走
 
 1. 运营在飞书填商品资料（标题、完整类目、品牌、运费、属性模板、规格模板、素材压缩包引用、规格明细等）。
-2. 在 TaskHub 管理后台或飞书工作流里建任务：选应用（如 `doudian_publish`）、店铺/子账号、候选设备、执行时间（立即 / 定点 / Cron）、payload；可配置「先飞书准备，成功后生成上架任务」。
+2. 在恩零管理后台或飞书工作流里建任务：选应用（如 `doudian_publish`）、店铺/子账号、候选设备、执行时间（立即 / 定点 / Cron）、payload；可配置「先飞书准备，成功后生成上架任务」。
 3. Server 把任务写入 MySQL 调度库；Redis 通知/唤醒等待中的 Worker。后台关闭后已入库任务照常调度。
 4. 每台 Worker 用自己的 `DEVICE_ID` 轮询领单（`GET /dispatch/next`），按设备、账号可用设备、时间、优先级、并发与维护状态取任务；执行中续租（`/dispatch/renew`），完成后确认（`/dispatch/ack`），过期租约回收。
 5. 上游 `feishu_prepare_product` 查询飞书并拼装标准商品参数，成功结果通过 `result_key` / `target_key` 协议交给下游；下游发布 Worker 此时才下载解压素材、上传图片、组装属性规格、保存草稿或正式提交。
-6. 平台受理得到商品 ID 后，按开关回写飞书（上架状态、商品 ID、链接、上架时间、备注）；抖店/天猫正式成功还可写业务 MySQL。飞书回写、MySQL 落库、TaskHub ack 是三个独立结果，排查时先确认平台是否已返回商品 ID，再决定补回写还是重提交。
+6. 平台受理得到商品 ID 后，按开关回写飞书（上架状态、商品 ID、链接、上架时间、备注）；抖店/天猫正式成功还可写业务 MySQL。飞书回写、MySQL 落库、恩零 ack 是三个独立结果，排查时先确认平台是否已返回商品 ID，再决定补回写还是重提交。
 7. 运营在「任务详情 → 执行记录」看每次运行（run）的批次日志；应用本机日志在 `logs/<job>/`，默认保留 48 小时，服务端日志正文按 72 小时清理。
 
 ### 关键标识
@@ -61,7 +61,7 @@
 | 标识 | 含义 |
 |------|------|
 | `record_id` | 飞书记录 ID，定位商品源数据 |
-| `task_id` | TaskHub 任务 ID，对应一次任务配置 |
+| `task_id` | 恩零任务 ID，对应一次任务配置 |
 | `run_id` | 某次领取执行的批次 ID，对应一次日志与结果 |
 | `DEVICE_ID` | Worker / 设备身份，一机一个 Scheduler |
 | `shop_key` / 子账号 | 店铺业务标识与登录身份；账号可限定可用设备 |
@@ -77,7 +77,7 @@
 | `apps/` | 可调度任务入口与注册表，CLI `python -m apps` | 9 Python 文件，约 3.1k 行 |
 | `scheduler/` | Windows Worker 常驻：心跳、领单、并发监护、子进程执行、租约、更新重启、日志回传 | 6 文件，约 0.8k 行 |
 | `taskhub_server/` | FastAPI 双队列网关：调度、IAM/RBAC、WebSocket、更新协调、MeshCentral 接入、存储层 | 约 8.2k 行 |
-| `common/` | 公共能力：飞书、浏览器/CDP、MySQL、验证码、接码、TaskHub 客户端、日志、CDP 默认值 | 约 8k 行 |
+| `common/` | 公共能力：飞书、浏览器/CDP、MySQL、验证码、接码、恩零客户端、日志、CDP 默认值 | 约 8k 行 |
 | `doudian/` | 抖店登录/会话/发布流水线/飞书取数/签名/回写 | 约 13k 行 |
 | `tmall/` | 天猫千牛登录/类目 schema/表单组装/草稿与正式提交/回写 | 约 5.2k 行 |
 | `pdd/` | 拼多多纯接口上架、线上类目属性、规格、素材、装修、多账号会话、商品管理 | 约 23k 行（含包内测试） |
@@ -95,7 +95,7 @@
 
 ## 5. 核心模块
 
-### 5.1 TaskHub Server（`taskhub_server/`）
+### 5.1 恩零 Server（`taskhub_server/`）
 
 - **双队列**：
   - 设备调度队列（主路径，多脚本）：`GET /dispatch/next`、`POST /dispatch/renew`、`POST /dispatch/ack`，由 `python -m scheduler` 使用。
@@ -162,7 +162,7 @@ python -m apps apps/jobs/tmall_publish.example.json
 | `common.captcha` | 本地双缺口滑块匹配（numpy + OpenCV）与腾讯滑块云码双图/单图方案 |
 | `common.sms` | 短信验证码轮询与抽码（MySQL 业务库） |
 | `common.fnyunhao` | 蜂鸟云号 HTTP 接码（只取最新一条）、Token 换票（同自动化 Chrome 过滑块） |
-| `common.taskhub` | TaskHub 网关客户端、租约保持、影刀兼容队列入口、本机部署辅助 |
+| `common.taskhub` | 恩零网关客户端、租约保持、影刀兼容队列入口、本机部署辅助 |
 | `common.envload` | 分层 `.env` 加载（先根后业务包） |
 | `common.runlog` | 运行日志落盘、脱敏、保留策略 |
 | `common.defaults` | CDP 地址解析顺序：`CHROME_CDP` → 业务 `*_CHROME_CDP` → `http://127.0.0.1:9222` |

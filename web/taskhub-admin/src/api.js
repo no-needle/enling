@@ -1,6 +1,14 @@
-// 浏览器只访问当前网站的 /api，由开发代理或生产 Nginx 转发到同一台 TaskHub Server。
+// 浏览器只访问当前网站的 /api，由开发代理或生产 Nginx 转发到同一台恩零 Server。
 import axios from 'axios' // 每次请求读取当前账号的登录凭据，统一处理超时和登录失效。
 import { clearSession, getJwt, setSession } from './auth'
+
+// 安装包使用原始二进制上传，后台只向管理员开放发布与分发。
+export async function pluginRequest(path, body) {
+  const url = (path.startsWith('/forms/') ? '/api/plugins/market' : '/api/admin/plugins') + path
+  const response = body === undefined ? await client().get(url) : await client().post(url, body,
+    body instanceof Blob ? {headers: {'Content-Type':'application/octet-stream'}} : {})
+  return response.data
+}
 
 function client() {
   const jwt = getJwt()
@@ -120,6 +128,14 @@ export async function listJobs() {
   return data.items || []
 }
 
+// 只发送明确选中的店铺编号，避免编辑应用默认参数时覆盖其他设备刚上报的降级。
+export async function publishModes(job, change = null) {
+  const path = '/api/admin/settings/publish-modes/' + encodeURIComponent(job)
+  const { data } = change ? await client().put(path, change) : await client().get(path)
+  if (data.enabled === false) throw new Error("应用降级已关闭，请刷新应用列表")
+  return data.items
+}
+
 export async function listApps(params = {}) {
   const { data } = await client().get('/api/admin/apps', { params })
   return data.items || []
@@ -158,6 +174,12 @@ export async function listDispatch(params = {}) {
   if (!Array.isArray(data?.items)) {
     throw new Error('任务接口未返回列表，请检查管理端 API 地址与反向代理配置')
   }
+  return data
+}
+
+// 整组一次提交，避免前端逐步创建时部分成功、部分失败。
+export async function createWorkflow(body) {
+  const { data } = await client().post('/api/admin/dispatch/workflows', body)
   return data
 }
 

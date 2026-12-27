@@ -142,6 +142,8 @@ class AdminCreateApp(BaseModel):
     default_payload: dict[str, Any] = Field(default_factory=dict)
     # 全局名额由多台 Worker 共享，单台机器的八个普通任务位置不能用作应用上限。
     max_concurrency: int = Field(default=1, ge=1, strict=True)
+    # 独立于应用总开关，局部更新未传此字段时不覆盖已有降级策略。
+    downgrade_enabled: bool | None = Field(default=None, strict=True)
     enabled: bool = True
 
     @field_validator("job_name")
@@ -159,6 +161,8 @@ class AdminUpdateApp(BaseModel):
     env_packages: list[str] | None = None
     default_payload: dict[str, Any] | None = None
     max_concurrency: int | None = Field(default=None, ge=1, strict=True)
+    # 独立于应用总开关，局部更新未传此字段时不覆盖已有降级策略。
+    downgrade_enabled: bool | None = Field(default=None, strict=True)
     enabled: bool | None = None
 
 
@@ -174,6 +178,8 @@ class AdminBatchDispatch(BaseModel):
 
     action: str
     task_ids: list[str] = Field(default_factory=list)
+    # 整组删除只接收组号，成员由服务端在事务里重新核对。
+    workflow_ids: list[str] = Field(default_factory=list, max_length=500)
     workflow_id: str = ""
     workflow_name: str = Field(default="", max_length=255)
 
@@ -269,3 +275,21 @@ class HeartbeatRpaBody(BaseModel):
     device_id: str
     service: str = "scheduler"
     meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class WorkflowStep(BaseModel):
+    """序号从 1 开始，依赖只能指向已声明的步骤，从结构上排除环。"""
+
+    job: str = Field(pattern=r"^plugin_[a-z][a-z0-9_]{0,63}$")
+    payload: dict[str, Any]
+    after: list[int] = Field(default_factory=list, max_length=31)
+    device: str = Field(default="", max_length=255)
+
+
+class WorkflowPlan(BaseModel):
+    """整组限制为 32 步，避免一次请求长期持有队列写锁。"""
+
+    name: str = Field(min_length=1, max_length=255)
+    # 模板引用由套件摘要和模板序号组成，未指定时继续允许手动编排。
+    template: str = Field(default="", max_length=68)
+    steps: list[WorkflowStep] = Field(min_length=2, max_length=32)

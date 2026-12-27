@@ -129,6 +129,13 @@ def _timeout_ms() -> int:
 
 def read_current_shop_name(page: Any) -> str:
     """读取顶栏/头图当前登录店铺文案。"""
+    # 发布页的 headerShopName 同时包含店铺类型和营业状态。先读可见的店名子节点，
+    # 避免删除真实店名中的“旗舰店”后缀。多个节点同时可见时不能任选一个来确认身份。
+    # 一次读取所有可见文本，避免先计数再取值时前端重新渲染导致节点消失。
+    names = page.locator("[class*='shopTitle'] [class*='userName']:visible").all_inner_texts()
+    if names:
+        return names[0].strip() if len(names) == 1 else ""
+    # 旧版后台没有独立的店名节点，保留原有顶栏选择器。
     locators = [
         ".headerShopName",
         "[class*='headerShopName']",

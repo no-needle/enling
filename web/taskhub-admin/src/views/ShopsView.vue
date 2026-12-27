@@ -6,7 +6,7 @@
       placeholder="搜索账号组编号、名称、渠道或平台">
       <template #actions>
         <el-button v-if="hasPerm('shop:write')" @click="openChannel">新增渠道</el-button>
-        <el-button type="success" @click="openCreateShop">添加账号组</el-button>
+        <el-button type="primary" @click="openCreateShop">添加账号组</el-button>
         <el-button @click="load">刷新</el-button>
       </template>
       <el-table-column type="expand">

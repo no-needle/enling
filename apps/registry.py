@@ -37,6 +37,11 @@ def register(name: str, fn: JobFn, *, replace: bool = False) -> None:
 
 def get_job(name: str) -> JobFn:
     key = (name or "").strip()
+    # 内置任务保持优先，插件按调用时的激活版本解析，避免常驻设备缓存旧代码。
+    if key not in JOBS and key.startswith("plugin_"):
+        from enling_plugins import execute, installed
+        if key in installed():
+            return lambda payload: execute(key, payload)
     if key not in JOBS:
         raise JobRegistryError(
             f"未知任务: {key!r}；已注册: {', '.join(sorted(JOBS)) or '(无)'}"
@@ -45,7 +50,8 @@ def get_job(name: str) -> JobFn:
 
 
 def list_jobs() -> list[str]:
-    return sorted(JOBS)
+    from enling_plugins import installed
+    return sorted(set(JOBS).union(installed()))
 
 
 def run_job(name: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -80,10 +86,18 @@ def ensure_builtin_jobs_loaded() -> None:
     from . import doudian_publish_check as _doudian_publish_check  # noqa: F401
     from . import pdd_publish as _pdd_publish  # noqa: F401
     from .feishu import query_records as _query_records  # noqa: F401
+    from .feishu import link_split as _link_split  # noqa: F401
     from .feishu import prepare_product as _prepare_product  # noqa: F401
 
     from . import tmall_publish as _tmall_publish  # noqa: F401
     # 入口导入时只注册任务，真正执行时才加载快手及数据库依赖。
     from . import kwaixiaodian_video_collect, feishu_kwai_video_sync, feishu_kwai_delivery_check  # noqa: F401
+    # 拼多多利润采集先注册一个轻量任务包装层，真正的采集逻辑留在 pdd/crawler 工作区。
+    from . import pdd_crawler as _pdd_crawler  # noqa: F401
+    # 每日采集拆成「计划」和「单店单数据类型单元」两个内置应用，由 TaskHub fanout 串联。
+    from . import pdd_daily_plan as _pdd_daily_plan  # noqa: F401
+    from . import pdd_daily_unit as _pdd_daily_unit  # noqa: F401
+    # 边界 BI 官方导出：只注册轻量任务层，运行时才连接 BI 和统一采集库。
+    from . import bianjie_goods_overview as _bianjie_goods_overview  # noqa: F401
 
     _ = _doudian_publish

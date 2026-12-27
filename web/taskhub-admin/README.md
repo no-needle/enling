@@ -1,6 +1,6 @@
-# TaskHub 管理前端（Vue 3）
+# 恩零管理前端（Vue 3）
 
-前端使用 Vite、Vue 3 和 Element Plus。生产管理后台为 `https://taskhub.waai.space/`。公网 Nginx 经内网穿透将请求转到 Docker 的 `web` 容器，容器内 Nginx 提供静态文件，并同源转发 API 和 WebSocket。 [生产管理后台](https://taskhub.waai.space/) · [TaskHub 生产部署与运维](../../docs/TaskHub环境安装与部署.md#server)
+前端使用 Vite、Vue 3 和 Element Plus。生产管理后台为 `https://taskhub.waai.space/`。公网 Nginx 经内网穿透将请求转到 Docker 的 `web` 容器，容器内 Nginx 提供静态文件，并同源转发 API 和 WebSocket。 [生产管理后台](https://taskhub.waai.space/) · [恩零生产部署与运维](../../docs/TaskHub环境安装与部署.md#server)
 
 打开后台后，直接用管理员分配的用户名和密码登录。接口请求和实时推送都连接当前网站。升级后浏览器会自动清除旧的服务地址和网关令牌。以前连接过其他站点的用户需要重新登录。
 

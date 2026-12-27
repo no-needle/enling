@@ -14,7 +14,7 @@
   },
   "domains": {
     "": {
-      "title": "TaskHub Remote",
+      "title": "恩零 Remote",
       "newAccounts": false,
       "certUrl": "https://mesh.example.internal/",
       "webPublicPath": "/opt/taskhub-mesh-web"

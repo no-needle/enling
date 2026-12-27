@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="workspace">
     <el-alert
       v-if="legacy"
       title="抖音 / 拼多多 / 天猫复制后先建「飞书准备」，成功后再自动生成下游上架任务。缺少应用或飞书记录 ID 的任务会暂停。"
@@ -27,8 +27,8 @@
         </el-select>
       </el-form-item>
       <el-form-item>
-        <el-button type="primary" @click="load">查询</el-button>
-        <el-button v-if="!legacy" type="success" @click="showCreate = true">入队</el-button>
+        <el-button type="primary" plain @click="load">查询</el-button>
+        <el-button v-if="!legacy" type="primary" @click="showCreate = true">入队</el-button>
         <el-button
           type="primary"
           :loading="importing"

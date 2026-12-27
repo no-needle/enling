@@ -166,7 +166,7 @@ def normalize_alias(raw: str) -> str:
     处理顺序：
 
     1. 去首尾空白与结尾的点（Windows 不允许文件名以 ``.`` 或空格结尾）；
-    2. **剥 TaskHub「店铺:角色」**（半角/全角冒号）——``哇爱旗舰店:数据员`` 的
+    2. **剥恩零「店铺:角色」**（半角/全角冒号）——``哇爱旗舰店:数据员`` 的
        Session 按店铺登记，冒号后角色不能进文件名；否则 ``:`` 被下一步换成
        ``_`` 会落到错误的 ``pdd_哇爱旗舰店_数据员.json``（2026-12-09）；
     3. **去掉装饰分隔符** ``-`` ``－`` ``·`` 和空白 —— ``哇爱-旗舰店`` 和
@@ -190,7 +190,7 @@ def normalize_alias(raw: str) -> str:
     had_prefix = text.startswith(prefix)
     if had_prefix:
         text = text[len(prefix):]
-    # TaskHub 子账号常写成「店铺:角色」；Session 文件只认店铺干名。
+    # 恩零子账号常写成「店铺:角色」；Session 文件只认店铺干名。
     for sep in (":", "："):
         if sep in text:
             stem = text.split(sep, 1)[0].strip()

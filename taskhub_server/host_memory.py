@@ -64,7 +64,7 @@ def _write_sample(directory, now):
 
 
 def _main():
-    parser = argparse.ArgumentParser(description="向 TaskHub 只读共享目录写入 Windows 整机内存")
+    parser = argparse.ArgumentParser(description="向恩零只读共享目录写入 Windows 整机内存")
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--once", action="store_true", help="采集一次，失败时以非零状态退出")
     args = parser.parse_args()

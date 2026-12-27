@@ -44,10 +44,13 @@ def send_heartbeats(
     """发送一次设备 + RPA 心跳。"""
     did = (device_id or "").strip()
     hub.heartbeat_device(did, meta={"source": "scheduler"})
+    # 仅发送是否就绪，Server 不需要获取飞书或数据库凭据。
+    from apps.feishu._split_env import _split_ready
+
     hub.heartbeat_rpa(
         did,
         service="scheduler",
-        meta={"source": "scheduler", "pid": os.getpid()},
+        meta={"source": "scheduler", "pid": os.getpid(), "feishu_link_split_ready": _split_ready()},
     )
     if log is not None:
         log.info("步骤:心跳已上报 device=%s", did)

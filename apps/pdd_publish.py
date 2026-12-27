@@ -101,7 +101,7 @@ def _session_alias_exists(alias: str) -> bool:
 def _task_session_account(data, shop_info):
     """将任务账号映射到本机 Session 别名，保留手工指定别名的优先级。
 
-    TaskHub 店铺账号常是 ``店铺:角色``，拼多多 Session 按店铺登记；
+    恩零店铺账号常是 ``店铺:角色``，拼多多 Session 按店铺登记；
     子账号名解析不到文件时，再用 ``shop_info.name`` / ``shop_key`` / 顶层 ``shop`` 反查。
     即使本机还没有 Session 文件，也返回归一化后的店铺干名（``pdd_哇爱旗舰店``），
     供后续 auto_login 写到正确路径——绝不能带着冒号角色去拼文件名。
@@ -147,7 +147,7 @@ def _task_session_account(data, shop_info):
 
 
 def _login_credentials_from_shop(data, shop_info):
-    """从 TaskHub ``shop_info.accounts`` 取出本机要用的登录账号/密码/手机号。
+    """从恩零 ``shop_info.accounts`` 取出本机要用的登录账号/密码/手机号。
 
     Session 文件按店铺登记；登录表单填的是 ``login_id``（手机号），不是
     ``哇爱旗舰店:数据员`` 这种展示名。payload 已带齐凭据时优先用，避免
@@ -180,7 +180,7 @@ def _login_credentials_from_shop(data, shop_info):
         return None, None, None
     # 登录账号的取值（2026-12-09 杰哥定：**用账号名登录**）。
     #
-    # TaskHub 的 ``accounts[]`` 里三套东西：
+    # 恩零的 ``accounts[]`` 里三套东西：
     #   ``account_name`` —— 账号名，子账号写成 ``哇爱旗舰店:数据员``
     #   ``login_id``     —— 登录 ID，登记成手机号
     #   ``phone``        —— 收短信的手机号

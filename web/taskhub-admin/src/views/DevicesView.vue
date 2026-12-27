@@ -9,23 +9,25 @@
           <el-radio-button value="list">列表</el-radio-button>
           <el-radio-button value="cards">卡片</el-radio-button>
         </el-radio-group>
-        <el-button type="success" @click="openCreate">添加设备</el-button>
+        <el-button type="primary" @click="openCreate">添加设备</el-button>
         <el-button @click="load">刷新</el-button>
         <ManagedUpdateDialog v-if="hasPerm('user:admin') && hasPerm('role:admin')" :devices="rows" />
       </template>
       <template v-if="deviceView === 'cards'" #cards="{ rows: cards }">
         <div class="device-cards" v-loading="loading">
           <el-empty v-if="!cards.length && !loading" description="没有符合条件的设备" />
-          <el-card v-for="row in cards" :key="row.device_id" class="device-tile" shadow="never">
+          <article v-for="row in cards" :key="row.device_id" class="device-tile">
             <button class="device-snapshot" type="button" :aria-label="'远程连接 ' + (row.display_name || row.device_id)" :disabled="!canPreview(row) || !row.mesh_node_id" @click="openDesktop(row)">
               <img v-if="canPreview(row) && snapshots[row.device_id]" :src="snapshots[row.device_id]" alt="远程桌面快照">
               <span v-else>{{ canPreview(row) ? '等待桌面快照' : '远程桌面不可用' }}</span>
             </button>
             <!-- 遮罩与远控入口并列，避免按钮嵌套或点击编辑时打开远程桌面。 -->
             <div class="device-overlay">
-              <strong :title="row.display_name || row.device_id">{{ row.display_name || row.device_id }}</strong>
-              <span class="device-status" :class="{ online: row.device_online }">{{ row.device_online ? '在线' : '离线' }}</span>
               <small v-if="canPreview(row) && confirmed[row.device_id]">画面确认于 {{ new Date(confirmed[row.device_id]).toLocaleTimeString() }}</small>
+              <div class="device-identity">
+                <strong :title="row.display_name || row.device_id">{{ row.device_id }}</strong>
+                <span class="device-status" :class="{ online: row.device_online }">· {{ row.device_online ? '在线' : '离线' }}</span>
+              </div>
               <div class="device-actions">
                 <el-button link :disabled="!row.running_tasks" @click="activeDevice = row.device_id">
                   并发占用 {{ row.active_count ?? 0 }}/{{ row.max_concurrency ?? 3 }}
@@ -33,7 +35,7 @@
                 <el-button size="small" @click="openEdit(row)">编辑</el-button>
               </div>
             </div>
-          </el-card>
+          </article>
         </div>
       </template>
       <el-table-column prop="device_id" label="device_id" min-width="120" />
@@ -615,38 +617,43 @@ onUnmounted(() => {
   padding: 6px 10px 14px 6px;
   box-sizing: border-box;
 }
-.device-tile.el-card {
+/* 用快照比例固定卡片高度，遮罩不占用网格行高。 */
+.device-tile {
   position: relative;
+  aspect-ratio: 16 / 9;
+  min-width: 0;
+  overflow: hidden;
   border: 0;
   border-radius: 8px;
   background: #111827;
-  box-shadow: 0 3px 9px rgb(15 23 42 / 20%);
+  box-shadow: 0 4px 12px rgb(15 23 42 / 24%);
   transition: transform .18s ease, box-shadow .18s ease;
 }
 .device-tile:hover {
-  transform: translate(3px, 3px);
+  transform: translateY(-2px);
   box-shadow: 0 6px 14px rgb(15 23 42 / 32%);
 }
 .device-overlay {
   position: absolute;
-  inset: auto 0 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 4px 10px;
-  padding: 28px 14px 12px;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 14px;
   color: white;
-  background: linear-gradient(transparent, rgb(8 15 30 / 88%) 32%, #080f1e);
+  background: linear-gradient(transparent, rgb(8 15 30 / 78%) 55%, rgb(8 15 30 / 96%));
   opacity: 0;
   transition: opacity .18s ease;
   /* 文字区域仍能点击快照，只有操作按钮接收独立点击。 */
   pointer-events: none;
 }
+.device-identity { display: flex; align-items: center; gap: 6px; }
 .device-overlay strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.device-overlay small { grid-column: 1 / -1; color: #cbd5e1; }
-.device-status { font-size: 12px; color: #fca5a5; }
+.device-overlay small { color: #e2e8f0; }
+.device-status { flex: none; font-size: 12px; color: #fca5a5; }
 .device-status.online { color: #6ee7b7; }
-.device-actions { grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: center; }
+.device-actions { display: flex; align-items: center; }
 .device-actions .el-button.is-link { color: #93c5fd; }
 .device-actions .el-button.is-disabled { color: #cbd5e1; }
 .device-tile:is(:hover, :focus-within) .device-overlay { opacity: 1; }
@@ -657,23 +664,22 @@ onUnmounted(() => {
   .device-tile:hover { transform: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .device-tile.el-card, .device-overlay { transition: none; }
+  .device-tile, .device-overlay { transition: none; }
   .device-tile:hover { transform: none; }
 }
-.device-tile :deep(.el-card__body) { padding: 0; }
 .device-snapshot:disabled { cursor: default; }
 .device-snapshot {
   display: grid;
   place-items: center;
   width: 100%;
-  aspect-ratio: 16 / 9;
+  height: 100%;
   background: #111827;
   color: #fff;
   border: 0;
   padding: 0;
   cursor: pointer;
 }
-.device-snapshot img { width: 100%; height: 100%; object-fit: contain; }
+.device-snapshot img { min-height: 0; min-width: 0; width: 100%; height: 100%; object-fit: contain; }
 .snapshot-capture {
   position: fixed;
   left: -10000px;

@@ -4,7 +4,7 @@
 
 在独立 Windows Worker 安装 Python 依赖和 Chrome，在仓库根 `.env` 配置 `TASKHUB_*`、`DEVICE_ID` 和业务共用凭据，在 `doudian/.env` 配置抖店业务参数。设备调度由 Worker 上的 `python -m scheduler` 领取 `doudian_publish` 任务。本机自动化 Chrome、会话文件和素材都由 Worker 使用。
 
-Worker 经 TaskHub 生产 HTTPS 入口领单，按业务配置访问 MySQL 读取短信，并在正式上架成功后写入商品及规格结果。任务事件由 TaskHub Server 转发，Redis 连接配置设在 Server。 [生产入口](https://taskhub.waai.space/) · [TaskHub Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server)
+Worker 经恩零生产 HTTPS 入口领单，按业务配置访问 MySQL 读取短信，并在正式上架成功后写入商品及规格结果。任务事件由恩零 Server 转发，Redis 连接配置设在 Server。 [生产入口](https://taskhub.waai.space/) · [恩零 Docker 部署手册](../../docs/TaskHub环境安装与部署.md#server)
 
 ## 包内结构
 
@@ -73,7 +73,7 @@ python -m doudian publish-auto --record-id recXXXX
 
 ### 上架试跑
 
-设备任务或本地任务 JSON 在 `payload` 顶层设置 `"do_submit": false`。按飞书记录试跑时也可运行 `python -m apps run doudian_publish --record-id recXXXX --dry-run`。试跑仍做浏览器和店铺校验、素材准备、真实传图及 `getSchema`，表单模型写在报告的 `model_path`，最终跳过 `addWithSchema`。无阻塞且未产生商品 ID 的试跑在 TaskHub 显示为「已跳过」。联调需避免飞书异常回写时，使用任务 JSON 并设置 `payload.update_feishu=false`。
+设备任务或本地任务 JSON 在 `payload` 顶层设置 `"do_submit": false`。按飞书记录试跑时也可运行 `python -m apps run doudian_publish --record-id recXXXX --dry-run`。试跑仍做浏览器和店铺校验、素材准备、真实传图及 `getSchema`，表单模型写在报告的 `model_path`，最终跳过 `addWithSchema`。无阻塞且未产生商品 ID 的试跑在恩零显示为「已跳过」。联调需避免飞书异常回写时，使用任务 JSON 并设置 `payload.update_feishu=false`。
 
 ## Session
 

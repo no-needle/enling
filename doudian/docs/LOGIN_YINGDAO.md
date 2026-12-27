@@ -126,7 +126,7 @@ Chrome 需带调试端口（**非默认 user-data-dir** 时新版 Chrome 才稳�
 
 ## 任务 shop → 切店
 
-上架任务（taskhub / payload）带：
+上架任务（恩零 / payload）带：
 
 ```json
 { "shop": "哇爱昶安母婴专卖店", "task_params": { "销售店铺": "哇爱昶安母婴专卖店" } }

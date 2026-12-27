@@ -37,7 +37,7 @@ def test_channel_pdd_account_routes_to_worker_session(monkeypatch):
 
 
 def test_normalize_alias_strips_taskhub_role():
-    """TaskHub「店铺:角色」必须归一成店铺干名，不能变成 pdd_店铺_角色。"""
+    """恩零「店铺:角色」必须归一成店铺干名，不能变成 pdd_店铺_角色。"""
     from pdd.session.store import normalize_alias
 
     assert normalize_alias("哇爱旗舰店:数据员") == "pdd_哇爱旗舰店"
@@ -46,7 +46,7 @@ def test_normalize_alias_strips_taskhub_role():
 
 
 def test_taskhub_subaccount_falls_back_to_shop_session(monkeypatch):
-    """TaskHub「店铺:角色」应对到店铺级 Session，而不是 pdd_店铺_角色.json。"""
+    """恩零「店铺:角色」应对到店铺级 Session，而不是 pdd_店铺_角色.json。"""
     from pdd.publish import auto_run
 
     class Meta:

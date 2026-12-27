@@ -504,6 +504,8 @@ def _start_workflow(conn, tid, job, body, run_key=""):
             return
     elif job in COLLECTORS:
         name = COLLECTORS[job]["name"]
+    elif job == "feishu_link_split":
+        name = "飞书链接裂变与商品上架"
     elif job == "feishu_prepare_product":
         name = f"飞书准备与商品上架 · {body.get('platform', '')}"
     elif body.get("_downstream_config") or body.get("fanout"):
@@ -639,7 +641,7 @@ def create_dispatch_task(
     if not _derived:
         if job in PAGE_JOBS:
             raise ValueError("分页应用只允许由采集任务自动创建")
-        for field in ("_workflow_name", "_split", "_waiting", "_paginate"):
+        for field in ("_dag", "_workflow_name", "_split", "_waiting", "_paginate"):
             body.pop(field, None)
         if "fanout" in body:
             _validate_fanout(conn, job, body)
@@ -1221,7 +1223,19 @@ def _saturated_jobs(conn, device_id: str) -> tuple[list[str], bool, bool]:
             ordinary += item["local_count"]
     # 多种普通应用合计也只能用八个位置，最后一个位置保留给浏览器。
     # 在领单事务内统计所有应用，调低上限只暂停新领取，不影响正在续租的任务。
-    device = conn.execute("SELECT max_concurrency FROM devices WHERE device_id=?", (device_id,)).fetchone()
+    from . import catalog
+
+    device = conn.execute(
+        "SELECT max_concurrency, rpa_meta_json, rpa_heartbeat_at FROM devices WHERE device_id=?", (device_id,)
+    ).fetchone()
+    # 未上报能力的旧 Worker 也先跳过裂变。过滤发生在选取任务之前，避免队首阻塞其他应用。
+    try:
+        meta = json.loads(device["rpa_meta_json"] or "{}") if device else {}
+    except (TypeError, ValueError):
+        meta = {}
+    if (not isinstance(meta, dict) or meta.get("feishu_link_split_ready") is not True
+            or not catalog._is_fresh(device["rpa_heartbeat_at"])):
+        blocked.add("feishu_link_split")
     capacity = device["max_concurrency"] if device else 3
     return sorted(blocked), ordinary >= 8, sum(row["local_count"] for row in rows) >= capacity
 
@@ -1231,6 +1245,7 @@ def take_dispatch_task(
     *,
     device_id: str,
     lease_sec: int | None = None,
+    plugins_only: bool = False,
 ) -> dict[str, Any] | None:
     """原子领取：BEGIN IMMEDIATE + 仅当 status=排队中 时占坑。
 
@@ -1260,6 +1275,17 @@ def take_dispatch_task(
         if browser_only:
             available += " AND job IN (" + ",".join("?" for _ in _BROWSER_JOBS) + ")"
             blocked.extend(_BROWSER_JOBS)
+        # 按设备实际安装的版本过滤插件，条件必须早于 LIMIT，防止不兼容任务堵住普通队列。
+        from .routers.plugins import ready
+        version_expr = "json_extract(payload_json, '$._plugin_version')"
+        if getattr(conn, "dialect", "") == "mysql":
+            version_expr = f"JSON_UNQUOTE({version_expr})"
+        # 轻量版没有内置业务脚本，必须在 LIMIT 前排除普通任务。没有可用插件时恒不匹配。
+        choices = ["1=0" if plugins_only else "substr(job,1,7) <> 'plugin_'"]
+        for item in ready(did):
+            choices.append(f"(job=? AND COALESCE({version_expr},?)=?)")
+            blocked.extend([item["id"],item["version"],item["version"]])
+        available += " AND (" + " OR ".join(choices) + ")"
         route_allowed = _json_has_device(conn, "device_ids_json")
         # 同一平台账号跨设备互斥，放在 LIMIT 前，避免首条被占用阻塞其他账号。
         for collector in COLLECTORS:
@@ -1584,10 +1610,45 @@ def _spawn_steps(conn, row, body, latest, result, collector):
             params = {**app["default_payload"], **common, "item": item, "item_index": index, "_split": True}
             if "fanout" in params or "_downstream_config" in params:
                 raise ValueError("子任务默认参数不可嵌套拆分规则")
+            # 每日利润采集的计划任务按「店铺 × 数据类型」扇出；店铺路由、账号和
+            # 期望设备来自计划读取的受控配置，必须显式覆盖到子任务，普通 fanout
+            # 仍保持继承父任务上下文的原语义。
+            child_shop = row["shop_key"]
+            child_account = row["account_name"]
+            child_devices = [row["consumer"]] if collector else body.get("run_device_id", [])
+            if target == "pdd_daily_unit":
+                from . import catalog
+
+                raw_shop = item.get("shop_key")
+                if not isinstance(raw_shop, str) or not raw_shop.strip():
+                    raise ValueError("pdd_daily_unit 的 item 缺少 shop_key")
+                child_shop = raw_shop.strip()
+                raw_account = item.get("account_name")
+                if raw_account is not None and not isinstance(raw_account, str):
+                    raise ValueError("pdd_daily_unit 的 account_name 必须是字符串")
+                explicit_account = (raw_account or "").strip()
+                shop = catalog.get_shop_by_key(conn, child_shop)
+                # 显式账号优先；否则只在店铺恰有一个启用账号时自动选择，多账号
+                # 不猜测，保留为空让 Worker 的登录解析暴露需配置的问题。
+                child_account = explicit_account or _publish_account_name({}, shop)
+                raw_device = item.get("device_id")
+                if raw_device is not None:
+                    if isinstance(raw_device, str):
+                        device_list = [
+                            part.strip()
+                            for part in raw_device.replace("，", ",").replace("、", ",").split(",")
+                            if part.strip()
+                        ]
+                    elif isinstance(raw_device, list) and all(isinstance(part, str) for part in raw_device):
+                        device_list = [part.strip() for part in raw_device if part.strip()]
+                    else:
+                        raise ValueError("pdd_daily_unit 的 device_id 必须是字符串或字符串数组")
+                    if device_list:
+                        child_devices = device_list
             task = create_dispatch_task(
                 conn, job=target, payload=params, priority=row["priority"], _derived=True,
-                shop_key=row["shop_key"], account_name=row["account_name"],
-                device_ids=[row["consumer"]] if collector else body.get("run_device_id", []),
+                shop_key=child_shop, account_name=child_account,
+                device_ids=child_devices,
                 env_packages=app["env_packages"], expires_at=row["expires_at"])
             _link_workflow(conn, row, task["task_id"], latest)
             children[f"{target}#{index+1}"] = task["task_id"]
@@ -1635,6 +1696,29 @@ def _release_after(conn, tid, body, now):
         if params.pop("_waiting", False):
             conn.execute("UPDATE dispatch_tasks SET status=?,updated_at=?,payload_json=? WHERE task_id=? AND status=?",
                          (STATUS_QUEUED, now, json.dumps(params, ensure_ascii=False), member["task_id"], STATUS_WAIT_UPSTREAM))
+
+
+def _release_workflow(conn, tid, now):
+    """在成功回报的写事务中处理汇合，最多读取本组的 32 个节点。"""
+    members = conn.execute("""
+        SELECT t.task_id,t.status,t.payload_json FROM workflow_members parent
+        JOIN workflow_members sibling ON sibling.workflow_id=parent.workflow_id
+        JOIN dispatch_tasks t ON t.task_id=sibling.task_id
+        WHERE parent.task_id=? AND parent.run_key=''
+    """, (tid,)).fetchall()
+    done = {r["task_id"] for r in members if r["status"] == STATUS_OK}
+    for row in members:
+        if row["status"] != STATUS_WAIT_UPSTREAM:
+            continue
+        payload = json.loads(row["payload_json"])
+        parents = payload.get("_dag", {}).get("parents", [])
+        # 只唤醒本次完成节点的直接后继。缺失、取消、失败和跳过均不能满足依赖。
+        if tid in parents and done.issuperset(parents):
+            payload.pop("_waiting", None)
+            conn.execute("""UPDATE dispatch_tasks SET status=?,updated_at=?,payload_json=?
+                            WHERE task_id=? AND status=?""",
+                         (STATUS_QUEUED, now, json.dumps(payload, ensure_ascii=False),
+                          row["task_id"], STATUS_WAIT_UPSTREAM))
 
 
 def ack_dispatch_task(
@@ -1724,7 +1808,9 @@ def ack_dispatch_task(
         config = body.get("_downstream_config") if isinstance(body, dict) else None
         is_preparation = row["job"] == "feishu_prepare_product"
         collector = COLLECTORS.get(row["job"])
-        if config or is_preparation or collector or body.get("fanout") or body.get("_split"):
+        if body.get("_dag") and skipped:
+            ok, skipped, error = False, False, "步骤被跳过，未满足工作流依赖"
+        if body.get("_dag") or config or is_preparation or collector or body.get("fanout") or body.get("_split"):
             # 同一 run_id 在续租后仍可创建下游；没有 run_id 的旧调用继续核对租约快照。
             same_run = bool(run_id) and latest and latest["id"] == run_id
             if not same_run and (
@@ -1918,6 +2004,8 @@ def ack_dispatch_task(
             out = get_dispatch_by_id(conn, tid)
             conn.commit()
             return out
+        if status == STATUS_OK and body.get("_dag"):
+            _release_workflow(conn, tid, now)
         out = get_dispatch_by_id(conn, tid)
         if latest:
             task_logs.finish(conn, latest["id"], out, finished_at=finished_at)
@@ -2055,6 +2143,11 @@ def requeue_dispatch_by_id(
 ) -> dict[str, Any] | None:
     """重启任务。已成功的上游只有在下游不存在时才能再次排队。"""
     previous = get_dispatch_by_id(conn, task_id)
+    # 终态成功的节点可能已经触发多个下游，单步重跑会破坏同一轮的一致性。
+    if previous and previous["payload"].get("_dag") and (
+        previous["status"] == STATUS_OK or previous["error"] == "cancelled"
+    ):
+        return previous
     if previous and (previous["payload"].get("_waiting") or
                      (previous["status"] == STATUS_OK and (previous["payload"].get("_split")
                                                           or previous["payload"].get("downstream_task_ids")))):
@@ -2121,6 +2214,8 @@ def run_now_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] |
     会把 next_run_at 置为当前时刻，清空 error/租约，供 scheduler 尽快 take。
     """
     current = get_dispatch_by_id(conn, task_id)
+    if current and current["payload"].get("_dag") and current["error"] == "cancelled":
+        return current
     # 手动执行仅让本次领取提前，仍须遵守账号、设备、并发和上下游约束。
     if not current or current["payload"].get("_waiting") or current["job"] in ("legacy_channel_copy", "doudian_prepare_feishu"):
         return current
@@ -2170,6 +2265,11 @@ def pause_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | N
 
 
 def delete_dispatch(conn: sqlite3.Connection, task_id: str) -> bool:
+    # 整组删除会先移除成员关系。单删仍有关联的节点会使后继永久等待。
+    member = conn.execute("""SELECT t.payload_json FROM dispatch_tasks t JOIN workflow_members w
+                             ON t.task_id=w.task_id WHERE t.task_id=?""", (task_id,)).fetchone()
+    if member and json.loads(member["payload_json"]).get("_dag"):
+        return False
     cur = conn.execute(
         "DELETE FROM dispatch_tasks WHERE task_id = ? AND status != ?", (task_id, STATUS_RUNNING)
     )

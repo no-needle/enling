@@ -32,7 +32,7 @@ from .managed_update import Coordinator, deployment_mode, docker_revision
 from .seed import maybe_seed
 from .server_log import capture_server_log
 from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, preview, settings_api, tasks, ws
-from .routers import managed_update
+from .routers import managed_update, plugins
 
 _log = logging.getLogger("taskhub_server")
 
@@ -160,17 +160,17 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
                         dispatch_count = db.conn.execute("SELECT COUNT(*) FROM dispatch_tasks").fetchone()[0]
                         product_count = db.conn.execute("SELECT COUNT(*) FROM product_tasks").fetchone()[0]
                     _log.info(
-                        "TaskHub Server 已启动 db=%s 任务队列=%s 渠道队列=%s",
+                        "恩零 Server 已启动 db=%s 任务队列=%s 渠道队列=%s",
                         db.backend, dispatch_count, product_count,
                     )
                     yield
-                    _log.info("TaskHub Server 正在停止")
+                    _log.info("恩零 Server 正在停止")
             except Exception:
-                _log.exception("TaskHub Server 生命周期异常")
+                _log.exception("恩零 Server 生命周期异常")
                 raise
 
     app = FastAPI(
-        title="TaskHub Server",
+        title="恩零 Server",
         description="双队列调度网关：商品 /tasks + 设备 /dispatch",
         version="0.1.0",
         lifespan=lifespan,
@@ -188,8 +188,8 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
         try:
             request.app.state.db.check()
         except Exception as exc:
-            _log.warning("TaskHub 数据库健康探测失败（%s）", type(exc).__name__)
-            raise HTTPException(503, "TaskHub 数据库暂不可用") from None
+            _log.warning("恩零数据库健康探测失败（%s）", type(exc).__name__)
+            raise HTTPException(503, "恩零数据库暂不可用") from None
         revision = docker_revision()
         return {"ok": True, "revision": revision} if revision else {"ok": True}
 
@@ -215,6 +215,8 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
     app.include_router(dispatch.router)
     app.include_router(heartbeat.router)
     app.include_router(preview.router)
+    for router in (plugins.admin, plugins.worker, plugins.market, plugins.forms_router):
+        app.include_router(router)
     app.include_router(managed_update.admin)
     app.include_router(managed_update.worker)
     app.include_router(auth_api.router)

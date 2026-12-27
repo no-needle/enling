@@ -41,7 +41,7 @@ services:
       - meshcentral_backups:/opt/meshcentral/meshcentral-backups
       - meshcentral_recordings:/opt/meshcentral/meshcentral-recordings
     healthcheck:
-      # 容器内用官方健康接口检测 HTTP 回源端口。TaskHub 自身启动独立于远程桌面。
+      # 容器内用官方健康接口检测 HTTP 回源端口。恩零自身启动独立于远程桌面。
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4430/health.ashx', {redirect:'error'}).then(async r => process.exit(r.ok && (await r.text()).trim() === 'ok' ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 15s
       timeout: 5s
@@ -50,7 +50,7 @@ services:
 
 networks:
   meshcentral:
-    # MeshCentral 与 TaskHub 的 MySQL/Redis 网络分离。固定网关对应配置示例信任的来源地址。
+    # MeshCentral 与恩零的 MySQL/Redis 网络分离。固定网关对应配置示例信任的来源地址。
     ipam:
       config:
         - subnet: ${TASKHUB_MESH_SUBNET:-172.30.87.0/24}

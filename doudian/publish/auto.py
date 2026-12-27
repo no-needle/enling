@@ -6,12 +6,12 @@
 1. 打开日常 Chrome → 进抖店首页
 2. 读 MySQL ``上架规格信息表``（可选随机编号去重；对齐 process70 循环前）
 3. 循环：
-   a. TaskHub 取任务
+   a. 恩零取任务
    b. 用 ``record_id`` 查飞书 → 完整上架参数
    c. 复用已开页面，核对顶栏店名。店铺不符时退出并重新登录，再核对店名。
    d. 下素材 → 创建页采签 → ``publish_product`` 接口上架
    e. 本机暂存送审回执。首查详情可见或下游确认审核通过后，才向飞书和 MySQL 写入正式商品信息。
-   f. 命中通道风控时暂停，等待人工确认 ``continue``。
+   f. 明确通道拒绝后按店记住网页提交方式，未解决的风控仍暂停等人工核对。
       单间再等 45–75 秒，下一单上传前随机逛 ``/ffa/g/list`` 或刚上架详情
    g. 单笔异常只记日志/ack「数据异常」，**不退出循环**
    h. 队列空：默认**不退出**，保持浏览器登录，按 ``wait_seconds`` 继续轮询
@@ -26,6 +26,9 @@ from __future__ import annotations
 
 # ContextVar 隔离并发任务的调度方式。仅支持审核下游的网关可以让本次上架提前交接。
 from contextvars import ContextVar
+
+# contextmanager 将数据库连接与记录锁绑定在同一个作用域，异常退出时也释放锁。
+from contextlib import contextmanager
 
 # hashlib：对飞书表、记录和店铺组合取摘要，避免把凭据或外部输入直接用于本机文件名。
 import hashlib
@@ -55,7 +58,7 @@ from urllib.parse import urlsplit
 from requests.exceptions import RequestException
 
 from common.defaults import resolve_cdp_url
-from common.db import DbError
+from common.db import DbError, MysqlClient
 from common.envload import repo_root
 from common.feishu import FeishuApiError
 from common.runlog import get_logger
@@ -81,7 +84,7 @@ from .feishu.load import (
 from .product import ProductApiError, ProductPublisher
 from .feishu.product import (
     DEFAULT_FOLDERS, build_skus_from_product, list_images, list_unsupported_images,
-    load_freight_config, normalize_asset_name,
+    load_freight_config, normalize_asset_name, validate_main_image_aspects,
 )
 from .feishu.spec_db import (
     collect_spec_rows_from_product,
@@ -98,7 +101,7 @@ from .anti_risk import (
 )
 from ..client import DoudianClient
 from .sign import query_params_without_sign
-from .pipeline import attach_product_identity, build_product_link, publish_product
+from .pipeline import attach_product_identity, build_product_link, dump_report, publish_product
 from .risk import (
     BrowserRiskError,
     DoudianBrowserRiskSession,
@@ -593,6 +596,127 @@ def _verify_product_page(context: Any, report: dict[str, Any], seller_page=None)
         time.sleep(30)
 
 
+# 使用既有的待核验前缀，旧版 Worker 也能识别新任务的占位。
+_WEB_PENDING = _REVIEW_NOTE + "。网页提交结果待确认，请在原设备核对"
+
+
+def _browser_marker(shop: str) -> Path:
+    """按核验后的完整店名隔离本机渠道，和商品回执分目录存放。"""
+    if not shop or not shop.strip():
+        raise ValueError("缺少店铺全名")
+    key = hashlib.sha256(shop.strip().encode()).hexdigest()
+    return repo_root() / ".cache" / "doudian-browser-mode" / key
+
+
+def _mode_client():
+    # 未接入网关的单机工具继续使用原文件。已接入时禁止因网络异常切回陈旧的本机标记。
+    return TaskHubClient(default_timeout=10) if _env("TASKHUB_BASE_URL") else None
+
+
+def _hub_mode(client, shop, enabled=None, automatic=False):
+    """CLI 和调度都在正式提交前读取同一个网关设置，任务快照不保存渠道。"""
+    if not shop or not shop.strip():
+        raise AutoPublishError("缺少店铺全名")
+    path = "/api/admin/settings/doudian-publish-modes"
+    try:
+        if enabled is None:
+            data = client._call("GET", path, params={"shop": shop.strip()})
+        else:
+            if automatic:
+                path = "/api/worker/doudian-publish-modes"
+            data = client._call("POST" if automatic else "PUT", path,
+                                body={"shop": shop.strip(), "browser": enabled})
+        if not isinstance(data, dict):
+            raise ValueError("配置响应不是对象")
+        if data.get("enabled") is False:
+            return None  # 关闭降级时既不使用旧选择，也不能在接口拒绝后发起网页提交。
+        rows = data["items"]
+        if len(rows) == 1 and isinstance(rows[0]["browser"], bool):
+            return rows[0]["browser"]
+    except (TaskHubError, KeyError, IndexError, TypeError, ValueError) as exc:
+        raise AutoPublishError("上架渠道读写失败，请核对网关版本、连接和抖音店铺登记") from exc
+    raise AutoPublishError("网关未返回唯一的店铺上架渠道")
+
+
+def _browser_mode(shop: str) -> bool | None:
+    client = _mode_client()
+    if client:
+        return _hub_mode(client, shop)
+    return bool(shop and _browser_marker(shop).is_file())
+
+
+def _set_browser_mode(shop: str, enabled: bool, *, automatic=False) -> None:
+    client = _mode_client()
+    if client:
+        _hub_mode(client, shop, enabled, automatic)
+        return
+    marker = _browser_marker(shop)
+    if enabled:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    else:
+        # 幂等解除，只影响下一次选路，保留所有未核验商品。
+        marker.unlink(missing_ok=True)
+
+
+def _remote_pending(fields):
+    note = str(get_text(fields.get("备注")) or "")
+    return (get_text(fields.get("上架状态")) == "审核中"
+            or any(text in note for text in (_REVIEW_NOTE, _PENDING_NOTE)))
+
+
+@contextmanager
+def _browser_record_lock(receipt):
+    """同一条飞书记录的检查和占位必须串行，连接关闭后 MySQL 自动释放锁。"""
+    with MysqlClient().connection() as (_, cursor):
+        # 本机回执名已是 64 位摘要，满足 GET_LOCK 的长度限制。
+        cursor.execute("SELECT GET_LOCK(%s, 0) AS acquired", (receipt.name,))
+        if (cursor.fetchone() or {}).get("acquired") != 1:
+            raise ValueError("其他设备正在处理该商品")
+        yield
+
+
+def _reserve_browser(loader, record_id, receipt):
+    """在真实点击之前保存跨设备可见的待核验标记。"""
+    from common.taskhub.lease import ensure_lease
+
+    with _browser_record_lock(receipt):
+        fields = loader.get_product_record(record_id)["fields"]
+        if (get_text(fields.get("商品ID")) or _remote_pending(fields)
+                or get_text(fields.get("上架状态")) == "已上架"):
+            raise ValueError("飞书已有商品或待核验记录，请回原设备核对")
+        ensure_lease()
+        try:
+            loader.update_publish_status(record_id, status="数据异常", remark=_WEB_PENDING)
+        except FeishuLoadError:
+            # 请求可能在飞书已落库后才断开。回查确认标记存在才继续，查不到就停止点击。
+            latest = loader.get_product_record(record_id)["fields"]
+            if get_text(latest.get("商品ID")) or get_text(latest.get("备注")) != _WEB_PENDING:
+                raise
+
+
+def _recover_browser_receipt(shop, record_id, pid):
+    """原设备人工核对后才能恢复未知结果。恢复编号仅允许复查，绝不直接判上架成功。"""
+    loader = DoudianFeishuLoader()
+    receipt = _pending_receipt_path(loader, record_id, shop)
+    with _browser_record_lock(receipt):
+        if not _receipt_matches(receipt, "browser-pending"):
+            raise AutoPublishError("本机没有该店铺和记录的网页待核验占位")
+        fields = loader.get_product_record(record_id)["fields"]
+        if get_text(fields.get("商品ID")) or get_text(fields.get("备注")) != _WEB_PENDING:
+            raise AutoPublishError("飞书记录已变化，请先核对商品，未修改回执")
+        if pid is not None:
+            if not pid.isascii() or not pid.isdecimal() or int(pid) <= 0:
+                raise AutoPublishError("请填写正确的商品 ID")
+            temporary = receipt.with_suffix(f".{os.getpid()}.tmp")
+            temporary.write_text(pid, encoding="ascii")
+            temporary.replace(receipt)
+        else:
+            # 仅在操作员明确确认未创建后才允许重试，不改变店铺的降级状态。
+            loader.update_publish_status(record_id, status="数据异常", remark="人工核实网页未创建商品，可重试")
+            receipt.unlink()
+
+
 def _pending_receipt_path(loader: DoudianFeishuLoader, record_id: str, shop: str) -> Path:
     """本机按表、记录和店铺保存待核验 ID，待平台终态成功回写后再清理。"""
     key = f"{loader.app_token}\0{loader.product_table}\0{record_id}\0{shop}"
@@ -835,9 +959,19 @@ def publish_from_task_params(
             existing_id = str(get_text(fields.get("商品ID")) or "").strip()
             if not existing_id and receipt.is_file():
                 existing_id = receipt.read_text(encoding="ascii").strip()
+                if existing_id == "browser-pending":
+                    raise AutoPublishError("网页提交结果未知，请在原设备核对后使用 publish-receipt 处理")
                 if not existing_id.isdigit() or int(existing_id) <= 0:
                     raise AutoPublishError("本机商品回执无效，请先核对原商品，勿重复发布")
                 recovered_locally = True
+            if not existing_id and (_remote_pending(fields) or get_text(fields.get("上架状态")) == "已上架"):
+                raise AutoPublishError("飞书已有待核验记录，请回到原设备复查，勿重复发布")
+        elif product.get("_force_republish"):
+            # 强制重发也不能覆盖结果未知的网页提交。
+            if receipt.is_file() and _receipt_matches(receipt, "browser-pending"):
+                raise AutoPublishError("网页提交结果未知，请在原设备核对")
+            if _WEB_PENDING in str(get_text(loader.get_product_record(record_id)["fields"].get("备注")) or ""):
+                raise AutoPublishError("网页提交结果未知，请在原设备核对")
     reconcile = existing_id.isdigit() and int(existing_id) > 0 and not product.get("_force_republish")
 
     cdp = resolve_cdp_url(cdp_url, _env("DOUDIAN_CHROME_CDP"))
@@ -922,7 +1056,10 @@ def publish_from_task_params(
         log.info("步骤:素材就绪 root=%s", asset_root)
 
         # 先返回标准阻断报告，让 Worker 按失败上报，飞书沿用已有租约校验和重试机制。
-        binding_error = _spec_binding_error(product, asset_root)
+        # 下载完成后先检查整个白底图目录，让两个发布渠道在上传前共用同一条报错和飞书回写路径。
+        white_dir = asset_root / (product.get("folders") or {}).get("white", DEFAULT_FOLDERS["white"])
+        errors = validate_main_image_aspects(pc_paths=[], phone_paths=[], white_paths=list_images(white_dir))
+        binding_error = "；".join(errors) or _spec_binding_error(product, asset_root)
         if binding_error:
             log.error("步骤:%s", binding_error)
             report["block"].append(binding_error)
@@ -935,7 +1072,11 @@ def publish_from_task_params(
         # 下载和解压期间用户可能手动切店。正式上架在采集签名和 Cookie 前只核对，不切换账号。
         if do_submit:
             _verify_publish_shop(publish_browser, target_shop, login=False)
-        log.info("步骤:创建页采签（日常Chrome）")
+        mode = _browser_mode(target_shop) if do_submit else None
+        browser_submit = mode is True
+        if browser_submit and (receipt is None or existing_id or receipt.exists()):
+            raise AutoPublishError("本店已降级，网页提交需要飞书记录、开启回写且没有待核验商品")
+        log.info("步骤:创建页采签，提交渠道=%s", "网页" if browser_submit else "API")
         risk = DoudianBrowserRiskSession.from_page(
             publish_browser.page,
             browser=publish_browser.context,
@@ -974,7 +1115,41 @@ def publish_from_task_params(
                 report_dir=asset_root.parent,
                 anti_risk=risk_cfg,
                 config=freight_cfg,
+                browser_submit=browser_submit,
             )
+        # 仅流水线确认通道明确拒绝时才会交出表单。验证码、禁止发布或响应不明都不会重提。
+        form = report.pop("_web_form", None)
+        if (form and do_submit and mode is not None and (browser_submit or report.get("risk_blocked"))
+                and not report.get("商品ID") and not report.get("product_id") and not report.get("add_resp")):
+            from ._browser_publish import _publish_page
+
+            if not browser_submit and report.get("risk_blocked"):
+                _set_browser_mode(target_shop, True, automatic=True)
+                log.warning("步骤:该店已降级，后续商品使用网页提交")
+            if receipt is None or existing_id or receipt.exists():
+                report["block"].append("网页提交需要飞书记录、开启回写且没有待核验商品")
+                return report
+            report["publish_mode"] = "browser"
+            form["reserve"] = lambda: _reserve_browser(loader, record_id, receipt)
+            try:
+                _verify_publish_shop(publish_browser, target_shop, login=False)
+                pid = _publish_page(publish_browser.page, target_shop, receipt, form)
+            except LeaseLost:
+                raise
+            except Exception as exc:
+                detail = str(exc) if type(exc) is ValueError else type(exc).__name__
+                report["block"].append(f"网页发布未完成（{detail}）")
+                report["hint"] = "请核对店铺商品和页面提示，勿重复发布"
+                if receipt.exists() or form.get("reserving"):
+                    # 占位冲突或点击结果不明时，不能用普通失败备注覆盖其他设备的待核验标记。
+                    dump_report(report, asset_root.parent)
+                    return report
+            else:
+                attach_product_identity(report, pid)
+                report["block"].clear()
+                for key in ("risk_blocked", "risk_reason", "hint"):
+                    report.pop(key, None)
+                report["ok"].append(f"官方网页已提交商品 {pid}")
         if do_submit and report.get("商品ID") and not report.get("block"):
             # 核验可能等待几十分钟，其他 Worker 必须能在此之前读到同一个商品 ID。
             if receipt is not None and not _save_pending_product(loader, record_id, receipt, report):
@@ -985,7 +1160,17 @@ def publish_from_task_params(
             publish_browser.close()
 
     report["asset_root"] = str(asset_root) if asset_root else ""
-    return _finish_publish(report, product, loader, record_id, do_submit, update_feishu, write_db, log)
+    result = _finish_publish(report, product, loader, record_id, do_submit, update_feishu, write_db, log)
+    if result.get("publish_mode") == "browser" and asset_root:
+        # 写最终核验状态，不把调度交接参数和本机占位对象写进报告。
+        summary = {k: result[k] for k in ("ok", "block", "warn", "商品ID", "商品核验", "publish_mode",
+                                         "hint", "记录id", "商品链接") if k in result}
+        try:
+            result["report_path"] = str(dump_report(summary, asset_root.parent))
+        except OSError:
+            # 报告文件故障不能把已核验、已回写的成功订单变成可重试的失败任务。
+            result.setdefault("warn", []).append("网页提交报告未能保存，请检查素材目录权限")
+    return result
 
 
 def _finish_publish(report, product, loader, record_id, do_submit, update_feishu, write_db, log):
@@ -1402,9 +1587,10 @@ def run_auto_publish_loop(
                 )
                 if rid:
                     try:
-                        loader.update_publish_status(
-                            rid, status="数据异常", remark=str(exc)[:500]
-                        )
+                        # 老队列的异常处理也不能覆盖其他设备刚写入的待核验标记。
+                        fields = loader.get_product_record(rid)["fields"]
+                        if not _remote_pending(fields) and not get_text(fields.get("商品ID")):
+                            loader.update_publish_status(rid, status="数据异常", remark=str(exc)[:500])
                     except Exception as write_exc:  # noqa: BLE001
                         log.warning("步骤:异常回写飞书失败 %s", write_exc)
                 if task:

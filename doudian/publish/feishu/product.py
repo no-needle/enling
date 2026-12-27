@@ -276,9 +276,10 @@ def validate_main_image_aspects(
     *,
     pc_paths: list[Path],
     phone_paths: list[Path],
+    white_paths: list[Path] | None = None,
     tol: float = 0.02,
 ) -> list[str]:
-    """上架前核对主图比例：电脑必须约 1:1，手机必须约 3:4。
+    """上架前核对主图比例，电脑约 1:1，手机约 3:4，白底图严格 1:1。
 
     返回错误文案列表（空表示通过）。读尺寸失败也记入错误，避免带病上传。
     """
@@ -291,6 +292,7 @@ def validate_main_image_aspects(
         ratio_w: int,
         ratio_h: int,
         expect_text: str,
+        tolerance: float = tol,
     ) -> None:
         for path in paths:
             try:
@@ -298,7 +300,7 @@ def validate_main_image_aspects(
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{label}无法读取尺寸: {path.name}（{exc}）")
                 continue
-            if aspect_ratio_matches(w, h, ratio_w, ratio_h, tol=tol):
+            if aspect_ratio_matches(w, h, ratio_w, ratio_h, tol=tolerance):
                 continue
             errors.append(
                 f"{label}尺寸不符合{expect_text}要求: {path.name} "
@@ -319,6 +321,8 @@ def validate_main_image_aspects(
         ratio_h=4,
         expect_text="3:4",
     )
+    # 白底图是独立素材，不能沿用旧调用方对主图的近似比例容差。
+    _check(white_paths or [], label="白底图", ratio_w=1, ratio_h=1, expect_text="1:1", tolerance=0)
     return errors
 
 

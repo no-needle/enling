@@ -16,6 +16,8 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from ..auth import require_token
+# 复用设备更新密钥校验，让领单设备与安装回执绑定同一个编号。
+from .plugins import identity
 from ..events import get_event_hub, publish_task_event
 from ..models import AckBody
 from .. import managed_update, store, task_logs
@@ -33,6 +35,17 @@ async def dispatch_next(
     device_id: str = Query(...),
     timeout: float = Query(20, ge=0, le=120),
 ):
+    return await _next(request, device_id, timeout, False)
+
+
+@router.get("/dispatch/plugins/next")
+async def _plugin_next(request: Request, device: str = Depends(identity),
+                       timeout: float = Query(20, ge=0, le=120)):
+    """专用路径在旧网关会明确返回 404，避免旧服务忽略新参数而派发内置任务。"""
+    return await _next(request, device, timeout, True)
+
+
+async def _next(request, device_id, timeout, plugins_only):
     """按 device_id 取一条调度任务；空则长轮询，仍空 204。
 
     优先领取明确指定给本机的任务，再领取本机有资格执行的未指定任务。
@@ -46,7 +59,7 @@ async def dispatch_next(
         with db.lock:
             if managed_update.paused(db.conn, device_id):
                 return None, False
-            task = store.take_dispatch_task(db.conn, device_id=device_id)
+            task = store.take_dispatch_task(db.conn, device_id=device_id, plugins_only=plugins_only)
             # 只有支持接收回执、能创建审核任务的网关才通知 Worker 拆分。
             # 管理员关闭审核应用或另配了下游时，保留原任务内核验，避免覆盖已有任务关联。
             if task and task["job"] == "doudian_publish" and not task["payload"].get("_downstream_config"):
@@ -170,6 +183,32 @@ def dispatch_ack(request: Request, body: AckBody):
 class RenewBody(BaseModel):
     task_id: str
     run_id: str
+
+
+class _SplitDetail(RenewBody):
+    """仅允许提交飞书明细引用，应用和设备由服务端解析。"""
+    channel: str = Field(min_length=1)
+    shop: str = Field(min_length=1)
+    record_id: str = Field(pattern=r"^rec[a-zA-Z0-9]+$")
+    link_no: str = Field(min_length=1)
+    account_name: str = ""
+    lookup_only: bool = False
+
+
+@router.post("/dispatch/link-split")
+def _enqueue_split_detail(request: Request, body: _SplitDetail):
+    # 复用飞书触发入口的业务逻辑，不通过公网回调管理端，也不接受任意任务参数。
+    from . import admin
+    from fastapi import HTTPException  # 将非法渠道映射为明确的客户端错误。
+
+    target = admin._channel_publish_target(body.channel)
+    if not target or not body.shop.strip() or not body.link_no.strip():
+        raise HTTPException(400, "请核对裂变渠道、店铺及链接编号")
+    ref = dict(channel=body.channel, shop=body.shop, record_id=body.record_id, link_no=body.link_no)
+    task = admin.AdminCreateDispatch(job=target[0], prepare_feishu=True, payload=ref,
+                                    account_name=body.account_name, schedule_type="immediate")
+    row = admin._create_dispatch(request, task, split=body)
+    return {"task_id": row["task_id"]}
 
 
 @router.post("/dispatch/renew")

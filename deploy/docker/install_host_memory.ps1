@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-为当前 Windows 用户安装 TaskHub 整机内存采集任务，登录后每 10 秒更新一次快照。
+为当前 Windows 用户安装恩零整机内存采集任务，登录后每 10 秒更新一次快照。
 .DESCRIPTION
 先用控制台版 Python 验证采样，再由任务计划程序用同一目录的 pythonw.exe 无窗口运行。
 容器会只读挂载整个采样目录，因此必须使用独立目录，不能把业务配置或凭据一起挂进去。
@@ -24,7 +24,7 @@ if ($old) {
         $owner = [Security.Principal.NTAccount]::new($owner).Translate([Security.Principal.SecurityIdentifier]).Value
     }
     if ($owner -ne $sid -or $old.Description -ne $description) {
-        throw "同名任务不属于当前用户的 TaskHub 内存采集器，已保留原任务。"
+        throw "同名任务不属于当前用户的恩零内存采集器，已保留原任务。"
     }
 }
 
@@ -79,5 +79,5 @@ Start-ScheduledTask -TaskName $taskName -TaskPath '\'
 Start-Sleep -Seconds 1
 $running = Get-ScheduledTask -TaskName $taskName -TaskPath '\'
 if ($running.State -ne 'Running') { throw "任务状态为 $($running.State)，请在任务计划程序中检查 $taskName。" }
-Write-Host "已启动 $taskName。请在 compose.env 中设置以下变量，并重新创建 TaskHub 服务容器。"
+Write-Host "已启动 $taskName。请在 compose.env 中设置以下变量，并重新创建恩零服务容器。"
 Write-Host "TASKHUB_HOST_MEMORY_DIR=$($Directory.Replace('\', '/'))"

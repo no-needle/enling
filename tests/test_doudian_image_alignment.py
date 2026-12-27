@@ -29,6 +29,9 @@ def test_strict_image_ratios(tmp_path):
     pc = image("pc.png", 800, 800)
     mobile = image("mobile.png", 600, 800)
     spec = image("spec.png", 801, 800)
+    # 即使实际只上传第一张，后续白底图偏差一个像素也要在下载后指出。
+    errors = validate_main_image_aspects(pc_paths=[], phone_paths=[], white_paths=[pc, spec], tol=0)
+    assert len(errors) == 1 and "白底图" in errors[0] and "801x800" in errors[0]
     assert not validate_main_image_aspects(pc_paths=[pc], phone_paths=[mobile], tol=0)
     assert validate_main_image_aspects(pc_paths=[spec], phone_paths=[pc], tol=0)
     assert _spec_image_size_errors([spec]) == ["规格图尺寸不符合1:1要求: spec.png 实际=801x800"]

@@ -1,8 +1,8 @@
-# 飞书工作流创建 TaskHub 上架任务
+# 飞书工作流创建恩零上架任务
 
-在飞书工作流中添加「发送 HTTP 请求」节点，可以用多维表格的商品记录创建 TaskHub 任务。Worker 先执行飞书数据准备，成功后再执行对应平台的上架任务。
+在飞书工作流中添加「发送 HTTP 请求」节点，可以用多维表格的商品记录创建恩零任务。Worker 先执行飞书数据准备，成功后再执行对应平台的上架任务。
 
-上线前确认飞书工作流能访问 `https://taskhub.waai.space/`，已登记并启用对应应用，Worker 已在线且配置了读取多维表所需的飞书权限。 [TaskHub 生产部署与运维](TaskHub环境安装与部署.md#server)
+上线前确认飞书工作流能访问 `https://taskhub.waai.space/`，已登记并启用对应应用，Worker 已在线且配置了读取多维表所需的飞书权限。 [恩零生产部署与运维](TaskHub环境安装与部署.md#server)
 
 ## 1. 配置 HTTP 请求节点
 
@@ -12,7 +12,7 @@
 | 请求地址 | `https://taskhub.waai.space/api/admin/dispatch-tasks` |
 | 请求参数（Params） | 留空 |
 | 请求头 | `Content-Type: application/json` |
-| 鉴权请求头 | `Authorization: Bearer <JWT>` 使用具备 `dispatch:write` 权限的账号令牌。受控工作流也可用 `X-Auth-Token` 配置 TaskHub Server 的网关口令。选择一种即可。 |
+| 鉴权请求头 | `Authorization: Bearer <JWT>` 使用具备 `dispatch:write` 权限的账号令牌。受控工作流也可用 `X-Auth-Token` 配置恩零 Server 的网关口令。选择一种即可。 |
 | 请求体（Body） | 选择 JSON，按以下示例填写 |
 
 请求经公网 Nginx 和内网穿透到 Docker Web，再由 Web 转发给 Server。创建结果在「任务管理」中查看。`https://hub.waai.space/tasks` 供旧渠道队列流程使用，其鉴权配置独立管理。网关口令可绕过管理端角色权限，应限制节点配置的访问权限。将令牌保存在请求头配置中，避免写入 URL、请求体或日志。
@@ -25,7 +25,7 @@
 {
   "job": "doudian_publish",
   "prepare_feishu": true,
-  "account_name": "<TaskHub 账号管理中配置的登录账号>",
+  "account_name": "<恩零账号管理中配置的登录账号>",
   "assign_device": true,
   "device_id": "<已绑定的 Worker 设备 ID>",
   "schedule_type": "immediate",
@@ -40,7 +40,7 @@
 
 | 字段 | 取值和说明 |
 | --- | --- |
-| `job` | 必填，使用 TaskHub「应用管理」中已启用的应用标识 |
+| `job` | 必填，使用恩零「应用管理」中已启用的应用标识 |
 | `prepare_feishu` | 只有飞书记录、需要先取商品参数时填布尔值 `true` |
 | `shop_key` | 可省略。推荐用 `payload.channel` + `payload.shop` 定位店铺，服务端自动写入对应编号。只传正式编号的旧请求仍有效 |
 | `account_name` | 填该渠道、该店铺下已启用的完整登录账号。只有一个启用账号时可省略；多个账号时请明确指定 |
@@ -78,7 +78,7 @@
 
 ## 4. 判断创建结果
 
-请求返回 HTTP 200 后，可以把响应中的 `task_id` 写回飞书记录，记录已创建的任务。启用 `prepare_feishu` 时，返回的 ID 对应 **飞书准备任务**。准备成功后才会生成上架任务，可以在 TaskHub 查看上下游关系。HTTP 200 表示任务已创建，最终上架结果以执行状态为准。
+请求返回 HTTP 200 后，可以把响应中的 `task_id` 写回飞书记录，记录已创建的任务。启用 `prepare_feishu` 时，返回的 ID 对应 **飞书准备任务**。准备成功后才会生成上架任务，可以在恩零查看上下游关系。HTTP 200 表示任务已创建，最终上架结果以执行状态为准。
 
 | 现象 | 排查 |
 | --- | --- |

@@ -1,4 +1,4 @@
-"""给 TaskHub 提供 MySQL 8.4 连接和现有业务 SQL 所需的兼容层。
+"""给恩零提供 MySQL 8.4 连接和现有业务 SQL 所需的兼容层。
 
 PyMySQL 负责参数转义、结果读取和网络通信。本模块保留业务代码依赖的按列取值、
 延迟开启写事务和单条领取事务约定。建表和迁移直接使用 MySQL SQL，其他方言差异
@@ -51,7 +51,7 @@ _DURATION_MAX = re.compile(
 
 
 def _rewrite_sql(sql: str) -> str:
-    """仅转换 TaskHub 的几个固定 SQLite 写法，其他原生 SQL 原样交给驱动。"""
+    """仅转换恩零的几个固定 SQLite 写法，其他原生 SQL 原样交给驱动。"""
     if sql == "SELECT value_json FROM hub_settings WHERE key = ?":
         return "SELECT value_json FROM hub_settings WHERE `key` = ?"
 
@@ -152,7 +152,7 @@ class _Result:
 
 
 class MySQLConnection:
-    """由 TaskHub 串行使用的连接；掉线时由外层在新的业务操作中重建。"""
+    """由恩零串行使用的连接；掉线时由外层在新的业务操作中重建。"""
 
     dialect = "mysql"
 
@@ -227,7 +227,7 @@ class MySQLConnection:
                     "SELECT id FROM taskhub_write_lock WHERE id = 1 FOR UPDATE", None
                 )
                 if lock.fetchone() is None:
-                    raise RuntimeError("TaskHub MySQL 数据库缺少领取锁记录")
+                    raise RuntimeError("恩零 MySQL 数据库缺少领取锁记录")
             except BaseException:
                 self.rollback()
                 raise
@@ -280,7 +280,7 @@ class MySQLConnection:
 def connect_mysql(
     *, fallback_config: Mapping[str, str | None] | None = None
 ) -> MySQLConnection:
-    """连接 TaskHub 调度库。传入开发配置时才允许复用业务 MYSQL_* 配置。"""
+    """连接恩零调度库。传入开发配置时才允许复用业务 MYSQL_* 配置。"""
     def config(suffix: str, default: str = "") -> str:
         scoped_name = f"TASKHUB_MYSQL_{suffix}"
         scoped = os.getenv(scoped_name)

@@ -1,12 +1,12 @@
 # 虚拟内网与 Windows SSH 接入手册
 
-本文说明 Docker 宿主机、运维节点和 Windows Worker 的虚拟内网接入。TaskHub 生产 Docker 宿主机是 YFLMQ（`10.1.0.7`）。下文组网和 SSH 示例中，中枢地址为 `10.1.0.4`，Worker 地址为 `10.1.0.25`，按实际节点地址填写。先加入虚拟网络，再从实际发起连接的机器验收。需要远程命令行管理时，可按本文开启 Worker 入站 SSH。 [TaskHub 生产部署与运维](TaskHub环境安装与部署.md#server)
+本文说明 Docker 宿主机、运维节点和 Windows Worker 的虚拟内网接入。恩零生产 Docker 宿主机是 YFLMQ（`10.1.0.7`）。下文组网和 SSH 示例中，中枢地址为 `10.1.0.4`，Worker 地址为 `10.1.0.25`，按实际节点地址填写。先加入虚拟网络，再从实际发起连接的机器验收。需要远程命令行管理时，可按本文开启 Worker 入站 SSH。 [恩零生产部署与运维](TaskHub环境安装与部署.md#server)
 
 ## 1. 看清连接方向
 
 - **组网客户端 → 中继端。** 按组网工具的配置连接中继，同一虚拟网络内的设备通过各自的虚拟 IP 通信。截图中的中继采用 QUIC，外层需能访问该中继的 UDP `6660`。
 - **运维节点 → Worker SSH。** 管理员或已有运维工具需要命令行访问时，连接 Worker 的虚拟 IP 和 TCP `22`。本手册写入的是这条链路的入站授权公钥。
-- **Worker、后台和飞书 → TaskHub HTTPS。** 生产入口是 `https://taskhub.waai.space/`。Worker 用 `TASKHUB_BASE_URL` 和网关令牌上报心跳、领取任务和回报结果，启用批次更新后也通过此入口轮询更新指令。飞书使用同域下的任务接口。
+- **Worker、后台和飞书 → 恩零 HTTPS。** 生产入口是 `https://taskhub.waai.space/`。Worker 用 `TASKHUB_BASE_URL` 和网关令牌上报心跳、领取任务和回报结果，启用批次更新后也通过此入口轮询更新指令。飞书使用同域下的任务接口。
 - **公网 Nginx → 穿透入口 → Docker Web。** 公网 Nginx 终止 TLS，通过现场的内网穿透端点访问 YFLMQ 上的 Docker Web。穿透客户端在 YFLMQ 时，通常回源到本机 `127.0.0.1:18088`。 [公网入口配置](TaskHub环境安装与部署.md#配置公网-nginx-与内网穿透)
 - **Worker → MySQL。** 短信接码、商品和规格写入等业务访问生产 MySQL。使用同机数据服务编排时，按需把 `MYSQL_BIND` 绑定到宿主机内网 IP，仅向授权 Worker 开放 TCP `3306`。Worker 的 `MYSQL_HOST` 填实际服务地址。Redis 由 Server 通过内部网络连接，用于转发任务通知。
 - **Docker 宿主机代理和 Worker → Git 远端。** 各自用本机运行账号通过 SSH 拉取 `origin`，私钥留在本机，公钥登记在 Git 服务。分别验收 Docker 宿主机代理和 Scheduler 账号的 Git SSH。Worker 更新由本机计划任务重启。 [批次更新配置](TaskHub环境安装与部署.md#发起批次)
@@ -26,7 +26,7 @@
 
 两端完成配置并连接后，检查节点列表里的虚拟地址。可在 Worker 上跑 `Get-NetIPAddress -AddressFamily IPv4` 核对网卡地址。若同地址出现在两台机器上，先纠正 IP 分配，再测试服务。
 
-YFLMQ 上的穿透客户端与 Docker 同机时，使用 Compose 默认 Web 发布地址 `127.0.0.1:18088`。如果公网 Nginx 已加入虚拟网且直接回源到 YFLMQ，先启动组网取得 `10.1.0.7`，再用 `TASKHUB_HTTP_BIND=10.1.0.7` 发布 Web，并把该端口限定给反代的实际来源。此时在公网 Nginx 主机上用 `http://10.1.0.7:18088/health` 检查回源。 [TaskHub 生产部署与运维](TaskHub环境安装与部署.md#server)
+YFLMQ 上的穿透客户端与 Docker 同机时，使用 Compose 默认 Web 发布地址 `127.0.0.1:18088`。如果公网 Nginx 已加入虚拟网且直接回源到 YFLMQ，先启动组网取得 `10.1.0.7`，再用 `TASKHUB_HTTP_BIND=10.1.0.7` 发布 Web，并把该端口限定给反代的实际来源。此时在公网 Nginx 主机上用 `http://10.1.0.7:18088/health` 检查回源。 [恩零生产部署与运维](TaskHub环境安装与部署.md#server)
 
 ## 3. 在 Windows Worker 安装 OpenSSH Server
 
@@ -70,7 +70,7 @@ if (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue) {
     Set-NetFirewallRule -Name $ruleName -Enabled True -Profile Any `
         -LocalAddress $workerIp -RemoteAddress $sshSources
 } else {
-    New-NetFirewallRule -Name $ruleName -DisplayName 'TaskHub SSH 虚拟内网' `
+    New-NetFirewallRule -Name $ruleName -DisplayName '恩零 SSH 虚拟内网' `
         -Direction Inbound -Action Allow -Enabled True -Profile Any `
         -Protocol TCP -LocalPort 22 -LocalAddress $workerIp -RemoteAddress $sshSources
 }
@@ -178,7 +178,7 @@ ssh -o BatchMode=yes -o IdentitiesOnly=yes -i $privateKey $workerLogin hostname
 docker compose @taskhubStack exec -T server python -c "import socket; socket.create_connection(('10.1.0.25', 22), 5).close(); print('Worker SSH TCP reachable')"
 ```
 
-**最后从 Worker 检查 TaskHub 和 MySQL。** 执行 `curl.exe -fsS https://taskhub.waai.space/health`，再启动 `python -m scheduler`，在管理台确认心跳。MySQL 也在示例中枢部署时，用 `Test-NetConnection 10.1.0.4 -Port 3306` 检查连通性。MySQL 单独托管时，改用实际数据库地址。端口连通后，用业务账号验证读取所需表。 [公网及 WebSocket 验收](TaskHub环境安装与部署.md#验收公网入口与回滚)
+**最后从 Worker 检查恩零和 MySQL。** 执行 `curl.exe -fsS https://taskhub.waai.space/health`，再启动 `python -m scheduler`，在管理台确认心跳。MySQL 也在示例中枢部署时，用 `Test-NetConnection 10.1.0.4 -Port 3306` 检查连通性。MySQL 单独托管时，改用实际数据库地址。端口连通后，用业务账号验证读取所需表。 [公网及 WebSocket 验收](TaskHub环境安装与部署.md#验收公网入口与回滚)
 
 ## 7. 常见故障定位
 

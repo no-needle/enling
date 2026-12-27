@@ -106,6 +106,8 @@ function slimRow(row) {
     error: row.error ? String(row.error).slice(0, 180) : '',
     payload: row.payload && typeof row.payload === 'object'
       ? {
+          // 刷新页面只恢复依赖序号，不把步骤业务参数持久化到浏览器。
+          _dag: row.payload._dag ? {number:row.payload._dag.number, after:row.payload._dag.after} : undefined,
           upstream_task_id: row.payload.upstream_task_id,
           downstream_task_id: row.payload.downstream_task_id,
         }
@@ -292,8 +294,8 @@ function startWs() {
     ws = connectTaskSocket((msg) => applyWsEvent(msg))
     ws.onopen = () => {
       wsOk.value = true
-      // 重连只补当前筛选页，手动查询结束后再发请求。
-      if (openedSocket) scheduleSocketRefresh()
+      // 首次连接也可能正在显示上次会话的快照，补查连接建立之前已完成的外部任务。
+      if (openedSocket || listLoaded.value) scheduleSocketRefresh()
       openedSocket = true
     }
     ws.onclose = () => {
@@ -356,7 +358,7 @@ export async function loadPage(targetPage, query = { ...appliedFilter }, options
     const data = await listDispatch(params)
     if (sequence !== loadSequence) return null
     if (!Number.isInteger(data.total) || data.total < 0) {
-      throw new Error('任务接口未返回分页总数，请同步更新 TaskHub Server')
+      throw new Error('任务接口未返回分页总数，请同步更新恩零 Server')
     }
     const lastPage = Math.max(1, Math.ceil(data.total / size))
     if (targetPage > lastPage) {
