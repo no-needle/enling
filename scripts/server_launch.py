@@ -24,7 +24,10 @@ def _initialize():
             self.send_response(200)
             self.send_header("Content-Type","text/html; charset=utf-8")
             self.send_header("Cache-Control","no-store")
-            self.send_header("Referrer-Policy","no-referrer")
+            # no-referrer 会让浏览器在表单 POST 时发送 Origin: null，导致下方同源检查误拒。
+            # same-origin 保留本机提交来源，跨站仍不发送含一次性路径的 Referer。
+            self.send_header("Referrer-Policy","same-origin")
+            self.send_header("Content-Security-Policy","form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
             self.end_headers()
             self.wfile.write("""<!doctype html><title>恩零 · 初始化</title>
 <style>body{background:#f4f7fd;color:#132345;font:16px Microsoft YaHei}form{max-width:420px;margin:10vh auto;background:white;padding:40px;border-radius:22px;box-shadow:0 15px 60px #20387810}b{color:#315bff}input,button{display:block;width:100%;padding:14px;box-sizing:border-box;margin:14px 0;border:1px solid #dde4f0;border-radius:10px}button{background:#315bff;color:white;cursor:pointer}</style>
