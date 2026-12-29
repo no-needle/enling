@@ -1,0 +1,19 @@
+{
+  "name": "taskhub-product",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-db": "1.8.0",
+    "taskhub-feishu": "1.8.0",
+    "taskhub-product-settings": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "domains/product/__init__.py",
+    "domains/product/assets.py",
+    "domains/product/images.py",
+    "domains/product/load.py",
+    "domains/product/prepare.py",
+    "domains/product/spec_db.py",
+    "domains/product/spec_process.py"
+  ]
+}

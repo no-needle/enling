@@ -3,7 +3,6 @@
 
 账号字段：account_name（登录账号）、password（平台密码）、login_id（手机号，API 亦作 phone）。
 创建调度任务时可引用：选店铺写入 payload 的 shop/销售店铺，选设备做路由。
-渠道队列用「渠道 + 店铺名」匹配店铺；账号与历史任务则依赖全局唯一且固定的 shop_key。
 """
 
 from __future__ import annotations
@@ -319,6 +318,7 @@ def _account_public(
         "login_id": phone,
         "phone": phone,
         "has_password": bool(password.strip()),
+        "use_fnyunhao": None if r["use_fnyunhao"] is None else bool(r["use_fnyunhao"]),
         "login_device_ids": json.loads(r["login_device_ids_json"]),
         "note": r.get("note") or "",
         "enabled": bool(r["enabled"]),
@@ -587,6 +587,7 @@ def create_account(
     login_id: str = "",
     phone: str | None = None,
     password: str = "",
+    use_fnyunhao: bool | None = None,
     login_device_ids: list[str] | None = None,
     note: str = "",
     enabled: bool = True,
@@ -606,14 +607,15 @@ def create_account(
             """
             INSERT INTO shop_accounts(
                 shop_id, account_name, login_id, password,
-                login_device_ids_json, note, enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                use_fnyunhao, login_device_ids_json, note, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 shop["id"],
                 aname,
                 phone_value,
                 password or "",
+                use_fnyunhao,
                 json.dumps(devices),
                 (note or "").strip(),
                 1 if enabled else 0,
@@ -638,6 +640,8 @@ def update_account(
     login_id: str | None = None,
     phone: str | None = None,
     password: str | None = None,
+    reset_sms_provider: bool = False,
+    use_fnyunhao: bool | None = None,
     login_device_ids: list[str] | None = None,
     note: str | None = None,
     enabled: bool | None = None,
@@ -667,13 +671,15 @@ def update_account(
         """
         UPDATE shop_accounts
         SET account_name = ?, login_id = ?, password = ?,
-            login_device_ids_json = ?, note = ?, enabled = ?, updated_at = ?
+            use_fnyunhao = ?, login_device_ids_json = ?, note = ?, enabled = ?, updated_at = ?
         WHERE id = ?
         """,
         (
             account_name if account_name is not None else row["account_name"],
             phone_value,
             password_value,
+            # PATCH 省略字段时保留旧值，显式重置才恢复跟随设备。
+            None if reset_sms_provider else (row["use_fnyunhao"] if use_fnyunhao is None else use_fnyunhao),
             json.dumps(devices),
             note if note is not None else row["note"],
             (

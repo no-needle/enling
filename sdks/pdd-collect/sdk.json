@@ -1,0 +1,19 @@
+{
+  "name": "taskhub-pdd-collect",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-feishu": "1.8.0",
+    "taskhub-pdd-session": "1.8.0",
+    "taskhub-pdd-models": "1.8.0"
+  },
+  "dependencies": [
+    "pillow==13.0.0",
+    "numpy==2.5.5"
+  ],
+  "files": [
+    "pdd/crawler/profit_crawler/collectors.py",
+    "pdd/crawler/profit_crawler/marketing.py",
+    "pdd/crawler/profit_crawler/spider_font.py",
+    "pdd/crawler/profit_crawler/spider_font_template.py"
+  ]
+}

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "taskhub-app-kwaixiaodian-video-collect"
+version = "1.11.0"
+description = "独立工作流节点"
+requires-python = ">=3.11"
+dependencies = ["taskhub-gateway==1.5.0", "taskhub-core==1.8.0", "taskhub-browser==1.8.0", "taskhub-db==1.8.0", "taskhub-sms==1.8.0", "taskhub-kwai-collect==1.8.0", "taskhub-collection==1.8.0", "taskhub-kwai-snapshots==1.8.0", "taskhub-kwai-video==1.8.0", "taskhub-contracts==1.6.0", "taskhub-runtime==1.8.0"]
+
+[tool.setuptools]
+packages = ["applications.kwaixiaodian_video_collect", "applications.kwaixiaodian_video_collect.src"]
+package-dir = {"applications.kwaixiaodian_video_collect" = "."}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

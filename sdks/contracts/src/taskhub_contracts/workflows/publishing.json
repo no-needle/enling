@@ -1,0 +1,73 @@
+{
+  "doudian_publish": {
+    "downgrade": "live",
+    "platform": "doudian",
+    "review": "doudian_publish_check",
+    "formal": {
+      "do_submit": true
+    },
+    "trial": {
+      "do_submit": false
+    },
+    "channel": "抖音",
+    "name": "抖店上架",
+    "receipt": "pending_review",
+    "delay_seconds": 30,
+    "review_name": "抖店上架审核查询",
+    "legacy_formal": true,
+    "description": "抖店上架，默认单次运行",
+    "defaults": {
+      "mode": "once",
+      "task_params": {
+        "链接编号": "DEMO",
+        "销售渠道": "抖音",
+        "销售店铺": "示例店铺",
+        "shop": "示例店铺"
+      }
+    },
+    "initial_only": true
+  },
+  "pdd_publish": {
+    "downgrade": "stored",
+    "platform": "pdd",
+    "formal": {
+      "do_submit": true,
+      "dry_run": false
+    },
+    "trial": {
+      "do_submit": false,
+      "dry_run": true
+    },
+    "channel": "拼多多",
+    "name": "拼多多上架",
+    "receipt": "verification",
+    "description": "拼多多上架，沿用平台核验和回写流程",
+    "defaults": {
+      "record_id": ""
+    }
+  },
+  "tmall_publish": {
+    "downgrade": "stored",
+    "platform": "tmall",
+    "formal": {
+      "submit_mode": "formal"
+    },
+    "trial": {
+      "submit_mode": "warehouse_draft"
+    },
+    "channel": "天猫",
+    "name": "天猫上架",
+    "receipt": "standard",
+    "description": "天猫上架，默认正式上架并回写飞书",
+    "defaults": {
+      "submit_mode": "formal",
+      "use_probe_defaults": false,
+      "update_feishu": true,
+      "write_db": true,
+      "ensure_login": true,
+      "export_session": true,
+      "record_id": ""
+    },
+    "resolve_shop_by_name": true
+  }
+}

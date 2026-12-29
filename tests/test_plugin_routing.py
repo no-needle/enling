@@ -9,7 +9,7 @@ from taskhub_server.app.routers import plugins as api
 def test_version_and_device_matching(tmp_path, monkeypatch):
     monkeypatch.setenv("ENLING_MARKET_DIR",str(tmp_path))
     monkeypatch.setenv("TASKHUB_UPDATE_WORKER_KEYS",json.dumps({"box-a":"a"*32,"box-b":"b"*32}))
-    pack=pkg.build(Path(__file__).resolve().parents[1]/"plugins/order_summary",tmp_path)
+    pack=pkg.build(Path(__file__).resolve().parents[1]/"applications/order_summary",tmp_path)
     sha=api.publish(pack.read_bytes())["sha"]
     api.assign(api.Assignment(device="box-a",sha=sha))
     conn=sqlite3.connect(":memory:")

@@ -15,13 +15,13 @@
         <el-input v-model="name" maxlength="255" placeholder="例如，商品素材并行预检" />
       </el-form-item>
       <p>前置步骤全部成功后才会执行。留空可并行运行，各步骤独立填写参数。</p>
-      <el-empty v-if="!busy && !apps.length" description="请先在应用市场安装并登记插件" />
+      <el-empty v-if="!busy && !apps.length" description="请先在应用市场安装并登记应用" />
       <section v-for="(step,i) in steps" :key="i">
         <header><strong>步骤 {{ i+1 }}</strong>
           <el-button v-if="!selected && i===steps.length-1 && i>1" link type="danger" @click="steps.pop()">移除末步</el-button>
         </header>
         <el-form-item label="执行应用" required>
-          <el-select v-model="step.job" :disabled="!!selected" filterable placeholder="选择已登记的插件">
+          <el-select v-model="step.job" :disabled="!!selected" filterable placeholder="选择已登记的应用">
             <el-option v-for="app in apps" :key="app.job_name" :value="app.job_name" :label="app.display_name || app.job_name" />
           </el-select>
         </el-form-item>

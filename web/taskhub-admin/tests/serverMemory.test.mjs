@@ -27,7 +27,7 @@ test('整机和容器共用一张卡片，各自展示当前读数和近一天�
   const container = { samples: points, current: points.at(-1), limited: false }
   const dual = { ...data, source: 'windows', container }
 
-  async function render(data, { failed = false, selectContainer = false, pointer } = {}) {
+  async function render(data, { failed = false, selectContainer = false, preferAvailable = false, pointer } = {}) {
     // 服务端渲染不会派发 DOM 事件。在真实 setup 返回后切换选项、模拟指针坐标，
     // 让同一模板生成对应的曲线和浮层，不为测试增加组件对外参数。
     const view = { ...Card, setup(props, context) {
@@ -39,7 +39,7 @@ test('整机和容器共用一张卡片，各自展示当前读数和近一天�
       return state
     } }
     // 去掉 Vue 为 scoped 样式生成的哈希属性，让断言只依赖可见内容。
-    return (await renderToString(h(view, { data, failed }))).replace(/ data-v-[\da-f]+/g, '')
+    return (await renderToString(h(view, { data, failed, preferAvailable }))).replace(/ data-v-[\da-f]+/g, '')
   }
 
   await t.test('旧版来源未知，原生运行无容器，缺测区间不连线、不补零', async () => {
@@ -93,6 +93,8 @@ test('整机和容器共用一张卡片，各自展示当前读数和近一天�
 
   await t.test('整机未接入或上报超时时不挪用容器数据，仍能切换到容器历史', async () => {
     const missing = { ...dual, source: 'host_unavailable', current: null, samples: [] }
+    // 首页没有整机采样时直接显示容器曲线，独立使用组件时仍保留原始默认选择。
+    assert.match(await render(missing, { preferAvailable: true }), /平均 <b>72\.0 MiB/)
     const host = await render(missing)
     assert.match(host, /未接入或上报超时/)
     assert.match(host, /96\.0 MiB/)

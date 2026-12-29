@@ -11,6 +11,12 @@ with TemporaryDirectory() as folder:
     os.environ.update(TASKHUB_ADMIN_USER="admin",TASKHUB_ADMIN_PASSWORD=secret,TASKHUB_TOKEN=secret,
                       TASKHUB_JWT_SECRET=secrets.token_urlsafe(48),TASKHUB_SEED="0",
                       ENLING_SERVER_CONFIG=str(Path(folder)/"settings.json"))
+    # 在真实发行目录中禁止业务源码和占位模块回流，避免导入失败被开发机路径掩盖。
+    root = Path(__file__).resolve().parent
+    assert not any((root / name).exists() for name in (
+        "apps", "applications", "domains", "platforms", "scheduler", "taskhub_sdk",
+        "doudian", "pdd", "tmall", "bianjie", "kwaixiaodian"))
+    assert (root / "taskhub_contracts/workflows/forms.json").is_file()
     from launch import _web
     from taskhub_server.app.main import create_app
     from taskhub_server.app import server_options

@@ -35,7 +35,7 @@ import json
 # sys：设置 stdout 编码，避免 Windows 控制台打中文报错。
 import sys
 
-from common.envload import load_envs
+from taskhub_core.envload import load_envs
 
 load_envs("pdd")
 

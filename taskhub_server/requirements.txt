@@ -1,0 +1,12 @@
+# 网关 HTTP 服务、配置、鉴权及内部客户端。
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-dotenv>=1.0.0
+PyJWT>=2.8.0
+requests>=2.31.0
+# 生产数据库及事件通知，cryptography 支持 MySQL 密码认证。
+pymysql>=1.1.0
+cryptography>=42.0.0
+redis>=5.0.0
+# Pillow 校验设备预览图。
+Pillow>=10.0.0

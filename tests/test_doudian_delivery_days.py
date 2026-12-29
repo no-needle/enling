@@ -3,7 +3,7 @@
 # pytest 的参数化用例覆盖空配置和业务指定值。
 import pytest
 
-from doudian.publish.auto import _stock_delivery_days
+from applications.doudian_publish.src.policies import _stock_delivery_days
 from doudian.publish.product import build_publish_model
 
 

@@ -18,9 +18,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from doudian.publish.feishu.load import convert_spec_records
-from doudian.publish.feishu.spec_process import process_specs_by_template
-from pdd.publish.pipeline import _limit_combos_to_rows
+from domains.product.load import convert_spec_records
+from domains.product.spec_process import process_specs_by_template
+from applications.pdd_publish.src.pipeline import _limit_combos_to_rows
 
 
 def _spec_record(template: str, color: str, size: str) -> dict:

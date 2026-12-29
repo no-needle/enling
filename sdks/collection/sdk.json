@@ -1,0 +1,14 @@
+{
+  "name": "taskhub-collection",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-db": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "taskhub_collection/__init__.py",
+    "taskhub_collection/repository.py",
+    "taskhub_collection/sql/schema.sql",
+    "taskhub_collection/sql/kwai_video_v1.sql"
+  ]
+}

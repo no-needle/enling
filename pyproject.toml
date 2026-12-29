@@ -1,0 +1,5 @@
+# 根工程仅用于可编辑开发。生产发布按各 SDK 的清单单独构建。
+[build-system]
+requires = []
+build-backend = "scripts.sdk_workspace"
+backend-path = ["."]

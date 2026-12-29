@@ -1,0 +1,16 @@
+{
+  "app_id": "plugin_order_summary",
+  "delivery": "signed",
+  "entrypoint": "main:run",
+  "protocol_version": 1,
+  "version": "1.1.0",
+  "name": "订单汇总",
+  "fields": [
+    {
+      "key": "amounts",
+      "label": "订单金额（分）",
+      "kind": "integers",
+      "hint": "每行输入一个整数，例如 1299"
+    }
+  ]
+}

@@ -159,6 +159,26 @@ MYSQL_TABLE_DEFINITIONS = {
         FOREIGN KEY (user_id) REFERENCES admin_users(id) ON DELETE CASCADE,
         FOREIGN KEY (role_id) REFERENCES admin_roles(id) ON DELETE CASCADE
     """,
+    "agent_events": """
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+            draft_id VARCHAR(36) NOT NULL, owner_id BIGINT NOT NULL, event_type VARCHAR(40) NOT NULL,
+            task_id VARCHAR(64), created_ms BIGINT NOT NULL, INDEX idx_agent_events(draft_id,id)
+    """,
+    "agent_operations": """
+        job VARCHAR(128) NOT NULL, shop_key VARCHAR(255) NOT NULL, record_id VARCHAR(128) NOT NULL,
+        prepare_id VARCHAR(64) NOT NULL UNIQUE, publish_id VARCHAR(64) UNIQUE,
+        PRIMARY KEY(job,shop_key,record_id)
+    """,
+    "agent_approvals": """
+        draft_id VARCHAR(36) NOT NULL PRIMARY KEY, versions TEXT NOT NULL, preflight_id VARCHAR(64),
+        task_id VARCHAR(64) UNIQUE, record_id VARCHAR(128), shop_key VARCHAR(255), decision LONGTEXT,
+        INDEX idx_agent_publish(record_id,shop_key)
+    """,
+    "agent_drafts": """
+        draft_id VARCHAR(36) NOT NULL PRIMARY KEY, owner_id BIGINT NOT NULL, created BIGINT NOT NULL,
+        job VARCHAR(128) NOT NULL, payload_json TEXT NOT NULL, task_id VARCHAR(64), approved_at BIGINT,
+        INDEX idx_agent_owner(owner_id, created)
+    """,
     "hub_settings": """
         `key` VARCHAR(255) NOT NULL PRIMARY KEY,
         value_json LONGTEXT NOT NULL DEFAULT ('{}'),
@@ -207,6 +227,12 @@ def init_mysql_schema(conn: "MySQLConnection") -> None:
     if not conn.execute("SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() "
                         "AND table_name='workflow_members' AND index_name='idx_workflow_parent'").fetchone():
         conn.execute("CREATE INDEX idx_workflow_parent ON workflow_members(upstream_task_id)")
+    # 旧账号保持 NULL，升级时不改变原来的接码来源。
+    if conn.execute(
+        "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() "
+        "AND table_name = 'shop_accounts' AND column_name = 'use_fnyunhao'"
+    ).fetchone() is None:
+        conn.execute("ALTER TABLE shop_accounts ADD COLUMN use_fnyunhao TINYINT NULL")
     # 两列分别检查，部署中断后再次启动仍能补齐历史表结构。
     for column, kind in (("output_summary", "VARCHAR(128)"), ("output_json", "MEDIUMTEXT")):
         if conn.execute(

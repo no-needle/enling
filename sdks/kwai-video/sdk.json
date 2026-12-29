@@ -1,0 +1,12 @@
+{
+  "name": "taskhub-kwai-video",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-kwai-collect": "1.8.0",
+    "taskhub-kwai-snapshots": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "domains/kwai_video/repository.py"
+  ]
+}

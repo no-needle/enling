@@ -49,7 +49,7 @@ def test_lite_filter(tmp_path, monkeypatch):
 def test_detached_package(tmp_path):
     folder = tmp_path / "lite"
     with ZipFile(_build(tmp_path)) as archive:
-        assert not any(n.startswith(("apps/", "taskhub_server/", "plugins/")) or n.endswith(".env")
+        assert not any(n.startswith(("apps/", "taskhub_server/", "applications/")) or n.endswith(".env")
                        for n in archive.namelist())
         archive.extractall(folder)
     key = Ed25519PrivateKey.generate()
@@ -57,7 +57,7 @@ def test_detached_package(tmp_path):
         Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
     private = tmp_path / "test.pem"
     private.write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
-    pack = pkg.build(Path(__file__).resolve().parents[1] / "plugins/order_summary", tmp_path)
+    pack = pkg.build(Path(__file__).resolve().parents[1] / "applications/order_summary", tmp_path)
     signed = runtime.sign(pack, private, tmp_path / "signed")
     # -I 排除仓库与用户路径，入口和运行库必须全部来自解压后的独立目录。
     script = """

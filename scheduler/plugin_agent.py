@@ -23,12 +23,17 @@ class PluginAgent:
         parsed = urlsplit(url)
         if parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
             raise ValueError("插件下载需要 HTTPS")
-        with requests.request("POST" if path == "report" else "GET", url,
+        with requests.request("POST" if path in ("report", "applications/report") else "GET", url,
                               params=dict(device=self.device, **params),
                               headers={"X-Auth-Token": self.hub.token, "X-Update-Key": self.key},
                               timeout=25, allow_redirects=False, stream=True) as response:
             if response.status_code != 200:
                 raise ValueError("插件请求失败 %s" % response.status_code)
+            if path == "applications/download":
+                data = response.raw.read(32 * 1024 * 1024 + 1, decode_content=True)
+                if len(data) > 32 * 1024 * 1024:
+                    raise ValueError("应用包过大")
+                return data
             if path != "download":
                 return response.json()
             data = response.raw.read(pkg.LIMIT + 1, decode_content=True)

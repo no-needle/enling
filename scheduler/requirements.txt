@@ -1,0 +1,7 @@
+# 网关通信、分层配置和设备预览截图。
+requests>=2.31.0
+python-dotenv>=1.0.0
+Pillow>=10.0.0
+
+# 验证管理员分发的签名插件。
+cryptography>=42.0.0

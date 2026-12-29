@@ -3,7 +3,7 @@
 # time 提供 Unix 时间用于 72 小时保留窗口，避免设备时区影响。
 import time
 
-from common.runlog import cleanup_expired_logs, log_root
+from taskhub_core.runlog import cleanup_expired_logs, log_root
 
 RETENTION_SECONDS = 72 * 3600
 # 同一任务迅速重跑时，时间戳可能相同。此时未结束的批次是当前批次。

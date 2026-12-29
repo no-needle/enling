@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""队列模式和按应用、店铺共享的上架渠道设置。
+"""按应用、店铺共享的上架渠道设置。
 
-TEMP: product queue mode — remove when /tasks retired
 """
 
 from __future__ import annotations
 
+from hashlib import sha256  # 用固定长度的飞书记录摘要标识提交回执。
 import json  # 批量解析网关配置表中的 JSON，避免每次列表刷新都逐店查询。
 
 # FastAPI 负责路由、权限检查和错误状态码。
@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from .. import server_options
 from ..db import server_config
+from taskhub_contracts.publishing import PUBLISH_FLOWS
 from ..auth import require_perm, require_token
 from .. import catalog, store, settings as hub_settings
 
@@ -26,52 +27,10 @@ worker_router = APIRouter(
 )
 
 
-class QueueModeBody(BaseModel):
-    mode: str = Field(description="dispatch | product")
-    product_channel: str = ""
-    product_shop: str = ""
-
-
-@admin_router.get(
-    "/queue-mode",
-    dependencies=[Depends(require_perm("dashboard:read"))],
-)
-def admin_get_queue_mode(request: Request):
-    db = request.app.state.db
-    with db.lock:
-        return hub_settings.get_queue_mode(db.conn)
-
-
-@admin_router.put(
-    "/queue-mode",
-    dependencies=[Depends(require_perm("dispatch:write"))],
-)
-def admin_put_queue_mode(request: Request, body: QueueModeBody):
-    db = request.app.state.db
-    with db.lock:
-        try:
-            row = hub_settings.set_queue_mode(
-                db.conn,
-                mode=body.mode,
-                product_channel=body.product_channel,
-                product_shop=body.product_shop,
-            )
-            db.conn.commit()
-        except ValueError as exc:
-            db.conn.rollback()
-            raise HTTPException(400, str(exc)) from exc
-    return row
-
-
-@worker_router.get("/queue-mode")
-def worker_get_queue_mode(request: Request):
-    """Worker 用 X-Auth-Token 读取当前取数模式。"""
-    db = request.app.state.db
-    with db.lock:
-        return hub_settings.get_queue_mode(db.conn)
-
 # 沿用 hub_settings，每家店一个键。店名变化不影响原设置，也不会覆盖其他设备的选择。
-_CHANNELS = {"doudian_publish": "抖音", "pdd_publish": "拼多多", "tmall_publish": "天猫"}
+_LIVE_DOWNGRADE = frozenset(job for job, rule in PUBLISH_FLOWS.items() if rule.get("downgrade") == "live")
+# 渠道名复用派单声明。新增平台不自动获得降级权限，授权范围仍限制为原有三个应用。
+_CHANNELS = {job: rule["channel"] for job, rule in PUBLISH_FLOWS.items() if rule.get("downgrade")}
 
 
 def _enabled(conn, job):
@@ -104,6 +63,7 @@ class _ModeChange(BaseModel):
     shop_ids: list[int] = Field(default_factory=list, max_length=500)
     shop: str = Field(default="", max_length=255)
     browser: bool
+    pause: bool = False  # 仅允许 Worker 上报单店发布禁令。
 
 
 def _shops(conn, job, name=""):
@@ -138,7 +98,11 @@ def _mode_row(conn, job, shop, *, cache=None, browser=None, source=""):
         raise HTTPException(409, "上架渠道配置异常，请核对网关设置")
     current = current or {"browser": False, "source": "", "changed_at": ""}
     # 重复点击或两台设备同时报告拒绝时保留首次变更的时间和原因。
-    if browser is not None and current["browser"] != browser:
+    # 暂停优先于迟到的自动降级，只有管理员可解除，重复上报保留首次时间。
+    paused = current.get("source") == "platform_hold"
+    if paused and browser is not None and source != "platform_hold" and (source != "manual" or browser):
+        raise HTTPException(409, "该店已暂停自动发品，请先核对平台限制")
+    if browser is not None and (current["browser"] != browser or paused != (source == "platform_hold")):
         current = hub_settings.set_setting(conn, key, {
             "browser": browser, "source": source, "changed_at": store._now(),
         })
@@ -154,6 +118,13 @@ def _list_modes(request: Request, shop: str = "", job: str = "doudian_publish"):
     with db.lock:
         if not _enabled(db.conn, job):
             # 关闭后忽略历史选择，连未登记店名也不应影响原提交流程。
+            # 关闭降级只取消选路，不能让之前被平台禁止的店铺自动恢复提交。
+            if shop and job == "doudian_publish":
+                holds = _mode_settings(db.conn, job)
+                if any(isinstance(v, dict) and v.get("source") == "platform_hold" for v in holds.values()):
+                    row = _mode_row(db.conn, job, _shops(db.conn, job, shop)[0], cache=holds)
+                    if row["source"] == "platform_hold":
+                        return {"enabled": False, "items": [row]}
             return {"enabled": False, "items": [{"name": shop, "browser": False}] if shop else []}
         cache = None if shop else _mode_settings(db.conn, job)
         return {"enabled": True, "items": [_mode_row(db.conn, job, s, cache=cache)
@@ -171,7 +142,7 @@ def _change_modes(request, body, source, job="doudian_publish"):
         conn.execute("BEGIN IMMEDIATE")
         try:
             # 写入前在同一事务重新核对开关，拒绝旧页面和迟到的自动上报。
-            if not _enabled(conn, job):
+            if source != "platform_hold" and not _enabled(conn, job):
                 raise HTTPException(409, "该应用未开启降级，请先编辑应用")
             targets = _shops(conn, job, body.shop.strip())
             if ids:
@@ -190,15 +161,21 @@ def _change_modes(request, body, source, job="doudian_publish"):
 @admin_router.put(_MODE_PATH, dependencies=[*_MODE_PERMS, Depends(require_perm("app:write"))])
 @admin_router.put("/publish-modes/{job}", dependencies=[*_MODE_PERMS, Depends(require_perm("app:write"))])
 def _manual_modes(request: Request, body: _ModeChange, job: str = "doudian_publish"):
+    if body.pause:
+        raise HTTPException(400, "暂停标记仅用于平台拒绝上报")
     return _change_modes(request, body, "manual", job)
 
 
 @worker_router.post(_MODE_PATH, dependencies=[Depends(require_perm("app:write", "shop:read"))])
 def _report_refusal(request: Request, body: _ModeChange):
     # 自动上报仅接受单店降级，不能通过上报批量切换或恢复 API。
-    if not body.browser or not body.shop.strip() or body.shop_ids:
+    if body.pause and not body.browser and body.shop.strip() and not body.shop_ids:
+        return _change_modes(request, body, "platform_hold")
+    if body.pause or not body.browser or not body.shop.strip() or body.shop_ids:
         raise HTTPException(400, "仅支持单店上报通道拒绝")
     return _change_modes(request, body, "automatic")
+
+
 # 服务器配置可更换网关和签名密钥，因此只允许已登录的双权限管理员，设备令牌不能代理操作。
 async def _server_admin(principal=Depends(require_perm("user:admin","role:admin"))):
     if principal.get("auth_type") != "jwt":
@@ -219,3 +196,70 @@ def _save_options(body: dict):
         raise HTTPException(503, "服务器配置目录不可写") from None
     return {"restart": True}
 
+
+@worker_router.post(
+    "/publish-modes/{job}",
+    dependencies=[Depends(require_perm("app:write", "shop:read"))],
+)
+def _report_tmall_downgrade(request: Request, body: _ModeChange, job: str):
+    """Worker 上报接口触发的自动降级。
+
+    抖店继续走既有的 ``/doudian-publish-modes``（含平台禁发的暂停标记）；
+    天猫目前只允许风控触发的单店网页操作降级，不接受批量、解除
+    或暂停标记，避免把自动上报当成管理员的手动切换接口。
+    """
+    if job != "tmall_publish":
+        raise HTTPException(400, "仅支持天猫上架上报自动降级")
+    if body.pause or not body.browser or body.shop_ids or not body.shop.strip():
+        raise HTTPException(400, "仅支持单店上报风控降级")
+    return _change_modes(request, body, "automatic", job)
+
+
+
+class _TmallReceipt(BaseModel):
+    shop: str
+    record: str
+    mode: str
+    owner: str
+    action: str
+    item_id: str = ""
+
+
+@worker_router.post("/tmall-publish-receipt", dependencies=[Depends(require_perm("app:write", "shop:read"))])
+def _tmall_receipt(request: Request, body: _TmallReceipt):
+    """网页与接口共用提交占位。关闭降级、切换设备都不会删除回执。"""
+    if not all(v.strip() for v in (body.shop, body.record, body.owner)) or body.mode not in ("formal", "draft"):
+        raise HTTPException(400, "缺少店铺、商品记录或合法提交模式")
+    db = request.app.state.db
+    with db.lock:
+        conn = db.conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            shop = _shops(conn, "tmall_publish", body.shop.strip())[0]
+            digest = sha256(body.record.strip().encode()).hexdigest()[:40]
+            key = f"tm:{shop['id']}:{body.mode}:{digest}"
+            old = hub_settings.get_setting(conn, key)
+            if body.action == "check":
+                # 前置查询只减少无效上传，真正的互斥仍在点击前执行。
+                if old is not None:
+                    raise HTTPException(409, "商品已提交或待核实，请先核查天猫后台")
+            elif body.action == "reserve":
+                if old is not None:
+                    raise HTTPException(409, "已有提交回执或结果待核实，请先核查天猫后台")
+                # 唯一键 INSERT 让不同网关进程也只能有一个获准发送提交。
+                conn.execute("INSERT INTO hub_settings (`key`,value_json,updated_at) VALUES (?,?,CURRENT_TIMESTAMP)",
+                             (key, json.dumps({"owner": body.owner, "state": "pending"})))
+            elif not old or old.get("state") != "pending" or old.get("owner") != body.owner:
+                raise HTTPException(409, "禁止修改其他执行轮次的回执")
+            elif body.action == "complete" and body.item_id.strip().isdigit():
+                hub_settings.set_setting(conn, key, {"state": "complete", "item_id": body.item_id.strip()})
+            elif body.action == "rejected":
+                # 仅在明确未提交或平台明确返回字段拒绝时释放。
+                conn.execute("DELETE FROM hub_settings WHERE `key`=?", (key,))
+            else:
+                raise HTTPException(400, "无效的提交回执")
+            conn.commit()
+            return {"ok": True}
+        except Exception:
+            conn.rollback()
+            raise

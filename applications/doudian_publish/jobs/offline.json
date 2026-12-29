@@ -1,0 +1,14 @@
+{
+  "job": "doudian_publish",
+  "payload": {
+    "mode": "once",
+    "do_submit": false,
+    "update_feishu": false,
+    "write_db": false,
+    "ensure_login": false,
+    "task_params": {
+      "上架状态": "已上架",
+      "链接编号": "OFFLINE-DEMO"
+    }
+  }
+}

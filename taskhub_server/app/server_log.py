@@ -13,7 +13,7 @@ import os
 # re：隐藏 WebSocket URL 中的令牌。
 import re
 
-from common.runlog import log_root
+from taskhub_core.runlog import log_root
 
 
 def _redact_log_text(text):

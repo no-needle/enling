@@ -51,7 +51,7 @@ def test_update_drains_and_verifies_worker_after_server_restart(tmp_path, monkey
             assert "租约仍有效" in str(exc)
         else:
             raise AssertionError("仍在租约内的任务不可核销")
-        assert client.get("/tasks/next?channel=test&shop=test&timeout=0", headers=headers).status_code == 204
+        assert client.get("/tasks/next?channel=test&shop=test&timeout=0", headers=headers).status_code == 404
         receipt = {"task_id": claim["task_id"], "run_id": claim["run_id"]}
         assert client.post("/dispatch/renew", headers=headers, json=receipt).json()["renewed"]
         client.post("/dispatch/ack", headers=headers, json={**receipt, "ok": True}).raise_for_status()

@@ -10,7 +10,7 @@ from unittest.mock import Mock
 # pytest 分别覆盖单款、多个包装规格以及类目禁止自定义的情况。
 import pytest
 
-from doudian.publish import pipeline
+from applications.doudian_publish.src import pipeline
 
 
 def test_publish_images_in_order_without_interval(tmp_path, monkeypatch):
@@ -741,3 +741,32 @@ def test_cosmetic_fields_submit_yes_or_apply_required_default(label, required, r
     result = {"91": [yes if expected == "是" else no]} if required or expected == "是" else {}
     assert pipeline._resolve_publish_properties(schema, product) == (result, [])
     assert pipeline._appeal_properties(Mock(), None, schema, product, 22) == result
+
+
+def test_color_sku_ids_survive_same_millisecond_collision(monkeypatch):
+    """复现计量型卫生巾前两行引用相同编号，强制所有随机编号相同以消除测试偶然性。"""
+    from doudian.publish import product
+
+    monkeypatch.setattr(product, "_frontend_spec_id", lambda: "1798439255075355")
+    names = ["计量型1包", "计量型2包", "计量型3包", "计量型2包+产褥垫"]
+    skus = [{"name": name, "price": price, "stock": 100 + i, "code": f"pack-{i}"}
+            for i, (name, price) in enumerate(zip(names, [9.9, 18.9, 27.9, 27.9], strict=True))]
+    images = {name: f"pic-{i}" for i, name in enumerate(names)}
+    plan = pipeline._SpecPlan("颜色分类", 2752, tuple({"cpv_id": 0, "type_name": "自定义"} for _ in names))
+    groups, ids = pipeline._build_publish_specs(plan, skus, images)
+    all_ids = [item["id"] for group in groups for item in [group, *group["spec_values"]]]
+    assert len(set(all_ids)) == len(all_ids) == 7
+    rows = pipeline._build_publish_sku_rows(skus, ids, {})
+    for sku, value, row in zip(skus, groups[0]["spec_values"], rows, strict=True):
+        assert row["spec_detail_ids"] == [value["id"]]
+        assert (value["name"], value["img_url"], value["cpv_id"]) == (sku["name"], images[sku["name"]], 0)
+        assert (row["code"], row["price"], row["stock_info"]["stock_num"]) == (
+            sku["code"], str(sku["price"]), sku["stock"])
+
+
+@pytest.mark.parametrize("ids", [["1", "1"], [["1", "2"], ["1", "2"]]])
+def test_duplicate_sku_combination_blocked(ids):
+    # 同一尺码可被多个 SKU 共用，只有完整组合重复才应阻止提交。
+    skus = [{"name": name, "price": 10} for name in ("A", "B")]
+    with pytest.raises(ValueError, match="SKU规格重复"):
+        pipeline._build_publish_sku_rows(skus, ids, {})

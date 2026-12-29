@@ -65,9 +65,11 @@ import { computed, ref, watch } from 'vue'
 // 复用管理端的北京时间格式，悬停时保留秒，区分同一分钟内的两次采样。
 import { formatUnixSeconds } from '../utils/datetime'
 
-const props = defineProps({ data: Object, failed: Boolean })
-const showContainer = ref(false)
-const inContainer = computed(() => showContainer.value && !!props.data?.container)
+const props = defineProps({ data: Object, failed: Boolean, preferAvailable: Boolean })
+// 初次收到数据时优先显示有采样的一侧，后续刷新尊重用户手动选择。
+const showContainer = ref(null)
+const inContainer = computed(() => !!props.data?.container &&
+  (showContainer.value ?? (props.preferAvailable && !props.data.current && !!props.data.container.current)))
 const hover = ref(null)
 watch([() => props.data, () => props.failed, inContainer], () => { hover.value = null })
 

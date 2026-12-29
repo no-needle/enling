@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 # uuid：进程和批次标识。
 from uuid import uuid4
 
-from common.taskhub import deploy_local
+from taskhub_gateway import deploy_local
 from . import store, task_logs
 
 _WORKER_BUSY = {"等待", "检查中", "已检查", "重启中"}
@@ -118,12 +118,10 @@ def _pause_reason(state, device):
 
 
 def running(conn):
-    """兼容队列与调度队列的执行中任务都要排空。"""
+    """只排空调度任务，历史商品记录保持只读。"""
     rows = [dict(row) for row in conn.execute(
         """SELECT task_id, consumer, leased_until, 'dispatch' AS queue
-           FROM dispatch_tasks WHERE status='执行中'
-           UNION ALL SELECT task_id, consumer, leased_until, 'product'
-           FROM product_tasks WHERE status='执行中'"""
+           FROM dispatch_tasks WHERE status='执行中'"""
     )]
     now = store._now()
     for row in rows:
@@ -139,19 +137,21 @@ def confirm_stopped(conn, state, task_id, consumer, queue):
         state.get("phase") == "blocked" and state.get("resume_phase") == "drain"
     ):
         raise ValueError("当前阶段不可核销执行记录")
-    table = {"dispatch": "dispatch_tasks", "product": "product_tasks"}[queue]
+    if queue != "dispatch":
+        raise ValueError("仅支持设备调度任务")
     now = store._now()
     changed = conn.execute(
-        f"""UPDATE {table} SET status='失败', consumer='', leased_until=NULL,
+        """UPDATE dispatch_tasks SET status='失败', consumer='', leased_until=NULL,
             error='维护排空：管理员确认旧执行已停止，请核验结果后再重跑', updated_at=?
             WHERE task_id=? AND consumer=? AND status='执行中'
             AND (leased_until IS NULL OR leased_until='' OR leased_until<=?)""",
         (now, task_id, consumer, now),
     )
     if not changed.rowcount:
+        # SQLite 即便未匹配任何行也会开启写事务，拒绝核销时必须释放连接。
+        conn.rollback()
         raise ValueError("执行记录已变化或租约仍有效")
-    if queue == "dispatch":
-        task_logs.finish_interrupted(conn, task_id, "维护核销")
+    task_logs.finish_interrupted(conn, task_id, "维护核销")
     conn.commit()
 
 
@@ -434,14 +434,13 @@ class Coordinator:
                     reason = "维护排空时设备租约失效，执行结果待核验，请确认后再重跑"
                     for row in lost:
                         # 只处理仍已过期的执行记录，与恢复领单一起提交，防止自动回收后重复上架。
-                        table = {"dispatch": "dispatch_tasks", "product": "product_tasks"}[row["queue"]]
                         changed = db.conn.execute(
-                            f"""UPDATE {table} SET status='失败', error=?, consumer='', leased_until=NULL,
+                            """UPDATE dispatch_tasks SET status='失败', error=?, consumer='', leased_until=NULL,
                                 updated_at=? WHERE task_id=? AND status='执行中'
                                 AND (leased_until IS NULL OR leased_until='' OR leased_until<=?)""",
                             (reason, now, row["task_id"], now),
                         )
-                        if changed.rowcount and row["queue"] == "dispatch":
+                        if changed.rowcount:
                             task_logs.finish_interrupted(db.conn, row["task_id"], reason)
                     phase(state, "aborted")
                     state["error"] = "更新已中止，已恢复领单。" + reason + "：" + "、".join(

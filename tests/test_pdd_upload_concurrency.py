@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """图片上传并发默认值回归：线程池 10，平台信号量仍卡 3。"""
 
-from pdd.publish import pipeline
+from applications.pdd_publish.src import pipeline
 
 
 def test_upload_concurrency_defaults(monkeypatch):

@@ -93,7 +93,7 @@ from dotenv import load_dotenv
 ## 安全与凭据
 
 - 禁止把真实账号、密码、`deviceId`、完整 token 提交进仓库
-- 凭据分层：仓库根 `.env` **只写公共**（`FEISHU_*` 含 `FEISHU_WEBHOOK_*` / `MYSQL_*` / `JFBYM_*` / `FNYUNHAO_*` / `TASKHUB_*`）；业务写到 `bianjie/.env`、`doudian/.env` 等。统一用 `common.envload.load_envs("包名")` 加载（先根后包）。禁止把真实 Webhook URL / 云码 / 蜂鸟 token 提交进仓库。
+- 凭据分层：仓库根 `.env` **只写公共**（`FEISHU_*` 含 `FEISHU_WEBHOOK_*` / `MYSQL_*` / `JFBYM_*` / `FNYUNHAO_*` / `TASKHUB_*`）；业务写到 `config/bianjie/.env`、`config/doudian/.env` 等。统一用 `common.envload.load_envs("包名")` 加载（先根后包）。禁止把真实 Webhook URL / 云码 / 蜂鸟 token 提交进仓库。
 - 仓库只提交 `*.env.example`；各层 `.env` 均 gitignore
 - 日志/CLI 输出中的 token 必须脱敏（前后缀），禁止整段 JWT 打印
 
@@ -108,14 +108,14 @@ from dotenv import load_dotenv
 
 ## 公共方法：先搜复用，增改须征得同意
 
-适用范围：`common/` 下任意模块，以及业务包内被多处复用的公共层（例如 `doudian/publish/product.py`、`doudian/publish/sign.py`、`*/browser/auth.py` 等「可被 apps / 其它模块直接 import」的 API）。纯任务编排、单次脚本、仅本文件私有的 `_` 辅助函数不在此列。
+适用范围：`common/` 下任意模块，以及业务包内被多处复用的公共层（例如 `platforms/doudian/publish/product.py`、`platforms/doudian/publish/sign.py`、`*/browser/auth.py` 等「可被 applications / 其它模块直接 import」的 API）。纯任务编排、单次脚本、仅本文件私有的 `_` 辅助函数不在此列。
 
 1. **开发应用 / 新功能前**：先检索是否已有同职责公共方法（按包名、关键词、调用方搜），能复用则复用；禁止再写一套功能相近的平行实现。
 2. **新增或修改公共方法前**：必须先征得用户同意，再动手改代码。提案时说清楚：
    - 要动哪些文件 / 函数（新增 vs 修改）
    - 为什么现有公共能力不够用（已搜过什么、差在哪）
    - 拟议签名与调用方影响（谁会 import、是否破坏兼容）
-3. **未获同意**：只在业务 / `apps` 侧做局部实现，或停下来等回复；不得擅自扩大公共 API 面。
+3. **未获同意**：只在业务 / `applications` 侧做局部实现，或停下来等回复；不得擅自扩大公共 API 面。
 
 ## 采集结果统一入库（硬性要求）
 
@@ -132,11 +132,12 @@ from dotenv import load_dotenv
 ## 项目结构约定
 
 ```text
-bianjie/               # 业务库：边界BI（docs/ + session/ device/）
-doudian/               # 业务库：抖店（docs/；公共 browser.auth=ensure_login/switch_shop；上架 publish/）
-kwaixiaodian/          # 业务库：快手小店 SYT（docs/ + session/）
-tmall/                 # 业务库：天猫/千牛（docs/ + session/）
-apps/                  # 任务入口（JOB_NAME + run(payload)）
+platforms/bianjie/               # 业务库：边界BI（docs/ + session/ device/）
+platforms/doudian/               # 业务库：抖店（docs/；公共 browser.auth=ensure_login/switch_shop；上架 publish/）
+platforms/kwaixiaodian/          # 业务库：快手小店 SYT（docs/ + session/）
+platforms/tmall/                 # 业务库：天猫/千牛（docs/ + session/）
+applications/          # 独立业务应用
+taskhub_sdk/           # 发现应用、选择运行版本与执行任务
 common/                # 公共能力命名空间
   collection/          # 所有平台统一采集入库、分片防重和完整快照读取
   feishu/              # 飞书鉴权 + 多维表 + 素材下载
@@ -147,19 +148,19 @@ common/                # 公共能力命名空间
   sms/                 # 短信验证码接码轮询（MYSQL_* / SMS_*；多平台登录共用）
   fnyunhao/            # 蜂鸟云号 HTTP 接码（FNYUNHAO_TOKEN；只取最新一条短信）
   taskhub/             # 任务队列网关客户端
-scheduler/             # 按 DEVICE_ID 取调度任务 → apps.run_job → ack
+scheduler/             # 按设备领单 → taskhub_sdk 选择运行入口 → ack
 taskhub_server/        # FastAPI 双队列网关；生产 MySQL/Redis，测试 SQLite
 web/taskhub-admin/     # 调度管理前端（Vue3；开发代理到 taskhub_server）
 tests/
 docs/风控说明.md
-bianjie/.bianjie_session.json          # 登录 Cookie，gitignore
-bianjie/.bianjie_devices.json          # deviceId 设备库，gitignore
-doudian/.doudian_session.json          # 抖店 Cookie，gitignore
-kwaixiaodian/.kwaixiaodian_session.json  # 快手小店 Cookie，gitignore
-tmall/.tmall_session.json              # 天猫 Cookie，gitignore
+runtime/bianjie/.bianjie_session.json          # 登录 Cookie，gitignore
+runtime/bianjie/.bianjie_devices.json          # deviceId 设备库，gitignore
+runtime/doudian/.doudian_session.json          # 抖店 Cookie，gitignore
+runtime/kwaixiaodian/.kwaixiaodian_session.json  # 快手小店 Cookie，gitignore
+runtime/tmall/.tmall_session.json              # 天猫 Cookie，gitignore
 ```
 
-- **分层**：业务库顶层；公共能力进 `common.*`；可调度任务进 `apps/`。任务**一键运行**约定：唯一入参为一个 JSON（`apps/jobs/*.json`），`python -m apps path/to/job.json`；调度器消费同形消息（多 `task_id` / `device_id`）。公共 API 增改见上文「公共方法」节。
+- **分层**：业务库统一在 `platforms/`；公共能力进 `common.*`；可调度任务进 `applications/`，执行入口统一为 `taskhub_sdk`。任务**一键运行**约定：唯一入参为一个 JSON（`applications/<应用名>/jobs/*.json`），`python -m taskhub_sdk run path/to/job.json`；调度器消费同形消息（多 `task_id` / `device_id`）。公共 API 增改见上文「公共方法」节。
 - **设备调度 vs 业务 once**：本机常驻用 `python -m scheduler`（根 `.env` 的 `DEVICE_ID` + `TASKHUB_*`），`GET /dispatch/next` 按设备拉 `{job,payload}` 再 `run_job`。业务脚本（如 `doudian_publish`）默认 `mode=once`；`mode=loop` 只兼容旧商品队列（channel+shop），勿当作多脚本调度。
 - **CDP 默认**：任务未写 `cdp_url` 时用 `common.defaults.resolve_cdp_url`（`CHROME_CDP` → 各业务 `*_CHROME_CDP` → `http://127.0.0.1:9222`）。
 - **自动化浏览器（单一 profile + 同 CDP，硬性规定）**：
@@ -170,7 +171,7 @@ tmall/.tmall_session.json              # 天猫 Cookie，gitignore
 - **抖店上架顺序**：先同步日常 Chrome `Default` 登录态到 `.chrome_automation_profile`，再 `DoudianPublishBrowser` 打开（含 CDP 口；Chrome 禁止默认目录 DevTools）→ 等人登录（若 Cookie 有效会很快过）→ 补属性/规格/素材 → 同窗采签提交。日常 Chrome 须先完全退出。可用 `ensure_login=false` / `--skip-login` 跳过登录等待。
 - **蜂鸟换票与抖店同窗**：`ensure_token` / CDP 登录页附着上述自动化 CDP；抖店已开窗时在同一 Chrome 内新开蜂鸟标签，不另起 profile。
 - **抖店上架入参**：`payload.task_params` = 队列商品字段；素材路径与 `规格模板_list` 用时从压缩包/飞书关联表补齐，不必预写。`record_id` 仅作兼容（从飞书拉单）。
-- **运行日志**：`apps.run_job` 自动 `common.runlog.ensure_run_log`；文件在 `logs/{job}/`，默认保留 48h（`APP_LOG_RETENTION_HOURS`）。写应用时关键步骤用 `get_logger(JOB_NAME).info("步骤:…")`，勿把 token/整包凭据打进日志。
+- **运行日志**：`taskhub_sdk.registry.run_job` 自动 `common.runlog.ensure_run_log`；文件在 `logs/{job}/`，默认保留 48h（`APP_LOG_RETENTION_HOURS`）。写应用时关键步骤用 `get_logger(JOB_NAME).info("步骤:…")`，勿把 token/整包凭据打进日志。
 - **验证码识别**：图像类走公共包 `common.jfbym`（云码 https://www.jfbym.com，根 `.env` 的 `JFBYM_TOKEN`）。腾讯/蜂鸟滑块与抖店一致：`solve_tencent_slider_with_jfbym` 优先双图 `22222`，失败再单图 `20225`（不传 `extra`）+ 本地纠偏。抖店上架页 `human_gate` 同约定。
 - **短信接码**：登录发码后查库抽码走公共包 `common.sms`（`wait_sms_code` / `extract_sms_code`；根 `.env` 的 `MYSQL_*` + 可选 `SMS_*`）。各业务（抖店等）不要再各自复制轮询逻辑；`doudian.browser.sms_code` 仅为兼容再导出。
 - **蜂鸟云号接码**：HTTP 查短信走公共包 `common.fnyunhao`（`wait_sms_code` / `fetch_latest_sms`；根 `.env` 的 `FNYUNHAO_TOKEN` 或本地 `.fnyunhao_token`）；只取最新一条；抽码复用 `common.sms.extract_sms_code`。Token 失效（`50004`）用 `ensure_token()`：`ensure_automation_chrome_cdp` → 同窗 CDP → **云码双缺口过腾讯滑块**（对齐抖店；失败回退本地）→ `common.sms` 抽登录短信（默认 `19179655345`）→ `web/login` 换票落盘。与 MySQL 业务接码并列，不替换默认登录接码源。
@@ -186,17 +187,17 @@ tmall/.tmall_session.json              # 天猫 Cookie，gitignore
 - 添加和编辑应用时只允许 `doudian_publish`、`pdd_publish`、`tmall_publish` 配置降级开关。开启后才显示店铺降级入口，按应用和同渠道店铺 ID 隔离，关闭时保留选择。拼多多、天猫目前只保存配置，不改变提交流程。
 - 网关状态复用 `hub_settings`。禁止把动态模式写入任务快照、应用默认参数或店铺通用属性。已配置网关时不得静默回退到本机。
 - 抖店管理页、CLI、自动上报共用渠道设置逻辑。切换仅影响后续选路，不能清理回执、重发商品或跳过验证。平台要求验证、禁止发布、提交结果未知时停止自动重提。
-- 改动须覆盖跨设备读写、同名跨渠道隔离、权限、批量原子性、解除降级后回执保留。操作、升级和离线兼容详见 [抖店上架流程](doudian/docs/PUBLISH_FLOW.md)。
+- 改动须覆盖跨设备读写、同名跨渠道隔离、权限、批量原子性、解除降级后回执保留。操作、升级和离线兼容详见 [抖店上架流程](platforms/doudian/docs/PUBLISH_FLOW.md)。
 
 ## 拼多多（pdd）
 
-- **动 pdd 之前先读 `pdd/docs/README.md`**（完整接口手册，1184 行：157 字段分组、抓包对照、全链路实测）；赶时间就只看 `pdd/docs/AGENT-INTERFACE.md`（浓缩速查）
-- 错误码权威定义在 `pdd/publish/commit.py` 的 `ERROR_HINTS`（最全）和 `pdd/publish/pipeline.py` 的 `ERROR_HINTS`（编排层用）
-- 详情图**不在** `goodsCommit/action/edit` 的 157 个字段里，必须走 `pdd/decorate.py` 的 `decoration/commit/save` 单独提交
-- **类目和属性已改走线上实时接口**，本地映射表只做兜底，详见 `pdd/docs/CATALOG-ATTR-ONLINE.md`：
-  - 类目名 → `cat_id`：`pdd/category_online.py`（`cat1List` + `categories?parentId=` 逐级下钻）
-  - 属性 → `goods_properties`：`pdd/attr.py`（`draco-ms/mms/template/mall`）
-  - `pdd/data/category_map.json` / `property_map.json` 已降级，不要当主路径
+- **动 pdd 之前先读 `platforms/pdd/docs/README.md`**（完整接口手册，1184 行：157 字段分组、抓包对照、全链路实测）；赶时间就只看 `platforms/pdd/docs/AGENT-INTERFACE.md`（浓缩速查）
+- 错误码权威定义在 `platforms/pdd/publish/commit.py` 的 `ERROR_HINTS`（最全）和 `applications/pdd_publish/src/pipeline.py` 的 `ERROR_HINTS`（编排层用）
+- 详情图**不在** `goodsCommit/action/edit` 的 157 个字段里，必须走 `platforms/pdd/decorate.py` 的 `decoration/commit/save` 单独提交
+- **类目和属性已改走线上实时接口**，本地映射表只做兜底，详见 `platforms/pdd/docs/CATALOG-ATTR-ONLINE.md`：
+  - 类目名 → `cat_id`：`platforms/pdd/category_online.py`（`cat1List` + `categories?parentId=` 逐级下钻）
+  - 属性 → `goods_properties`：`platforms/pdd/attr.py`（`draco-ms/mms/template/mall`）
+  - `platforms/pdd/data/category_map.json` / `property_map.json` 已降级，不要当主路径
 
 ## Git 推送 / 拉取（触发词启动，不得手敲 git 命令）
 

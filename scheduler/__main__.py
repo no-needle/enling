@@ -9,13 +9,14 @@ import argparse
 # sys：退出码。
 import sys
 
-from common.envload import load_envs
+from pathlib import Path  # 完整执行器只读取自己的设备配置。
+from dotenv import load_dotenv  # 服务管理器注入的变量优先。
 
 from .worker import run_worker
 
 
 def main(argv: list[str] | None = None) -> int:
-    load_envs()
+    load_dotenv(Path(__file__).resolve().with_name(".env"), override=False, interpolate=False)
     p = argparse.ArgumentParser(
         prog="python -m scheduler",
         description="按 DEVICE_ID 拉取调度任务并 run_job（多脚本/多平台）",

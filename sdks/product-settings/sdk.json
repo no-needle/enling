@@ -1,0 +1,11 @@
+{
+  "name": "taskhub-product-settings",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-core": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "domains/product/settings.py"
+  ]
+}

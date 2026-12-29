@@ -15,10 +15,10 @@ def test_review_bundle(tmp_path, monkeypatch):
     monkeypatch.delenv("ENLING_MEDIA_ROOT", raising=False)
     # 离线测试只替换依赖准备，仍通过独立解释器加载真实安装包。
     monkeypatch.setattr(pkg.runtime, "prepare", lambda *_: str(Path(Image.__file__).parents[1]))
-    pack = pkg.build(Path(__file__).resolve().parents[1] / "plugins/tmall_main_review", tmp_path)
+    pack = pkg.build(Path(__file__).resolve().parents[1] / "applications/tmall_main_review", tmp_path)
     meta = pkg.install(str(pack), pkg.digest(pack.read_bytes()))
     name = meta["id"]
-    assert [step["version"] for step in meta["steps"]] == ["1.0.0", "1.1.0"]
+    assert [step["version"] for step in meta["steps"]] == ["1.0.0", "1.1.1"]
     assert pkg.execute(name, {})["failed_step"] == "排序筛选"
     assert not pkg.execute(name, {"paths": "1.png"})["ok"]
     with pytest.raises(ValueError, match="版本"):

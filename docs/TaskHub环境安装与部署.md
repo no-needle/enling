@@ -8,7 +8,7 @@
 - **网页更新** → [更新 Server 或 Worker](#发起批次) · [定时更新](#server-定时更新) · [失败处理](#更新失败后能否领单)
 - **按需查阅** → [SSH 和 Git](#ssh) · [生产配置细节](#2-准备生产配置) · [远程桌面](#可选-meshcentral) · [回滚](#失败后怎么处理) · [备份](#持久卷与恢复验收) · [迁移旧库](#7-从旧-sqlite-迁入-mysql)
 
-**配置文件别放错。** 生产 Server 读 `D:\TaskHubConfig\compose.env`。开发 Server 和 Windows Worker 各自读本机仓库根目录的 `.env`。平台账号和业务配置按需写入对应平台目录的 `.env`。
+**配置文件别放错。** 生产 Server 读 `D:\TaskHubConfig\compose.env`。开发 Server 读取 `taskhub_server/.env`，完整 Worker 读取 `scheduler/.env`。业务账号按应用隔离，见[配置迁移](独立应用配置与发布.md)。
 
 <a id="quick-start"></a>
 ## 生产机快速操作
@@ -100,7 +100,6 @@ docker exec taskhub-server-1 cat /run/taskhub-host/memory.json
 - **登录和设备通信**用 `TASKHUB_ADMIN_USER=admin`、初始密码 `TASKHUB_ADMIN_PASSWORD`、登录签名密钥 `TASKHUB_JWT_SECRET` 和 Worker 通信令牌 `TASKHUB_TOKEN`。后三项已设置。改初始密码不会重置已有账号。
 - **任务数据**用远程 MySQL，`TASKHUB_DB_BACKEND=mysql`，`TASKHUB_MYSQL_DATABASE=operation`，端口 `3306`，连接超时 `10` 秒。专用连接项为空时，地址、端口、用户名和密码从同一文件的 `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_USER`、`MYSQL_PASSWORD` 读取。当前没有本机 MySQL 容器，无需配置本地 MySQL 的管理员密码。
 - **实时通知**用本机 Redis 容器。`TASKHUB_REDIS_URL` 已配置，容器内主机名为 `redis`，`TASKHUB_REDIS_CHANNEL=taskhub:prod:events:v1`，`REDIS_CONFIG_PATH=D:\TaskHubConfig\redis.conf`。
-- **渠道队列**从 `TASKHUB_LEGACY_BASE_URL=https://hub.waai.space` 读取。`TASKHUB_LEGACY_TOKEN` 已设置，只有它为空时才用 `GATEWAY_TOKEN`。
 - **后台更新**跟踪 `TASKHUB_UPDATE_BRANCH=main`。`TASKHUB_UPDATE_DOCKER_KEY` 用于宿主机更新代理，`TASKHUB_UPDATE_WORKER_KEYS` 保存各设备的更新密钥。两项已设置。`TASKHUB_BUILD_REVISION` 每次构建时由命令自动填写。
 - **远程桌面**使用 MeshCentral `1.3.2`，入口为 [mesh.waai.space](https://mesh.waai.space/)，宿主机端口 `18443`。数据保存在 `D:\TaskHubConfig\meshcentral-data`。`MESHCTRL_LOGINUSER` 和 `MESHCTRL_LOGINPASS` 已配置，用于后台创建远程会话。
 
@@ -126,7 +125,7 @@ if (!(Test-Path -LiteralPath $taskhubConfig)) {
 notepad.exe $taskhubConfig
 ```
 
-在打开的文件中，按[生产配置说明](#2-准备生产配置)填写管理员初始密码、登录密钥、Worker 通信令牌、旧渠道令牌和数据库连接。新环境使用独立库，先[建库并授权](#初始化调度库)，不要让测试服务接管线上任务。再按[Redis 配置示例](#远程-mysqltaskhub-自管-redis)准备 `D:\TaskHubConfig\redis.conf`。
+在打开的文件中，按[生产配置说明](#2-准备生产配置)填写管理员初始密码、登录密钥、Worker 通信令牌和数据库连接。新环境使用独立库，先[建库并授权](#初始化调度库)，不要让测试服务接管线上任务。再按[Redis 配置示例](#远程-mysqltaskhub-自管-redis)准备 `D:\TaskHubConfig\redis.conf`。
 
 **第三步，启动。** 如果已有可用的 MeshCentral 配置和账号，下面一段可以启动全部服务。全新环境先按[远程桌面初始化](#可选-meshcentral)建账号并填好凭据。暂时不用远程桌面时，去掉最后一个 `-f deploy/docker/compose.meshcentral.yaml`。
 
@@ -148,13 +147,13 @@ docker compose -p taskhub --env-file D:\TaskHubConfig\compose.env -f deploy/dock
 Set-Location D:\waai_automation
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-if (!(Test-Path -LiteralPath '.env')) { Copy-Item '.env.example' '.env' }
+if (!(Test-Path -LiteralPath 'scheduler/.env')) { Copy-Item 'scheduler/.env.example' 'scheduler/.env' }
 notepad.exe .env
 ```
 
 ### 每台机器分别配置
 
-在[根模板](../.env.example)复制出的 `.env` 中去掉所需变量前面的 `#`。替换以下三项，每个变量只保留一个有效值。
+在[执行器模板](../scheduler/.env.example)复制出的 `.env` 中去掉所需变量前面的 `#`。替换以下三项，每个变量只保留一个有效值。
 
 ```dotenv
 TASKHUB_BASE_URL=https://taskhub.waai.space
@@ -162,8 +161,8 @@ TASKHUB_TOKEN=<与生产Server一致的令牌>
 DEVICE_ID=<本机唯一编号>
 ```
 
-- **飞书准备与素材下载**填写 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`，授权目标表和附件。三平台共用准备流程，核对[抖店模板](../doudian/.env.example)里的 `DOUDIAN_FEISHU_*`。
-- **商品上架与回写**填写业务库 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`。按需复制 [抖店](../doudian/.env.example)、[天猫](../tmall/.env.example)、[拼多多](../pdd/.env.example) 模板到同目录 `.env`。在账号管理启用账号，检查登录设备限制。新机单独登录，不复制其他设备的会话。
+- **飞书准备与素材下载**填写 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`，授权目标表和附件。三平台共用准备流程，核对[抖店模板](../applications/doudian_publish/.env.example)里的 `DOUDIAN_FEISHU_*`。
+- **商品上架与回写**填写业务库 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`。按需复制 [抖店](../applications/doudian_publish/.env.example)、[天猫](../applications/tmall_publish/.env.example)、[拼多多](../applications/pdd_publish/.env.example) 模板到同目录 `.env`。在账号管理启用账号，检查登录设备限制。新机单独登录，不复制其他设备的会话。
 - **浏览器和接码**默认 `CHROME_CDP=http://127.0.0.1:9222`，找不到 Chrome 时填 `CHROME_PATH`。按接码方式选配 `SMS_*`、`FNYUNHAO_*`、`JFBYM_TOKEN`。仅查飞书无需启动浏览器。
 - **运维**需要桌面时[安装 Agent](#安装并绑定-mesh-agent)。自动更新需每台独立的 `TASKHUB_UPDATE_WORKER_KEY`，与 Server 的 `TASKHUB_UPDATE_WORKER_KEYS` 对应。本机配置发布分支、`TASKHUB_UPDATE_RESTART_TASK` 和[重启方式](#接入-windows-worker)。不要分发管理员密码和 JWT 密钥。
 
@@ -186,7 +185,7 @@ curl.exe -fsS https://taskhub.waai.space/health
 1. 设备管理确认编号和心跳。健康检查成功但心跳 403 时核对网关令牌和反向代理响应。
 2. 分配一条隔离测试任务，检查领取、执行记录、日志和回报。飞书准备成功可能自动生成真实上架任务，先核对下游试跑参数。
 3. 悬停「排队中」查看账号绑定、浏览器占用、并发和维护状态。设备在线只代表有心跳。预检失败且确定未发安装指令时可恢复领取，安装结果不明时需核实并重试。
-4. 渠道队列 503 查 Server 的旧网关令牌和地址。桌面打不开查 Agent、节点 ID、证书和嵌入来源。
+4. 桌面打不开查 Agent、节点 ID、证书和嵌入来源。
 
 ## 开发环境
 
@@ -197,14 +196,14 @@ curl.exe -fsS https://taskhub.waai.space/health
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-if (!(Test-Path .env)) { Copy-Item .env.example .env }
+if (!(Test-Path taskhub_server/.env)) { Copy-Item taskhub_server/.env.example taskhub_server/.env }
 notepad.exe .env
 ```
 
-- **MySQL。** Server 从根 `.env` 读取 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`，并支持 `MYSQL_PORT` 和连接超时。已有 MySQL 地址时原生开发启动默认选择 MySQL，也可以设 `TASKHUB_DB_BACKEND=mysql`。如需在同一实例使用独立调度库，将已创建的调度库名设为 `TASKHUB_MYSQL_DATABASE`，其余连接项可沿用。
+- **MySQL。** Server 从 `taskhub_server/.env` 读取 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`，并支持 `MYSQL_PORT` 和连接超时。已有 MySQL 地址时原生开发启动默认选择 MySQL，也可以设 `TASKHUB_DB_BACKEND=mysql`。如需在同一实例使用独立调度库，将已创建的调度库名设为 `TASKHUB_MYSQL_DATABASE`，其余连接项可沿用。
 - **Redis。** 用 `REDIS_URL` 复用旧队列的 Redis 服务，或沿用已有的 `REDIS_HOST`、`REDIS_PORT`、`REDIS_DB` 和认证配置。可用 `TASKHUB_REDIS_URL` 覆盖地址。开发和生产共用 Redis 时，每个部署使用不同的 `TASKHUB_REDIS_CHANNEL`。
 - **队列行为。** 恩零的任务、租约和账号权限以 MySQL 为准，Redis 通知队列等待者回查，并触发管理端的实时刷新。Redis 地址未配或暂时断开时，通过 MySQL 回查仍可领单。
-- **首次启动。** Server 在选定数据库内创建恩零表。MySQL 默认关闭示例任务。要保留旧 SQLite 的任务和用户，先使用迁移命令导入空调度库。 [环境变量模板](../.env.example) · [SQLite 数据迁移](#7-从旧-sqlite-迁入-mysql)
+- **首次启动。** Server 在选定数据库内创建恩零表。MySQL 默认关闭示例任务。要保留旧 SQLite 的任务和用户，先使用迁移命令导入空调度库。 [环境变量模板](../taskhub_server/.env.example) · [SQLite 数据迁移](#7-从旧-sqlite-迁入-mysql)
 
 ### 每天怎么启动
 
@@ -212,7 +211,7 @@ notepad.exe .env
 
 ### 窗口一启动 Server
 
-在根 `.env` 填好上述数据库配置，并设置 `TASKHUB_DB_BACKEND=mysql`、`TASKHUB_SEED=0`、`TASKHUB_REDIS_CHANNEL=taskhub:dev:events`。填写独立的 `TASKHUB_TOKEN`、`TASKHUB_JWT_SECRET`、`TASKHUB_ADMIN_PASSWORD`，可指定 `TASKHUB_ADMIN_USER`。未用的 `TASKHUB_MYSQL_*` 保持注释，空值可能覆盖通用配置。
+在 `taskhub_server/.env` 填好上述数据库配置，并设置 `TASKHUB_DB_BACKEND=mysql`、`TASKHUB_SEED=0`、`TASKHUB_REDIS_CHANNEL=taskhub:dev:events`。填写独立的 `TASKHUB_TOKEN`、`TASKHUB_JWT_SECRET`、`TASKHUB_ADMIN_PASSWORD`，可指定 `TASKHUB_ADMIN_USER`。未用的 `TASKHUB_MYSQL_*` 保持注释，空值可能覆盖通用配置。
 
 下面通过 Uvicorn 的 `--env-file` 将根文件载入本次进程，让鉴权项也生效。已有终端变量优先。先确认没有残留测试或生产变量。
 
@@ -262,7 +261,7 @@ $env:TASKHUB_JWT_SECRET = 'local-test-only-signing-example'
 
 选择「更新 Worker」时，可以选一台、多台或全选可用设备，随时追加其他设备。选中设备立即暂停领取新任务，各自等待本机全部并发任务结束后再预检，空闲的设备可以同时更新。每台设备根据自己的分支预检并安装，重启后由新进程回连确认。目标提交和运行版本供排查使用，版本不同不会触发失败。若 Server 正在维护，设备仍需等全局暂停解除才能领单。
 
-选择「更新 Server」时，两个本地队列暂停新领取，等待运行中的任务结束。Docker 宿主机重建 Server 和 Web 后，新 Server 连接同一个专用 MySQL 调度库，核验运行版本后恢复领单。每个调度库运行一个活动 Server。Worker 的 MySQL 业务库独立运行，Redis Pub/Sub 在 Server 重连后继续转发任务事件。
+选择「更新 Server」时，调度服务暂停新领取，等待运行中的任务结束。Docker 宿主机重建 Server 和 Web 后，新 Server 连接同一个专用 MySQL 调度库，核验运行版本后恢复领单。每个调度库运行一个活动 Server。Worker 的 MySQL 业务库独立运行，Redis Pub/Sub 在 Server 重连后继续转发任务事件。
 
 ### Server 定时更新
 
@@ -466,7 +465,6 @@ git clone --branch main git@github.com:no-needle/waai_automation.git D:\waai_aut
 
 - **应用入口。** `TASKHUB_HTTP_BIND` 和 `TASKHUB_HTTP_PORT` 对应 Docker 宿主机的 Web 发布地址。穿透客户端与 Docker 同机时，保留默认 `127.0.0.1:18088`。公网 Nginx 通过虚拟网直连时，将 Web 绑定到部署宿主机的实际虚拟 IP，并按实际来源收窄防火墙。宿主机更新代理也从这两个变量读取本机 Web 地址。
 - **认证。** `TASKHUB_TOKEN` 与 Worker 一致。`TASKHUB_JWT_SECRET` 每次重建保持同一个值。`TASKHUB_ADMIN_USER` 和 `TASKHUB_ADMIN_PASSWORD` 用于初始化空库，已有账户由后台维护。容器默认关闭样例任务。
-- **旧渠道。** 生产的「渠道队列」默认通过当前 Server 查询原网关 `https://hub.waai.space`。填写旧网关的 `TASKHUB_LEGACY_TOKEN`，或沿用 Compose 部署环境里影刀使用的 `GATEWAY_TOKEN`。两者均配置时优先使用 `TASKHUB_LEGACY_TOKEN`，由 Server 通过 `X-Auth-Token` 发送给旧网关。可用 `TASKHUB_LEGACY_BASE_URL` 指定其他可达入口。重建 Server 后请求 `/api/admin/product-tasks`，确认响应的 `source` 为 `legacy`。
 - **MySQL 调度库。** 使用 `TASKHUB_DB_BACKEND=mysql` 和 `TASKHUB_MYSQL_*`。同一 Compose 的服务器地址填 `mysql`，端口 `3306`，库名默认 `taskhub`，账号默认 `taskhub_scheduler`。填入专用账号密码，并在 Server 首次启动前按下一节创建库和账号。外置实例填写容器可达的主机与端口。
 - **MySQL 业务库。** 加载 `compose.mysql.yaml` 或 `compose.data.yaml` 时填 `MYSQL_ROOT_PASSWORD`、`MYSQL_DATABASE`、`MYSQL_USER` 和 `MYSQL_PASSWORD`。默认绑定 `127.0.0.1:3306`。确需跨机访问时，用 `MYSQL_BIND` 绑定宿主机内网地址，仅向授权的 Worker 开放 TCP 3306。Worker 的 `MYSQL_HOST` 填该内网地址或可解析域名。空 MySQL 卷会初始化业务库和账号，已有卷沿用原库和账号。短信、商品链接和规格等业务表按生产备份或业务表结构准备。
 
@@ -505,7 +503,6 @@ TASKHUB_REDIS_CHANNEL=taskhub:prod:events:v1
 
 在仓库外的 Compose 环境文件中替换 `ENCODED_PASSWORD`，对密码中的 URI 保留字符做百分号编码，保留外层单引号。使用专用 ACL 用户时，在冒号前填写百分号编码后的用户名，给该用户开通 `PING` 和生产通道的发布、订阅权限。共用 Redis 的各部署使用各自的通道名。
 
-仍需访问旧渠道时，可配置 `TASKHUB_LEGACY_BASE_URL=http://redis-gateway:8000`。在同一环境文件中填入现有网关的 `TASKHUB_LEGACY_TOKEN`。HTTP 网关令牌和 Redis 认证密码分别管理。
 
 MySQL 可以使用外置的专用调度库。需要把 MySQL 放到恩零项目内时，额外加载 [MySQL 编排](../deploy/docker/compose.mysql.yaml)，将 `TASKHUB_MYSQL_HOST` 设为 `mysql`。
 
@@ -614,7 +611,7 @@ docker compose @taskhubStack exec -T server python -m taskhub_server.check_redis
 - **经穿透客户端转发。** YFLMQ 上的穿透客户端将 HTTP 流量送到 Docker Web 的 `127.0.0.1:18088`。公网 Nginx 的 `proxy_pass` 使用其所在主机视角下的实际穿透入口。示例中的 `http://127.0.0.1:18088` 指公网侧的隧道监听，端口以现场配置为准。两处回环地址分别属于各自的主机。
 - **经虚拟内网直连。** 公网 Nginx 所在主机已加入虚拟网且能访问 Docker 宿主机时（以下以 `10.1.0.7` 为例），可设 `proxy_pass http://10.1.0.7:18088`，同时将 `TASKHUB_HTTP_BIND` 设为 `10.1.0.7`，仅向反代的实际来源开放 Web 端口。先确认虚拟 IP 已就绪，再重新发布 `web`。
 
-外层 Nginx 把原始路径和查询参数交给 Docker Web。容器内的 Nginx 提供 `/dispatch` 页面，并把 `/dispatch/next` 和 `/tasks/next` 等请求转发到项目网络内的 `server:8088`。公网反代和中间的 HTTP 代理都应透传 `/api/ws` 的 WebSocket Upgrade，将读取超时设为至少 180 秒，留出 Worker 最长 120 秒的领单等待时间。关闭代理访问日志或只记录不含查询参数的路径，避免记录 `/api/ws` 的登录令牌。
+外层 Nginx 把原始路径和查询参数交给 Docker Web。容器内的 Nginx 提供 `/dispatch` 页面，并把 `/dispatch/next` 等请求转发到项目网络内的 `server:8088`。公网反代和中间的 HTTP 代理都应透传 `/api/ws` 的 WebSocket Upgrade，将读取超时设为至少 180 秒，留出 Worker 最长 120 秒的领单等待时间。关闭代理访问日志或只记录不含查询参数的路径，避免记录 `/api/ws` 的登录令牌。
 
 ### 验收公网入口与回滚
 
@@ -818,7 +815,7 @@ curl.exe -fsS -H 'Host: mesh.example.internal' http://127.0.0.1:18443/health.ash
 
 ## 7. 从旧 SQLite 迁入 MySQL
 
-先用 SQLite 一致性备份在独立测试库演练。正式切换用维护窗口，暂停新投递和新领取，等待两个队列的执行中任务自然结束，确认已结束现有版本更新批次，再停旧网关和其他会写入 SQLite 的进程。目标 MySQL 调度库须为空，并保持目标 Server 停止。提前记录旧发布版本，使用 SQLite `.backup` 或 Python `sqlite3` 的备份接口将一致性副本保存在卷外。
+先用 SQLite 一致性备份在独立测试库演练。正式切换用维护窗口，暂停新投递和新领取，等待调度服务的执行中任务自然结束，确认已结束现有版本更新批次，再停旧网关和其他会写入 SQLite 的进程。目标 MySQL 调度库须为空，并保持目标 Server 停止。提前记录旧发布版本，使用 SQLite `.backup` 或 Python `sqlite3` 的备份接口将一致性副本保存在卷外。
 
 旧 Server 已由 Docker 托管时，沿用原 Compose 项目名和 `taskhub_data` 卷，迁移容器通过 `/var/lib/taskhub/hub.db` 读取旧数据库。源文件和目录须允许镜像用户 UID/GID `10001` 读写，以便 SQLite 获得写锁。迁移用同一个 Server 镜像，由 `run --no-deps` 启动一次性容器，复用数据卷、网络和 `TASKHUB_MYSQL_*` 配置。先按第 3 节启动所选编排中的项目内数据服务，并确认调度库已就绪。
 
@@ -927,7 +924,7 @@ NODE_EXTRA_CA_CERTS=D:/MeshCentral/mesh-ca.crt
 
 ## 更新后的测试要点
 
-1. 让两台测试 Worker 各领一条任务，同时保留排队和计划任务。启动 Server 更新，确认两个队列停止分发，旧任务能续租、回报并自然结束。
+1. 让两台测试 Worker 各领一条任务，同时保留排队和计划任务。启动 Server 更新，确认调度服务停止分发，旧任务能续租、回报并自然结束。
 2. 分别模拟宿主机代理离线、Docker 工作区有改动、Worker 离线、本地文件冲突、分支无法快进、SSH 失败和重启权限不足。验证某台 Worker 失败后可结束或重试，也可直接选择其他设备。新尝试不受旧回报影响。
 3. 让两台 Worker 使用不同提交，一台更新时发起 Server 更新。确认只在新进程回连后解除对应设备的暂停，Server 部署无需等待 Worker 版本对齐。从部署宿主机访问 Web 的本机 `/health`，再从 Worker 网络访问 `https://taskhub.waai.space/health`，两次应返回本次 Server 构建的 `revision`。
 4. 使用网关口令尝试启动更新，应该返回拒绝。用其他设备的更新密钥轮询也应失败。核对网页代码目录与本机目录一致，重启任务取自本机配置。

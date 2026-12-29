@@ -8,7 +8,7 @@ from uuid import uuid4
 # requests：更新控制接口拥有独立的设备身份头。
 import requests
 
-from common.taskhub import deploy_local
+from taskhub_gateway import deploy_local
 
 
 class UpdateAgent:

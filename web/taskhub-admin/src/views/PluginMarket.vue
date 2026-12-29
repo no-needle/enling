@@ -4,7 +4,7 @@
     <div v-loading="busy">
       <el-alert type="info" :closable="false" title="仅发布经过审核的代码。先选择设备并安装，确认已安装后再登记调度应用。" />
       <div class="bar">
-        <el-button type="primary" @click="file.click()">上传插件</el-button>
+        <el-button type="primary" @click="file.click()">上传应用</el-button>
         <input ref="file" type="file" hidden accept=".enplugin" @change="upload">
         <el-button @click="browse">浏览授权应用</el-button>
         <el-button @click="reload">刷新状态</el-button>
@@ -28,8 +28,9 @@
       <el-select v-model="device" @change="localChoices={}" placeholder="选择执行设备" filterable style="max-width:300px">
         <el-option v-for="id in library.devices" :key="id" :value="id" />
       </el-select>
+      <ApplicationReleases :device="device" />
       <p v-if="!library.devices.length">请先为执行设备配置更新密钥。</p>
-      <p v-if="!suites.length">从企业库选择插件版本，组合成可重复使用的工作流模板。</p>
+      <p v-if="!suites.length">从企业库选择应用版本，组合成可重复使用的工作流模板。</p>
       <article v-for="suite in suites" :key="suite.digest" class="suite">
         <strong>{{ suite.name }} · v{{ suite.version }}</strong>
         <small>{{ suite.templates.map(t=>t.name).join('、') }}</small>
@@ -99,6 +100,7 @@
 </template>
 
 <script setup>
+import ApplicationReleases from './ApplicationReleases.vue'
 // Vue 的计算属性将授权列表和本地库分别聚合，设备切换时重新选择目标版本。
 import { computed, ref } from 'vue'
 // Element Plus 负责显示安装确认和服务端错误。
@@ -121,7 +123,7 @@ function groupVersions(items, enterprise) {
   const result = []
   for (const [id, versions] of groups) {
     if (!versions.some(v => (v.name+' '+id).toLowerCase().includes(keyword.value.trim().toLowerCase()))) continue
-    // 插件协议要求三段数字版本，数值排序保证 1.10.0 排在 1.9.0 前。
+    // 应用协议要求三段数字版本，数值排序保证 1.10.0 排在 1.9.0 前。
     versions.sort((a,b) => b.version.localeCompare(a.version,'en',{numeric:true}))
     const target = enterprise && versions.find(v => state(v)!=='未分配')
     const sha = enterprise ? localChoices.value[id] : choices.value['remote:'+id]
@@ -209,7 +211,7 @@ function register(row) {
   return perform(async () => {
     await createApp({job_name:row.id, display_name:row.name, enabled:true})
     emit('refresh')
-    ElMessage.success('已登记，请仅向已安装此插件的设备派发任务')
+    ElMessage.success('已登记，请仅向已安装此应用的设备派发任务')
   })
 }
 </script>

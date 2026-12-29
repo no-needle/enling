@@ -1,0 +1,12 @@
+{
+  "name": "taskhub-kwai-snapshots",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-collection": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "domains/kwai_video/dates.py",
+    "domains/kwai_video/snapshots.py"
+  ]
+}

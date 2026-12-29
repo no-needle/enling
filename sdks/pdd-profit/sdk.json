@@ -1,0 +1,14 @@
+{
+  "name": "taskhub-pdd-profit",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-pdd-collect": "1.8.0",
+    "taskhub-collection": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "domains/pdd_profit/job.py",
+    "domains/pdd_profit/pipeline.py",
+    "domains/pdd_profit/repository.py"
+  ]
+}

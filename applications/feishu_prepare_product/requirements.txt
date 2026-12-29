@@ -1,0 +1,5 @@
+# 从工程目录执行。公共运行库来自随工程交付的本地 wheel，无需访问主仓库。
+--find-links ./vendor
+-r requirements.lock
+taskhub-devtools==1.8.1
+-e .

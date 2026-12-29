@@ -17,8 +17,10 @@ const hooks = registerHooks({
       'vue-router': 'export const useRoute=()=>({})',
       'element-plus': 'export const ElMessageBox={}, ElMessage={error(){}}',
       // 关联定位不挂载创建表单，避免将 Vue 子组件当成普通 JS 模块解析。
+      '../components/AiDraftReview.vue': 'export default {}',
       './WorkflowBuilder.vue': 'export default {}',
       './PluginFields.vue': 'export default {}',
+      '../components/TaskFields.vue': 'export default {}',
       '../components/JsonNode.vue': 'export default {}',
     }
     if (name in stubs) return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(stubs[name]) }

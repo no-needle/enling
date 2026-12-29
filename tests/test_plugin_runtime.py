@@ -14,7 +14,7 @@ def test_sign(tmp_path, monkeypatch):
     public.write_bytes(key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
     monkeypatch.setenv("ENLING_PLUGIN_HOME", str(tmp_path/"worker"))
     monkeypatch.setenv("ENLING_PLUGIN_PUBLIC_KEY", str(public))
-    pack = pkg.build(Path(__file__).resolve().parents[1]/"plugins/order_summary", tmp_path)
+    pack = pkg.build(Path(__file__).resolve().parents[1]/"applications/order_summary", tmp_path)
     with pytest.raises(ValueError):
         pkg.inspect_package(pack)
     signed = runtime.sign(pack, private, tmp_path/"signed")
@@ -32,7 +32,7 @@ def test_sign(tmp_path, monkeypatch):
 def test_no_activation_without_wheels(tmp_path, monkeypatch):
     monkeypatch.setenv("ENLING_PLUGIN_HOME", str(tmp_path/"worker"))
     monkeypatch.delenv("ENLING_WHEELHOUSE", raising=False)
-    pack = pkg.build(Path(__file__).resolve().parents[1]/"plugins/tmall_image_check",tmp_path)
+    pack = pkg.build(Path(__file__).resolve().parents[1]/"applications/tmall_image_check",tmp_path)
     with pytest.raises(ValueError, match="ENLING_WHEELHOUSE"):
         pkg.install(str(pack),pkg.digest(pack.read_bytes()))
     assert not pkg.installed()

@@ -6,7 +6,7 @@
       placeholder="搜索账号组编号、名称、渠道或平台">
       <template #actions>
         <el-button v-if="hasPerm('shop:write')" @click="openChannel">新增渠道</el-button>
-        <el-button type="primary" @click="openCreateShop">添加账号组</el-button>
+        <el-button type="success" @click="openCreateShop">添加账号组</el-button>
         <el-button @click="load">刷新</el-button>
       </template>
       <el-table-column type="expand">
@@ -28,6 +28,11 @@
               <el-table-column label="手机号" min-width="120">
                 <template #default="{ row: account }">
                   {{ account.phone || account.login_id || '—' }}
+                </template>
+              </el-table-column>
+              <el-table-column v-if="isDoudian(row)" label="短信接码" width="110">
+                <template #default="{ row: account }">
+                  {{ account.use_fnyunhao == null ? '跟随设备' : account.use_fnyunhao ? '蜂鸟云号' : '数据库' }}
                 </template>
               </el-table-column>
               <el-table-column label="登录设备" min-width="160">
@@ -145,6 +150,13 @@
         <el-form-item label="手机号">
           <el-input v-model="accForm.phone" placeholder="短信登录 / 接码用" />
         </el-form-item>
+        <el-form-item v-if="showSmsProvider" label="短信接码">
+          <el-radio-group v-model="accForm.smsMode">
+            <el-radio-button value="device">跟随设备</el-radio-button>
+            <el-radio-button value="fnyunhao">蜂鸟云号</el-radio-button>
+            <el-radio-button value="mysql">数据库</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
         <el-form-item label="登录设备">
           <el-select
             v-model="accForm.login_device_ids"
@@ -257,11 +269,14 @@ const shopForm = reactive({
 const accShow = ref(false)
 const accEditing = ref(false)
 const accShopKey = ref('')
+const showSmsProvider = ref(false)
+const isDoudian = shop => shop.platform === 'doudian' || shop.channel === '抖音'
 const accId = ref(null)
 const accForm = reactive({
   account_name: '',
   password: '',
   phone: '',
+  smsMode: 'device',
   login_device_ids: [],
   note: '',
   enabled: true,
@@ -372,10 +387,12 @@ async function onDeleteShop(row) {
 function openCreateAccount(shop) {
   accEditing.value = false
   accShopKey.value = shop.shop_key
+  showSmsProvider.value = isDoudian(shop)
   accId.value = null
   accForm.account_name = ''
   accForm.password = ''
   accForm.phone = ''
+  accForm.smsMode = 'device'
   accForm.login_device_ids = []
   accForm.note = ''
   accForm.enabled = true
@@ -386,10 +403,12 @@ function openCreateAccount(shop) {
 function openEditAccount(shop, acc) {
   accEditing.value = true
   accShopKey.value = shop.shop_key
+  showSmsProvider.value = isDoudian(shop)
   accId.value = acc.id
   accForm.account_name = acc.account_name
   accForm.password = ''
   accForm.phone = acc.phone || acc.login_id || ''
+  accForm.smsMode = acc.use_fnyunhao == null ? 'device' : acc.use_fnyunhao ? 'fnyunhao' : 'mysql'
   accForm.login_device_ids = [...(acc.login_device_ids || [])]
   accForm.note = acc.note || ''
   accForm.enabled = !!acc.enabled
@@ -412,6 +431,10 @@ async function onSaveAccount() {
       enabled: accForm.enabled,
     }
     // 编辑时留空不改密码；新建可空密码。
+    // 跟随设备显式发送空值，允许撤销之前给子账号指定的接码来源。
+    if (showSmsProvider.value) {
+      body.use_fnyunhao = accForm.smsMode === 'device' ? null : accForm.smsMode === 'fnyunhao'
+    }
     if (accForm.password) {
       body.password = accForm.password
     }

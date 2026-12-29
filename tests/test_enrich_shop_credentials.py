@@ -64,3 +64,35 @@ def test_enrich_fills_empty_password_from_catalog():
     )
     assert changed is True
     assert body["shop_info"]["accounts"][0]["password"] == "Secret1!"
+
+
+def test_doudian_sms_source_per_account(monkeypatch):
+    """同设备账号独立取码，排队期间切换或恢复默认均在领单时生效。"""
+    from applications.doudian_publish.src.publish import _task_login_settings
+    from doudian.browser.sms_code import resolve_sms_provider
+
+    monkeypatch.setenv("DOUDIAN_SMS_PROVIDER", "fnyunhao")
+    conn = _mem_conn()
+    catalog.create_shop(conn, shop_key="demo", name="测试", channel="抖音", platform="doudian")
+    old = catalog.create_account(conn, "demo", account_name="旧账号", phone="10001")
+    # 模拟旧表升级，重复初始化也应保留已登记的手机号和默认来源。
+    conn.execute("ALTER TABLE shop_accounts DROP COLUMN use_fnyunhao")
+    hub_db.init_schema(conn)
+    hub_db.init_schema(conn)
+    new = catalog.create_account(conn, "demo", account_name="新账号", phone="10002", use_fnyunhao=False)
+    body = {}
+
+    def read(name):
+        _enrich_payload_shop_credentials(conn, body, shop_key="demo", account_name="")
+        return _task_login_settings({"account_name": name}, body["shop_info"])
+
+    assert read("旧账号") == ("10001", None)
+    assert resolve_sms_provider(read("旧账号")[1]) == "fnyunhao"
+    assert read("新账号") == ("10002", "mysql")
+    catalog.update_account(conn, new["id"], use_fnyunhao=True)
+    catalog.update_account(conn, new["id"], note="保留配置")
+    assert read("新账号") == ("10002", "fnyunhao")
+    catalog.update_account(conn, old["id"], use_fnyunhao=False)
+    assert read("旧账号") == ("10001", "mysql")
+    catalog.update_account(conn, new["id"], reset_sms_provider=True)
+    assert read("新账号") == ("10002", None)

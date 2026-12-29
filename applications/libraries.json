@@ -1,0 +1,6 @@
+{
+  "overview": {
+    "application": "bianjie_goods_overview",
+    "modules": ["parser", "goods_overview_columns"]
+  }
+}

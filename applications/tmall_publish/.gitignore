@@ -1,0 +1,16 @@
+.venv/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.env
+**/.env
+*.local.json
+*.log
+logs/
+dist/
+build/
+.cache/
+.chrome_automation_profile/
+*_session.json
+.fnyunhao_token
+vendor/*.whl

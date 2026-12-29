@@ -7,8 +7,8 @@ from urllib.error import HTTPError  # 模拟账号不匹配时网关返回的明
 import pytest  # 参数化测试两种渠道与失败位置。
 from fastapi.testclient import TestClient  # 通过实际管理路由创建一次性任务。
 
-from apps import list_jobs
-from apps.feishu import link_split as split
+from taskhub_sdk.local import list_jobs
+from applications.feishu_link_split import main as split
 from taskhub_server.app import catalog, store, task_logs
 from taskhub_server.app.main import create_app
 
@@ -17,7 +17,14 @@ def test_ready_worker_only(tmp_path, monkeypatch):
     """不指定设备的裂变任务只交给配置完整且心跳有效的设备，其他任务仍能领取。"""
     from taskhub_server.app.db import Database
     from scheduler import heartbeat
-    from apps.feishu import _split_env
+    from taskhub_sdk import split_env as _split_env
+    from taskhub_sdk import policies
+    # 独立构造源码工程，设备状态根目录不能改变源码的配置来源。
+    original = policies._workspace_root()
+    folder = tmp_path / "applications" / split.JOB_NAME
+    folder.mkdir(parents=True)
+    (folder / "app.json").write_bytes((original / "applications" / split.JOB_NAME / "app.json").read_bytes())
+    monkeypatch.setattr(policies, "_workspace_root", lambda: tmp_path)
 
     db = Database(tmp_path / "ready.sqlite")
     c = db.conn
@@ -25,7 +32,7 @@ def test_ready_worker_only(tmp_path, monkeypatch):
     other = store.create_dispatch_task(c, job="demo")
     c.commit()
     assert store.take_dispatch_task(c, device_id="old")["task_id"] == other["task_id"]
-    monkeypatch.setattr(_split_env, "repo_root", lambda: tmp_path)
+    monkeypatch.setenv("TASKHUB_RUNTIME_ROOT", str(tmp_path))
     monkeypatch.delenv("MYSQL_COLLECTION_DATABASE", raising=False)
     for key in ("MYSQL_HOST", "MYSQL_USER", "FEISHU_APP_ID", "FEISHU_APP_SECRET",
                 "DOUDIAN_FEISHU_APP_TOKEN", "TASKHUB_TOKEN"):
@@ -34,7 +41,9 @@ def test_ready_worker_only(tmp_path, monkeypatch):
     hub = Mock()
     for ready in (False, True):
         if ready:
-            (tmp_path / ".env").write_text("MYSQL_COLLECTION_DATABASE=test_db", encoding="utf-8")
+            (folder / ".env").write_text("MYSQL_COLLECTION_DATABASE=test_db\n" + "\n".join(
+                f"{key}=test-only" for key in ("MYSQL_HOST", "MYSQL_USER", "FEISHU_APP_ID", "FEISHU_APP_SECRET",
+                                              "DOUDIAN_FEISHU_APP_TOKEN", "TASKHUB_TOKEN")), encoding="utf8")
         heartbeat.send_heartbeats(hub, "worker")
         meta = hub.heartbeat_rpa.call_args.kwargs["meta"]
         assert meta["feishu_link_split_ready"] is ready and "test-only" not in str(meta)
@@ -84,6 +93,12 @@ def test_repeat_trigger_reuses_active_and_failed_task(tmp_path, monkeypatch):
         assert retry["retried"] and retry["task_id"] == tid and retry["status"] == "排队中"
         assert not retry["consumer"] and not retry["leased_until"] and not retry["error"]
         assert trigger({"record_id": "recTest"})["deduplicated"]
+        # 成功后重发飞书请求只返回原任务，避免生成没有业务内容的成功记录。
+        with db.lock:
+            db.conn.execute("UPDATE dispatch_tasks SET status='成功' WHERE task_id=?", (tid,))
+            db.conn.commit()
+        done = trigger({"record_id": "recTest"})
+        assert done["task_id"] == tid and done["deduplicated"] and done["status"] == "成功"
         assert trigger({"record_id": "rectest"})["task_id"] != tid
 
 
@@ -99,11 +114,8 @@ def test_retry_abnormal_template(flow):
 @pytest.mark.parametrize("locked", [0, None])
 def test_lock_busy_is_skipped_but_lock_error_fails(monkeypatch, locked):
     from unittest.mock import MagicMock  # 模拟命名锁的返回值，不访问生产库。
-    from apps.feishu import _split_env
-
-    monkeypatch.setattr(split, "load_envs", Mock())
-    monkeypatch.setattr(_split_env, "_missing_split_settings", lambda env: [])
-    for key in ("FEISHU_LINK_APP_TOKEN", "MYSQL_COLLECTION_DATABASE", "FEISHU_APP_ID", "FEISHU_APP_SECRET"):
+    for key in ("FEISHU_LINK_APP_TOKEN", "MYSQL_COLLECTION_DATABASE", "FEISHU_APP_ID", "FEISHU_APP_SECRET",
+                "MYSQL_HOST", "MYSQL_USER", "TASKHUB_TOKEN"):
         monkeypatch.setenv(key, "test-only")
     client = Mock()
     monkeypatch.setattr(split, "BitableClient", client)
@@ -114,9 +126,9 @@ def test_lock_busy_is_skipped_but_lock_error_fails(monkeypatch, locked):
     monkeypatch.setattr(split, "MysqlClient", mysql)
     if locked is None:
         with pytest.raises(RuntimeError, match="裂变锁失败"):
-            split._run({"record_id": "recTest"})
+            split.run({"record_id": "recTest"})
     else:
-        result = split._run({"record_id": "recTest"})
+        result = split.run({"record_id": "recTest"})
         assert result["ok"] and result["skipped"]
     client.return_value.get_record.assert_not_called()
 
@@ -162,16 +174,21 @@ def test_trigger(tmp_path, monkeypatch):
             task = request("GET", "/api/admin/dispatch-tasks/" + tid)
             assert task["shop_key"] == key
             assert task["account_name"] == "运营"
-            # 模拟调度通道回执丢失，再次请求必须返回同一任务，且关联到原裂变工作流。
+            # 模拟调度通道回执丢失，再次请求必须返回同一任务，且每条明细保留自己的上架组。
             ref["record_id"] += "B"
             ref["link_no"] += "B"
             child = split._dispatch(gateway, ref, fields, False, lease)
             assert split._dispatch(gateway, ref, fields, True, lease) == child
             assert split._dispatch(gateway, ref, fields, False, lease) == child
             with db.lock:
-                members = db.conn.execute("SELECT workflow_id FROM workflow_members WHERE task_id IN (?,?)",
-                                          (parent["task_id"], child)).fetchall()
-                assert len(members) == 2 and members[0][0] == members[1][0]
+                members = db.conn.execute(
+                    "SELECT task_id, workflow_id, upstream_task_id FROM workflow_members WHERE task_id IN (?,?,?)",
+                    (parent["task_id"], tid, child),
+                ).fetchall()
+                # 裂变只负责投递，每个准备任务都是独立根节点，重发不能改变分组。
+                assert {m[0] for m in members} == {tid, child}
+                assert len(members) == len({m[1] for m in members}) == 2
+                assert all(not m[2] for m in members)
         stale = client.post("/dispatch/link-split", headers={"X-Auth-Token": "test-only"},
                             json={**gateway._call.call_args.kwargs["body"], "run_id": "old"})
         assert stale.status_code == 409
@@ -197,7 +214,7 @@ def flow(monkeypatch):
            "销售产品": ["recP"], "规格模版": ["recS"], "渠道类目": ["recK"], "选择素材": ["recM"],
            "品牌": "测试", "属性模版名称": "属性", "链接长标题": "长", "产品短标题": "短"}
     rows = {"recT": src, "recC": {"渠道名称": "拼多多"},
-            "recA": {"店铺名称": "甲", "渠道": ["recC"]},
+            "recA": {"店铺名称": "甲", "渠道": ["recC"], "店长": [{"id": "owner"}]},
             "recB": {"店铺名称": "乙", "渠道": ["recC"], "上架测试_运营": [{"id": "owner"}]},
             "recM": {"素材主图（1:1）": [{"file_token": "pic", "name": "ignored"}]}}
     client.get_record.side_effect = lambda a, t, rid: {"record": {"fields": rows[rid]}}
@@ -256,6 +273,7 @@ def test_resume(flow, channel, lost):
 @pytest.mark.parametrize("field", ["渠道", "上架测试_运营"])
 def test_validation_before_write(flow, field):
     run, rows, client, gateway, tasks = flow
+    rows["recA"]["店长"] = []
     rows["recB"][field] = []
     with pytest.raises(ValueError):
         run()
@@ -329,3 +347,117 @@ def test_retry_after_account_correction(flow):
     assert run()["total"] == 2
     assert tasks[0]["account_name"] == "运营"
     client.batch_create_records.assert_called_once()
+
+
+def _read_error(status, code):
+    # 模拟 requests 在解析飞书业务码之前抛出的 HTTP 异常，原始 URL 不应进入重试日志。
+    from requests import HTTPError as ReadError
+    response = Mock(status_code=status)
+    response.json.return_value = {"code": code, "msg": "secret"}
+    return ReadError("https://example.com/secret", response=response)
+
+
+@pytest.mark.parametrize("error", [_read_error(400, 1254043), _read_error(400, None),
+                                   _read_error(429, 999), _read_error(503, None),
+                                   TimeoutError(), split.FeishuApiError("busy", code=1254290)])
+def test_retry_only_detail_read(flow, monkeypatch, error):
+    run, rows, client, gateway, tasks = flow
+    delays = []
+    monkeypatch.setattr("time.sleep", delays.append)
+    read = client.get_record.side_effect
+    failures = [error] * 3
+
+    def flaky(base, table, rid):
+        if rid == "recDetail1" and failures:
+            raise failures.pop()
+        return read(base, table, rid)
+
+    client.get_record.side_effect = flaky
+    assert run()["ok"] and rows["recT"]["状态"] == "已创建"
+    assert delays == [2, 5, 10]
+    assert len(tasks) == 2 and client.batch_create_records.call_count == 1
+
+
+def test_exhausted_read_resumes_without_duplicate(flow, monkeypatch):
+    run, rows, client, gateway, tasks = flow
+    read = client.get_record.side_effect
+    delays = []
+    monkeypatch.setattr("time.sleep", delays.append)
+
+    def unavailable(base, table, rid):
+        if rid == "recDetail1":
+            raise _read_error(400, 1254043)
+        return read(base, table, rid)
+
+    client.get_record.side_effect = unavailable
+    with pytest.raises(RuntimeError, match="recDetail1.*1254043") as err:
+        run()
+    assert "secret" not in str(err.value)
+    assert delays == [2, 5, 10] and len(tasks) == 1 and rows["recT"]["状态"] == "创建中"
+    client.get_record.side_effect = read
+    assert run()["ok"] and len(tasks) == 2 and client.batch_create_records.call_count == 1
+
+
+@pytest.mark.parametrize("status,code", [(400, 1254001), (403, 1254043), (401, None)])
+def test_permanent_read_error_stops_immediately(status, code):
+    client = Mock()
+    client.get_record.side_effect = _read_error(status, code)
+    with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+        split._fields(client, "base", split._DETAIL, "recD")
+    assert client.get_record.call_count == 1
+
+
+@pytest.mark.parametrize("field,value,reason", [
+    ("渠道", ["recOther"], "渠道不符"),
+    ("上架测试_运营", [{"id": "other"}], "无权限"),
+])
+def test_filter_shops_before_insert(flow, field, value, reason):
+    """跨渠道任职或同渠道无权限时，只给合格店铺建明细，重复触发不补发。"""
+    run, rows, client, gateway, tasks = flow
+    rows["recB"][field] = value
+    result = run()
+    assert result["total"] == 1
+    assert result["skipped_shops"] == [{"shop": "乙", "reason": reason}]
+    assert rows["recT"]["状态"] == "已创建"
+    assert reason in rows["recT"]["异常说明"]
+    assert rows["recDetail0"]["销售店铺"] == ["recA"]
+    assert run()["skipped"]
+    assert len(tasks) == client.batch_create_records.call_count == 1
+
+
+def test_only_operator_matches(flow):
+    run, rows, client, gateway, tasks = flow
+    rows["recA"]["渠道"] = ["recOther"]
+    rows["recA"]["店铺名称"] = "乙"
+    assert run()["total"] == 1
+    assert rows["recDetail0"]["销售店铺"] == ["recB"]
+
+
+def test_ready_check_never_mixes_partial_product_config(tmp_path, monkeypatch):
+    """旧表可用时也不能拼接新商品配置。裂变专用表优先，检查过程不污染常驻进程。"""
+    import os  # 比较检查前后的环境，确认文件值没有被写入进程。
+    from taskhub_sdk import split_env
+    from domains.product.settings import _FIELDS
+
+    monkeypatch.setenv("TASKHUB_RUNTIME_ROOT", str(tmp_path))
+    for field in _FIELDS:
+        monkeypatch.delenv("PRODUCT_FEISHU_" + field, raising=False)
+    monkeypatch.delenv("FEISHU_LINK_APP_TOKEN", raising=False)
+    for key in ("MYSQL_COLLECTION_DATABASE", "MYSQL_HOST", "MYSQL_USER", "FEISHU_APP_ID",
+                "FEISHU_APP_SECRET", "TASKHUB_TOKEN", "DOUDIAN_FEISHU_APP_TOKEN"):
+        monkeypatch.setenv(key, "test-only")
+    assert split_env._split_ready()
+    folder = tmp_path / "config/product"
+    folder.mkdir(parents=True)
+    (folder / ".env").write_text("PRODUCT_FEISHU_SPEC_TABLE=example", "utf8")
+    assert split_env._split_ready()
+    monkeypatch.setenv("PRODUCT_FEISHU_SPEC_TABLE", "partial")
+    assert not split_env._split_ready()
+    folder = tmp_path / "config/feishu"
+    folder.mkdir()
+    (folder / ".env").write_text("FEISHU_LINK_APP_TOKEN=test-only", "utf8")
+    assert not split_env._split_ready()
+    monkeypatch.setenv("FEISHU_LINK_APP_TOKEN", "own")
+    before = dict(os.environ)
+    assert split_env._split_ready()
+    assert dict(os.environ) == before

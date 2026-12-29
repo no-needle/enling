@@ -1,0 +1,73 @@
+{
+  "collectors": {
+    "kwaixiaodian_video_collect": {
+      "name": "快手合作视频采集",
+      "env": "kwaixiaodian",
+      "limit": 3,
+      "page_job": "kwaixiaodian_video_page",
+      "channels": [
+        "快手",
+        "快手小店"
+      ],
+      "browser": true,
+      "children": {
+        "sync_video": "feishu_kwai_video_sync",
+        "check_delivery": "feishu_kwai_delivery_check"
+      }
+    }
+  },
+  "consumers": {
+    "feishu_kwai_video_sync": {
+      "name": "快手合作视频同步飞书",
+      "env": "config/feishu_kwai",
+      "limit": 2
+    },
+    "feishu_kwai_delivery_check": {
+      "name": "快手发样交付核验",
+      "env": "config/feishu_kwai",
+      "limit": 1
+    }
+  },
+  "jobs": {
+    "pdd_crawler": {
+      "name": "拼多多利润采集",
+      "limit": 1,
+      "env": "pdd",
+      "browser": true
+    },
+    "pdd_daily_unit": {
+      "name": "拼多多每日采集单元",
+      "limit": 3,
+      "env": "pdd",
+      "browser": true,
+      "routing": "item_shop",
+      "on_success": {
+        "job": "pdd_daily_feishu_sync",
+        "mapping": "snapshot",
+        "data_types": [
+          "stable_cost_detail",
+          "whole_shop_summary",
+          "whole_shop_detail",
+          "product_summary"
+        ]
+      }
+    },
+    "pdd_daily_plan": {
+      "name": "拼多多每日采集计划",
+      "limit": 1,
+      "env": "pdd",
+      "fanout": {
+        "job": "pdd_daily_unit",
+        "field": "items"
+      },
+      "browser": false
+    },
+    "pdd_daily_feishu_sync": {
+      "name": "拼多多每日飞书同步",
+      "limit": 3,
+      "env": "pdd",
+      "browser": false,
+      "shop_credentials": false
+    }
+  }
+}

@@ -3,8 +3,8 @@
 # struct.pack 生成带指定尺寸的 PNG 文件头，用于测试仓库已有的头部解析器。
 from struct import pack
 
-from doudian.publish.feishu.product import validate_main_image_aspects
-from doudian.publish.pipeline import _detail_image_paths, _spec_image_size_errors
+from applications.doudian_publish.src.feishu_product import validate_main_image_aspects
+from applications.doudian_publish.src.pipeline import _detail_image_paths, _spec_image_size_errors
 from doudian.publish.product import build_publish_model
 
 
@@ -61,7 +61,7 @@ def test_spec_images_bind_to_spec_values_not_sku_pic():
     assert "img_url" not in values[1]
     assert value_ids[0] == values[0]["id"]
     assert spec_detail[1]["is_default"] is True
-    from doudian.publish.pipeline import _build_publish_sku_rows
+    from applications.doudian_publish.src.pipeline import _build_publish_sku_rows
 
     skus = [
         {"name": "一盒", "price": 1, "stock": 1},

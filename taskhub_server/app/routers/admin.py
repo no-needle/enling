@@ -1,42 +1,45 @@
 # -*- coding: utf-8 -*-
-"""管理端 API，提供列表、任务管理和渠道队列导入。"""
+"""管理端 API，提供列表、任务管理和设备调度。"""
 
 from __future__ import annotations
 
 # json 序列化调度参数；os 读取部署环境变量；pathlib 定位本地开发配置。
 import json
 import os
-from pathlib import Path
+import re  # 草稿编号只允许 UUID 格式，不能把请求参数当成任意文件名。
+import time  # 按生成时的毫秒时间核对半小时有效期。
+import uuid  # 服务端分配不可预测的草稿编号，归属仍按登录用户校验。
+import jwt  # PyJWT 用独立受众和类型区分助手委托与后台登录。
+from ..security import jwt_secret
+from .. import iam
+from .._agent_approval import _snapshot, _reserve, _failed_before_publish
 # urllib.parse：检查 MeshCentral 入口的 HTTPS 地址。
 from urllib.parse import urlsplit
 
 # python-dotenv 读取本地配置，避免把旧队列凭据混入网关自身的环境变量。
-from dotenv import dotenv_values
 
 # FastAPI 提供路由、权限依赖与 HTTP 错误响应。
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
-from common.taskhub import TaskHubClient, TaskHubError
 
 from ..auth import _is_super_admin, require_admin, require_any_perm, require_perm
-from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_IMPORTED, STATUS_PAUSED, STATUS_QUEUED, STATUS_RUNNING, STATUS_SCHEDULED
-from ..events import get_event_hub, publish_task_event
+from ..db import FEISHU_PREP_JOB, STATUS_FAIL, STATUS_OK, STATUS_PAUSED, STATUS_QUEUED, STATUS_RUNNING, STATUS_SCHEDULED
+from ..events import publish_task_event
 from ..mesh_desktop import desktop_url
-from apps.feishu.prepare_product import JOB_NAME as PREPARE_PRODUCT_JOB
+from taskhub_contracts import PREPARE_PRODUCT_JOB, _SPLIT_JOB
+from taskhub_contracts.forms import _form_catalog
+from taskhub_contracts.publishing import PUBLISH_FLOWS, PRODUCT_STEPS, QUERY_JOB
 
 from ..store import create_feishu_preparation
 from ..models import (
     WorkflowPlan,
     AdminBatchDispatch,
-    AdminCopyLegacyProduct,
     AdminCreateAccount,
     AdminCreateApp,
     AdminCreateDevice,
     AdminCreateDispatch,
-    AdminCreateProduct,
     AdminCreateChannel,
     AdminCreateShop,
-    AdminImportProduct,
     AdminUpdateAccount,
     AdminUpdateApp,
     AdminUpdateDevice,
@@ -123,8 +126,6 @@ def admin_stats(request: Request, response: Response, principal: dict = Depends(
         result = store.stats(db.conn)
         result["hourly"] = _hourly_results(db.conn)
         _overview_load(db.conn, result, principal)
-    # 本地计数不能当作旧网关总数，也不应在每次任务推送时请求远端渠道列表。
-    result["channel_source"] = "legacy" if _legacy_product_url() else "local"
     response.headers["Cache-Control"] = "no-store"
     return result
 
@@ -136,6 +137,10 @@ async def admin_server_memory(request: Request, response: Response):
     return server_memory.snapshot(request.app)
 
 
+# 启动时验证并缓存公开字段，列表查询不在数据库锁内反复读取工作流文件。
+_FORM_CATALOG = _form_catalog(settings_api._CHANNELS, settings_api._LIVE_DOWNGRADE)
+
+
 @router.get("/apps", dependencies=[Depends(require_perm("app:read"))])
 def admin_list_apps(
     request: Request,
@@ -145,7 +150,8 @@ def admin_list_apps(
     db = _db(request)
     with db.lock:
         return {"items": [settings_api._app_mode(db.conn, row)
-                          for row in store.list_apps(db.conn, enabled_only=bool(enabled_only))]}
+                          for row in store.list_apps(db.conn, enabled_only=bool(enabled_only))],
+                "form_catalog": _FORM_CATALOG}
 
 
 def _check_app_capacity_storage(db, value: int | None) -> None:
@@ -344,7 +350,7 @@ def admin_delete_device(request: Request, device_id: str):
 
 def _channel_directory(conn):
     """合并内置渠道、独立登记的渠道和旧店铺，目录只返回名称及平台，不读取账号。"""
-    platforms = {name: target[1] for name, target in LEGACY_CHANNEL_JOBS.items()}
+    platforms = {name: target[1] for name, target in CHANNEL_JOBS.items()}
     platforms["快手"] = "kwaixiaodian"
     saved = settings.get_setting(conn, "shop_channels") or {}
     for name, platform in saved.items():
@@ -360,11 +366,11 @@ def _channel_directory(conn):
     return platforms
 
 
-@router.get("/channels", dependencies=[Depends(require_any_perm("shop:read", "product:read", "shop:write"))])
+@router.get("/channels", dependencies=[Depends(require_any_perm("shop:read", "shop:write"))])
 def admin_list_channels(request: Request):
     db = _db(request)
     with db.lock:
-        return {"items": [{"name": name, "platform": platform, "publish_job": LEGACY_CHANNEL_JOBS.get(name, ("",))[0]}
+        return {"items": [{"name": name, "platform": platform, "publish_job": CHANNEL_JOBS.get(name, ("",))[0]}
                           for name, platform in _channel_directory(db.conn).items()]}
 
 
@@ -466,6 +472,7 @@ def admin_create_account(
                 phone=body.phone,
                 login_id=body.login_id,
                 password=body.password,
+                use_fnyunhao=body.use_fnyunhao,
                 login_device_ids=body.login_device_ids,
                 note=body.note,
                 enabled=body.enabled,
@@ -493,6 +500,8 @@ def admin_update_account(
                 phone=body.phone,
                 login_id=body.login_id,
                 password=body.password,
+                reset_sms_provider="use_fnyunhao" in body.model_fields_set and body.use_fnyunhao is None,
+                use_fnyunhao=body.use_fnyunhao,
                 login_device_ids=body.login_device_ids,
                 note=body.note,
                 enabled=body.enabled,
@@ -518,523 +527,15 @@ def admin_delete_account(request: Request, account_id: int):
         db.conn.commit()
     return {"ok": True, "id": account_id}
 
-def _legacy_product_url():
-    """总览和渠道列表按相同规则识别来源，环境变量显式留空时使用本地队列。"""
-    if "TASKHUB_LEGACY_BASE_URL" in os.environ:
-        return os.environ["TASKHUB_LEGACY_BASE_URL"].strip()
-    config = dotenv_values(Path(__file__).resolve().parents[3] / ".env")
-    return (config.get("TASKHUB_LEGACY_BASE_URL") or "").strip()
-
-
-def _legacy_product_client():
-    """读取旧网关专用配置，凭据只用于服务端查询。"""
-    legacy_url = _legacy_product_url()
-    if not legacy_url:
-        return None
-    config = dotenv_values(Path(__file__).resolve().parents[3] / ".env")
-    token = os.getenv("TASKHUB_LEGACY_TOKEN", config.get("TASKHUB_LEGACY_TOKEN") or "").strip()
-    if not token:
-        raise HTTPException(503, "未配置旧队列网关口令，请设置 TASKHUB_LEGACY_TOKEN；Docker 部署也可沿用 GATEWAY_TOKEN")
-    try:
-        return TaskHubClient(base_url=legacy_url, token=token, default_timeout=10)
-    except TaskHubError as exc:
-        raise HTTPException(502, "旧队列网关配置无效") from exc
-
-
-def _list_legacy_products(legacy, channel, shop, status, limit):
-    """复用只读查询，空筛选由客户端省略。"""
-    try:
-        return legacy.list_statuses(channel or "", shop or "", status=status, limit=limit)
-    except (TaskHubError, ValueError) as exc:
-        raise HTTPException(502, "旧队列查询失败，请检查网关连通性和口令") from exc
-
-
-# 旧渠道队列的 channel（中文渠道名）→ 新网关的应用名 + 准备平台。
-#
-# 旧网关的队列是「渠道 + 店铺 + 链接」混排，新网关按渠道拆成独立应用，
-# 所以复制时必须先按渠道找到对应的上架应用，再走「飞书准备 → 上架」两段。
-# 表里没有的渠道不静默丢弃，统一计入返回体的 ``unsupported``。
-LEGACY_CHANNEL_JOBS: dict[str, tuple[str, str]] = {
-    "抖音": ("doudian_publish", "doudian"),
-    "拼多多": ("pdd_publish", "pdd"),
-    "天猫": ("tmall_publish", "tmall"),
-}
-
-# 允许勾选「飞书上架数据准备」的下游上架应用 → prepare platform。
-PREPARE_FEISHU_JOBS: dict[str, str] = {
-    "doudian_publish": "doudian",
-    "pdd_publish": "pdd",
-    "tmall_publish": "tmall",
-}
-
+CHANNEL_JOBS = {rule["channel"]: (job, rule["platform"]) for job, rule in PUBLISH_FLOWS.items()}
 
 def _channel_publish_target(channel: str) -> tuple[str, str] | None:
-    """渠道中文名 → (上架 job, prepare platform)；未登记返回 None。"""
-    return LEGACY_CHANNEL_JOBS.get(str(channel or "").strip())
+    """店铺渠道仍用于选择下游上架应用，匹配前统一去除空白。"""
+    return CHANNEL_JOBS.get(str(channel or "").strip())
 
 
-def _merge_publish_payload(
-    app: dict,
-    *,
-    shop: str,
-    record_id: str,
-    channel: str,
-    source: dict,
-    shop_info: dict | None = None,
-    account_name: str | None = None,
-    business: dict | None = None,
-    legacy_source_id: str | None = None,
-) -> dict:
-    """下游上架 payload：应用默认参数 + 渠道引用字段（对齐管理端「飞书准备」创建）。
-
-    去掉默认里的空 ``task_params`` 模板，避免盖住准备节点产出的 ``task_param``。
-    """
-    payload = dict(app.get("default_payload") or {})
-    payload.pop("task_params", None)
-    payload.pop("task_param", None)
-    payload.update(
-        {
-            "mode": "once",
-            "shop": shop,
-            "record_id": record_id,
-            "channel_task": source,
-            "shop_info": shop_info or {
-                "name": shop,
-                "channel": channel,
-            },
-            "account_name": account_name or None,
-        }
-    )
-    if legacy_source_id:
-        payload["legacy_source_id"] = legacy_source_id
-        payload["source_task_id"] = legacy_source_id
-    if channel == "拼多多":
-        # 渠道任务的账号来自对应店铺，本机再将它解析为已有 Session 别名。
-        payload.pop("session_account", None)
-        payload.pop("session_path", None)
-        payload["account"] = account_name or None
-    if isinstance(business, dict) and business:
-        # 旧队列偶发自带业务对象；完整参数仍以飞书准备结果为准。
-        payload["task_param"] = business
-    return payload
-
-
-def _create_prepare_then_publish(
-    conn,
-    *,
-    app: dict,
-    platform: str,
-    payload: dict,
-    shop_key: str = "",
-    account_name: str = "",
-    priority: int = 0,
-):
-    """创建 ``feishu_prepare_product``，并把上架应用挂进 ``_downstream_config``。
-
-    抖音 / 拼多多 / 天猫共用：准备成功后 ack 再建下游上架任务。
-    """
-    return create_feishu_preparation(
-        conn,
-        platform=platform,
-        job=app["job_name"],
-        payload=payload,
-        env_packages=list(app.get("env_packages") or [platform]),
-        shop_key=shop_key or "",
-        account_name=account_name or "",
-        # 渠道复制和导入都没有手选设备。仅传账号，让准备和上架各自在领取时读取绑定。
-        assign_device=False,
-        priority=priority,
-    )
-
-
-@router.get("/product-tasks", dependencies=[Depends(require_perm("product:read"))])
-def admin_list_product(
-    request: Request,
-    channel: str | None = None,
-    shop: str | None = None,
-    status: str | None = None,
-    limit: int = Query(200, ge=1, le=1000),
-):
-    legacy = _legacy_product_client()
-    if legacy:
-        items = _list_legacy_products(legacy, channel, shop, status, limit)
-        return {"items": items, "source": "legacy"}
-    db = _db(request)
-    with db.lock:
-        items = store.list_product_tasks(
-            db.conn, channel=channel, shop=shop, status=status, limit=limit,
-        )
-    return {"items": items, "source": "local"}
-
-
-@router.post(
-    "/product-tasks/copy-legacy",
-    dependencies=[Depends(require_perm("product:read")), Depends(require_perm("dispatch:write"))],
-)
-def admin_copy_legacy_product(request: Request, body: AdminCopyLegacyProduct):
-    """按渠道复制选中的旧任务：抖音 / 拼多多 / 天猫均走「飞书准备 → 下游上架」。"""
-    legacy = _legacy_product_client()
-    if not legacy:
-        raise HTTPException(503, "尚未配置旧队列网关")
-    task_ids = set(body.task_ids)
-    items = _list_legacy_products(legacy, body.channel, body.shop, body.status, 200)
-    db = _db(request)
-    copied = []
-    unsupported = 0
-    # 同一写事务内查来源并创建副本，防止重试或并发点击重复入队。
-    with db.lock, db.session() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        app_cache: dict[str, dict | None] = {}
-        registered_shops = catalog.list_shops(conn, include_account_password=True)
-        for item in items:
-            source_id = item.get("task_id")
-            if source_id not in task_ids:
-                continue
-            channel = str(item.get("channel") or "").strip()
-            target = _channel_publish_target(channel)
-            record_id = str(item.get("record_id") or "").strip()
-            shop = str(item.get("shop") or "").strip()
-            if not source_id or not channel or not shop:
-                continue
-            if not target:
-                unsupported += 1
-                # 仍落一条暂停副本，便于在任务管理里看到「渠道未支持」。
-                paused = store.create_dispatch_task(
-                    conn,
-                    job="legacy_channel_copy",
-                    payload={
-                        "shop": shop,
-                        "record_id": record_id,
-                        "legacy_source_id": source_id,
-                        "channel_task": {
-                            "task_id": source_id,
-                            "record_id": record_id,
-                            "link_no": item.get("link_no") or "",
-                            "channel": channel,
-                            "shop": shop,
-                        },
-                        "copy_note": f"渠道「{channel}」尚未配置上架应用",
-                    },
-                )
-                copied.append(store.pause_dispatch(conn, paused["task_id"]))
-                continue
-            job_name, platform = target
-            if job_name not in app_cache:
-                app_cache[job_name] = store.get_app_by_job(conn, job_name)
-            app = app_cache.get(job_name)
-            already_copied = conn.execute(
-                # 三个条件分别对应：上游上架任务本身、历史 downstream 配置、
-                # 以及现在的飞书准备任务（legacy_source_id 存在 _downstream_config 里）。
-                """SELECT 1 FROM dispatch_tasks
-                   WHERE json_extract(payload_json, '$.legacy_source_id') = ?
-                      OR (job = ? AND json_extract(payload_json, '$.downstream.payload.legacy_source_id') = ?)
-                      OR (job = ? AND json_extract(payload_json, '$._downstream_config.task.payload.legacy_source_id') = ?)
-                   LIMIT 1""",
-                (source_id, FEISHU_PREP_JOB, source_id, PREPARE_PRODUCT_JOB, source_id),
-            ).fetchone()
-            if already_copied:
-                continue
-            source = {
-                "task_id": source_id,
-                "record_id": record_id,
-                "link_no": item.get("link_no") or "",
-                "channel": channel,
-                "shop": shop,
-            }
-            registered = store._match_channel_shop(registered_shops, shop, channel)
-            accounts = registered["accounts"] if registered else []
-            enabled_accounts = [
-                account for account in accounts if account["enabled"]
-            ]
-            # 仅固定唯一启用的账号，账号的登录设备可能在排队期间更换。
-            account = (
-                enabled_accounts[0]
-                if registered
-                and registered["enabled"]
-                and len(enabled_accounts) == 1
-                else None
-            )
-            account_name = account["account_name"] if account else ""
-            shop_info = {
-                "shop_key": registered["shop_key"] if registered else None,
-                "name": shop,
-                "channel": channel,
-                "platform": registered["platform"] if registered else platform,
-                "accounts": [
-                    {
-                        key: acc[key]
-                        for key in (
-                            "account_name",
-                            "login_id",
-                            "phone",
-                            "password",
-                            "enabled",
-                            "login_device_ids",
-                        )
-                        if key in acc
-                    }
-                    for acc in accounts
-                ],
-            }
-            business = next(
-                (
-                    item[key]
-                    for key in ("task_param", "task_params", "payload")
-                    if isinstance(item.get(key), dict)
-                ),
-                None,
-            )
-            # 副本必须有关联账号，避免准备成功后才在 Worker 登录时报错。
-            missing_login_account = platform in {"doudian", "tmall", "pdd"} and not (
-                registered and registered["enabled"] and enabled_accounts
-            )
-            runnable = bool(app and app.get("enabled") and record_id and not missing_login_account)
-            if runnable:
-                payload = _merge_publish_payload(
-                    app,
-                    shop=shop,
-                    record_id=record_id,
-                    channel=channel,
-                    source=source,
-                    shop_info=shop_info,
-                    account_name=account_name or None,
-                    business=business,
-                    legacy_source_id=source_id,
-                )
-                task = _create_prepare_then_publish(
-                    conn,
-                    app=app,
-                    platform=platform,
-                    payload=payload,
-                    shop_key=(
-                        registered["shop_key"]
-                        if registered and registered["enabled"]
-                        else ""
-                    ),
-                    account_name=account_name,
-                )
-            else:
-                payload = {
-                    "mode": "once",
-                    "shop": shop,
-                    "record_id": record_id,
-                    "legacy_source_id": source_id,
-                    "channel_task": source,
-                    "shop_info": shop_info,
-                    "account_name": account_name or None,
-                    "copy_note": (
-                        f"请先在「应用」中启用 {job_name or channel}"
-                        if not app or not app.get("enabled")
-                        else "缺少飞书记录 ID" if not record_id
-                        else f"未找到与「{shop}」匹配的已启用{channel}店铺及登录账号，请核对店铺名称后重新复制"
-                    ),
-                }
-                if isinstance(business, dict) and business:
-                    payload["task_param"] = business
-                task = store.create_dispatch_task(
-                    conn,
-                    job="legacy_channel_copy",
-                    payload=payload,
-                )
-                task = store.pause_dispatch(conn, task["task_id"])
-            copied.append(task)
-    for task in copied:
-        publish_task_event(kind="task_created", task=task)
-    return {
-        "imported": len(copied),
-        "skipped": max(0, len(task_ids) - len(copied)),
-        "unsupported": unsupported,
-    }
-
-
-@router.post("/product-tasks", dependencies=[Depends(require_perm("product:write"))])
-def admin_create_product(request: Request, body: AdminCreateProduct):
-    db = _db(request)
-    with db.lock:
-        row = store.create_product_task(
-            db.conn,
-            channel=body.channel,
-            shop=body.shop,
-            link_no=body.link_no,
-            record_id=body.record_id,
-            extra=body.extra,
-        )
-        db.conn.commit()
-    if row.get("status") == STATUS_QUEUED:
-        get_event_hub().publish({"type": "queue_changed"})
-    return row
-
-
-@router.post(
-    "/product-tasks/import",
-    dependencies=[Depends(require_perm("product:write")), Depends(require_perm("dispatch:write"))],
-)
-def admin_import_product(request: Request, body: AdminImportProduct):
-    """导入本地商品队列：按渠道走「飞书准备 → 下游上架」（抖音 / 拼多多 / 天猫）。"""
-    channel, shop = body.channel.strip(), body.shop.strip()
-    task_ids = list(dict.fromkeys(body.task_ids or []))
-    if task_ids and (channel or shop):
-        raise HTTPException(400, "请按任务选择或按渠道和店铺导入")
-    if not task_ids and (not channel or not shop):
-        raise HTTPException(400, "请填写渠道和店铺")
-    db = _db(request)
-    imported = []
-    skipped = 0
-    unsupported = 0
-    # 新连接隔离请求事务；先取得 SQLite 写锁，再读来源，避免重复点击导入同一批。
-    with db.lock, db.session() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        app_cache: dict[str, dict | None] = {}
-        registered_shops = catalog.list_shops(conn, include_account_password=True)
-        if task_ids:
-            # SQLite 占位符按选择数生成，任务 ID 始终作为绑定参数传入。
-            placeholders = ", ".join("?" for _ in task_ids)
-            items = conn.execute(
-                f"""SELECT task_id, record_id, link_no, channel, shop FROM product_tasks
-                    WHERE task_id IN ({placeholders}) AND status IN (?, ?) ORDER BY id""",
-                (*task_ids, STATUS_QUEUED, STATUS_FAIL),
-            ).fetchall()
-            skipped = len(task_ids) - len(items)
-        else:
-            items = conn.execute(
-                """SELECT task_id, record_id, link_no, channel, shop FROM product_tasks
-                   WHERE channel = ? AND shop = ? AND status = ? ORDER BY id""",
-                (channel, shop, STATUS_QUEUED),
-            ).fetchall()
-        for item in items:
-            record_id = (item["record_id"] or "").strip()
-            item_channel = str(item["channel"] or "").strip()
-            item_shop = str(item["shop"] or "").strip()
-            if not record_id:
-                skipped += 1
-                continue
-            target = _channel_publish_target(item_channel)
-            if not target:
-                unsupported += 1
-                skipped += 1
-                continue
-            job_name, platform = target
-            if job_name not in app_cache:
-                app_cache[job_name] = store.get_app_by_job(conn, job_name)
-            app = app_cache.get(job_name)
-            if not app or not app.get("enabled"):
-                raise HTTPException(
-                    400,
-                    f"请先在「应用」中添加并启用 {job_name}（渠道：{item_channel}）",
-                )
-            source = {
-                "task_id": item["task_id"],
-                "record_id": record_id,
-                "link_no": item["link_no"] or "",
-                "channel": item_channel,
-                "shop": item_shop,
-            }
-            registered = store._match_channel_shop(registered_shops, item_shop, item_channel)
-            accounts = registered["accounts"] if registered else []
-            enabled_accounts = [
-                account for account in accounts if account["enabled"]
-            ]
-            if platform == "pdd" and not (registered and registered["enabled"] and enabled_accounts):
-                # 保留原队列记录，待补齐账号再导入。
-                skipped += 1
-                continue
-            account = (
-                enabled_accounts[0]
-                if registered
-                and registered["enabled"]
-                and len(enabled_accounts) == 1
-                else None
-            )
-            account_name = account["account_name"] if account else ""
-            shop_info = {
-                "shop_key": registered["shop_key"] if registered else None,
-                "name": item_shop,
-                "channel": item_channel,
-                "platform": registered["platform"] if registered else platform,
-                "accounts": [
-                    {
-                        key: acc[key]
-                        for key in (
-                            "account_name",
-                            "login_id",
-                            "phone",
-                            "password",
-                            "enabled",
-                            "login_device_ids",
-                        )
-                        if key in acc
-                    }
-                    for acc in accounts
-                ],
-            }
-            payload = _merge_publish_payload(
-                app,
-                shop=item_shop,
-                record_id=record_id,
-                channel=item_channel,
-                source=source,
-                shop_info=shop_info,
-                account_name=account_name or None,
-                legacy_source_id=item["task_id"],
-            )
-            task = _create_prepare_then_publish(
-                conn,
-                app=app,
-                platform=platform,
-                payload=payload,
-                shop_key=(
-                    registered["shop_key"]
-                    if registered and registered["enabled"]
-                    else ""
-                ),
-                account_name=account_name,
-            )
-            # 在同一事务标记来源，创建失败时两边一并回滚。
-            conn.execute(
-                """UPDATE product_tasks SET status = ?, note = ?, updated_at = ?
-                   WHERE task_id = ?""",
-                (STATUS_IMPORTED, task["task_id"], task["updated_at"], item["task_id"]),
-            )
-            imported.append(task)
-    for task in imported:
-        publish_task_event(kind="task_created", task=task)
-    return {
-        "imported": len(imported),
-        "skipped": skipped,
-        "unsupported": unsupported,
-    }
-
-
-@router.post(
-    "/product-tasks/{task_id}/cancel",
-    dependencies=[Depends(require_perm("product:write"))],
-)
-def admin_cancel_product(request: Request, task_id: str):
-    db = _db(request)
-    with db.lock:
-        _guard_update_running_tasks(db.conn, [task_id])
-        row = store.cancel_product(db.conn, task_id)
-        db.conn.commit()
-    if not row:
-        raise HTTPException(404, "task not found")
-    return row
-
-
-@router.post(
-    "/product-tasks/{task_id}/requeue",
-    dependencies=[Depends(require_perm("product:write"))],
-)
-def admin_requeue_product(request: Request, task_id: str):
-    db = _db(request)
-    with db.lock:
-        _guard_update_running_tasks(db.conn, [task_id])
-        row = store.requeue_product_by_id(db.conn, task_id)
-        db.conn.commit()
-    if not row:
-        raise HTTPException(404, "task not found")
-    if row.get("status") == STATUS_QUEUED:
-        get_event_hub().publish({"type": "queue_changed"})
-    return row
+# 允许勾选「飞书上架数据准备」的下游上架应用 → prepare platform。
+PREPARE_FEISHU_JOBS = {job: flow["platform"] for job, flow in PUBLISH_FLOWS.items()}
 
 
 @router.get("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:read"))])
@@ -1159,16 +660,17 @@ def _reuse_link_split(conn, payload):
     # 防止更早的失败记录覆盖后续成功。定时计划、组合任务和人工取消的任务不自动重启。
     previous = conn.execute(f"""
         SELECT task_id,status,error FROM dispatch_tasks
-        WHERE job='feishu_link_split' AND schedule_type='immediate' AND {key}=?
+        WHERE job=? AND schedule_type='immediate' AND {key}=?
           AND json_extract(payload_json, '$._downstream_config') IS NULL
           AND json_extract(payload_json, '$.upstream_task_id') IS NULL
         ORDER BY CASE WHEN status=? THEN 0 WHEN status IN (?, '等待重试') THEN 1 ELSE 2 END, id DESC
         LIMIT 1
-    """, (rid, STATUS_RUNNING, STATUS_QUEUED)).fetchone()
+    """, (_SPLIT_JOB, rid, STATUS_RUNNING, STATUS_QUEUED)).fetchone()
     if not previous:
         return None
     tid = previous["task_id"]
-    if previous["status"] in (STATUS_RUNNING, STATUS_QUEUED, "等待重试"):
+    # 飞书可能在已成功后再次投递同一模板，直接返回原任务，避免空跑并覆盖执行历史。
+    if previous["status"] in (STATUS_RUNNING, STATUS_QUEUED, "等待重试", STATUS_OK):
         return dict(store.get_dispatch_by_id(conn, tid), deduplicated=True)
     if previous["status"] == STATUS_FAIL and previous["error"] not in ("cancelled", "cancel_requested"):
         row = store.requeue_dispatch_by_id(conn, tid)
@@ -1235,6 +737,392 @@ def _create_workflow(request: Request, body: WorkflowPlan):
     return {"workflow_id": wid, "task_ids": [r["task_id"] for r in rows]}
 
 
+_AI_TTL = 1800000
+# 助手使用独立受众令牌。此路由只挂载只读查询和草稿保存，不继承管理端的开发模式旁路。
+agent_tools = APIRouter(prefix="/api/agent/v1")
+_AI_RESOURCES = {
+    "apps": ("app:read", ("job_name", "display_name", "enabled")),
+    "shops": ("shop:read", ("name", "channel", "enabled")),
+    "devices": ("device:read", ("display_name", "enabled", "active_count")),
+    "dispatch-tasks": ("dispatch:read", ("task_id", "job", "status", "created_at", "matched_records", "downstream_task_id", "guidance")),
+}
+
+
+def _agent_secret():
+    # 委托凭据不能使用仓库内公开的开发签名密钥。
+    if not os.getenv("TASKHUB_JWT_SECRET", "").strip() or jwt_secret() == "taskhub-dev-jwt-secret-change-me":
+        raise HTTPException(503, "请先配置独立的 TASKHUB_JWT_SECRET")
+    return jwt_secret()
+
+
+def _agent_user(request: Request, response: Response):
+    """每次检查账号启用状态和当前权限，委托不缓存角色。"""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        token = request.headers.get("authorization", "").removeprefix("Bearer ")
+        claims = jwt.decode(token, _agent_secret(), algorithms=["HS256"], audience="enling-agent",
+                            options={"require": ["exp", "sub"]})
+        if claims.get("typ") != "agent":
+            raise ValueError
+        uid = int(claims["sub"])
+    except (jwt.InvalidTokenError, ValueError, TypeError):
+        raise HTTPException(401, "请重新连接助手")
+    db = _db(request)
+    with db.lock:
+        session = settings.get_setting(db.conn, f"agent.session.{uid}") or {}
+        if not claims.get("jti") or session.get("jti") != claims["jti"]:
+            raise HTTPException(401, "委托已撤销或已被新委托替代")
+        account = iam.get_user_by_id(db.conn, uid)
+        if not account or not account.get("enabled"):
+            raise HTTPException(403, "账号不可用")
+        perms = iam.user_permissions(db.conn, uid)
+    return dict(user_id=uid, auth_type="agent", permissions=perms, jti=claims["jti"])
+
+
+@agent_tools.post("/disconnect")
+def _disconnect(request: Request, user=Depends(_agent_user)):
+    """仅撤销当前委托，防止失效连接误撤销刚签发的新委托。"""
+    db = _db(request)
+    key = f"agent.session.{user['user_id']}"
+    with db.lock, db.session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if (settings.get_setting(conn, key) or {}).get("jti") == user["jti"]:
+            settings.set_setting(conn, key, {})
+    return {"revoked": True}
+
+
+@agent_tools.get("/identity")
+def _agent_identity(user=Depends(_agent_user)):
+    """启动器和续期流程使用网关验证的账号编号，不能从未验证的 JWT 推断工作区。"""
+    return {"user_id": user["user_id"]}
+
+
+@agent_tools.get("/query/{resource}")
+def _agent_query(request: Request, resource: str, offset: int = Query(0, ge=0),
+                 task_id: str = "", user=Depends(_agent_user)):
+    if resource not in _AI_RESOURCES:
+        raise HTTPException(404, "未知资源")
+    perm, fields = _AI_RESOURCES[resource]
+    if perm not in user["permissions"] and not _is_super_admin(user):
+        raise HTTPException(403, "无读取权限")
+    if resource == "dispatch-tasks":
+        db = _db(request)
+        with db.lock:
+            if task_id:
+                row = store.get_dispatch_by_id(db.conn, task_id)
+                if not row:
+                    raise HTTPException(404, "任务不存在")
+                # 只从同一轮成功回执中提取计数，不能把任务列表数量当成商品条数。
+                if row["job"] == QUERY_JOB and row["status"] == STATUS_OK and row.get("output_run_id"):
+                    run = db.conn.execute("SELECT output_json FROM dispatch_log_runs WHERE task_id=? AND id=?",
+                                          (task_id, row["output_run_id"])).fetchone()
+                    count = json.loads(run["output_json"]).get("查询条数") if run and run["output_json"] else None
+                    if type(count) is int and count >= 0:
+                        row["matched_records"] = count
+                if row["status"] == STATUS_FAIL:
+                    # 仅返回预定义诊断，不透传服务端日志中的凭据或商品明细。
+                    detail = str(row.get("error") or "")
+                    row["guidance"] = next((hint for word, hint in (
+                        ("审批", "请核对商品与审批快照，重新预检"),
+                        ("商品", "检查原记录、店铺、商品状态及规格是否变化"),
+                        ("设备", "检查设备在线状态和插件版本"),
+                        ("验证", "需要人工验证，勿自动重发"),
+                        ("登录", "请由授权人员检查登录状态"),
+                    ) if word in detail), "请在任务详情核对失败原因及平台回执，勿自动重发")
+                child = (row.get("payload") or {}).get("downstream_task_id")
+                if isinstance(child, str):
+                    row["downstream_task_id"] = child
+                rows, total = [row], 1
+            else:
+                rows, total = store.list_dispatch_tasks(db.conn, offset=offset, limit=30)
+    else:
+        if resource == "devices":
+            rows = admin_list_devices(request, False, user)["items"]
+        elif resource == "shops":
+            rows = admin_list_shops(request, False)["items"]
+        else:
+            rows = admin_list_apps(request, False)["items"]
+        total, rows = len(rows), rows[offset:offset+30]
+    if resource == "apps":
+        # 近期插件回执能够证明该版本已安装；缺少回执时不推断内置 Worker 的可用性。
+        from .plugins import ready
+        versions = {}
+        for item in ready():
+            versions.setdefault(item["id"], set()).add(item["version"])
+        fields = (*fields, "reported_versions")
+        rows = [dict(row, reported_versions=sorted(versions.get(row["job_name"], ()))) for row in rows]
+    # 整行店铺、应用和任务都可能含私密参数，网关出口先做字段投影。
+    return {"items": [{k: row.get(k) for k in fields} for row in rows], "total": total, "offset": offset}
+
+
+@agent_tools.post("/drafts")
+def _save_agent_draft(request: Request, body: dict, app_version: str = "", skill_version: str = "", user=Depends(_agent_user)):
+    """同人同内容在半小时内复用同一操作，重复调用返回原回执。"""
+    if not _is_super_admin(user) and not {"dispatch:read", "dispatch:write"} <= set(user["permissions"]):
+        raise HTTPException(403, "缺少调度读写权限")
+    job = body.get("job")
+    if job not in (QUERY_JOB, PREPARE_PRODUCT_JOB):
+        raise HTTPException(400, "此应用尚无草稿契约")
+    field = "filter" if job == QUERY_JOB else "record_id"
+    payload = body.get("payload")
+    if not isinstance(payload, dict) or set(payload) != {field} or set(body) != {"job", "payload"}:
+        raise HTTPException(400, "参数结构不匹配")
+    value = payload[field]
+    if (not isinstance(value, str) or not value.strip() or len(value) > 2000 or not value.isprintable()
+            or (field == "record_id" and len(value) > 128)
+            or (field == "record_id" and not re.fullmatch(r"rec[A-Za-z0-9]+", value))):
+        raise HTTPException(400, "参数无效")
+    encoded = json.dumps({field: value.strip()}, ensure_ascii=False)
+    # 标准 Worker 可能没有插件回执，不能因此一律禁止。存在回执时拒绝不兼容的技能版本。
+    from .plugins import ready
+    installed = ready()
+    versions = {item["version"] for item in installed if item["id"] == job}
+    if any(v and not re.fullmatch(r"[a-zA-Z0-9._+-]{1,64}", v) for v in (app_version, skill_version)):
+        raise HTTPException(400, "版本号格式无效")
+    release = {"app": app_version, "skill": skill_version, "contract": 1, "pinned": bool(versions)}
+    if job == PREPARE_PRODUCT_JOB:
+        downstream = {x["version"] for x in installed if x["id"] == "doudian_publish"}
+        if len(downstream) > 1:
+            raise HTTPException(409, "存在多个抖店上架版本，请先统一执行版本")
+        release["publish"] = next(iter(downstream), "")
+    uid = user["user_id"]
+    db = _db(request)
+    with db.lock, db.session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        now = int(time.time()*1000)
+        # 先归档过期事实，再清理未提交的原文。已确认草稿保留原回执供幂等查询。
+        conn.execute("INSERT INTO agent_events(draft_id,owner_id,event_type,created_ms) "
+                     "SELECT draft_id,owner_id,'EXPIRED',? FROM agent_drafts WHERE created<=? AND task_id IS NULL",
+                     (now, now-_AI_TTL))
+        conn.execute("DELETE FROM agent_approvals WHERE draft_id IN (SELECT draft_id FROM agent_drafts "
+                     "WHERE created<=? AND task_id IS NULL)", (now-_AI_TTL,))
+        conn.execute("DELETE FROM agent_drafts WHERE created<=? AND task_id IS NULL", (now-_AI_TTL,))
+        # 比较原文，避免 MySQL 不区分大小写的排序规则合并不同筛选值。
+        recent = conn.execute("SELECT * FROM agent_drafts WHERE owner_id=? AND created>? AND job=?",
+                              (uid, now-_AI_TTL, job)).fetchall()
+        for row in recent:
+            if row["payload_json"] == encoded:
+                if job == PREPARE_PRODUCT_JOB and row["task_id"] and _failed_before_publish(conn, row["task_id"]):
+                    # 原草稿仍可回查。明确未派发的失败流程不占用新一轮预检窗口。
+                    continue
+                return dict(draft_id=row["draft_id"], task_id=row["task_id"], deduplicated=True)
+        if versions and app_version not in versions:
+            raise HTTPException(409, "请同步匹配已安装版本的应用技能")
+        app = store.get_app_by_job(conn, job)
+        if not app or not app.get("enabled"):
+            raise HTTPException(409, "应用未启用")
+        key = str(uuid.uuid4())
+        conn.execute("INSERT INTO agent_drafts(draft_id,owner_id,created,job,payload_json) VALUES(?,?,?,?,?)",
+                     (key, uid, now, job, encoded))
+        conn.execute("INSERT INTO agent_approvals(draft_id,versions,record_id) VALUES(?,?,?)",
+                     (key, json.dumps(release), value.strip() if field == "record_id" else None))
+        _agent_event(conn, key, "CREATED")
+        return {"draft_id": key, "task_id": None}
+
+
+
+@router.post("/ai-delegation")
+def _delegate(request: Request, response: Response, principal=Depends(require_perm("dispatch:read"))):
+    """签发仅供查询和保存本人草稿的短期委托。专用受众和类型防止误用为后台 JWT。"""
+    if principal["auth_type"] != "jwt":
+        raise HTTPException(403, "请先登录后台")
+    response.headers["Cache-Control"] = "no-store"
+    expires = int(time.time()) + 1800
+    # 每个账号只保留一份有效委托，数据库只存编号，不保存完整令牌。
+    jti = uuid.uuid4().hex
+    token = jwt.encode(dict(typ="agent", aud="enling-agent", sub=str(principal["user_id"]), jti=jti,
+                            exp=expires), _agent_secret(), algorithm="HS256")
+    db = _db(request)
+    with db.lock, db.session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        settings.set_setting(conn, f"agent.session.{principal['user_id']}", {"jti": jti, "expires": expires})
+    return {"token": token, "expires": expires}
+
+
+def _read_draft(conn, key, uid):
+    row = conn.execute("SELECT * FROM agent_drafts WHERE draft_id=? AND owner_id=?", (key, uid)).fetchone()
+    if not row:
+        raise HTTPException(404, "未找到本人创建的草稿")
+    if not row["task_id"] and not 0 <= time.time()*1000-row["created"] <= _AI_TTL:
+        raise HTTPException(410, "草稿已过期，请重新生成")
+    return dict(row)
+
+
+def _ai_publish_targets(conn):
+    """仅展示当前支持的抖店渠道，账号不唯一时必须显式选择。"""
+    return [dict(shop_key=shop["shop_key"], shop=shop["name"], channel=shop["channel"],
+                 account_name=account["account_name"])
+            for shop in catalog.list_shops(conn)
+            if shop["enabled"] and (_channel_publish_target(shop["channel"]) or (None,))[0] == "doudian_publish"
+            for account in shop["accounts"] if account["enabled"]]
+
+
+def _agent_event(conn, key, kind, tid=None):
+    """和业务写入共用事务。只归档归属、阶段和编号，避免把商品、筛选条件或凭据复制到事件表。"""
+    conn.execute("INSERT INTO agent_events(draft_id,owner_id,event_type,task_id,created_ms) "
+                 "SELECT draft_id,owner_id,?,?,? FROM agent_drafts WHERE draft_id=?",
+                 (kind, tid, int(time.time()*1000), key))
+
+
+@router.get("/ai-drafts/{draft_id}/events")
+def _agent_history(request: Request, draft_id: str, response: Response,
+                   principal=Depends(require_perm("dispatch:write", "dispatch:read"))):
+    """过期后仍能查询本人归档。按自增编号排序，保证同一毫秒内的事件顺序。"""
+    if principal["auth_type"] != "jwt":
+        raise HTTPException(403, "请登录管理后台")
+    response.headers["Cache-Control"] = "no-store"
+    db = _db(request)
+    with db.lock:
+        rows = db.conn.execute("SELECT event_type,task_id,created_ms FROM agent_events "
+                               "WHERE draft_id=? AND owner_id=? ORDER BY id",
+                               (draft_id, principal["user_id"])).fetchall()
+    if not rows:
+        raise HTTPException(404, "未找到本人草稿事件")
+    return {"items": [dict(row) for row in rows]}
+
+
+def _audit(conn, key):
+    entry = conn.execute("SELECT * FROM agent_approvals WHERE draft_id=?", (key,)).fetchone()
+    if not entry:
+        raise HTTPException(409, "旧草稿缺少版本记录，请核实原任务后重新生成")
+    return dict(entry)
+
+
+def _receipt(entry, body):
+    """仅完全一致的审批视为重试。预览可以查回原目标，其他请求不能冒领成功。"""
+    saved = json.loads(entry["decision"])
+    if body != {"action": "preview"} and body != saved:
+        raise HTTPException(409, "此草稿已按其他审批内容提交，请重新查询原目标")
+    return dict(task_id=entry["task_id"], target=saved.get("target"), deduplicated=True)
+
+
+def _check_versions(job, versions):
+    from .plugins import ready
+    installed = ready()
+    checks = [(job, versions["app"], versions["pinned"])]
+    if "publish" in versions:
+        checks.append(("doudian_publish", versions["publish"], bool(versions["publish"])))
+    for name, expected, pinned in checks:
+        current = {x["version"] for x in installed if x["id"] == name}
+        if (current or pinned) and (not pinned or expected not in current):
+            raise HTTPException(409, "执行版本已变化或设备离线，请核对版本后重新生成草稿")
+
+
+def _preflight(db, row, data, previous):
+    """预检只创建读取节点，不携带下游或店铺账号。正式准备会重新读取原表并核验摘要。"""
+    with db.lock, db.session() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        key = row["draft_id"]
+        fresh = _read_draft(conn, key, row["owner_id"])
+        entry = _audit(conn, key)
+        if fresh["task_id"]:
+            raise HTTPException(409, "已审批，请重新查询")
+        if entry["preflight_id"]:
+            old = store.get_dispatch_by_id(conn, entry["preflight_id"])
+            if previous != entry["preflight_id"] or (old and old["status"] not in (STATUS_OK, STATUS_FAIL, "已跳过")):
+                return {"preflight_id": entry["preflight_id"]}
+        app = store.get_app_by_job(conn, PREPARE_PRODUCT_JOB)
+        if not app or not app.get("enabled"):
+            raise HTTPException(409, "商品准备应用未启用")
+        payload = {"source": {"record_id": data["record_id"]}, "platform": "doudian"}
+        release = json.loads(entry["versions"])
+        _check_versions(row["job"], release)
+        if release["pinned"]:
+            payload["_plugin_version"] = release["app"]
+        task = store.create_dispatch_task(conn, job=PREPARE_PRODUCT_JOB, payload=payload,
+                                          env_packages=["config/feishu"])
+        _agent_event(conn, key, "PREFLIGHT_STARTED", task["task_id"])
+        conn.execute("UPDATE agent_approvals SET preflight_id=? WHERE draft_id=?", (task["task_id"], key))
+    publish_task_event(kind="task_created", task=task)
+    return {"preflight_id": task["task_id"]}
+
+
+def _guard_duplicate(conn, record_id, target):
+    # 在全局写事务内检查跨用户、跨草稿的发布。只要已经派生正式上架，就不能通过新草稿自动重提。
+    matches = conn.execute("SELECT a.task_id,t.status,t.payload_json FROM agent_approvals a "
+                           "LEFT JOIN dispatch_tasks t ON t.task_id=a.task_id "
+                           "WHERE a.record_id=? AND a.shop_key=? AND a.task_id IS NOT NULL",
+                           (record_id, target["shop_key"])).fetchall()
+    for item in matches:
+        if _failed_before_publish(conn, item["task_id"]):
+            continue
+        raise HTTPException(409, "该店铺商品已有发布流程，请核对原任务 " + item["task_id"])
+    # 升级前及普通入口没有审批表。检查相同店铺未完结的单条准备和直接上架，避免重复排队。
+    active = conn.execute(
+        "SELECT task_id,payload_json FROM dispatch_tasks WHERE shop_key=? AND job IN (?,?) "
+        "AND status NOT IN (?,?,?) AND (json_extract(payload_json,'$.source.record_id')=? "
+        "OR json_extract(payload_json,'$.record_id')=?)",
+        (target["shop_key"], PREPARE_PRODUCT_JOB, "doudian_publish", STATUS_FAIL, STATUS_OK,
+         "已跳过", record_id, record_id)).fetchone()
+    if active:
+        raise HTTPException(409, "该商品仍有未完成任务 " + active["task_id"])
+
+
+@router.post("/ai-drafts/{draft_id}")
+def _review_ai_draft(request: Request, draft_id: str, body: dict, response: Response,
+                     principal=Depends(require_perm("dispatch:write", "dispatch:read"))):
+    """只接受本人后台会话。重复确认读取持久化回执，不能重新入队。"""
+    response.headers["Cache-Control"] = "no-store"
+    _agent_secret()
+    if principal["auth_type"] != "jwt":
+        raise HTTPException(403, "请使用管理后台用户登录审批")
+    db = _db(request)
+    uid = principal["user_id"]
+    with db.lock:
+        row = _read_draft(db.conn, draft_id, uid)
+        entry = _audit(db.conn, draft_id)
+    if row["task_id"]:
+        return _receipt(entry, body)
+    data = json.loads(row["payload_json"])
+    preview = dict(draft_id=draft_id, created=row["created"], job=row["job"],
+                   user_id=uid, username=principal["username"], versions=json.loads(entry["versions"]), **data)
+    if row["job"] == PREPARE_PRODUCT_JOB:
+        # 店铺和账号由登录用户在审批页选定。助手没有指定下游或跳过审批的接口。
+        if "shop:read" not in principal["permissions"] and not _is_super_admin(principal):
+            raise HTTPException(403, "需有店铺读取权限")
+        if body.get("action") == "preflight":
+            return _preflight(db, row, data, body.get("previous"))
+        if not entry["preflight_id"]:
+            if body == {"action": "preview"}:
+                return {"check": "请先读取飞书商品，预检不会发布", "record_id": data["record_id"]}
+            raise HTTPException(409, "请先预检商品")
+        with db.lock:
+            task = store.get_dispatch_by_id(db.conn, entry["preflight_id"])
+            if not task or task["status"] != STATUS_OK:
+                if body == {"action": "preview"}:
+                    state = task["status"] if task else "任务不存在"
+                    return {"check": "预检状态：" + state, "preflight_id": entry["preflight_id"],
+                            "retry": not task or state in (STATUS_FAIL, "已跳过")}
+                raise HTTPException(409, "商品预检尚未成功，请查看任务 " + entry["preflight_id"])
+            try:
+                product = _snapshot(task["payload"].get("task_param"), data["record_id"])
+            except ValueError as exc:
+                if body == {"action": "preview"}:
+                    return {"check": str(exc), "preflight_id": entry["preflight_id"], "retry": True}
+                raise HTTPException(409, str(exc))
+            preview.update(product=product, preflight_id=entry["preflight_id"])
+            targets = [t for t in _ai_publish_targets(db.conn) if t["channel"] == product["销售渠道"]
+                       and product["销售店铺"] in (t["shop"], t["shop"]+"_"+t["channel"])]
+        if body == {"action": "preview"}:
+            return dict(preview, targets=targets)
+        selected = body.get("target")
+        if (not selected or selected not in targets or body.get("action") != "publish"
+                or body.get("preview") != preview):
+            raise HTTPException(409, "请重新预览并明确确认目标店铺和正式上架")
+        plan = AdminCreateDispatch(job="doudian_publish", prepare_feishu=True,
+            shop_key=selected["shop_key"], account_name=selected["account_name"],
+            payload=dict(record_id=data["record_id"], shop=selected["shop"], channel=selected["channel"],
+                         do_submit=True), workflow_name=f"AI-{draft_id}")
+    else:
+        if body == {"action": "preview"}:
+            return preview
+        if body != {"action": "confirm", "preview": preview}:
+            raise HTTPException(409, "账号或草稿已变化，请重新预览")
+        plan = AdminCreateDispatch(job=QUERY_JOB, payload={"filter": preview["filter"]}, workflow_name=f"AI-{draft_id}")
+    result = _create_dispatch(request, plan, approval=row, decision=body)
+    return {"task_id": result["task_id"], "target": body.get("target")}
+
+
 @router.post("/dispatch-tasks", dependencies=[Depends(require_perm("dispatch:write"))])
 def admin_create_dispatch(request: Request, body: AdminCreateDispatch):
     return _create_dispatch(request, body)
@@ -1246,7 +1134,7 @@ def _split_parent_and_receipt(conn, split, ref):
     latest = conn.execute(f"SELECT id FROM dispatch_log_runs WHERE task_id=? ORDER BY {task_logs.LATEST_RUN_ORDER} LIMIT 1",
                           (split.task_id,)).fetchone()
     now = store._now()
-    if (not parent or parent["job"] != "feishu_link_split" or parent["status"] != STATUS_RUNNING
+    if (not parent or parent["job"] != _SPLIT_JOB or parent["status"] != STATUS_RUNNING
             or not latest or latest["id"] != split.run_id or (parent["leased_until"] or "") <= now
             or parent["error"] in ("cancel_requested", "restart_requested")
             or (parent["expires_at"] and parent["expires_at"] <= now)):
@@ -1261,16 +1149,20 @@ def _split_parent_and_receipt(conn, split, ref):
         source = json.loads(hits[0]["payload_json"])["source"]
         if len(hits) != 1 or any(source.get(k) != v for k, v in ref.items()):
             raise HTTPException(409, "裂变明细已有冲突任务，请核对队列")
-        return parent, hits[0]["task_id"], latest
+        return hits[0]["task_id"]
     if split.lookup_only:
         raise HTTPException(409, "派发回执未知，请核对队列 " + split.link_no)
-    return parent, None, latest
+    return None
 
 
-def _create_dispatch(request, body, *, split=None):
+def _create_dispatch(request, body, *, split=None, approval=None, decision=None):
     db = _db(request)
     if body.job in (FEISHU_PREP_JOB, PREPARE_PRODUCT_JOB):
         raise HTTPException(400, "飞书上架数据准备需要配置下游，请在上游应用中选择")
+    if body.product_query and (body.job not in PUBLISH_FLOWS or body.upstream or body.prepare_feishu or split):
+        raise HTTPException(400, "批量商品查询须使用已登记的上架流程，不能同时指定其他上游")
+    if body.prepare_device_ids is not None and not (body.prepare_feishu or body.product_query):
+        raise HTTPException(400, "只有飞书准备节点可以单独设置准备设备")
     if body.upstream and body.prepare_feishu:
         raise HTTPException(400, "只能选择一个上游任务")
     if body.prepare_feishu and body.job not in PREPARE_FEISHU_JOBS:
@@ -1281,8 +1173,31 @@ def _create_dispatch(request, body, *, split=None):
     recurring = body.schedule_type.strip().lower() in ("cron", "crontab")
     with db.lock, db.session() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        # 与实际入队共用写事务。并发确认在锁内重读，失败回滚后仍可重试。
+        if approval:
+            fresh = _read_draft(conn, approval["draft_id"], approval["owner_id"])
+            entry = _audit(conn, fresh["draft_id"])
+            if fresh["task_id"]:
+                return _receipt(entry, decision)
+            release = json.loads(entry["versions"])
+            if release != decision["preview"]["versions"]:
+                raise HTTPException(409, "审批版本已变化")
+            _check_versions(fresh["job"], release)
+            source_app = store.get_app_by_job(conn, fresh["job"])
+            if not source_app or not source_app.get("enabled"):
+                raise HTTPException(400, "草稿应用未启用，请启用后重新确认")
+            if body.prepare_feishu:
+                target = dict(shop_key=body.shop_key, account_name=body.account_name,
+                              shop=body.payload["shop"], channel=body.payload["channel"])
+                if decision["preview"]["preflight_id"] != entry["preflight_id"]:
+                    raise HTTPException(409, "预检已刷新，请重新预览")
+                _guard_duplicate(conn, body.payload["record_id"], target)
+                if target not in _ai_publish_targets(conn):
+                    raise HTTPException(409, "店铺或账号已变化，请重新预览")
+            if fresh != approval:
+                raise HTTPException(409, "草稿已变化，请重新预览")
         if split:
-            parent, existing, latest = _split_parent_and_receipt(conn, split, body.payload)
+            existing = _split_parent_and_receipt(conn, split, body.payload)
             if existing:
                 return {"task_id": existing, "deduplicated": True}
         app = store.get_app_by_job(conn, body.job)
@@ -1297,6 +1212,10 @@ def _create_dispatch(request, body, *, split=None):
         payload = dict(body.payload) if body.payload else dict(
             app.get("default_payload") or {}
         )
+        if approval and not body.prepare_feishu and release["pinned"]:
+            payload["_plugin_version"] = release["app"]
+        if approval and body.prepare_feishu and release["publish"]:
+            payload["_plugin_version"] = release["publish"]
         for key in ("_downstream_config", "downstream_task_id", "upstream_task_id"):
             payload.pop(key, None)
         try:
@@ -1317,7 +1236,33 @@ def _create_dispatch(request, body, *, split=None):
                 expire_in_sec=body.expire_in_sec,
                 expire_preset=body.expire_preset or "never",
             )
-            if body.upstream:
+            if body.product_query:
+                query = body.product_query
+                shop = catalog.get_shop_by_key(conn, shop_key) if shop_key else None
+                if not shop or not shop["enabled"] or not query.filter.strip():
+                    raise ValueError("批量上架必须指定启用店铺和有效查询条件")
+                if not _channel_publish_target(shop["channel"]) or _channel_publish_target(shop["channel"])[0] != body.job:
+                    raise ValueError("查询店铺渠道与目标上架应用不一致")
+                for step in PRODUCT_STEPS:
+                    if not (store.get_app_by_job(conn, step) or {}).get("enabled"):
+                        raise ValueError(f"上游应用未启用 {step}")
+                if body.payload:
+                    raise ValueError("批量模式使用应用默认参数，请勿传入单条商品参数")
+                # 只允许服务端构造派发计划。任务回报不能更改渠道、目标应用、提交模式或设备。
+                plan = {"job": body.job, "shop_key": shop_key, "account_name": body.account_name,
+                        "device_ids": body.device_ids, "device_id": body.device_id,
+                        "assign_device": body.assign_device, "prepare_devices": body.prepare_device_ids or [],
+                        "submit": query.submit}
+                row = store.create_dispatch_task(
+                    conn, job=QUERY_JOB, device_ids=query.device_ids, priority=body.priority,
+                    env_packages=store.get_app_by_job(conn, QUERY_JOB)["env_packages"],
+                    schedule_type=body.schedule_type, schedule_expr=body.schedule_expr,
+                    expires_at=body.expires_at or None, expire_in_sec=body.expire_in_sec,
+                    expire_preset=body.expire_preset or "never", _publish_plan=plan,
+                    payload={"filter": query.filter.strip(), "product_scope": {
+                        "channel": shop["channel"], "shop": shop["name"]},
+                        "fanout": {"field": "items", "key": "record_id", "job": PREPARE_PRODUCT_JOB}})
+            elif body.upstream:
                 upstream = body.upstream
                 upstream_app = store.get_app_by_job(conn, upstream.job.strip())
                 if (
@@ -1353,18 +1298,18 @@ def _create_dispatch(request, body, *, split=None):
                 row = create_feishu_preparation(
                     conn,
                     platform=PREPARE_FEISHU_JOBS[body.job],
+                    prepare_device_ids=body.prepare_device_ids,
                     **downstream,
                 )
-                if split:
-                    store._link_workflow(conn, parent, row["task_id"], latest)
+                # 裂变租约只用于校验入队权限，保留准备任务自己的上架组，避免跨商品联动。
             else:
                 row = None
-                if body.job == "feishu_link_split" and body.schedule_type.strip().lower() == "immediate":
+                if body.job == _SPLIT_JOB and body.schedule_type.strip().lower() == "immediate":
                     row = _reuse_link_split(conn, payload)
                 if row is None:
                     row = store.create_dispatch_task(conn, **downstream)
             # 复用已有任务时保留原名称，避免重复提交改变其他人的工作流。
-            name = body.workflow_name.strip()
+            name = "" if body.job == _SPLIT_JOB else body.workflow_name.strip()
             if name and not row.get("deduplicated") and not row.get("retried"):
                 tid = row["task_id"]
                 member = conn.execute("SELECT workflow_id FROM workflow_members WHERE task_id=? AND run_key=''", (tid,)).fetchone()
@@ -1375,6 +1320,26 @@ def _create_dispatch(request, body, *, split=None):
                 row.update(workflow_id=member["workflow_id"], workflow_name=name)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        if approval:
+            if body.prepare_feishu:
+                try:
+                    _reserve(conn, row["task_id"], body.shop_key, body.payload["record_id"])
+                except ValueError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                # 不向读取端传递店铺名，避免加载器用目标店铺补齐错误的源记录。
+                raw = conn.execute("SELECT payload_json FROM dispatch_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
+                params = json.loads(raw["payload_json"])
+                params["source"] = {"record_id": body.payload["record_id"]}
+                params["_downstream_config"]["query_record"] = body.payload["record_id"]
+                if release["pinned"]:
+                    params["_plugin_version"] = release["app"]
+                conn.execute("UPDATE dispatch_tasks SET payload_json=? WHERE task_id=?",
+                             (json.dumps(params, ensure_ascii=False), row["task_id"]))
+            _agent_event(conn, approval["draft_id"], "CONFIRMED", row["task_id"])
+            conn.execute("UPDATE agent_approvals SET decision=?,shop_key=?,task_id=? WHERE draft_id=?",
+                         (json.dumps(decision, ensure_ascii=False), body.shop_key, row["task_id"], approval["draft_id"]))
+            conn.execute("UPDATE agent_drafts SET task_id=?, approved_at=? WHERE draft_id=?",
+                         (row["task_id"], int(time.time()*1000), approval["draft_id"]))
     if not row.get("deduplicated"):
         publish_task_event(kind="task_updated" if row.get("retried") else "task_created", task=row)
     return row
@@ -1516,8 +1481,21 @@ def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpd
             raise HTTPException(409, "任务已更新，请重新打开参数窗口")
 
         current = row["payload"]
+        # 普通任务编辑器也必须遵守审批边界，已派生的上架任务通过父编号回查。
+        parent = current.get("prepared_upstream_task_id") or task_id
+        if conn.execute("SELECT 1 FROM agent_approvals WHERE task_id=? OR preflight_id=?",
+                        (parent, task_id)).fetchone():
+            raise HTTPException(409, "审批任务参数已锁定，请核对原审批记录")
         if current.get("_dag") or "_dag" in body.payload:
             raise HTTPException(409, "工作流参数已锁定，请重新创建工作流")
+        if current.get("_publish_plan"):
+            # 批量入口只允许调整筛选条件，仍由原计划确定目标店铺、平台和提交方式。
+            condition = body.payload.get("filter")
+            if not isinstance(condition, str) or not condition.strip():
+                raise HTTPException(400, "批量查询需要有效的筛选条件")
+            if any(value != current.get(key) for key, value in body.payload.items() if key != "filter"):
+                raise HTTPException(400, "批量上架只允许修改筛选条件，变更流程请重新创建任务")
+            body = body.model_copy(update={"payload": {**current, "filter": condition.strip()}})
         if current.get("_split") or current.get("_waiting"):
             raise HTTPException(409, "拆分参数由本轮入口生成，请重试原任务或重新发起采集")
         source = current.get("channel_task")
@@ -1556,7 +1534,7 @@ def admin_update_dispatch_payload(request: Request, task_id: str, body: AdminUpd
                 for flag in store.COLLECTORS.get(row["job"], {}).get("children", {}):
                     if not isinstance(editable.setdefault(flag, current.get(flag, True)), bool):
                         raise HTTPException(400, f"{flag} 必须是布尔值")
-            for key in ("_workflow_name", "_split", "_waiting", "_paginate", "fanout", "_downstream_config", "downstream_task_id", "upstream_task_id"):
+            for key in ("_workflow_name", "_split", "_waiting", "_paginate", "_publish_plan", "fanout", "_downstream_config", "downstream_task_id", "upstream_task_id"):
                 editable.pop(key, None)
                 if key in current:
                     editable[key] = current[key]
@@ -1612,6 +1590,9 @@ def admin_requeue_dispatch(request: Request, task_id: str):
     with db.lock:
         _guard_update_running_tasks(db.conn, [task_id])
         before = store.get_dispatch_by_id(db.conn, task_id)
+        reason = store._restart_block(db.conn, before)
+        if reason:
+            raise HTTPException(409, reason)
         if before and before["job"] == "legacy_channel_copy":
             raise HTTPException(409, before["payload"]["copy_note"])
         row = store.requeue_dispatch_by_id(db.conn, task_id)
@@ -1637,6 +1618,9 @@ def admin_run_now_dispatch(request: Request, task_id: str):
     db = _db(request)
     with db.lock:
         before = store.get_dispatch_by_id(db.conn, task_id)
+        reason = store._restart_block(db.conn, before)
+        if reason:
+            raise HTTPException(409, reason)
         if not before:
             raise HTTPException(404, "task not found")
         if before["job"] == "legacy_channel_copy":
@@ -1695,7 +1679,6 @@ def admin_queue_info(request: Request, task_id: str, response: Response):
             active.setdefault(row["consumer"], []).append(row)
         state = managed_update.read(conn)
         app = conn.execute("SELECT max_concurrency FROM apps WHERE job_name=?", (task["job"],)).fetchone()
-        browser = task["job"] in store._BROWSER_JOBS
         limit = app["max_concurrency"] if app else 1
         # 全局额度不能按设备重新计算，否则其他机器占满时诊断仍显示可领。
         used = sum(r["job"] == task["job"] for group in active.values() for r in group)
@@ -1704,7 +1687,12 @@ def admin_queue_info(request: Request, task_id: str, response: Response):
         for did in candidates:
             device = devices.get(did)
             runs = active.get(did, [])
-            browsers = [r for r in runs if r["job"] in store._BROWSER_JOBS]
+            # 不同设备可安装不同版本，诊断必须与实际领单使用相同的资源判断。
+            meta = device.get("rpa_meta") if device else None
+            meta = meta if isinstance(meta, dict) else {}
+            browser_jobs = store._device_browser_jobs(meta)
+            browser = task["job"] in browser_jobs
+            browsers = [r for r in runs if r["job"] in browser_jobs]
             # 浏览器共用一个位置，普通应用同时受各自上限和整机八个普通位置限制。
             remaining = (device["max_concurrency"] if device else 3) - len(runs)
             free = max(0, min(remaining, limit - used, 1 - len(browsers) if browser else 8 - len(runs) + len(browsers)))
@@ -1717,6 +1705,10 @@ def admin_queue_info(request: Request, task_id: str, response: Response):
                 reason = pause_reason
             elif allowed and (not device or not device["enabled"]):
                 reason = "账号绑定的设备未登记或已禁用"
+            elif isinstance(meta.get("unready_jobs"), list) and task["job"] in meta["unready_jobs"]:
+                reason, free = "应用运行配置未就绪，请检查设备配置", 0
+            elif isinstance(meta.get("installed_jobs"), list) and task["job"] not in meta["installed_jobs"]:
+                reason, free = "设备未提供该应用", 0
             elif remaining <= 0:
                 reason = "设备并发已满"
             elif browser and browsers:

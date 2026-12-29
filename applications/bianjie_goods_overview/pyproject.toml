@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "taskhub-app-bianjie-goods-overview"
+version = "1.11.0"
+description = "独立工作流节点"
+requires-python = ">=3.11"
+dependencies = ["taskhub-gateway==1.5.0", "taskhub-core==1.8.0", "taskhub-db==1.8.0", "taskhub-collection==1.8.0", "taskhub-bianjie==1.8.0", "taskhub-feishu==1.8.0", "taskhub-contracts==1.6.0", "taskhub-runtime==1.8.0"]
+
+[tool.setuptools]
+packages = ["applications.bianjie_goods_overview", "applications.bianjie_goods_overview.src"]
+package-dir = {"applications.bianjie_goods_overview" = "."}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

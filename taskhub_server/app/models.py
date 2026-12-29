@@ -25,45 +25,6 @@ class AckBody(BaseModel):
     run_id: str | None = None
 
 
-class ProductStatusBody(BaseModel):
-    channel: str
-    shop: str
-    link_no: str
-    status: str
-    note: str = ""
-
-
-class ProductRequeueBody(BaseModel):
-    channel: str
-    shop: str
-    link_no: str
-
-
-class AdminImportProduct(BaseModel):
-    """按渠道与店铺导入待处理商品，或按查询结果中的任务 ID 导入。"""
-
-    channel: str = ""
-    shop: str = ""
-    task_ids: list[str] | None = Field(default=None, min_length=1, max_length=1000)
-
-
-class AdminCopyLegacyProduct(BaseModel):
-    """以列表查询条件核对现网来源，只复制明确勾选的任务。"""
-
-    channel: str = ""
-    shop: str = ""
-    status: str | None = None
-    task_ids: list[str] = Field(min_length=1, max_length=200)
-
-
-class AdminCreateProduct(BaseModel):
-    channel: str
-    shop: str
-    link_no: str = ""
-    record_id: str = ""
-    extra: dict[str, Any] = Field(default_factory=dict)
-
-
 class AdminUpstreamConfig(BaseModel):
     """上游输入与输出映射，目标字段位于下游 payload 顶层。"""
 
@@ -72,6 +33,14 @@ class AdminUpstreamConfig(BaseModel):
     device_ids: list[str] = Field(default_factory=list)
     result_key: str = ""
     target_key: str = Field(default="task_param", pattern=r"^[a-zA-Z][a-zA-Z0-9_]*$")
+
+
+class ProductQuery(BaseModel):
+    """按店铺批量上架。查询和准备分别选设备，上架沿用外层店铺与设备路由。"""
+
+    filter: str = Field(min_length=1)
+    device_ids: list[str] = Field(default_factory=list)
+    submit: bool = Field(strict=True)  # 拒绝把字符串或数字隐式转换成正式提交。
 
 
 class AdminCreateDispatch(BaseModel):
@@ -106,6 +75,8 @@ class AdminCreateDispatch(BaseModel):
     expire_in_sec: int | None = None
     expire_preset: str = "never"
     prepare_feishu: bool = False
+    prepare_device_ids: list[str] | None = None
+    product_query: ProductQuery | None = None
     upstream: AdminUpstreamConfig | None = None
 
     @field_validator("job")
@@ -250,6 +221,7 @@ class AdminCreateAccount(BaseModel):
     phone: str = ""
     login_id: str = ""
     password: str = ""
+    use_fnyunhao: bool | None = None
     login_device_ids: list[str] = Field(default_factory=list)
     note: str = ""
     enabled: bool = True
@@ -261,6 +233,7 @@ class AdminUpdateAccount(BaseModel):
     login_id: str | None = None
     # None/空 = 不改密码；非空才覆盖
     password: str | None = None
+    use_fnyunhao: bool | None = None
     login_device_ids: list[str] | None = None
     note: str | None = None
     enabled: bool | None = None

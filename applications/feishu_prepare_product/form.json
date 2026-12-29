@@ -1,0 +1,9 @@
+{
+  "fields": [
+    {
+      "key": "record_id",
+      "label": "飞书记录 ID",
+      "type": "text"
+    }
+  ]
+}

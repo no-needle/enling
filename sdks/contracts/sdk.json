@@ -1,0 +1,10 @@
+{
+  "name": "taskhub-contracts",
+  "version": "1.6.0",
+  "requires": {},
+  "dependencies": [],
+  "files": [
+    "taskhub_contracts/legacy_policy.py",
+    "taskhub_contracts/form_schema.py"
+  ]
+}

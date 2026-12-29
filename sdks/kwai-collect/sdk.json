@@ -1,0 +1,21 @@
+{
+  "name": "taskhub-kwai-collect",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-browser": "1.8.0",
+    "taskhub-sms": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "kwaixiaodian/__init__.py",
+    "kwaixiaodian/_api.py",
+    "kwaixiaodian/browser/__init__.py",
+    "kwaixiaodian/browser/auth.py",
+    "kwaixiaodian/client.py",
+    "kwaixiaodian/collect/pipeline.py",
+    "kwaixiaodian/collect/video.py",
+    "kwaixiaodian/session/__init__.py",
+    "kwaixiaodian/session/import_cookies.py",
+    "kwaixiaodian/sql/video.sql"
+  ]
+}

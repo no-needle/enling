@@ -16,13 +16,30 @@ import os
 # threading：后台 daemon。
 import threading
 
-# time：备用。
-import time
-
 # typing：
 from typing import Any
 
-from common.taskhub import TaskHubClient, TaskHubError
+from taskhub_gateway import TaskHubClient, TaskHubError
+
+
+def _uses_browser(job):
+    """读取实际运行版本的资源声明。安装包优先，旧任务始终保留浏览器保护。"""
+    from taskhub_sdk import runtime
+
+    return _job_state(job, runtime.active_release)[0]
+
+
+def _job_state(job, select_release):
+    """同一份清单决定浏览器占用与就绪状态，损坏的版本不能阻断整台设备的心跳。"""
+    from taskhub_contracts.execution import BROWSER_JOBS
+    from taskhub_sdk.policies import _manifest, _ready
+
+    try:
+        data = _manifest(job, select_release(job))
+        browser = job in BROWSER_JOBS or data.get("capabilities", {}).get("browser", False) is not False
+        return browser, _ready(data)
+    except (OSError, ValueError, AttributeError, RuntimeError):
+        return True, False
 
 
 def heartbeat_interval_sec() -> float:
@@ -45,12 +62,23 @@ def send_heartbeats(
     did = (device_id or "").strip()
     hub.heartbeat_device(did, meta={"source": "scheduler"})
     # 仅发送是否就绪，Server 不需要获取飞书或数据库凭据。
-    from apps.feishu._split_env import _split_ready
+    from taskhub_contracts import _SPLIT_JOB
 
+    from taskhub_sdk.registry import ensure_builtin_jobs_loaded, list_jobs
+    from taskhub_sdk.runtime import available_jobs, active_release
+
+    ensure_builtin_jobs_loaded()
+    jobs, versions = available_jobs(list_jobs())
+    states = {job: _job_state(job, active_release) for job in jobs}
+    # 旧网关通过 installed_jobs 筛选，因此只发布可领单项。版本列表仍保留未就绪的安装记录。
+    ready = [job for job in jobs if states[job][1]]
     hub.heartbeat_rpa(
         did,
         service="scheduler",
-        meta={"source": "scheduler", "pid": os.getpid(), "feishu_link_split_ready": _split_ready()},
+        meta={"source": "scheduler", "pid": os.getpid(), "installed_jobs": ready,
+              "unready_jobs": [job for job in jobs if not states[job][1]],
+              "browser_jobs": [job for job in jobs if states[job][0]],
+              "app_versions": versions, "feishu_link_split_ready": _SPLIT_JOB in ready},
     )
     if log is not None:
         log.info("步骤:心跳已上报 device=%s", did)
@@ -74,29 +102,29 @@ class HeartbeatReporter:
         )
         self.log = log
         self._stop = threading.Event()
+        self.ready = threading.Event()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        self.ready.clear()
 
         def _loop() -> None:
-            # 启动立刻报一次
-            try:
-                send_heartbeats(self.hub, self.device_id, log=self.log)
-            except TaskHubError as exc:
-                if self.log is not None:
-                    self.log.warning("步骤:心跳失败: %s", exc)
-            while not self._stop.wait(self.interval):
+            # 启动立即上报。首次上报成功前不领单，防止服务端按旧设备规则分配未安装的应用。
+            while not self._stop.is_set():
                 try:
                     send_heartbeats(self.hub, self.device_id, log=self.log)
+                    self.ready.set()
                 except TaskHubError as exc:
                     if self.log is not None:
                         self.log.warning("步骤:心跳失败: %s", exc)
                 except Exception as exc:  # noqa: BLE001
                     if self.log is not None:
                         self.log.warning("步骤:心跳异常: %s", exc)
+
+                self._stop.wait(self.interval)
 
         self._thread = threading.Thread(
             target=_loop, name="scheduler-heartbeat", daemon=True

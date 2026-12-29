@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""查看本机 ``common.runlog`` 落盘日志（只读）。
+"""查看本机 ``taskhub_core.runlog`` 落盘日志（只读）。
 
 目录约定：``logs/{app_name}/{时间}_{pid}.log``。
 路径限制在日志根下，禁止 ``..`` 穿越。
@@ -25,7 +25,7 @@ _SAFE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 
 
 def _root() -> Path:
-    from common.runlog import log_root
+    from taskhub_core.runlog import log_root
 
     return log_root()
 

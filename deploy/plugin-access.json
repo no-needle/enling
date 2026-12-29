@@ -1,0 +1,5 @@
+{
+  "plugin_goods_overview": {"allow": ["reports"], "legacy": ["1.0.0"]},
+  "plugin_tmall_image_check": {"allow": ["media"], "legacy": ["1.0.0", "1.1.0"]},
+  "plugin_tmall_main_review": {"allow": ["media"], "legacy": ["1.0.0"]}
+}

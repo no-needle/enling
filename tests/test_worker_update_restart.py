@@ -125,7 +125,7 @@ def test_idle_worker_never_takes_new_jobs_during_restart_retry(update_agent, mon
 
 
 def test_supervised_restart_is_not_a_crash_after_prior_job_failure(monkeypatch):
-    monkeypatch.setattr(cli, "load_envs", Mock())
+    monkeypatch.setattr(cli, "load_dotenv", Mock())
     monkeypatch.setattr(cli, "run_worker", Mock(return_value={"fail_count": 1, "restart_requested": True}))
     assert cli.main([]) == 0
     cli.run_worker.return_value = {"fail_count": 1}

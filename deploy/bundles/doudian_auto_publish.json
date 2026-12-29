@@ -1,0 +1,11 @@
+{
+  "app_id": "doudian_auto_publish",
+  "version": "1.11.0",
+  "protocol_version": 1,
+  "apps": {
+    "feishu_query_records": "1.11.0",
+    "feishu_prepare_product": "1.11.0",
+    "doudian_publish": "1.11.0",
+    "doudian_publish_check": "1.11.0"
+  }
+}

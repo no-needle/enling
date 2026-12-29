@@ -1,4 +1,4 @@
-"""调度/商品队列：续租、回收与终态 ack 幂等。"""
+"""设备调度：续租、回收与终态 ack 幂等。"""
 
 from datetime import datetime, timedelta, timezone
 # time：模拟卡在 I/O 的子进程。
@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from common.taskhub.lease import LeaseLost
+from taskhub_gateway.lease import LeaseLost
 from scheduler import worker
+from taskhub_contracts.publishing import PUBLISH_FLOWS  # 只有声明试跑的任务才能验证自动重试。
 from taskhub_server.app import catalog, schedule_util, store, task_logs
 from taskhub_server.app.db import STATUS_FAIL, STATUS_OK, STATUS_QUEUED, STATUS_RUNNING
 from taskhub_server.app.main import create_app
@@ -28,6 +29,35 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(schedule_util, "utc_now", lambda: clock[0])
     with TestClient(create_app(db_path=tmp_path / "hub.sqlite")) as client:
         yield client, clock
+
+
+def test_retired_routes_and_history(hub):
+    """退役后历史数据仍可迁移，定时回收不能重置旧记录。"""
+    client, _ = hub
+    paths = client.app.openapi()["paths"]
+    assert "/dispatch/next" in paths
+    assert not any(path.startswith(("/tasks/", "/task-status")) or
+                   "product-tasks" in path or "queue-mode" in path for path in paths)
+    db = client.app.state.db
+    with db.lock:
+        db.conn.execute(
+            "INSERT INTO product_tasks(task_id, channel, shop, status, created_at, updated_at) "
+            "VALUES ('history', '渠道', '店铺', ?, '', '')", (STATUS_RUNNING,),
+        )
+        db.conn.commit()
+        store.maintenance_dispatch(db.conn)
+        assert db.conn.execute("SELECT status FROM product_tasks WHERE task_id='history'").fetchone()[0] == STATUS_RUNNING
+
+
+def test_payload_summary_and_env_loading(monkeypatch):
+    """摘要不展开嵌套标识，单包字符串和包列表都复用相同的配置入口。"""
+    from taskhub_core import envload, runlog
+
+    summary = runlog.summarize_payload({"record_id": "private-id", "mode": {"token": "private-token"}})
+    assert "private" not in summary
+    monkeypatch.setattr(envload, "load_envs", lambda *args: list(args))
+    assert envload.load_envs_for_job("demo") == ["demo"]
+    assert envload.load_envs_for_job(["a", "b"]) == ["a", "b"]
 
 
 def _take_dispatch(client, device="box-a"):
@@ -59,7 +89,6 @@ def test_dispatch_repeated_filters_and_paging(hub):
 def test_overview_distinguishes_attempts_from_current_tasks(hub, monkeypatch):
     """同一个任务两次完成计入两次趋势，当前队列只计一行，未结束的任务仍占名额。"""
     client, clock = hub
-    monkeypatch.setenv("TASKHUB_LEGACY_BASE_URL", "https://gateway.invalid")
     db = client.app.state.db
     with db.lock:
         store.create_app(db.conn, job_name="overview_test", max_concurrency=3)
@@ -92,17 +121,10 @@ def test_overview_distinguishes_attempts_from_current_tasks(hub, monkeypatch):
     assert sum(item["succeeded"] for item in data["hourly"]) == 1
     app = next(item for item in data["applications"] if item["job"] == "overview_test")
     assert (app["running"], app["queued"], app["limit"]) == (1, 1, 3)
-    assert "default_payload" not in app and data["channel_source"] == "legacy"
+    assert "default_payload" not in app and "channel_source" not in data
     assert data["devices"] == {"enabled": initial_enabled + 3, "online": 2, "busy": 1, "used": 1, "capacity": 5}
 
 
-def _create_product(client, channel, *, record_id, link_no=""):
-    # 走正式入口的数据库锁，避免后台租约维护与测试线程共用一个未提交事务。
-    response = client.post("/api/admin/product-tasks", json={
-        "channel": channel, "shop": "测试店", "record_id": record_id, "link_no": link_no,
-    })
-    assert response.status_code == 200, response.text
-    return response.json()
 
 
 def _blocked_job_child(*args):
@@ -127,7 +149,7 @@ def test_worker_stops_blocked_job_process_on_cancel(monkeypatch):
 
 def test_cancel_holds_task_until_worker_acknowledges_exit(hub):
     client, _ = hub
-    created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"})
+    created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish", "payload": PUBLISH_FLOWS["doudian_publish"]["trial"]})
     task_id = created.json()["task_id"]
     claim = _take_dispatch(client).json()
     endpoint = f"/api/admin/dispatch-tasks/{task_id}"
@@ -240,86 +262,10 @@ def test_dispatch_renew_keeps_same_run_from_reclaim(hub):
     assert ack["status"] == STATUS_OK
 
 
-def test_product_lease_reclaim_and_ack_requires_running(hub):
-    client, clock = hub
-    created = _create_product(client, "抖音", link_no="L1", record_id="rec-1")
-
-    taken = client.get(
-        "/tasks/next",
-        params={"channel": "抖音", "shop": "测试店", "consumer": "c1", "timeout": 0},
-    ).json()
-    assert taken["task_id"] == created["task_id"]
-    assert taken["status"] == STATUS_RUNNING
-    assert taken["run_id"]
-    assert taken["leased_until"]
-
-    # 成功 ack 后再失败 ack，不能覆盖终态。
-    ok = client.post(
-        "/tasks/ack",
-        json={"task_id": taken["task_id"], "ok": True, "run_id": taken["run_id"]},
-    ).json()
-    assert ok["status"] == STATUS_OK
-    late = client.post(
-        "/tasks/ack",
-        json={
-            "task_id": taken["task_id"],
-            "ok": False,
-            "error": "late fail",
-            "run_id": taken["run_id"],
-        },
-    ).json()
-    assert late["status"] == STATUS_OK
-    assert late.get("error") in ("", None)
 
 
-def test_expired_product_running_is_reclaimed(hub):
-    client, clock = hub
-    _create_product(client, "抖音", link_no="L2", record_id="rec-2")
-    taken = client.get(
-        "/tasks/next",
-        params={"channel": "抖音", "shop": "测试店", "consumer": "c1", "timeout": 0},
-    ).json()
-    clock[0] += timedelta(seconds=61)
-    again = client.get(
-        "/tasks/next",
-        params={"channel": "抖音", "shop": "测试店", "consumer": "c2", "timeout": 0},
-    ).json()
-    assert again["task_id"] == taken["task_id"]
-    assert again["status"] == STATUS_RUNNING
-    assert again["run_id"] != taken["run_id"]
-
-    # 旧 run_id 的 ack 不能结束新领取。
-    stale = client.post(
-        "/tasks/ack",
-        json={
-            "task_id": taken["task_id"],
-            "ok": False,
-            "error": "stale",
-            "run_id": taken["run_id"],
-        },
-    ).json()
-    assert stale["status"] == STATUS_RUNNING
-    done = client.post(
-        "/tasks/ack",
-        json={"task_id": again["task_id"], "ok": True, "run_id": again["run_id"]},
-    ).json()
-    assert done["status"] == STATUS_OK
 
 
-def test_product_renew_extends_lease(hub):
-    client, clock = hub
-    _create_product(client, "拼多多", link_no="L3", record_id="rec-3")
-    taken = client.get(
-        "/tasks/next",
-        params={"channel": "拼多多", "shop": "测试店", "consumer": "c1", "timeout": 0},
-    ).json()
-    first = taken["leased_until"]
-    clock[0] += timedelta(seconds=20)
-    renewed = client.post(
-        "/tasks/renew",
-        json={"task_id": taken["task_id"], "run_id": taken["run_id"], "ok": True},
-    ).json()
-    assert renewed["leased_until"] > first
 
 
 def test_dispatch_rejects_missing_ack_and_expired_owner(hub):
@@ -339,7 +285,7 @@ def test_dispatch_rejects_missing_ack_and_expired_owner(hub):
 def test_dispatch_reclaims_running_with_empty_leased_until(hub):
     """无租约的幽灵「执行中」须能按 updated_at 兜底回收，否则设备看似永久占用。"""
     client, clock = hub
-    created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"}).json()
+    created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish", "payload": PUBLISH_FLOWS["doudian_publish"]["trial"]}).json()
     claim = _take_dispatch(client).json()
     task_id = claim["task_id"]
     db = client.app.state.db
@@ -364,7 +310,7 @@ def test_dispatch_max_run_refuses_renew_and_force_reclaims(hub, monkeypatch):
     """超最长执行时长后：拒续租；租约仍有效时也必须立刻回收，任务与执行记录一致收尾。"""
     monkeypatch.setenv("TASKHUB_MAX_RUN_SECONDS", "120")
     client, clock = hub
-    created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"}).json()
+    created = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish", "payload": PUBLISH_FLOWS["doudian_publish"]["trial"]}).json()
     claim = _take_dispatch(client).json()
     assert claim["task_id"] == created["task_id"]
 
@@ -413,15 +359,6 @@ def test_dispatch_max_run_refuses_renew_and_force_reclaims(hub, monkeypatch):
     assert body["consumer"] == "box-b"
 
 
-def test_product_worker_cannot_ack_without_its_run_id(hub):
-    client, _ = hub
-    _create_product(client, "拼多多", record_id="rec-test")
-    claim = client.get("/tasks/next", params={
-        "channel": "拼多多", "shop": "测试店", "consumer": "box-a", "timeout": 0,
-    }).json()
-    ack = {"task_id": claim["task_id"], "ok": True}
-    assert client.post("/tasks/ack", json=ack).status_code == 409
-    assert client.post("/tasks/ack", json={**ack, "run_id": claim["run_id"]}).json()["status"] == STATUS_OK
 
 
 def test_device_app_limits_and_publish_exclusion(hub):
@@ -467,7 +404,7 @@ def test_restart_waits_for_owner_and_never_replays_success(hub, completed, job):
     client, _ = hub
     db = client.app.state.db
     with db.lock:
-        tid = store.create_dispatch_task(db.conn, job=job)["task_id"]
+        tid = store.create_dispatch_task(db.conn, job=job, payload=PUBLISH_FLOWS[job]["trial"] if job in PUBLISH_FLOWS else {})["task_id"]
         db.conn.commit()
     claim = _take_dispatch(client).json()
     request = {"task_id": tid, "run_id": claim["run_id"]}
@@ -507,7 +444,7 @@ def test_reserved_browser_slot(hub):
 
 def test_restart_without_owner_confirmation_requires_review(hub):
     client, clock = hub
-    tid = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish"}).json()["task_id"]
+    tid = client.post("/api/admin/dispatch-tasks", json={"job": "doudian_publish", "payload": PUBLISH_FLOWS["doudian_publish"]["trial"]}).json()["task_id"]
     _take_dispatch(client)
     path = f"/api/admin/dispatch-tasks/{tid}"
     assert client.post(path + "/requeue").json()["status"] == "重启中"
@@ -593,3 +530,66 @@ def test_global_capacity_release(hub, owners):
         store.ack_dispatch_task(db.conn, first["task_id"], ok=True, run_id=first["run_id"],
                                 leased_until=first["leased_until"], result={})
     assert _take_dispatch(client, "d").json()["job"] == "shared_query"
+
+
+def test_queue_diagnostics_for_missing_runtime_configuration(hub):
+    """同一设备区分尚未安装和配置缺失。诊断应与领单过滤一致，不需要获取变量值。"""
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        catalog.create_device(db.conn, device_id="policy-box")
+        task = store.create_dispatch_task(db.conn, job="demo_policy", device_id="policy-box")
+        db.conn.commit()
+    url = f"/api/admin/dispatch-tasks/{task['task_id']}/queue-info"
+    for missing, reason in ((["demo_policy"], "运行配置未就绪"), ([], "未提供该应用")):
+        with db.lock:
+            catalog.heartbeat_rpa(db.conn, "policy-box", meta={"installed_jobs": [], "unready_jobs": missing})
+            db.conn.commit()
+        device = client.get(url).json()["devices"][0]
+        assert device["free"] == 0 and reason in device["reason"]
+        assert _take_dispatch(client, "policy-box").status_code == 204
+
+
+def test_mysql_claim_gate(monkeypatch):
+    """模拟多台设备同时长轮询，验证单连接领单排队和断线退出。"""
+    import asyncio  # 在同一事件循环并发发起请求。
+    from contextlib import nullcontext  # 不用真实数据库锁，以便检测是否并行进入。
+    from unittest.mock import AsyncMock  # 模拟断开连接的请求。
+    from taskhub_server.app.routers import dispatch
+
+    state = SimpleNamespace(db=SimpleNamespace(backend="mysql", lock=nullcontext(), conn=None))
+    busy = []
+    calls = []
+    def claim(conn, device_id, *, plugins_only=False):
+        busy.append(device_id)
+        calls.append(len(busy))
+        time.sleep(0.01)
+        busy.remove(device_id)
+    monkeypatch.setattr(dispatch.managed_update, "paused", lambda *args: False)
+    monkeypatch.setattr(store, "take_dispatch_task", claim)
+
+    async def run():
+        async def take(i):
+            request = SimpleNamespace(app=SimpleNamespace(state=state), is_disconnected=AsyncMock(return_value=i == 0))
+            return await dispatch.dispatch_next(request, device_id=str(i), timeout=0)
+        responses = await asyncio.gather(*(take(i) for i in range(6)))
+        assert all(r.status_code == 204 for r in responses)
+    asyncio.run(run())
+    assert calls == [1] * 5
+
+@pytest.mark.parametrize("job", sorted(PUBLISH_FLOWS))
+def test_formal_publish_cannot_replay_after_lease_loss(hub, job):
+    """历史任务可能省略提交开关，必须按正式发布保护，避免设备失联后重复上架。"""
+    client, clock = hub
+    db = client.app.state.db
+    with db.lock:
+        tid = store.create_dispatch_task(db.conn, job=job)["task_id"]
+        db.conn.commit()
+    assert _take_dispatch(client).json()["task_id"] == tid
+    path = f"/api/admin/dispatch-tasks/{tid}"
+    for action in ("requeue", "run-now"):
+        assert client.post(f"{path}/{action}").status_code == 409
+    clock[0] += timedelta(seconds=61)
+    assert _take_dispatch(client, "box-b").status_code == 204
+    task = client.get(path).json()
+    assert task["status"] == STATUS_FAIL and "人工核对" in task["error"]

@@ -1,0 +1,75 @@
+{
+  "app_id": "doudian_publish",
+  "version": "1.11.0",
+  "protocol_version": 1,
+  "capabilities": {
+    "browser": true
+  },
+  "entrypoint": "applications.doudian_publish.main:run",
+  "env_packages": [],
+  "project_sources": [
+    "__init__.py",
+    "main.py",
+    "src/__init__.py",
+    "src/_browser_publish.py",
+    "src/_web_validation.py",
+    "src/feishu_product.py",
+    "src/pipeline.py",
+    "src/policies.py",
+    "src/publish.py",
+    "src/size_images.py",
+    "src/workflow.py"
+  ],
+  "dependencies": [
+    "requests==2.34.2",
+    "python-dotenv==1.2.5",
+    "certifi==2026.11.20",
+    "charset-normalizer==3.5.3",
+    "idna==3.22",
+    "urllib3==2.8.1",
+    "playwright==1.65.2",
+    "greenlet==3.5.6",
+    "cryptography==51.0.1",
+    "PyMySQL==1.2.4",
+    "cffi==2.1.1",
+    "pycparser==3.12"
+  ],
+  "checks": [
+    "playwright.sync_api",
+    "pymysql",
+    "domains.doudian_publishing.auto",
+    "applications.doudian_publish.src._browser_publish",
+    "domains.product.assets"
+  ],
+  "development_files": [
+    "jobs/offline.json",
+    "tests/test_publish.py",
+    "jobs/dispatch.example.json",
+    "jobs/doudian_publish.example.json",
+    "form.json"
+  ],
+  "timeout_seconds": null,
+  "sdk_lock": {
+    "taskhub-gateway": "1.5.0",
+    "taskhub-core": "1.8.0",
+    "taskhub-feishu": "1.8.0",
+    "taskhub-browser": "1.8.0",
+    "taskhub-db": "1.8.0",
+    "taskhub-sms": "1.8.0",
+    "taskhub-phone": "1.8.0",
+    "taskhub-doudian": "1.8.0",
+    "taskhub-product-settings": "1.8.0",
+    "taskhub-product": "1.8.0",
+    "taskhub-doudian-receipts": "1.8.0",
+    "taskhub-contracts": "1.6.0",
+    "taskhub-runtime": "1.8.0"
+  },
+  "trial": {
+    "do_submit": false
+  },
+  "sdk": {
+    "taskhub-doudian-receipts": "1.8.0"
+  },
+  "adk_version": "1.8.1",
+  "environment_scope": "application"
+}

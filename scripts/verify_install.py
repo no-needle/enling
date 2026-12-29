@@ -20,6 +20,9 @@ from cryptography.hazmat.primitives.serialization import load_pem_public_key
 if Path(sys.prefix).resolve() != root / "runtime":
     raise RuntimeError("当前解释器不属于安装包")
 load_pem_public_key((root / "deploy/publisher.pem").read_bytes())
+# 轻量执行器只携带通用协议和设备策略，不能打入业务包、平台 SDK 或开发目录。
+assert (root / "deploy/plugin-access.json").is_file()
+assert not any((root / name).exists() for name in ("apps","plugins","applications","platforms","domains","taskhub_server"))
 window = tkinter.Tk()
 window.withdraw()
 window.destroy()

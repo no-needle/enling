@@ -6,7 +6,7 @@ from unittest.mock import Mock
 # pytest 提供隔离的替换和失败断言。
 import pytest
 
-from doudian.publish import auto
+from domains.doudian_publishing import auto
 
 
 @pytest.fixture
@@ -35,7 +35,7 @@ def test_relogin_once(flow):
         return {}
 
     auto.doudian_ensure_login.side_effect = login
-    auto._verify_publish_shop(flow, "目标店", login=True, login_phone="13000000000")
+    auto.verify_publish_shop(flow, "目标店", login=True, login_phone="13000000000")
     auto.doudian_logout.assert_called_once_with(flow.page)
     assert auto.doudian_ensure_login.call_count == 2
 
@@ -44,7 +44,7 @@ def test_relogin_once(flow):
 def test_no_retry_loop(flow, phone, sent, count):
     auto.doudian_ensure_login.return_value = {"phone_login": {"attempted": sent}}
     with pytest.raises(auto.AutoPublishError):
-        auto._verify_publish_shop(flow, "目标店", login=True, login_phone=phone)
+        auto.verify_publish_shop(flow, "目标店", login=True, login_phone=phone)
     assert auto.doudian_logout.call_count == count
 
 
@@ -53,7 +53,7 @@ def test_recover_closed_tab(flow):
     auto.doudian_ensure_login.side_effect = RuntimeError("页面关闭")
     flow._select_cdp_page.return_value.is_closed.return_value = False
     flow._select_cdp_page.return_value.shop = "目标店"
-    auto._verify_publish_shop(flow, "目标店", login=True)
+    auto.verify_publish_shop(flow, "目标店", login=True)
     auto.doudian_ensure_login.assert_called_once()
     flow._select_cdp_page.assert_called_once()
 
@@ -61,7 +61,7 @@ def test_recover_closed_tab(flow):
 def test_reject_similar_shop_without_logout(flow):
     flow.page.shop = "目标店二店"
     with pytest.raises(auto.AutoPublishError):
-        auto._verify_publish_shop(flow, "目标店", login=False)
+        auto.verify_publish_shop(flow, "目标店", login=False)
     auto.doudian_logout.assert_not_called()
     auto.doudian_switch_shop.assert_not_called()
 
@@ -73,7 +73,7 @@ def test_closed_tab_can_continue_login_and_switch(flow):
     new.shop = "其他店"
     auto.doudian_ensure_login.side_effect = [RuntimeError("页面关闭"), {}]
     auto.doudian_switch_shop.side_effect = lambda page, target: setattr(page, "shop", target)
-    auto._verify_publish_shop(flow, "目标店", login=True, login_phone="13000000000")
+    auto.verify_publish_shop(flow, "目标店", login=True, login_phone="13000000000")
     auto.doudian_switch_shop.assert_called_once_with(new, "目标店")
     auto.doudian_logout.assert_not_called()
 
@@ -82,7 +82,7 @@ def test_submit_waits_for_header_to_settle(flow, monkeypatch):
     # 刷新后第一帧可能还是旧店名，顶栏换行和零宽字符不应导致误判。
     reader = Mock(side_effect=["旧店", "目标\u200b店\n正常营业", "目标店 正常营业"])
     monkeypatch.setattr(auto, "read_current_shop_name", reader)
-    auto._verify_publish_shop(flow, "目标店", login=False)
+    auto.verify_publish_shop(flow, "目标店", login=False)
     auto.doudian_switch_shop.assert_not_called()
 
 
@@ -90,7 +90,7 @@ def test_failed_check_reports_last_sample(flow, monkeypatch):
     reader = Mock(side_effect=["另一家店"] * 11 + ["目标店"])
     monkeypatch.setattr(auto, "read_current_shop_name", reader)
     with pytest.raises(auto.AutoPublishError, match="当前店铺=另一家店"):
-        auto._verify_publish_shop(flow, "目标店", login=False)
+        auto.verify_publish_shop(flow, "目标店", login=False)
     assert reader.call_count == 11
 
 
@@ -108,4 +108,4 @@ def test_shop_response_during_header_read_takes_priority(flow, monkeypatch):
 
     monkeypatch.setattr(auto, "read_current_shop_name", read_header)
     with pytest.raises(auto.AutoPublishError, match="当前店铺=其他店"):
-        auto._verify_publish_shop(flow, "目标店", login=False)
+        auto.verify_publish_shop(flow, "目标店", login=False)

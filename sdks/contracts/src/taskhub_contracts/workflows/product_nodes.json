@@ -1,0 +1,26 @@
+{
+  "feishu_query_records": {
+    "display_name": "飞书列表查询",
+    "env_packages": [
+      "config/feishu"
+    ],
+    "default_payload": {
+      "skip_empty": true
+    }
+  },
+  "feishu_link_split": {
+    "display_name": "飞书链接裂变",
+    "default_payload": {
+      "record_id": ""
+    },
+    "max_concurrency": 1
+  },
+  "feishu_prepare_product": {
+    "display_name": "飞书商品数据准备",
+    "description": "由 Scheduler 查询飞书并转换商品参数，可单独执行或配置下游。",
+    "default_payload": {
+      "platform": "doudian",
+      "record_id": ""
+    }
+  }
+}

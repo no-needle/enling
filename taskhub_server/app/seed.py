@@ -13,7 +13,8 @@ import os
 import sqlite3
 
 from . import store
-from apps.feishu.prepare_product import JOB_NAME as PREPARE_PRODUCT_JOB
+from taskhub_contracts.publishing import PRODUCT_NODES
+from taskhub_contracts.collection_jobs import PLAN_JOBS
 
 
 def maybe_seed(conn: sqlite3.Connection, *, enable_examples: bool = True) -> None:
@@ -27,62 +28,27 @@ def maybe_seed(conn: sqlite3.Connection, *, enable_examples: bool = True) -> Non
             store.create_app(conn, job_name=job, display_name=rule["name"],
                              env_packages=[rule["env"]], max_concurrency=rule["limit"],
                              default_payload={flag: True for flag in rule.get("children", {})})
-    if not store.get_app_by_job(conn, "feishu_query_records"):
-        store.create_app(conn, job_name="feishu_query_records", display_name="飞书列表查询",
-                         env_packages=["apps/feishu"], default_payload={"skip_empty": True})
-    # 只登记请求触发的应用，启动时不创建任务，避免误发商品。
-    if not store.get_app_by_job(conn, "feishu_link_split"):
-        store.create_app(conn, job_name="feishu_link_split", display_name="飞书链接裂变",
-                         default_payload={"record_id": ""}, max_concurrency=1)
-    # 清掉历史默认里的 do_submit/force_republish，避免下游被默认为试跑。
+    # 只登记商品流程的入口，不创建实际任务。已有应用保留管理员配置。
+    for job, options in PRODUCT_NODES.items():
+        if not store.get_app_by_job(conn, job):
+            store.create_app(conn, job_name=job, **options)
     store.scrub_doudian_publish_run_flags(conn)
-    # 内置准备任务由网关执行。按应用名补登记，已有部署也能在应用管理中看到。
-    if not store.get_app_by_job(conn, PREPARE_PRODUCT_JOB):
-        store.create_app(
-            conn,
-            job_name=PREPARE_PRODUCT_JOB,
-            display_name="飞书商品数据准备",
-            description="由 Scheduler 查询飞书并转换商品参数，可单独执行或配置下游。",
-            default_payload={"platform": "doudian", "record_id": ""},
-        )
     # 审核查询是正式上架链路的一环。关闭示例任务的生产库也要补登记，并保留管理员已有设置。
-    if not store.get_app_by_job(conn, store.DOUDIAN_REVIEW_JOB):
-        store.create_app(
-            conn,
-            job_name=store.DOUDIAN_REVIEW_JOB,
-            display_name="抖店上架审核查询",
-            description="复查已提交商品的审核状态，买家页可访问后再回写商品 ID 和链接。",
-            env_packages=["doudian"],
-        )
-    # 天猫上架：已有部署补登记，与 prepare 一样幂等。
-    if not store.get_app_by_job(conn, "tmall_publish"):
-        store.create_app(
-            conn,
-            job_name="tmall_publish",
-            display_name="天猫上架",
-            description="天猫纯接口上架（apps.tmall_publish；默认正式上架并回写飞书）",
-            env_packages=["tmall"],
-            default_payload={
-                "submit_mode": "formal",
-                "use_probe_defaults": False,
-                "update_feishu": True,
-                "write_db": True,
-                "ensure_login": True,
-                "export_session": True,
-                "record_id": "",
-            },
-            enabled=True,
-        )
-    if not store.get_app_by_job(conn, "pdd_publish"):
-        store.create_app(
-            conn,
-            job_name="pdd_publish",
-            display_name="拼多多上架",
-            description="拼多多纯接口上架（apps.pdd_publish）",
-            env_packages=["pdd"],
-            default_payload={"record_id": ""},
-            enabled=True,
-        )
+    for job, rule in store.REVIEW_FLOWS.items():
+        if not store.get_app_by_job(conn, job):
+            store.create_app(conn, job_name=job, display_name=rule["review_name"],
+                             description="在原提交设备复查已提交的商品，不重新发布。",
+                             env_packages=[rule["platform"]])
+    # 首次部署才创建的示例由 ensure_default_apps 处理，避免恢复管理员已删除的应用。
+    for job, rule in store.PUBLISH_FLOWS.items():
+        if not rule.get("initial_only") and not store.get_app_by_job(conn, job):
+            store.create_app(conn, job_name=job, display_name=rule["name"], description=rule["description"],
+                             env_packages=[rule["platform"]], default_payload=rule["defaults"], enabled=True)
+    for job, rule in PLAN_JOBS.items():
+        if not store.get_app_by_job(conn, job):
+            defaults = {"fanout": rule["fanout"]} if "fanout" in rule else {}
+            store.create_app(conn, job_name=job, display_name=rule["name"], env_packages=[rule["env"]],
+                             max_concurrency=rule["limit"], default_payload=defaults)
     catalog.ensure_default_catalog(conn)
     from .iam import ensure_default_iam
 
@@ -92,9 +58,8 @@ def maybe_seed(conn: sqlite3.Connection, *, enable_examples: bool = True) -> Non
     flag = (os.getenv("TASKHUB_SEED") or ("1" if enable_examples else "0")).strip().lower()
     if flag in ("0", "false", "no", "off"):
         return
-    n_prod = conn.execute("SELECT COUNT(*) AS n FROM product_tasks").fetchone()["n"]
     n_disp = conn.execute("SELECT COUNT(*) AS n FROM dispatch_tasks").fetchone()["n"]
-    if int(n_prod) > 0 or int(n_disp) > 0:
+    if int(n_disp) > 0:
         return
 
     store.create_dispatch_task(
@@ -132,12 +97,5 @@ def maybe_seed(conn: sqlite3.Connection, *, enable_examples: bool = True) -> Non
                 "shop": "示例店铺",
             },
         },
-    )
-    store.create_product_task(
-        conn,
-        channel="抖音",
-        shop="示例店铺",
-        link_no="SEED-PROD-001",
-        record_id="recSEED001",
     )
     conn.commit()

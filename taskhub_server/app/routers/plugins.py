@@ -9,7 +9,8 @@ from ..auth import require_perm
 from contextlib import contextmanager
 from hmac import compare_digest
 from pathlib import Path
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile  # 只读签名归档的身份清单，服务端不执行客户代码。
+import re  # 约束版本、应用标识和设备本机配置别名。
 
 import requests
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -334,3 +335,120 @@ def _executor_release(device=Depends(identity)):
         except (OSError, ValueError, TypeError) as exc:
             raise HTTPException(503, "执行器发行包签名无效") from exc
     return Response(data, media_type="application/zip", headers={"Cache-Control": "private, no-store"})
+
+# 独立应用与 SDK 共用企业发行库，但 SDK 只能由管理员下载，不能被当成任务下发。
+_ARTIFACT_LIMIT = 32 * 1024 * 1024
+
+
+def _artifact_identity(data):
+    if not os.getenv("ENLING_PLUGIN_PUBLIC_KEY"):
+        raise HTTPException(503, "请先配置企业发行公钥")
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "release.zip"
+            path.write_bytes(data)
+            pkg.runtime.verify(path)
+            with ZipFile(path) as archive:
+                paths = archive.namelist()
+                if len(paths) != len(set(paths)) or sum(i.file_size for i in archive.infolist()) > 128 * 1024 * 1024:
+                    raise ValueError
+                if "app.json" in paths:
+                    item = json.loads(archive.read("app.json"))
+                    name = item["app_id"]
+                    if (not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", name) or name.startswith("plugin_")
+                            or item.get("environment_scope") != "application" or item.get("protocol_version") != 1
+                            or item.get("entrypoint") != f"applications.{name}.main:run"
+                            or f"applications/{name}/main.py" not in paths):
+                        raise ValueError
+                    kind = "application"
+                else:
+                    key, = [key for key in paths if key.endswith(".dist-info/sdk.json")]
+                    item = json.loads(archive.read(key))
+                    name, kind = item["name"], "sdk"
+                    if not re.fullmatch(r"taskhub-[a-z0-9-]+", name) or key != name.replace("-", "_") + "-" + item["version"] + ".dist-info/sdk.json":
+                        raise ValueError
+                if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", item["version"]):
+                    raise ValueError
+                return kind, name, item["version"]
+    except (OSError, ValueError, BadZipFile, KeyError, TypeError, RuntimeError) as exc:
+        raise HTTPException(400, "制品签名、身份或格式不正确") from exc
+
+
+def _store_artifact(data):
+    kind, name, version = _artifact_identity(data)
+    sha = pkg.digest(data)
+    with database() as db:
+        db.execute("INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?,?)",
+                   (kind, name, version, sha, data, int(time.time())))
+        if not db.execute("SELECT 1 FROM artifacts WHERE sha=?", (sha,)).fetchone():
+            raise HTTPException(409, "该版本已发布，请升级版本")
+    return {"name": name, "version": version, "kind": kind, "sha": sha}
+
+
+@admin.post("/artifacts")
+async def _upload_artifact(request: Request):
+    content = bytearray()
+    async for chunk in request.stream():
+        if len(content) + len(chunk) > _ARTIFACT_LIMIT:
+            raise HTTPException(413, "制品超过 32 MB")
+        content.extend(chunk)
+    return await run_in_threadpool(_store_artifact, bytes(content))
+
+
+@admin.get("/artifacts")
+def _artifacts():
+    with database() as db:
+        return {"items": [dict(r) for r in db.execute("SELECT kind,name,version,sha,created FROM artifacts ORDER BY created DESC")],
+                "targets": [dict(r) for r in db.execute("SELECT * FROM application_targets")]}
+
+
+@admin.get("/artifacts/download")
+def _admin_artifact(sha: str):
+    with database() as db:
+        row = db.execute("SELECT data FROM artifacts WHERE sha=?", (sha,)).fetchone()
+        if not row:
+            raise HTTPException(404, "未找到制品")
+        return Response(row["data"], media_type="application/octet-stream")
+
+
+class _ApplicationTarget(Assignment):
+    # 只下发设备已有配置的名称，绝不在版本库或设备计划保存明文凭据。
+    profile: str = Field(default="", max_length=64, pattern="^[a-zA-Z0-9_-]*$")
+
+
+@admin.put("/artifacts/target")
+def _bind_application(body: _ApplicationTarget):
+    if body.device not in devices():
+        raise HTTPException(400, "设备未授权")
+    with database() as db:
+        row = db.execute("SELECT name FROM artifacts WHERE sha=? AND kind='application'", (body.sha,)).fetchone()
+        if not row:
+            raise HTTPException(404, "应用版本不存在")
+        db.execute("INSERT OR REPLACE INTO application_targets VALUES(?,?,?,?,?)",
+                   (body.device, row["name"], body.sha, body.profile, "等待设备"))
+    return {"ok": True}
+
+
+@worker.get("/applications")
+def _application_plan(device=Depends(identity)):
+    with database() as db:
+        return [dict(row) for row in db.execute("""SELECT t.name,a.version,t.sha,t.profile
+            FROM application_targets t JOIN artifacts a ON a.sha=t.sha WHERE t.device=?""", (device,))]
+
+
+@worker.get("/applications/download")
+def _application_download(sha: str, device=Depends(identity)):
+    with database() as db:
+        row = db.execute("""SELECT a.data FROM application_targets t JOIN artifacts a ON t.sha=a.sha
+                            WHERE t.device=? AND t.sha=?""", (device, sha)).fetchone()
+        if not row:
+            raise HTTPException(404, "设备未获该版本授权")
+        return Response(row["data"], media_type="application/zip")
+
+
+@worker.post("/applications/report")
+def _application_report(sha: str, profile: str, ok: bool, device=Depends(identity)):
+    with database() as db:
+        db.execute("UPDATE application_targets SET state=? WHERE device=? AND sha=? AND profile=?",
+                   ("已激活" if ok else "安装失败", device, sha, profile))
+    return {"ok": True}

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from tmall.publish.feishu_map import _normalize_skus, map_prepare_to_publish
+from applications.tmall_publish.src.feishu_map import _normalize_skus, map_prepare_to_publish
 from tmall.publish.form_build import (
     _custom_sale_prop_value,
     build_form_values,

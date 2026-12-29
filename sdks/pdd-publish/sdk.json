@@ -1,0 +1,43 @@
+{
+  "name": "taskhub-pdd-publish",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-phone": "1.8.0",
+    "taskhub-pdd-session": "1.8.0",
+    "taskhub-feishu": "1.8.0"
+  },
+  "dependencies": [
+    "pillow==13.0.0",
+    "numpy==2.5.5",
+    "opencv-python-headless==5.1.0.95"
+  ],
+  "files": [
+    "pdd/__init__.py",
+    "pdd/_api.py",
+    "pdd/attr.py",
+    "pdd/attribute_fields.py",
+    "pdd/category.py",
+    "pdd/category_online.py",
+    "pdd/data/category_map.json",
+    "pdd/data/pdd_cat_name_ids.json",
+    "pdd/data/property_map.json",
+    "pdd/decorate.py",
+    "pdd/galerie.py",
+    "pdd/goods.py",
+    "pdd/goods_admin.py",
+    "pdd/image_prep.py",
+    "pdd/publish/__init__.py",
+    "pdd/publish/_template.py",
+    "pdd/publish/commit.py",
+    "pdd/publish/file_id_registry.py",
+    "pdd/publish/freight.py",
+    "pdd/publish/images.py",
+    "pdd/publish/upload_trace.py",
+    "pdd/session/_shop_browser.py",
+    "pdd/session/_shop_directory.py",
+    "pdd/session/_slider.py",
+    "pdd/session/fields.py",
+    "pdd/session/refresh.py",
+    "pdd/spec.py"
+  ]
+}

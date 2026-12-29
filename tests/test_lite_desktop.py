@@ -62,7 +62,7 @@ def test_preserve_previous(release, tmp_path):
     data = release.read_bytes()
     active = tmp_path / "active-client.zip"
     active.write_bytes(b"old")
-    assert not lite_boot._stage(data, "1.1.0")
+    assert not lite_boot._stage(data, "1.1.1")
     assert not lite_boot._stage(data, "2.0.0")
     with pytest.raises(ValueError):
         lite_boot._stage(b"X"+data[1:], "1.0.0")

@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "app_id": "feishu_query_records",
+  "skill_version": "1.0.0",
+  "name": "飞书记录筛选",
+  "intents": ["按条件查找飞书记录", "获取多条记录编号"],
+  "required_fields": [],
+  "optional_fields": ["filter"],
+  "output": "total 为记录数量，items 中包含 record_id。普通查询仅返回明确允许的业务字段。"
+}

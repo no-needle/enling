@@ -15,7 +15,7 @@
 | 鉴权请求头 | `Authorization: Bearer <JWT>` 使用具备 `dispatch:write` 权限的账号令牌。受控工作流也可用 `X-Auth-Token` 配置恩零 Server 的网关口令。选择一种即可。 |
 | 请求体（Body） | 选择 JSON，按以下示例填写 |
 
-请求经公网 Nginx 和内网穿透到 Docker Web，再由 Web 转发给 Server。创建结果在「任务管理」中查看。`https://hub.waai.space/tasks` 供旧渠道队列流程使用，其鉴权配置独立管理。网关口令可绕过管理端角色权限，应限制节点配置的访问权限。将令牌保存在请求头配置中，避免写入 URL、请求体或日志。
+请求经公网 Nginx 和内网穿透到 Docker Web，再由 Web 转发给 Server。创建结果在「任务管理」中查看。网关口令可绕过管理端角色权限，应限制节点配置的访问权限。将令牌保存在请求头配置中，避免写入 URL、请求体或日志。
 
 ## 2. 填写 JSON 请求体
 

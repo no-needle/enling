@@ -9,7 +9,7 @@ from doudian.publish.measure_attr import (
     parse_composition_map,
     percent_as_decimal,
 )
-from doudian.publish.pipeline import _resolve_publish_properties
+from applications.doudian_publish.src.pipeline import _resolve_publish_properties
 
 
 def test_format_measure_percent_matches_yingdao():

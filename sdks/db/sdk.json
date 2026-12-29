@@ -1,0 +1,19 @@
+{
+  "name": "taskhub-db",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-core": "1.8.0"
+  },
+  "dependencies": [
+    "cryptography==51.0.1",
+    "PyMySQL==1.2.4",
+    "cffi==2.1.1",
+    "pycparser==3.12"
+  ],
+  "files": [
+    "taskhub_db/__init__.py",
+    "taskhub_db/client.py",
+    "taskhub_db/config.py",
+    "taskhub_db/keyword_sql.py"
+  ]
+}

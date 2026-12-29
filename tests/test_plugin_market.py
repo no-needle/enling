@@ -12,6 +12,16 @@ from taskhub_server.app.routers import plugins as api
 
 @pytest.fixture
 def site(tmp_path, monkeypatch):
+    # 每个测试使用临时发布密钥，真实验证同步设备的信任策略。
+    from cryptography.hazmat.primitives import serialization as fmt  # 将测试密钥写为 PEM。
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # 生成临时密钥对。
+    key = Ed25519PrivateKey.generate()
+    private, public = tmp_path / "test.key", tmp_path / "test.pem"
+    private.write_bytes(key.private_bytes(fmt.Encoding.PEM, fmt.PrivateFormat.PKCS8, fmt.NoEncryption()))
+    public.write_bytes(key.public_key().public_bytes(fmt.Encoding.PEM, fmt.PublicFormat.SubjectPublicKeyInfo))
+    monkeypatch.setenv("ENLING_PLUGIN_PUBLIC_KEY", str(public))
+    build = pkg.build
+    monkeypatch.setattr(pkg, "build", lambda folder, out: pkg.runtime.sign(build(folder, out), private, out / "signed"))
     monkeypatch.setenv("ENLING_MARKET_DIR", str(tmp_path / "market"))
     monkeypatch.setenv("ENLING_PLUGIN_HOME", str(tmp_path / "worker"))
     monkeypatch.setenv("TASKHUB_UPDATE_WORKER_KEYS", json.dumps({"a":"a"*32,"b":"b"*32}))
@@ -25,7 +35,7 @@ def site(tmp_path, monkeypatch):
     assert client.get("/api/admin/plugins").status_code in (401,403)
     app.dependency_overrides[api.require_update_admin] = lambda: True
     app.dependency_overrides[api.require_token] = lambda: True
-    path = pkg.build(Path(__file__).resolve().parents[1]/"plugins/order_summary", tmp_path)
+    path = pkg.build(Path(__file__).resolve().parents[1]/"applications/order_summary", tmp_path)
     data = path.read_bytes()
     assert client.post("/api/admin/plugins/publish",content=b"bad").status_code==400
     result = client.post("/api/admin/plugins/publish",content=data)
@@ -77,7 +87,7 @@ def test_dependency(tmp_path,monkeypatch):
 def test_suite_worker_sync(site, tmp_path, monkeypatch):
     """只替换网络传输，真实执行套件的两个包下载、激活和进程隔离运行。"""
     client, sha = site
-    path = pkg.build(Path(__file__).resolve().parents[1] / "plugins/tmall_image_order", tmp_path)
+    path = pkg.build(Path(__file__).resolve().parents[1] / "applications/tmall_image_order", tmp_path)
     other = client.post("/api/admin/plugins/publish", content=path.read_bytes()).json()["sha"]
     url = "/api/admin/plugins/suites"
     manifest = {"name": "设备联调", "version": "1.0.0", "templates": [
@@ -107,3 +117,33 @@ def test_suite_worker_sync(site, tmp_path, monkeypatch):
     agent.next_check = 0
     agent.poll()
     assert len(downloads) == 2
+
+
+def test_signed_application_and_configuration(site, tmp_path, monkeypatch):
+    """完整 Worker 只能下载分配给本设备的签名版本，应用配置不含凭据。"""
+    from enling_adk.scaffold import _create
+    from enling_adk.builder import _build
+    from scheduler import application_agent
+    client, _ = site
+    app = _create(tmp_path, "release_probe", standalone=True)
+    archive = _build(app / "app.json", tmp_path / "out")
+    url = "/api/admin/plugins/artifacts"
+    assert client.post(url, content=archive.read_bytes()).status_code == 400
+    data = pkg.runtime.sign(archive, tmp_path / "test.key", tmp_path / "signed").read_bytes()
+    response = client.post(url, content=data)
+    assert response.is_success, response.text
+    sha = response.json()["sha"]
+    target = {"device": "a", "sha": sha, "profile": "custom"}
+    assert client.put(url + "/target", json=target).is_success
+    assert client.put(url + "/target", json={**target, "profile": "../b"}).status_code == 422
+    endpoint = "/api/plugins/device/applications"
+    item, = client.get(endpoint, params={"device":"a"}, headers={"X-Update-Key":"a"*32}).json()
+    assert client.get(endpoint + "/download", params={"device":"b", "sha":sha},
+                      headers={"X-Update-Key":"b"*32}).status_code == 404
+    monkeypatch.setenv("TASKHUB_RUNTIME_ROOT", str(tmp_path))
+    base = tmp_path / "runtime/applications/release_probe"
+    (base / "profiles/custom").mkdir(parents=True)
+    monkeypatch.setattr(application_agent, "_stage", lambda path, **kw: ("release_probe", "1.0.0"))
+    monkeypatch.setattr(application_agent, "_activate", lambda *args: None)
+    application_agent._sync_application(SimpleNamespace(call=lambda *args, **kw: data), item)
+    assert (base / "bindings/1.0.0").read_text("utf8") == "custom"

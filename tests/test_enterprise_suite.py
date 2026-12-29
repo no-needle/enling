@@ -18,7 +18,7 @@ def test_suite_lifecycle(tmp_path, monkeypatch):
     monkeypatch.setenv("TASKHUB_TOKEN", "test-only")
     monkeypatch.setenv("TASKHUB_SEED", "0")
     monkeypatch.setattr(task_logs, "cleanup_local", lambda: None)
-    root = Path(__file__).resolve().parents[1] / "plugins"
+    root = Path(__file__).resolve().parents[1] / "applications"
     first, second = [plugins.publish(pkg.build(root / job, tmp_path).read_bytes())["sha"]
                      for job in ("order_summary", "tmall_image_order")]
     url = "/api/admin/plugins/suites"

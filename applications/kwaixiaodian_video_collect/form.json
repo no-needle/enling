@@ -1,0 +1,25 @@
+{
+  "hint": "选择快手店铺和员工账号。默认采集前天、昨天的首页，剩余页自动拆分，全部成功后才执行选中的飞书任务。补采日期使用 YYYY-MM-DD 格式。",
+  "fields": [
+    {
+      "key": "sync_video",
+      "label": "同步视频到飞书",
+      "type": "boolean"
+    },
+    {
+      "key": "check_delivery",
+      "label": "核验发样交付",
+      "type": "boolean"
+    },
+    {
+      "key": "start_date",
+      "label": "补采开始日期",
+      "type": "text"
+    },
+    {
+      "key": "end_date",
+      "label": "补采结束日期",
+      "type": "text"
+    }
+  ]
+}

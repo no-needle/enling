@@ -1,0 +1,9 @@
+{
+  "name": "taskhub-job-names",
+  "version": "1.7.0",
+  "requires": {},
+  "dependencies": [],
+  "files": [
+    "taskhub_contracts/__init__.py"
+  ]
+}

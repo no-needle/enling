@@ -11,7 +11,7 @@ python-dotenv>=1.0.0
 # playwright: 驱动本机 Chrome 采集 FingerprintJS deviceId（channel=chrome，无需下载 Chromium）。
 playwright>=1.40.0
 
-# numpy / opencv-python-headless: 本地双缺口滑块匹配（common.captcha，不接打码平台）。
+# numpy / opencv-python-headless: 拼多多和天猫商品图片处理，NumPy 还用于拼多多报表解析。
 numpy>=1.26.0
 opencv-python-headless>=4.8.0
 
@@ -27,7 +27,7 @@ pymysql>=1.1.0
 # redis：异步 Pub/Sub 传播任务变更，并唤醒队列长轮询。
 redis>=5.0.0
 
-# fastapi / uvicorn: 本仓 taskhub_server 双队列调度网关（商品 /tasks + 设备 /dispatch）。
+# fastapi / uvicorn: 本仓 taskhub_server 设备调度网关（/dispatch）。
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 

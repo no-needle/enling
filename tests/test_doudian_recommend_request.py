@@ -6,7 +6,7 @@ from unittest.mock import Mock
 # pytest 验证平台不允许申诉时会停止提交。
 import pytest
 
-from doudian.publish import pipeline
+from applications.doudian_publish.src import pipeline
 from doudian.publish.category import list_category_children
 
 

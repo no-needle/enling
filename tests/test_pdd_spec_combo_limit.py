@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import pytest
 
-from pdd.publish import pipeline
-from pdd.publish.pipeline import PublishError
+from applications.pdd_publish.src import pipeline
+from applications.pdd_publish.src.pipeline import PublishError
 from pdd.spec import SpecName
 
 _SPEC_ID = 6104073234

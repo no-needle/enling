@@ -40,7 +40,7 @@ def test_new_device_without_daily_profile_starts_automation_chrome(monkeypatch, 
 
 def test_stale_marker_does_not_block_isolated_launch(monkeypatch, tmp_path):
     # 模拟异常退出后文件仍存在，但没有进程占用，启动过程中不能删除锁文件。
-    from common.browser import launch
+    from taskhub_browser import launch
 
     profile = tmp_path / "automation"
     profile.mkdir()
@@ -58,7 +58,7 @@ def test_stale_marker_does_not_block_isolated_launch(monkeypatch, tmp_path):
 
 def test_busy_profile_waits_before_sync(monkeypatch, tmp_path):
     # 首次探测时 Chrome 正在启动，不能向正在使用的目录复制登录态。
-    from common.browser import launch
+    from taskhub_browser import launch
 
     (tmp_path / "Default").mkdir()
     profile = tmp_path / "automation"

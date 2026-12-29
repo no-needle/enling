@@ -9,6 +9,8 @@ test('同名应用按编号隔离，版本按数字排序，设备目标优先�
   const script = compileScript(parse(readFileSync(file,'utf8')).descriptor, {id:'market-test'})
   // 内存模块无法解析相对路径。保留 Vue，替换网络和弹窗以确保测试不触发安装。
   const code = script.content.replaceAll("'vue'", JSON.stringify(import.meta.resolve('vue')))
+    // 版本列表测试不挂载发布弹窗，避免 data URL 解析本地 Vue 子组件。
+    .replace("import ApplicationReleases from './ApplicationReleases.vue'", 'const ApplicationReleases={}')
     .replace(/import .* from 'element-plus'/, 'const ElMessage={}, ElMessageBox={}')
     .replace(/import .* from '..\/api'/, 'const pluginRequest=null, createApp=null')
   const {default: view} = await import('data:text/javascript,'+encodeURIComponent(code))

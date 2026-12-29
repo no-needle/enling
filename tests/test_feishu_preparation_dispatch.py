@@ -14,6 +14,283 @@ ENDPOINT = "/api/admin/dispatch-tasks"
 
 
 @pytest.fixture
+def ai_user(hub, monkeypatch):
+    """使用真实 JWT 和测试用户，签发助手凭据后不能直接调管理接口。"""
+    from taskhub_server.app import iam, security
+    monkeypatch.setenv("TASKHUB_JWT_SECRET", "isolated-test-secret-for-agent-approval-only")
+    client, _ = hub
+    db = client.app.state.db
+
+    def _login(name, role=iam.ROLE_ADMIN):
+        with db.lock:
+            person = iam.create_user(db.conn, username=name, password="test-password", role_keys=[role])
+            db.conn.commit()
+        token = security.create_access_token(user_id=person["id"], username=name, permissions=[])
+        return {"Authorization": "Bearer " + token}
+
+    headers = _login("draft-owner")
+    res = client.post("/api/admin/ai-delegation", headers=headers)
+    assert res.status_code == 200
+    agent = {"Authorization": "Bearer "+res.json()["token"]}
+    return client, headers, agent, _login
+
+
+def test_web_draft_review(ai_user):
+    """验证本人审批、委托权限、失败回滚、过期及入队后的重复确认。"""
+    from taskhub_server.app import iam
+    client, owner, agent, login = ai_user
+    create = "/api/agent/v1/drafts"
+    body = {"job": "feishu_query_records", "payload": {"filter": "示例"}}
+    assert client.post(ENDPOINT, headers=agent, json=body).status_code == 401
+    assert client.post(create, headers=owner, json=body).status_code == 401
+    assert client.get("/api/agent/v1/query/apps", headers=agent).status_code == 200
+    key = client.post(create, headers=agent, json=body).json()["draft_id"]
+    assert client.post(create, headers=agent, json=body).json()["draft_id"] == key
+    url = "/api/admin/ai-drafts/" + key
+    view = {"action": "preview"}
+    assert client.post(url, json=view, headers=login("another-owner")).status_code == 404
+    assert client.post(url, json=view, headers=login("viewer-ai", iam.ROLE_VIEWER)).status_code == 403
+    preview = client.post(url, json=view, headers=owner).json()
+    assert preview["filter"] == "示例"
+    confirm = {"action": "confirm", "preview": preview}
+    assert client.post(url, json=dict(confirm, preview=dict(preview, filter="改动")), headers=owner).status_code == 409
+    db = client.app.state.db
+    for enabled, code in [(0, 400), (1, 200)]:
+        with db.lock:
+            db.conn.execute("UPDATE apps SET enabled=? WHERE job_name=?", (enabled, body["job"]))
+            db.conn.commit()
+        result = client.post(url, json=confirm, headers=owner)
+        assert result.status_code == code, result.text
+    tid = result.json()["task_id"]
+    assert client.post(url, json=confirm, headers=owner).json()["task_id"] == tid
+    assert client.post(create, headers=agent, json=body).json()["task_id"] == tid
+    assert client.get("/api/agent/v1/query/dispatch-tasks", params={"task_id":tid}, headers=agent).json()["items"][0]["task_id"] == tid
+    claim = _take(client, "box-ai").json()
+    _ack(client, claim, ok=True, result={"ok": True, "items": [], "total": 0})
+    detail = client.get("/api/agent/v1/query/dispatch-tasks", params={"task_id":tid}, headers=agent).json()["items"][0]
+    assert detail["matched_records"] == 0 and "payload" not in detail
+    body["payload"]["filter"] = "另一条"
+    other = client.post(create, headers=agent, json=body).json()["draft_id"]
+    with db.lock:
+        db.conn.execute("UPDATE agent_drafts SET created=0 WHERE draft_id=?", (other,))
+        db.conn.commit()
+        assert db.conn.execute("SELECT COUNT(*) FROM dispatch_tasks").fetchone()[0] == 1
+    assert client.post("/api/admin/ai-drafts/"+other, json=view, headers=owner).status_code == 410
+    # 重放确认只读回执，归档后仍按本人隔离。
+    events = client.get(url+"/events", headers=owner).json()["items"]
+    assert [e["event_type"] for e in events] == ["CREATED", "CONFIRMED"]
+    assert client.get(url+"/events", headers=login("audit-other")).status_code == 404
+    assert client.post(create, headers=agent, json=body).status_code == 200
+    history = client.get("/api/admin/ai-drafts/"+other+"/events", headers=owner).json()["items"]
+    assert history[-1]["event_type"] == "EXPIRED"
+
+
+def test_ai_concurrent_confirm(ai_user):
+    """两个窗口同时确认同一草稿，只能创建一条任务。撤销用户后委托立即失效。"""
+    from concurrent.futures import ThreadPoolExecutor  # 模拟两个重叠的 HTTP 请求。
+    from threading import Barrier  # 令两个请求同时离开等待点，增加竞争覆盖。
+
+    client, owner, agent, login = ai_user
+    body = {"job": "feishu_query_records", "payload": {"filter": "并发筛选"}}
+    key = client.post("/api/agent/v1/drafts", headers=agent, json=body).json()["draft_id"]
+    url = "/api/admin/ai-drafts/" + key
+    preview = client.post(url, headers=owner, json={"action": "preview"}).json()
+    other = login("second-approver")
+    assert client.post(url, headers=other, json={"action":"confirm","preview":preview}).status_code == 404
+    barrier = Barrier(2)
+
+    def _confirm():
+        barrier.wait(timeout=5)
+        return client.post(url, headers=owner, json={"action":"confirm","preview":preview}).json()["task_id"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.submit(_confirm), pool.submit(_confirm)
+        assert first.result() == second.result()
+    db = client.app.state.db
+    with db.lock:
+        assert db.conn.execute("SELECT COUNT(*) FROM dispatch_tasks").fetchone()[0] == 1
+        db.conn.execute("UPDATE admin_users SET enabled=0 WHERE id=?", (preview["user_id"],))
+        db.conn.commit()
+    assert client.get("/api/agent/v1/query/apps", headers=agent).status_code == 403
+
+
+def test_ai_release_and_session(ai_user, monkeypatch, tmp_path):
+    """不同用户不能共用历史。续期只换本人的委托，审批后只由匹配插件版本的设备领取。"""
+    import json  # 读取临时连接，断言跨用户续期被拒绝。
+    from scripts import start_dsh
+    from taskhub_server.app.routers import plugins
+
+    client, owner, agent, login = ai_user
+    origin = "http://localhost"
+    other = client.post("/api/admin/ai-delegation", headers=login("another-ai")).json()["token"]
+    token = agent["Authorization"].split()[1]
+
+    def _get(url, **kw):
+        assert kw["allow_redirects"] is False
+        return client.get(url.removeprefix(origin), headers=kw["headers"])
+
+    monkeypatch.setattr(start_dsh.requests, "get", _get)
+    identity = start_dsh._identity(origin, token)
+    assert identity != start_dsh._identity(origin, other)
+    connection = tmp_path / "connection.json"
+    for supplied in (other, token):
+        actions = iter(["r", None])
+
+        def _input(prompt):
+            if next(actions) is None:
+                raise EOFError
+            return "r"
+
+        monkeypatch.setattr("builtins.input", _input)
+        monkeypatch.setattr(start_dsh.getpass, "getpass", lambda _: supplied)
+        start_dsh._renew(origin, identity, connection)
+        assert connection.exists() == (supplied == token)
+    assert json.loads(connection.read_text("utf8"))["origin"] == origin
+    job = "feishu_query_records"
+    release = {"id": job, "version": "1.0", "device": "good"}
+    monkeypatch.setattr(plugins, "ready", lambda device=None: [release] if device in (None, "good") else [])
+    draft = client.post("/api/agent/v1/drafts?app_version=1.0&skill_version=2.0",
+                        json={"job":job,"payload":{"filter":"版本验证"}},headers=agent).json()
+    url = "/api/admin/ai-drafts/" + draft["draft_id"]
+    preview = client.post(url, json={"action":"preview"}, headers=owner).json()
+    assert preview["versions"]["skill"] == "2.0"
+    confirm = {"action":"confirm","preview":preview}
+    release["version"] = "1.1"
+    assert client.post(url, json=confirm, headers=owner).status_code == 409
+    release["version"] = "1.0"
+    assert client.post(url, json=confirm, headers=owner).status_code == 200
+    assert _take(client, "wrong").status_code == 204
+    assert _take(client, "good").json()["payload"]["_plugin_version"] == "1.0"
+
+
+@pytest.mark.parametrize("change", [None, {"记录id":"recB"}, {"销售店铺":"其他"}, {"销售渠道":"天猫"},
+                                    {"上架状态":"已上架"}, {"价格": 1}, {"商品ID":"112"}])
+def test_ai_prepare_publish(ai_user, same_name_shops, change):
+    """同名店铺按渠道隔离，普通确认不能触发发布，派生子任务只使用模拟回执。"""
+    client, owner, agent, login = ai_user
+    body = {"job": "feishu_prepare_product", "payload": {"record_id": "recExample"}}
+    result = client.post("/api/agent/v1/drafts", headers=agent, json=body)
+    assert result.status_code == 200, result.text
+    key = result.json()["draft_id"]
+    url = "/api/admin/ai-drafts/" + key
+    check = client.post(url, json={"action":"preflight"}, headers=owner).json()
+    assert check["preflight_id"] == client.post(url, json={"action":"preflight"}, headers=owner).json()["preflight_id"]
+    product = {"记录id":"recExample", "销售渠道":"抖音", "销售店铺":"测试旗舰店",
+               "上架状态":"待上架", "价格":99, "规格模板_list":{"黑":{"价格":99},"白":{"价格":"105.50"}}, "上架属性":{"颜色":"黑"}}
+    first = _take(client, "box-a").json()
+    assert first["task_id"] == check["preflight_id"]
+    _ack(client, first, ok=True, result={"task_param": product})
+    preview = client.post(url, json={"action":"preview"}, headers=owner).json()
+    assert preview["product"]["价格"] == 99
+    assert preview["product"]["规格价格范围"] == "99 至 105.50"
+    targets = preview.pop("targets")
+    target = next(t for t in targets if t["shop_key"] == "dy-test")
+    confirm = {"action":"confirm", "preview":preview, "target":target}
+    assert client.post(url, json=confirm, headers=owner).status_code == 409
+    confirm["action"] = "publish"
+    result = client.post(url, json=confirm, headers=owner)
+    assert result.status_code == 200, result.text
+    claim = _take(client, "box-a").json()
+    assert claim["payload"]["source"]["record_id"] == "recExample"
+    assert client.post(url, json=confirm, headers=owner).json()["task_id"] == claim["task_id"]
+    changed = dict(confirm, target=dict(target, shop_key="another"))
+    assert client.post(url, json=changed, headers=owner).status_code == 409
+    done = _ack(client, claim, ok=True, result={"task_param": dict(product, **(change or {}))})
+    if not change:
+        events = client.get(url+"/events", headers=owner).json()["items"]
+        assert [e["event_type"] for e in events] == ["CREATED", "PREFLIGHT_STARTED", "CONFIRMED", "PUBLISH_CREATED"]
+        db = client.app.state.db
+        with db.lock:
+            db.conn.execute("UPDATE agent_drafts SET created=created-1800001 WHERE draft_id=?", (key,))
+            db.conn.commit()
+        owner = login("second-operator")
+        new_token = client.post("/api/admin/ai-delegation", headers=owner).json()["token"]
+        again = client.post("/api/agent/v1/drafts", headers={"Authorization":"Bearer "+new_token}, json=body).json()["draft_id"]
+        other_url = "/api/admin/ai-drafts/"+again
+        client.post(other_url, json={"action":"preflight"}, headers=owner)
+        # 仅领取只读预检，正式上架子任务留在队列。
+        with db.lock:
+            db.conn.execute("UPDATE dispatch_tasks SET priority=100 WHERE job='feishu_prepare_product'")
+            db.conn.commit()
+        other_claim = _take(client, "box-b").json()
+        assert other_claim["job"] == "feishu_prepare_product"
+        _ack(client, other_claim, ok=True, result={"task_param":product})
+        other = client.post(other_url, json={"action":"preview"}, headers=owner).json()
+        other.pop("targets")
+        assert client.post(other_url, json=dict(confirm, preview=other), headers=owner).status_code == 409
+    if change:
+        assert done["status"] == "失败" and not done["payload"].get("downstream_task_id")
+        assert client.app.state.db.conn.execute("SELECT COUNT(*) FROM dispatch_tasks WHERE job='doudian_publish'").fetchone()[0] == 0
+        # 失败的审批只能查看历史，再次申请必须生成新的预检，旧节点不能和新审批同时派发。
+        fresh = client.post("/api/agent/v1/drafts", headers=agent, json=body).json()
+        assert fresh["draft_id"] != key and not fresh["task_id"]
+        for action in ("requeue", "run-now"):
+            assert client.post(f"{ENDPOINT}/{claim['task_id']}/{action}", headers=owner).status_code == 409
+        return
+    child = client.get(ENDPOINT+"/"+done["payload"]["downstream_task_id"], headers=owner).json()
+    assert child["job"] == "doudian_publish" and child["shop_key"] == "dy-test"
+    assert client.put(ENDPOINT+"/"+child["task_id"]+"/payload",headers=owner,json={"payload":{}}).status_code == 409
+    # 正式链路按 product_steps 清除旧试跑字段，抖店入口默认正式执行，不能强制重发。
+    assert child["payload"].get("do_submit", True) is True
+    assert "force_republish" not in child["payload"]
+    detail = client.get("/api/agent/v1/query/dispatch-tasks", params={"task_id":claim["task_id"]}, headers=agent)
+    assert detail.json()["items"][0]["downstream_task_id"] == child["task_id"]
+    # 直接修改临时库模拟审批后管理员停用。即使排队快照仍有效，也不能发给设备。
+    for table in ("shops", "shop_accounts"):
+        with db.lock:
+            db.conn.execute(f"UPDATE {table} SET enabled=0")
+            db.conn.commit()
+        assert _take(client, "box-a").status_code == 204
+        with db.lock:
+            db.conn.execute(f"UPDATE {table} SET enabled=1")
+            db.conn.commit()
+    submitted = _take(client, "box-a").json()
+    assert submitted["task_id"] == child["task_id"]
+    _ack(client, submitted, ok=True, result={"ok": True})
+    for action in ("requeue", "run-now"):
+        assert client.post(f"{ENDPOINT}/{child['task_id']}/{action}", headers=owner).status_code == 409
+    with db.lock:
+        for action in ("resume", "run_now"):
+            store.batch_dispatch(db.conn, action=action, task_ids=[child["task_id"]])
+            db.conn.commit()
+    assert _take(client, "box-a").status_code == 204
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_local_ai_draft(ai_user, monkeypatch, lost):
+    """网关提交后响应丢失，第二次终端审批只读取原任务编号。"""
+    from scripts import confirm_draft as cli
+    client, owner, agent, _ = ai_user
+    task = {"job": "feishu_query_records", "payload": {"filter": "示例条件"}}
+    key = client.post("/api/agent/v1/drafts", headers=agent, json=task).json()["draft_id"]
+    calls = []
+
+    def _send(url, **kw):
+        assert not kw["allow_redirects"]
+        assert url == "http://localhost/api/admin/ai-drafts/"+key
+        response = client.post(url.removeprefix("http://localhost"), json=kw["json"], headers=kw["headers"])
+        if kw["json"]["action"] == "confirm":
+            calls.append(response.json()["task_id"])
+            if lost:
+                raise cli.requests.Timeout()
+        return response
+
+    monkeypatch.setattr(cli.requests, "post", _send)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _: owner["Authorization"][7:])
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    cli._confirm(key, "http://localhost")
+    assert not calls
+    monkeypatch.setattr("builtins.input", lambda _: key[-8:])
+    if lost:
+        with pytest.raises(cli.requests.Timeout):
+            cli._confirm(key, "http://localhost")
+    else:
+        cli._confirm(key, "http://localhost")
+    cli._confirm(key, "http://localhost")
+    assert len(calls) == 1
+
+
+@pytest.fixture
 def hub(tmp_path, monkeypatch):
     monkeypatch.setenv("TASKHUB_SEED", "0")
     monkeypatch.delenv("TASKHUB_TOKEN", raising=False)
@@ -99,6 +376,14 @@ def _ack(client, claim, **outcome):
     }).json()
 
 
+def _workflow_id(db, task_id):
+    """从工作流成员表取归属，验证的不只是响应中展示的关联字段。"""
+    with db.lock:
+        row = db.conn.execute("SELECT workflow_id FROM workflow_members WHERE task_id = ?", (task_id,)).fetchone()
+    assert row is not None
+    return row["workflow_id"]
+
+
 def test_pdd_daily_fanout_routes_each_item_to_shop_account_and_device(hub):
     """每日利润计划一次领单展开多个单元，每个 item 独立路由且带店铺执行上下文。"""
     client, _ = hub
@@ -109,8 +394,8 @@ def test_pdd_daily_fanout_routes_each_item_to_shop_account_and_device(hub):
         catalog.create_device(db.conn, device_id="box-b")
         catalog.create_account(db.conn, "SHOP-A", account_name="pdd员工", password="mock-password",
                                phone="13800000000", login_device_ids=["box-a"])
-        store.create_app(db.conn, job_name="pdd_daily_plan", env_packages=["pdd"], max_concurrency=1)
-        store.create_app(db.conn, job_name="pdd_daily_unit", env_packages=["pdd"], max_concurrency=3)
+        assert store.get_app_by_job(db.conn, "pdd_daily_plan")["default_payload"]["fanout"]["job"] == "pdd_daily_unit"
+        assert store.get_app_by_job(db.conn, "pdd_daily_unit")["max_concurrency"] == 3
         db.conn.commit()
     fanout = {"job": "pdd_daily_unit", "field": "items"}
     created = client.post(ENDPOINT, json={
@@ -133,18 +418,181 @@ def test_pdd_daily_fanout_routes_each_item_to_shop_account_and_device(hub):
     children = done["payload"]["downstream_task_ids"]
     assert len(children) == 2
     assert _take(client, "box-b").status_code == 204
-    seen = []
-    for _ in range(2):
+    # 同一台设备的浏览器任务互斥。每次确认采集后，由另一台设备立即领走同步任务。
+    seen, sync_types, sync_claims = [], {}, []
+    for index in range(2):
         child = _take(client, "box-a").json()
+        if index == 0:
+            assert _take(client, "box-a").status_code == 204
         assert child["job"] == "pdd_daily_unit"
+        assert child["report_result"] is True
         assert child["payload"]["item"] in items
         assert "fanout" not in child["payload"]
         assert child["payload"]["shop_info"]["shop_key"] == "SHOP-A"
         account = child["payload"]["shop_info"]["accounts"][0]
         assert account["account_name"] == "pdd员工" and account["password"] == "mock-password"
         seen.append(child["task_id"])
-        assert _ack(client, child, ok=True, result={"ok": True, "status": "成功"})["status"] == "成功"
+        item = child["payload"]["item"]
+        unit_done = _ack(client, child, ok=True, result={
+            "ok": True, "status": "成功", "shop_id": item["shop_id"], "run_id": "RUN-1",
+            "run_date": "2026-12-27", "data_type": item["data_type"],
+        })
+        assert unit_done["status"] == "成功", unit_done.get("error") or unit_done
+        sync_children = unit_done["payload"]["downstream_task_ids"]
+        assert len(sync_children) == 1
+        (sync_tid,) = sync_children.values()
+        sync_types[sync_tid] = item["data_type"]
+        sync_claims.append(_take(client, "box-b").json())
     assert set(seen) == set(children.values())
+
+    assert {claim["task_id"] for claim in sync_claims} == set(sync_types)
+    for sync in sync_claims:
+        assert sync["job"] == "pdd_daily_feishu_sync"
+        assert sync["report_result"] is False
+        assert sync["payload"]["data_types"] == [sync_types[sync["task_id"]]]
+        assert _ack(client, sync, ok=True, result={"ok": True})["status"] == "成功"
+    assert _take(client, "box-a").status_code == 204
+    assert _take(client, "box-b").status_code == 204
+
+
+def _pdd_daily_artifacts(client, *, sync_enabled=True, items=None):
+    """建好计划和单元的测试前置；返回领单前已经到位的计划与子任务信息。"""
+    db = client.app.state.db
+    with db.lock:
+        catalog.create_shop(db.conn, name="拼多多测试店", channel="拼多多", shop_key="SHOP-A")
+        catalog.create_device(db.conn, device_id="box-a")
+        catalog.create_account(db.conn, "SHOP-A", account_name="pdd员工", password="mock-password",
+                               phone="13800000000", login_device_ids=["box-a"])
+        store.update_app(db.conn, "pdd_daily_feishu_sync", enabled=sync_enabled)
+        db.conn.commit()
+    created = client.post(ENDPOINT, json={
+        "job": "pdd_daily_plan",
+        "payload": {"run_id": "RUN-SYNC", "run_date": "2026-12-27", "fanout": {"job": "pdd_daily_unit", "field": "items"}},
+    })
+    assert created.status_code == 200, created.text
+    root = _take(client, "box-a").json()
+    assert root["job"] == "pdd_daily_plan" and root["report_result"] is True
+    base = {"run_id": "RUN-SYNC", "run_date": "2026-12-27", "shop_id": "SHOP-A",
+            "shop_key": "SHOP-A", "shop_name": "拼多多测试店", "mall_id": "MALL-A", "device_id": "box-a"}
+    if items is None:
+        items = [{**base, "unit_key": "RUN-SYNC:SHOP-A:stable_cost_detail", "data_type": "stable_cost_detail",
+                  "scope": "稳定成本推广", "account_note": "pdd员工"}]
+    done = _ack(client, root, ok=True, result={"ok": True, "items": items})
+    assert done["status"] == "成功", done.get("error") or done
+    claims = [_take(client, "box-a").json() for _ in items]
+    assert all(claim["job"] == "pdd_daily_unit" and claim["report_result"] is True for claim in claims)
+    return db, root, done, items, claims
+
+
+def test_pdd_daily_unit_success_spawns_minimal_linked_sync_even_for_empty_snapshot(hub):
+    """空快照也要同步清旧行；派生任务只带定位信息、同工作流，且重复 ACK 不再创建。"""
+    client, _ = hub
+    db, root, plan_done, items, claims = _pdd_daily_artifacts(client)
+    unit = claims[0]
+    item = items[0]
+    # status 是“无数据”而非“成功”也可以；是否派生只取决于完整采集回执 ok=True。
+    done = _ack(client, unit, ok=True, result={
+        "ok": True, "status": "空数据（已完成）", "shop_id": "SHOP-A", "run_id": "RUN-SYNC",
+        "run_date": "2026-12-27", "data_type": "stable_cost_detail", "rows": [], "secret_echo": "不能泄露",
+    })
+    assert done["status"] == "成功", done.get("error") or done
+    children = done["payload"]["downstream_task_ids"]
+    assert list(children) == ["pdd_daily_feishu_sync#1"]
+    sync_id = children["pdd_daily_feishu_sync#1"]
+    repeated = _ack(client, unit, ok=True, result={"ok": True, "status": "重复确认"})
+    assert repeated["status"] == "成功" and repeated["payload"]["downstream_task_ids"] == children
+    assert client.get(ENDPOINT).json()["total"] == 3
+
+    sync = _take(client, "other").json()
+    assert sync["task_id"] == sync_id and sync["job"] == "pdd_daily_feishu_sync"
+    workflow_id = _workflow_id(db, root["task_id"])
+    assert workflow_id.startswith("wf-")
+    assert _workflow_id(db, unit["task_id"]) == workflow_id
+    assert _workflow_id(db, sync_id) == workflow_id
+    assert sync["report_result"] is False
+    payload = sync["payload"]
+    assert payload["task_id"] == sync_id and payload["task_id"] != unit["run_id"]
+    assert payload["shop_id"] == payload["shop_key"] == "SHOP-A"
+    assert payload["run_id"] == "RUN-SYNC" and payload["run_date"] == "2026-12-27"
+    assert payload["data_types"] == ["stable_cost_detail"]
+    assert payload["upstream_task_id"] == unit["task_id"]
+    assert payload["unit_key"] == item["unit_key"] and payload["shop_name"] == "拼多多测试店"
+    for forbidden in ("shop_info", "accounts", "password", "secret_echo", "rows", "item"):
+        assert forbidden not in payload
+    assert "mock-password" not in str(sync)
+
+    finished = _ack(client, sync, ok=True, result={"ok": True})
+    assert finished["status"] == "成功"
+    group = client.get(ENDPOINT, params={"grouped": True, "q": workflow_id}).json()
+    assert group["total"] == 1 and len(group["items"]) == 3
+    assert _take(client, "other").status_code == 204
+
+
+@pytest.mark.parametrize("outcome,error_part", [
+    ({"ok": False, "error": "采集失败"}, ""),
+    ({"ok": True, "skipped": True, "error": "门店已关闭"}, ""),
+    ({"ok": True, "status": "成功", "result": {"ok": False}}, "采集回执未确认成功"),
+    ({"ok": True, "status": "成功", "result": {"ok": True, "data_type": "product_summary"}}, "data_type 与任务不一致"),
+    ({"ok": True, "status": "成功", "result": {"ok": True, "run_date": "2026-12-28"}}, "run_date 与任务不一致"),
+    ({"ok": True, "status": "成功", "result": {"ok": True, "shop_id": "SHOP-B"}}, "shop_id 与任务不一致"),
+])
+def test_pdd_daily_unit_without_confirmed_matching_success_never_spawns_sync(hub, outcome, error_part):
+    """采集失败、跳过或回执契约不一致都不能把未知结果同步到飞书。"""
+    client, _ = hub
+    db, _, _, _, claims = _pdd_daily_artifacts(client)
+    unit = claims[0]
+    result = {"ok": True, "status": "成功"}
+    skipped = False
+    if "error" in outcome:
+        result = None
+    if "result" in outcome:
+        result.update(outcome["result"])
+    if "skipped" in outcome:
+        skipped = outcome["skipped"]
+    extra = {"error": outcome["error"]} if "error" in outcome else {}
+    done = _ack(client, unit, ok=outcome["ok"], result=result, skipped=skipped, **extra)
+    assert "payload" in done and done["status"] != "成功", done
+    assert not done["payload"].get("downstream_task_ids")
+    if error_part:
+        assert error_part in (done.get("error") or "")
+    assert client.get(ENDPOINT).json()["total"] == 2
+    assert _take(client, "box-a").status_code == 204
+    with db.lock:
+        assert db.conn.execute("SELECT COUNT(*) FROM dispatch_tasks WHERE job='pdd_daily_feishu_sync'").fetchone()[0] == 0
+
+
+def test_pdd_daily_disabled_sync_rolls_back_then_resume_retry_spawns_once(hub):
+    """同步应用停用时单元记为失败且不留下同步任务；启用后重跑该单元只派生一次。"""
+    client, _ = hub
+    db, root, _, items, claims = _pdd_daily_artifacts(client, sync_enabled=False)
+    unit = claims[0]
+    receipt = {"ok": True, "status": "成功", "shop_id": "SHOP-A", "run_id": "RUN-SYNC",
+               "run_date": "2026-12-27", "data_type": "stable_cost_detail"}
+    failed = _ack(client, unit, ok=True, result=receipt)
+    assert failed["status"] == "失败"
+    assert "下游生成失败" in failed["error"] and "未启用或不存在" in failed["error"]
+    assert not failed["payload"].get("downstream_task_ids")
+    assert client.get(ENDPOINT).json()["total"] == 2
+    with db.lock:
+        assert db.conn.execute("SELECT COUNT(*) FROM dispatch_tasks WHERE job='pdd_daily_feishu_sync'").fetchone()[0] == 0
+        store.update_app(db.conn, "pdd_daily_feishu_sync", enabled=True)
+        db.conn.commit()
+
+    workflow_id = _workflow_id(db, root["task_id"])
+    resumed = client.post(ENDPOINT + "/batch", json={"action": "resume", "workflow_id": workflow_id}).json()
+    assert resumed["ok_ids"] == [unit["task_id"]]
+    retried = _take(client, "box-a").json()
+    assert retried["task_id"] == unit["task_id"] and retried["job"] == "pdd_daily_unit"
+    succeeded = _ack(client, retried, ok=True, result=receipt)
+    assert succeeded["status"] == "成功", succeeded.get("error") or succeeded
+    children = succeeded["payload"]["downstream_task_ids"]
+    sync_id = children["pdd_daily_feishu_sync#1"]
+    assert children == _ack(client, retried, ok=True, result=receipt)["payload"]["downstream_task_ids"]
+    assert client.get(ENDPOINT).json()["total"] == 3
+    sync = _take(client, "box-a").json()
+    assert sync["task_id"] == sync_id and _workflow_id(db, sync_id) == workflow_id
+    assert sync["payload"]["data_types"] == [items[0]["data_type"]]
+    assert "shop_info" not in sync["payload"]
     assert _take(client, "box-a").status_code == 204
 
 
@@ -317,9 +765,34 @@ def test_custom_upstream_reports_mapping_failure(hub, result_key):
     assert len(client.get(ENDPOINT).json()["items"]) == 1
 
 
+def test_agent_revoke_and_replace(ai_user):
+    """同一用户换发时旧授权失效，旧授权也不能撤销新授权。"""
+    client, owner, old, _ = ai_user
+    fresh = client.post("/api/admin/ai-delegation", headers=owner).json()["token"]
+    new = {"Authorization": "Bearer " + fresh}
+    route = "/api/agent/v1/"
+    assert client.post(route+"disconnect", headers=old).status_code == 401
+    assert client.get(route+"identity", headers=new).status_code == 200
+    assert client.post(route+"disconnect", headers=new).status_code == 200
+    assert client.get(route+"identity", headers=new).status_code == 401
+
+
+def test_formal_timeout_requires_verification(hub):
+    """正式发布设备失联不代表平台没收到，禁用所有会交给第二台设备的自动重试。"""
+    client, clock = hub
+    tid = client.post(ENDPOINT, json={"job":"doudian_publish"}).json()["task_id"]
+    assert _take(client, "box-a").json()["task_id"] == tid
+    clock[0] += timedelta(days=1)
+    assert _take(client, "box-b").status_code == 204
+    detail = client.get(f"{ENDPOINT}/{tid}").json()
+    assert detail["status"] == "失败" and "结果未知" in detail["error"]
+    assert client.post(f"{ENDPOINT}/{tid}/requeue").status_code == 409
+
+
 def test_task_and_run_return_actual_execution_timing(hub):
     client, _ = hub
-    response = client.post(ENDPOINT, json={"job": "doudian_publish"})
+    # 计时测试需要同一任务执行两次，明确使用试跑；正式发布成功后不再允许重启。
+    response = client.post(ENDPOINT, json={"job": "doudian_publish", "payload": {"do_submit": False}})
     assert response.status_code == 200, response.text
     task = response.json()
     assert client.get(f"{ENDPOINT}/{task['task_id']}").json() == task
@@ -685,7 +1158,7 @@ def test_split_cron_no_overlap(hub):
 
 def test_large_workflow_pages(hub, monkeypatch):
     """用模拟飞书分页验证超过两千条时服务端完整派发，并拦截重复游标。"""
-    from common.feishu.bitable import BitableClient  # 复用真实分页逻辑，仅替换网络层。
+    from taskhub_feishu.bitable import BitableClient  # 复用真实分页逻辑，仅替换网络层。
 
     api = BitableClient(app_id="test", app_secret="test")
     monkeypatch.setattr(api, "_headers", lambda: {})
@@ -751,14 +1224,14 @@ def test_channel_directory(hub):
     wrong = client.post(ENDPOINT, json={"job":"doudian_publish","shop_key":row["shop_key"]})
     assert wrong.status_code == 400 and "渠道" in wrong.json()["detail"]
     task = client.post("/api/admin/product-tasks", json={"channel":"新渠道","shop":"测试店"})
-    assert task.status_code == 200 and task.json()["channel"] == "新渠道"
+    assert task.status_code == 404
     assert client.delete(shops + "/" + row["shop_key"]).status_code in (200,204)
     assert "新渠道" in {i["name"] for i in client.get(endpoint).json()["items"]}
 
 
 def test_doudian_publish_modes_shared_by_workers(same_name_shops, monkeypatch):
     """用临时网关验证两台设备、后台和 CLI 看到同一份状态，不连接外网。"""
-    from doudian.publish import auto  # 使用真实选路函数，仅替换 HTTP 传输。
+    from domains.doudian_publishing import auto# 使用真实选路函数，仅替换 HTTP 传输。
 
     client = same_name_shops
     db = client.app.state.db
@@ -781,10 +1254,10 @@ def test_doudian_publish_modes_shared_by_workers(same_name_shops, monkeypatch):
             return response.json()
 
     monkeypatch.setattr(auto, "_mode_client", Worker)
-    assert auto._browser_mode("测试旗舰店")
-    auto._set_browser_mode("测试旗舰店", False)
-    assert not auto._browser_mode("测试旗舰店") and auto._browser_mode("另一店")
-    auto._set_browser_mode("测试旗舰店", True, automatic=True)
+    assert auto.browser_mode("测试旗舰店")
+    auto.set_browser_mode("测试旗舰店", False)
+    assert not auto.browser_mode("测试旗舰店") and auto.browser_mode("另一店")
+    auto.set_browser_mode("测试旗舰店", True, automatic=True)
     rows = {x["name"]: x for x in client.get(path).json()["items"]}
     assert rows["测试旗舰店"]["source"] == "automatic" and rows["测试旗舰店"]["changed_at"]
     assert rows["另一店"]["id"] == another["id"] and rows["另一店"]["source"] == "manual"
@@ -844,3 +1317,330 @@ def test_non_publish_app_rejects_downgrade(hub):
     assert client.post(apps, json={"job_name": "ordinary"}).status_code == 200
     assert client.put(apps + "/ordinary", json={"downgrade_enabled": True}).status_code == 400
     assert client.get("/api/admin/settings/publish-modes/ordinary").status_code == 400
+
+
+@pytest.mark.parametrize("has_review", [False, True])
+def test_installed_publish_routes_review_on_same_device(hub, has_review):
+    """设备缺少审核入口时保留同步核验，完整安装时继续派生审核任务。"""
+    client, _ = hub
+    jobs = ["doudian_publish"]
+    if has_review:
+        jobs.append("doudian_publish_check")
+    db = client.app.state.db
+    with db.lock:
+        catalog.heartbeat_rpa(db.conn, "box-a", meta={"installed_jobs": jobs})
+        db.conn.commit()
+    assert client.post(ENDPOINT, json={"job": "doudian_publish"}).is_success
+    claim = _take(client, "box-a").json()
+    assert claim["defer_doudian_review"] is has_review
+
+
+@pytest.mark.parametrize("case", ["normal", "empty", "bad_record", "changed", "old_worker", "submit"])
+def test_product_query_workflow(hub, case):
+    """独立设备只拿各自所需的字段。查询重放、跨店变更和坏记录均不能造成额外提交。"""
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        catalog.create_shop(db.conn, name="示例", channel="抖音", shop_key="dy")
+        for device in ("query", "prep", "pub"):
+            catalog.create_device(db.conn, device_id=device)
+        catalog.create_account(db.conn, "dy", account_name="员工", password="mock-password",
+                               phone="13800000000", login_device_ids=["pub"])
+        db.conn.commit()
+    request = {"job": "doudian_publish", "shop_key": "dy", "assign_device": True,
+               "device_ids": ["pub"], "prepare_device_ids": ["prep"],
+               "product_query": {"device_ids": ["query"], "filter": "筛选", "submit": case == "submit"}}
+    created = client.post(ENDPOINT, json=request)
+    assert created.status_code == 200, created.text
+    assert _take(client, "pub").status_code == 204
+    query = _take(client, "query").json()
+    assert query["job"] == "feishu_query_records"
+    assert not {"shop_info", "_publish_plan"} & query["payload"].keys()
+    rows = [] if case == "empty" else [{"record_id": "recOne"}]
+    if case == "bad_record":
+        rows.append({"record_id": "invalid"})
+    result = {"items": rows, "total": len(rows)}
+    if case != "old_worker":
+        result["product_scope"] = query["payload"]["product_scope"]
+    done = _ack(client, query, ok=True, result=result)
+    if case in ("bad_record", "empty", "old_worker"):
+        assert done["status"] == ("成功" if case == "empty" else "失败"), done
+        assert _take(client, "prep").status_code == 204
+        return
+    assert done["status"] == "成功", done
+    _ack(client, query, ok=True, result=result)
+    prep = _take(client, "prep").json()
+    assert prep["job"] == "feishu_prepare_product"
+    assert prep["payload"]["source"]["record_id"] == "recOne"
+    assert not {"shop_info", "_downstream_config"} & prep["payload"].keys()
+    product = {"记录id": "recOne", "销售渠道": "抖音", "上架状态": "待上架",
+               "销售店铺": "其他" if case == "changed" else "示例_抖音"}
+    prepared = _ack(client, prep, ok=True, result={"task_param": product})
+    assert _take(client, "prep").status_code == 204
+    if case == "changed":
+        assert prepared["status"] == "失败"
+        assert _take(client, "pub").status_code == 204
+        return
+    assert prepared["status"] == "成功", prepared
+    publish = _take(client, "pub").json()
+    assert publish["job"] == "doudian_publish"
+    assert publish["payload"]["do_submit"] is (case == "submit")
+    assert publish["payload"]["prepared_upstream_task_id"] == prep["task_id"]
+    assert client.post(ENDPOINT, json=request).json()["task_id"] == query["task_id"]
+    if case == "submit":
+        receipt = {"product_id": "123", "record_id": "recOne", "product": product, "shop": "示例"}
+        submitted = _ack(client, publish, ok=True, result={"pending_review": receipt})
+        child = client.get(ENDPOINT + "/" + submitted["payload"]["downstream_task_id"]).json()
+        assert child["job"] == "doudian_publish_check" and child["device_ids"] == ["pub"]
+        assert client.post(ENDPOINT, json=request).json()["task_id"] == query["task_id"]
+
+
+@pytest.mark.parametrize("job,channel", [("pdd_publish", "拼多多"), ("tmall_publish", "天猫")])
+@pytest.mark.parametrize("submit", [False, True])
+def test_platform_query_dispatch(hub, job, channel, submit):
+    """各平台共用准备产物，但正式与非正式提交参数、任务收尾由平台分别定义。"""
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        catalog.create_shop(db.conn, name="示例", channel=channel, shop_key="shop")
+        for device in ("data", "pub"):
+            catalog.create_device(db.conn, device_id=device)
+        catalog.create_account(db.conn, "shop", account_name="员工", password="mock-password",
+                               phone="13800000000", login_device_ids=["pub"])
+        db.conn.commit()
+    body = {"job": job, "shop_key": "shop", "product_query": {
+        "device_ids": ["data"], "filter": "示例", "submit": submit}, "prepare_device_ids": ["data"]}
+    created = client.post(ENDPOINT, json=body)
+    assert created.status_code == 200, created.text
+    query = _take(client, "data").json()
+    scope = {"shop": "示例", "channel": channel}
+    assert query["payload"]["product_scope"] == scope
+    _ack(client, query, ok=True, result={"items": [{"record_id": "recA"}], "total": 1, "product_scope": scope})
+    prep = _take(client, "data").json()
+    assert prep["job"] == "feishu_prepare_product" and "shop_info" not in prep["payload"]
+    product = {"记录id": "recA", "销售渠道": channel, "销售店铺": "示例", "上架状态": "待上架"}
+    done = _ack(client, prep, ok=True, result={"task_param": product})
+    assert done["status"] == "成功", done.get("error")
+    claim = _take(client, "pub").json()
+    assert claim["job"] == job and not claim["defer_doudian_review"]
+    payload = claim["payload"]
+    assert payload["task_param"] == product
+    if job == "pdd_publish":
+        assert payload["do_submit"] is submit and payload["dry_run"] is not submit
+    else:
+        assert payload["submit_mode"] == ("formal" if submit else "warehouse_draft")
+    if not submit:
+        assert payload["update_feishu"] is False and payload["write_db"] is False
+    _ack(client, claim, ok=True, result={"report": {"ok": True}})
+    assert _take(client, "pub").status_code == 204
+
+
+@pytest.mark.parametrize("has_page", [False, True])
+def test_kwai_optional_page_installation(hub, has_page):
+    """只有设备安装了分页节点时才允许首页拆页，否则整批由首页任务执行。"""
+    client, _ = hub
+    db = client.app.state.db
+    jobs = ["kwaixiaodian_video_collect"]
+    if has_page:
+        jobs.append("kwaixiaodian_video_page")
+    with db.lock:
+        catalog.create_shop(db.conn, name="快手测试店", channel="快手", shop_key="ks")
+        catalog.create_account(db.conn, "ks", account_name="员工", password="mock", phone="13800000000")
+        catalog.heartbeat_rpa(db.conn, "box-a", meta={"installed_jobs": jobs})
+        db.conn.commit()
+    assert client.post(ENDPOINT, json={"job": jobs[0], "shop_key": "ks"}).is_success
+    assert _take(client, "box-a").json()["payload"]["_paginate"] is has_page
+
+
+def test_query_plan_edit_is_scoped(hub):
+    """管理页面只能更改筛选条件，不能用编辑普通参数覆盖提交模式或跨店改派。"""
+    client, _ = hub
+    db = client.app.state.db
+    with db.lock:
+        catalog.create_shop(db.conn, name="示例", channel="抖音", shop_key="dy")
+        db.conn.commit()
+    request = {"job": "doudian_publish", "shop_key": "dy", "product_query": {"filter": "旧", "submit": 1}}
+    assert client.post(ENDPOINT, json=request).status_code == 422
+    request["product_query"]["submit"] = False
+    row = client.post(ENDPOINT, json=request).json()
+    url = ENDPOINT + "/" + row["task_id"] + "/payload"
+    assert client.put(url, json={"payload": {"filter": "新", "_publish_plan": {"submit": True}}}).status_code == 400
+    result = client.put(url, json={"payload": {"filter": "新"}}).json()["payload"]
+    assert result["filter"] == "新" and result["_publish_plan"]["submit"] is False
+    assert result["product_scope"] == {"shop": "示例", "channel": "抖音"}
+
+
+def test_snapshot_edge_rolls_back_after_child_insert(hub, monkeypatch):
+    """关联工作流失败时，保存点必须连同已插入的下游一起回滚。"""
+    client, _ = hub
+    db, _, _, _, claims = _pdd_daily_artifacts(client)
+
+    def reject_link(*args):
+        raise ValueError("模拟工作流关联失败")
+
+    monkeypatch.setattr(store, "_link_workflow", reject_link)
+    failed = _ack(client, claims[0], ok=True, result={"ok": True})
+    assert failed["status"] == "失败" and "模拟工作流关联失败" in failed["error"]
+    assert not failed["payload"].get("downstream_task_ids")
+    with db.lock:
+        assert db.conn.execute("SELECT COUNT(*) FROM dispatch_tasks").fetchone()[0] == 2
+
+
+def test_snapshot_edges_require_safe_terminal():
+    """不同任务名可复用同一快照协议，禁止循环、携带账号和未知映射。"""
+    from taskhub_contracts.collection_jobs import _success_rules
+    from taskhub_contracts.snapshot import _snapshot_payload
+
+    edge = {"job": "sink", "mapping": "snapshot", "data_types": ["orders"]}
+    source = {"routing": "item_shop", "on_success": edge}
+    sink = {"shop_credentials": False}
+    rules = _success_rules({"source": source, "sink": sink})
+    item = {"shop_id": "A", "run_id": "batch", "run_date": "2026-12-28", "data_type": "orders"}
+    payload = _snapshot_payload(rules["source"], {"task_id": "t", "shop_key": "A"},
+                                {"item": item}, {"ok": True, "job": "other", "accounts": ["ignored"]})
+    assert payload == {"shop_id": "A", "shop_key": "A", "run_id": "batch", "run_date": "2026-12-28",
+                       "data_types": ["orders"], "upstream_task_id": "t"}
+    for change in ({"job": "missing"}, {"job": "source"}, {"data_types": []}, {"mapping": "unknown"}):
+        with pytest.raises(ValueError):
+            _success_rules({"source": {**source, "on_success": {**edge, **change}}, "sink": sink})
+    for unsafe in ({}, {"shop_credentials": True}, {**sink, "on_success": edge}, {**sink, "fanout": {}}):
+        with pytest.raises(ValueError):
+            _success_rules({"source": source, "sink": unsafe})
+
+
+def test_app_catalog_exposes_only_form_metadata(hub):
+    """目录可在注册前展示表单。过滤已启用应用时仍保留能力声明，不下发运行配置。"""
+    client, _ = hub
+    data = client.get("/api/admin/apps").json()
+    catalog = data["form_catalog"]
+    assert data["items"] and catalog == client.get("/api/admin/apps?enabled_only=true").json()["form_catalog"]
+    assert catalog["live_downgrade"] == ["doudian_publish"]
+    assert catalog["downgrade_channels"] == {"doudian_publish": "抖音", "tmall_publish": "天猫", "pdd_publish": "拼多多"}
+    jobs = catalog["jobs"]
+    assert jobs["tmall_publish"]["prepare"] == catalog["prepare"]
+    assert jobs["feishu_query_records"]["split_key"] == "record_id"
+    assert jobs["feishu_kwai_video_sync"]["no_account"]
+    assert jobs["kwaixiaodian_video_collect"]["managed_children"]
+    assert all("defaults" not in rule and "env_packages" not in rule for rule in jobs.values())
+    assert all(set(field) == {"key", "label", "type"} for spec in jobs.values() for field in spec.get("fields", []))
+
+
+def test_reject_invalid_form_fields():
+    """业务表单不能覆盖权限、注入内部调度字段或提供可执行控件。"""
+    from taskhub_contracts.forms import _validate_forms
+
+    field = {"key": "name", "label": "名称", "type": "text"}
+    for spec in ({"publish": True}, {"fields": [field, field]}, {"fields": [{**field, "type": "script"}]},
+                 {"fields": [{**field, "key": "_downstream_config"}]}, {"fields": [{**field, "default": "x"}]}):
+        with pytest.raises(ValueError):
+            _validate_forms({"example": spec})
+
+
+def test_platform_hold_across_workers(same_name_shops, monkeypatch):
+    """平台禁令仅暂停对应抖店，保留原错误，管理员核实后才允许恢复。"""
+    from applications.doudian_publish.src import publish as job
+    from unittest.mock import Mock  # 捕获上报日志，不写真实任务。
+
+    client = same_name_shops
+    path = "/api/admin/settings/doudian-publish-modes"
+    class Worker:
+        def _call(self, method, url, params=None, body=None):
+            response = client.request(method, url, params=params, json=body)
+            response.raise_for_status()
+            return response.json()
+
+    monkeypatch.setattr(job.auto, "_mode_client", Worker)
+    name = "测试旗舰店"
+    error = "addWithSchema: code=10013 msg=平台严禁使用非正规技术手段模拟发品"
+    report = {"block": [error]}
+    job._hold_prohibited_shop({"block": ["addWithSchema: code=10013 msg=品牌必填"]}, name, Mock())
+    assert not job.auto.browser_mode(name)
+    job._hold_prohibited_shop(report, name, Mock())
+    assert report["block"][-1] == error
+    with pytest.raises(job.AutoPublishError, match="暂停"):
+        job.auto.browser_mode(name)
+    assert client.post("/api/worker/doudian-publish-modes", json={"shop": name, "browser": True}).status_code == 409
+    assert client.put(path, json={"shop": name, "browser": False}).status_code == 200
+    assert not job.auto.browser_mode(name)
+
+
+def test_platform_hold_gateway_failure(monkeypatch):
+    """网关响应丢失时保留原报错，不能把本机暂停当成网关已确认。"""
+    from applications.doudian_publish.src import publish as job
+    from unittest.mock import Mock  # 模拟上报网络超时及本机标记目录。
+
+    client, marker = Mock(), Mock()
+    client._call.side_effect = TimeoutError()
+    monkeypatch.setattr(job.auto, "_mode_client", lambda: client)
+    monkeypatch.setattr(job.auto, "_browser_marker", marker)
+    error = "addWithSchema: code=10013 msg=平台严禁使用非正规技术手段模拟发品"
+    report = {"block": [error]}
+    job._hold_prohibited_shop(report, "测试店", Mock())
+    assert "未确认店铺暂停" in report["block"][0] and report["block"][1] == error
+    marker.assert_not_called()
+
+
+def test_tmall_automatic_downgrade_is_visible_in_app_management(same_name_shops):
+    """天猫风控自动降级只接受单店网页操作，并写入应用管理读取的同一状态。"""
+    client = same_name_shops
+    apps = "/api/admin/apps"
+    path = apps + "/tmall_publish"
+    modes = "/api/admin/settings/publish-modes/tmall_publish"
+    report = "/api/worker/publish-modes/tmall_publish"
+    client.delete(path)
+    created = client.post(apps, json={"job_name": "tmall_publish", "downgrade_enabled": True})
+    assert created.status_code == 200
+    row = client.get(modes, params={"shop": "测试旗舰店"}).json()["items"][0]
+    assert row["browser"] is False
+
+    changed = client.post(report, json={"shop": "测试旗舰店", "browser": True})
+    assert changed.status_code == 200
+    row = client.get(modes, params={"shop": "测试旗舰店"}).json()["items"][0]
+    assert row["browser"] is True
+    assert row["source"] == "automatic" and row["changed_at"]
+    # 自动上报不能解除降级、批量切换或伪造平台暂停。
+    for body in (
+        {"shop": "测试旗舰店", "browser": False},
+        {"shop": "测试旗舰店", "browser": True, "shop_ids": [row["id"]]},
+        {"shop": "测试旗舰店", "browser": True, "pause": True},
+        {"shop": "", "browser": True},
+    ):
+        assert client.post(report, json=body).status_code == 400
+    assert client.post("/api/worker/publish-modes/pdd_publish",
+                       json={"shop": "测试旗舰店", "browser": True}).status_code == 400
+
+    # 关闭应用降级后迟到的自动上报要被拒绝；重新打开仍看到原自动降级记录。
+    assert client.put(path, json={"downgrade_enabled": False}).status_code == 200
+    assert client.post(report, json={"shop": "测试旗舰店", "browser": True}).status_code == 409
+    assert client.get(modes).json() == {"enabled": False, "items": []}
+    assert client.put(path, json={"downgrade_enabled": True}).status_code == 200
+    row = client.get(modes, params={"shop": "测试旗舰店"}).json()["items"][0]
+    assert row["browser"] is True and row["source"] == "automatic"
+
+
+def test_tmall_receipt_survives_mode_change(same_name_shops):
+    """设备 B 不能接管设备 A 的待核实回执，切换状态也不能重置已成功记录。"""
+    client = same_name_shops
+    path = "/api/worker/tmall-publish-receipt"
+    def send(action, **kw):
+        return client.post(path,json={"shop":"测试旗舰店","record":"rec1","mode":"formal",
+                                     "owner":"设备甲","action":action,**kw}).status_code
+    app = "/api/admin/apps/tmall_publish"
+    client.delete(app)
+    assert client.post("/api/admin/apps",json={"job_name":"tmall_publish","downgrade_enabled":True}).status_code == 200
+    modes = "/api/admin/settings/publish-modes/tmall_publish"
+    assert client.put(modes,json={"shop":"测试旗舰店","browser":True}).status_code == 200
+    assert send("check") == 200
+    assert send("reserve") == 200
+    assert client.put(modes,json={"shop":"测试旗舰店","browser":False}).status_code == 200
+    assert client.put(app,json={"downgrade_enabled":False}).status_code == 200
+    assert send("check",owner="设备乙") == 409
+    assert send("reserve",owner="设备乙") == 409
+    assert send("rejected",owner="设备乙") == 409
+    assert send("complete",item_id="123") == 200
+    assert send("rejected") == 409
+    assert send("reserve",owner="设备乙") == 409
+    assert send("reserve",record="rec2") == 200
+    assert send("rejected",record="rec2") == 200
+    assert send("reserve",record="rec2",owner="设备乙") == 200
+    assert send("reserve",shop="不存在的店") == 404

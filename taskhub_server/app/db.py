@@ -34,7 +34,7 @@ from dotenv import dotenv_values
 # 包根：taskhub_server/
 _PKG_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_DB = _PKG_ROOT / "data" / "hub.db"
-_ROOT_ENV = _PKG_ROOT.parent / ".env"
+_ROOT_ENV = _PKG_ROOT / ".env"
 
 STATUS_QUEUED = "排队中"
 STATUS_RUNNING = "执行中"
@@ -43,7 +43,6 @@ STATUS_SKIPPED = "已跳过"
 STATUS_FAIL = "失败"
 STATUS_SCHEDULED = "计划中"
 STATUS_PAUSED = "已暂停"
-STATUS_IMPORTED = "已转入任务队列"
 STATUS_WAIT_UPSTREAM = "等待上游"
 STATUS_PREP_RETRY = "等待重试"
 FEISHU_PREP_JOB = "doudian_prepare_feishu"
@@ -98,7 +97,7 @@ def resolve_db_path(explicit: str | Path | None = None) -> Path:
         return Path(explicit)
     configured = os.getenv("TASKHUB_DB_PATH")
     if configured is None:
-        configured = dotenv_values(_PKG_ROOT.parent / ".env").get("TASKHUB_DB_PATH")
+        configured = dotenv_values(_ROOT_ENV, interpolate=False).get("TASKHUB_DB_PATH")
     if configured and configured.strip():
         # 服务管理器可能使用不同工作目录。相对配置统一以仓库根为准。
         return (_PKG_ROOT.parent / Path(configured.strip()).expanduser()).resolve()
@@ -107,7 +106,7 @@ def resolve_db_path(explicit: str | Path | None = None) -> Path:
 
 def server_config() -> dict[str, str | None]:
     """合并开发仓库配置和进程环境。Compose 直接提供进程配置，已有键优先。"""
-    return {**dotenv_values(_ROOT_ENV), **os.environ}
+    return {**dotenv_values(_ROOT_ENV, interpolate=False), **os.environ}
 
 
 def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
@@ -176,6 +175,27 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_workflow_parent ON workflow_members(upstream_task_id);
         CREATE INDEX IF NOT EXISTS idx_workflow_members ON workflow_members(workflow_id);
+        CREATE TABLE IF NOT EXISTS agent_events (
+            id INTEGER PRIMARY KEY,
+            draft_id VARCHAR(36) NOT NULL, owner_id BIGINT NOT NULL, event_type VARCHAR(40) NOT NULL,
+            task_id VARCHAR(64), created_ms BIGINT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_events ON agent_events(draft_id,id);
+        CREATE TABLE IF NOT EXISTS agent_operations (
+            job TEXT NOT NULL, shop_key TEXT NOT NULL, record_id TEXT NOT NULL,
+            prepare_id TEXT NOT NULL UNIQUE, publish_id TEXT UNIQUE,
+            PRIMARY KEY(job,shop_key,record_id)
+        );
+        CREATE TABLE IF NOT EXISTS agent_approvals (
+            draft_id TEXT PRIMARY KEY, versions TEXT NOT NULL, preflight_id TEXT,
+            task_id TEXT UNIQUE, record_id TEXT, shop_key TEXT, decision TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_publish ON agent_approvals(record_id,shop_key);
+        CREATE TABLE IF NOT EXISTS agent_drafts (
+            draft_id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, created INTEGER NOT NULL,
+            job TEXT NOT NULL, payload_json TEXT NOT NULL, task_id TEXT, approved_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_agent_owner ON agent_drafts(owner_id, created);
         CREATE TABLE IF NOT EXISTS dispatch_tasks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             task_id TEXT NOT NULL UNIQUE,
@@ -273,13 +293,16 @@ def init_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE apps ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 1")
     # CREATE TABLE IF NOT EXISTS 不会给旧库追加字段，已有账号默认为未绑定 / 无密码。
     account_columns = {row[1] for row in conn.execute("PRAGMA table_info(shop_accounts)")}
+    # NULL 保留历史账号的设备配置，显式关闭蜂鸟则固定使用数据库。
+    if "use_fnyunhao" not in account_columns:
+        conn.execute("ALTER TABLE shop_accounts ADD COLUMN use_fnyunhao INTEGER NULL")
     if "login_device_ids_json" not in account_columns:
         conn.execute("ALTER TABLE shop_accounts ADD COLUMN login_device_ids_json TEXT NOT NULL DEFAULT '[]'")
     if "password" not in account_columns:
         conn.execute(
             "ALTER TABLE shop_accounts ADD COLUMN password TEXT NOT NULL DEFAULT ''"
         )
-    # 商品队列补租约：崩溃或超时后才能从「执行中」回收，避免永久卡住。
+    # 历史表只保留迁移所需的列，调度器不再领取或回收其中的记录。
     product_columns = {row[1] for row in conn.execute("PRAGMA table_info(product_tasks)")}
     if product_columns:
         if "leased_until" not in product_columns:
@@ -290,7 +313,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
     from .iam import ensure_iam_schema
 
     ensure_iam_schema(conn)
-    # TEMP: queue_mode 等键值配置（渠道队列开关退役后可删）
+    # 店铺上架降级等动态设置仍需共享存储。
     from .settings import ensure_settings_schema
 
     ensure_settings_schema(conn)
@@ -460,7 +483,7 @@ class Database:
         from .mysql_db import connect_mysql
         from .mysql_schema import MYSQL_SERVER_LOCK_SQL
 
-        conn = connect_mysql(fallback_config=dotenv_values(_ROOT_ENV))
+        conn = connect_mysql(fallback_config=dotenv_values(_ROOT_ENV, interpolate=False))
         try:
             # 持有此锁的连接同时执行写事务。旧连接掉线后，其他进程才能接管。
             acquired = conn.execute(MYSQL_SERVER_LOCK_SQL).fetchone()

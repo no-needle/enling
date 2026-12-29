@@ -14,7 +14,8 @@ from unittest.mock import Mock
 # pytest 分别模拟平台确认和拒绝申诉，临时目录隔离每次运行的预演文件。
 import pytest
 
-from doudian.publish import category, pipeline
+from doudian.publish import category
+from applications.doudian_publish.src import pipeline
 
 
 def _schema_response(leaf, appeal, spec):

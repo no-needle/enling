@@ -1,0 +1,9 @@
+{
+  "app_id": "doudian_publish_nodes",
+  "version": "1.11.0",
+  "protocol_version": 1,
+  "apps": {
+    "doudian_publish": "1.11.0",
+    "doudian_publish_check": "1.11.0"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "fields": [
+    {
+      "key": "filter",
+      "label": "飞书筛选条件",
+      "type": "text"
+    }
+  ]
+}

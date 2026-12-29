@@ -13,7 +13,7 @@ using System.Threading.Tasks;
 
 [assembly: AssemblyTitle("恩零桌面执行器安装向导")]
 [assembly: AssemblyProduct("恩零桌面执行器")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.1.1.0")]
 
 internal static class EnlingSetup {
     static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Enling", "Executor");

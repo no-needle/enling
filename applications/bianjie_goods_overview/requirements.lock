@@ -1,0 +1,12 @@
+requests==2.34.2
+python-dotenv==1.2.5
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.22
+urllib3==2.8.1
+cryptography==51.0.1
+PyMySQL==1.2.4
+cffi==2.1.1
+pycparser==3.12
+openpyxl==3.1.5
+et_xmlfile==2.0.0

@@ -1,6 +1,6 @@
 """SKU 图：类目接口 10013「不支持设置SKU图」时去掉 sku_pic 再提交。"""
 
-from doudian.publish.pipeline import (
+from applications.doudian_publish.src.pipeline import (
     _looks_like_sku_pic_unsupported,
     _strip_sku_pics_from_model,
 )

@@ -39,6 +39,7 @@
 
     <div class="batch-bar">
       <WorkflowBuilder v-if="hasPerm('dispatch:write')" @created="showWorkflow" />
+      <AiDraftReview v-if="hasPerm('dispatch:write') && hasPerm('dispatch:read')" @created="load()" />
       <span class="ws-status" :title="syncError" :class="wsOk && !syncError ? 'on' : 'off'">
         {{ syncError ? '同步重试' : wsOk ? '实时连接' : '实时断开' }}
       </span>
@@ -147,7 +148,7 @@
         <template #default="{ row }">
           <div>{{ appDisplayName(row.job) }}</div>
           <div v-if="row.payload?._split" class="muted">
-            {{ row.job === 'kwaixiaodian_video_page' ? row.payload.item.day + ' 第' + row.payload.item.number + '页' : '第 ' + (row.payload.item_index + 1) + ' 项' }}
+            {{ jobForm(row.job).page ? row.payload.item.day + ' 第' + row.payload.item.number + '页' : '第 ' + (row.payload.item_index + 1) + ' 项' }}
           </div>
           <div v-if="appDisplayName(row.job) !== row.job" class="muted">{{ row.job }}</div>
         </template>
@@ -238,7 +239,7 @@
               <el-button
                 size="small"
                 type="primary"
-                :disabled="['执行中', '取消中', '重启中'].includes(row.status) || (row.status === '成功' && (row.job === 'feishu_prepare_product' || row.job === 'doudian_prepare_feishu' || row.payload?.downstream_task_id))"
+                :disabled="['执行中', '取消中', '重启中'].includes(row.status) || (row.status === '成功' && (row.job === formCatalog.prepare || row.job === 'doudian_prepare_feishu' || row.payload?.downstream_task_id))"
                 @click.stop="onRunNow(row)"
               >立即执行</el-button>
             </span>
@@ -371,7 +372,7 @@
 
     <el-dialog v-model="showCreate" title="创建任务" width="640px" destroy-on-close>
       <el-form label-width="120px">
-        <el-form-item label="工作流名称">
+        <el-form-item v-if="!jobForm(form.job).hide_workflow_name" label="工作流名称">
           <el-input v-model="form.workflow_name" maxlength="255" clearable placeholder="可选，留空沿用原有分组规则" />
         </el-form-item>
         <el-form-item label="应用" required>
@@ -410,7 +411,7 @@
             />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="form.shop_key && !form.job?.startsWith('feishu_kwai_')" :label="form.downstream_job ? '下游账号' : '账号'">
+        <el-form-item v-if="form.shop_key && !jobForm(form.job).no_account" :label="form.downstream_job ? '下游账号' : '账号'">
           <el-select
             v-model="form.account_name"
             clearable
@@ -527,17 +528,17 @@
         </template>
         <el-form-item v-if="!form.downstream_job && !form.split" label="上游应用">
           <el-select v-model="form.upstream_job" clearable filterable placeholder="可选，成功后创建当前任务"
-            @change="form.upstream_result_key = (form.upstream_job === 'feishu_prepare_product') ? 'task_param' : ''">
+            @change="form.upstream_result_key = (form.upstream_job === formCatalog.prepare) ? 'task_param' : ''">
             <el-option
-              v-if="['doudian_publish', 'pdd_publish', 'tmall_publish'].includes(form.job)"
+              v-if="jobForm(form.job).prepare"
               label="飞书上架数据准备"
-              value="feishu_prepare_product"
+              :value="jobForm(form.job).prepare"
             />
-            <el-option v-for="app in apps.filter((item) => item.job_name !== 'doudian_prepare_feishu' && item.job_name !== 'feishu_prepare_product')" :key="app.job_name"
+            <el-option v-for="app in apps.filter((item) => item.job_name !== 'doudian_prepare_feishu' && item.job_name !== formCatalog.prepare)" :key="app.job_name"
               :label="optionLabel(app.display_name, app.job_name)" :value="app.job_name" />
           </el-select>
         </el-form-item>
-        <template v-if="form.upstream_job && form.upstream_job !== 'feishu_prepare_product'">
+        <template v-if="form.upstream_job && form.upstream_job !== formCatalog.prepare">
           <el-form-item label="上游运行设备">
             <el-select v-model="form.upstream_device_ids" multiple filterable clearable :reserve-keyword="false" placeholder="可选，留空由可用 Worker 领取">
               <el-option v-for="device in devices" :key="device.device_id"
@@ -555,7 +556,7 @@
             <div class="mapping-hint">上方填写从上游结果取哪个字段，这里填写写入下游参数 JSON 的键名（默认 task_param）。</div>
           </el-form-item>
         </template>
-        <el-form-item v-if="!form.upstream_job && !form.downstream_job && form.job !== 'kwaixiaodian_video_collect'" label="任务裂变">
+        <el-form-item v-if="!form.upstream_job && !form.downstream_job && !jobForm(form.job).managed_children" label="任务裂变">
           <el-switch v-model="form.split" />
         </el-form-item>
         <template v-if="form.split">
@@ -591,7 +592,7 @@
             </el-select>
           </el-form-item>
         </template>
-        <el-form-item v-if="!form.upstream_job && !form.split && form.job !== 'kwaixiaodian_video_collect'" label="下游应用">
+        <el-form-item v-if="!form.upstream_job && !form.split && !jobForm(form.job).managed_children" label="下游应用">
           <el-select v-model="form.downstream_job" clearable filterable placeholder="可选，当前任务成功后创建">
             <el-option v-for="app in apps" :key="app.job_name" :label="optionLabel(app.display_name, app.job_name)" :value="app.job_name" />
           </el-select>
@@ -607,15 +608,15 @@
             <el-input v-model="form.downstream_payload_text" type="textarea" :rows="3" placeholder="留空使用下游应用默认参数" />
           </el-form-item>
           <el-form-item label="输出字段">
-            <el-input v-model="form.upstream_result_key" :placeholder="form.job === 'feishu_prepare_product' ? 'task_param（默认）' : '留空使用整个上游结果'" />
+            <el-input v-model="form.upstream_result_key" :placeholder="form.job === formCatalog.prepare ? 'task_param（默认）' : '留空使用整个上游结果'" />
           </el-form-item>
           <el-form-item label="写入下游字段">
             <el-input v-model="form.upstream_target_key" placeholder="task_param" />
             <div class="mapping-hint">上方填写从上游结果取哪个字段，这里填写写入下游参数 JSON 的键名（默认 task_param）。</div>
           </el-form-item>
         </template>
-        <el-alert v-if="form.job === 'kwaixiaodian_video_collect'" :closable="false" type="info"
-          title="选择快手店铺和员工账号。默认采集前天、昨天的首页，剩余页自动拆分，全部成功后才执行两个飞书任务。仅采集请把 sync_video 和 check_delivery 都设为 false。补采请填写 start_date 和 end_date（YYYY-MM-DD）。" />
+        <el-alert v-if="jobForm(form.job).hint" :closable="false" type="info" :title="jobForm(form.job).hint" />
+        <TaskFields v-if="!form.job?.startsWith('plugin_')" v-model="form.payload_text" :job="form.job" />
         <PluginFields v-if="form.job?.startsWith('plugin_')" ref="pluginFields" :key="form.job" :job="form.job" :defaults="form.payload_text" />
         <el-form-item v-else label="任务参数 JSON" required>
           <el-input v-model="form.payload_text" type="textarea" :rows="10" />
@@ -630,8 +631,12 @@
 </template>
 
 <script setup>
+import AiDraftReview from '../components/AiDraftReview.vue' // 将人工审批和普通建单表单分开，避免复用未确认的参数。
 import WorkflowBuilder from './WorkflowBuilder.vue'
 import PluginFields from './PluginFields.vue'
+import TaskFields from '../components/TaskFields.vue'
+import { formCatalog, jobForm } from '../formCatalog'
+
 /** 任务列表和关联任务共用详情弹窗，查看单条任务时保留当前筛选、页码和勾选。 */
 defineOptions({ name: 'DispatchView' })
 
@@ -1233,7 +1238,7 @@ function scheduleLabel(row) {
 /** 应用列：优先显示中文名，找不到则回退 job_name */
 function appDisplayName(job) {
   const name = (job || '').trim()
-  if (name === 'feishu_prepare_product' || name === 'doudian_prepare_feishu') {
+  if (name === formCatalog.value.prepare || name === 'doudian_prepare_feishu') {
     return '飞书上架参数准备'
   }
   if (!name) return '-'
@@ -1249,10 +1254,9 @@ function onSel(rowsSel) {
 // 通用应用保留所有渠道，已有平台脚本仅列出自身可处理的店铺。
 const compatibleShops = computed(() => {
   const job = form.downstream_job || form.job
-  const channel = { doudian_publish: '抖音', pdd_publish: '拼多多', tmall_publish: '天猫' }[job]
-  if (channel) return shops.value.filter(shop => !shop.channel || shop.channel === channel)
-  if (job === 'kwaixiaodian_video_collect' || job?.startsWith('feishu_kwai_')) {
-    return shops.value.filter(shop => ['快手', '快手小店'].includes(shop.channel))
+  const spec = jobForm(job)
+  if (spec.channels?.length) {
+    return shops.value.filter(shop => (spec.publish && !shop.channel) || spec.channels.includes(shop.channel))
   }
   return shops.value
 })
@@ -1266,13 +1270,12 @@ watch(compatibleShops, choices => {
 const splitApps = computed(() => apps.value.filter(a => a.job_name !== form.job))
 function onAppChange(jobName) {
   Object.assign(form, { split: false, splitMode: 'list', pageField: 'total_pages', skipFirst: false, splitJob: '', splitAfter: [], splitField: 'items', splitKey: '' })
-  if (jobName === 'kwaixiaodian_video_collect') form.downstream_job = ''
-  if (jobName === 'feishu_query_records' && !form.upstream_job && !form.downstream_job) {
+  if (jobForm(jobName).managed_children) form.downstream_job = ''
+  if (jobForm(jobName).split_key && !form.upstream_job && !form.downstream_job) {
     form.split = true
-    form.splitKey = 'record_id'
+    form.splitKey = jobForm(jobName).split_key
   }
-  const prepJobs = ['doudian_publish', 'pdd_publish', 'tmall_publish']
-  if (!prepJobs.includes(jobName) && form.upstream_job === 'feishu_prepare_product') {
+  if (!jobForm(jobName).prepare && form.upstream_job === formCatalog.value.prepare) {
     form.upstream_job = ''
   }
   const a = apps.value.find((x) => x.job_name === jobName)
@@ -1297,9 +1300,9 @@ async function openCreate() {
     // 准备应用只作上游，不作为独立执行应用创建。
     apps.value = appItems.filter(
       (app) =>
-        app.job_name !== 'kwaixiaodian_video_page'
+        !jobForm(app.job_name).page
         && app.job_name !== 'doudian_prepare_feishu'
-        && app.job_name !== 'feishu_prepare_product',
+        && app.job_name !== formCatalog.value.prepare,
     )
     shops.value = shopItems
     devices.value = deviceItems
@@ -1347,7 +1350,7 @@ async function onCreate() {
   let payload = {}
   try {
     if (form.job?.startsWith('plugin_')) {
-      if (!pluginFields.value) throw Error('插件配置尚未加载')
+      if (!pluginFields.value) throw Error('应用配置尚未加载')
       payload = pluginFields.value.payload(form.assign_device ? form.device_ids : [])
     } else payload = JSON.parse(form.payload_text || '{}')
   } catch (err) {
@@ -1395,7 +1398,7 @@ async function onCreate() {
 
   const upstreamJob = form.upstream_job
   const downstreamJob = form.downstream_job
-  if (upstreamJob === 'feishu_prepare_product') {
+  if (upstreamJob === formCatalog.value.prepare) {
     // 与网关使用相同的三个来源，允许任务参数中的渠道引用或业务对象提供记录 ID。
     const recordIds = [payload?.record_id, payload?.task_param?.record_id, payload?.channel_task?.record_id]
     if (!recordIds.some((id) => typeof id === 'string' && id.trim())) {
@@ -1405,7 +1408,7 @@ async function onCreate() {
   }
   let downstreamPayload = payload
   let upstream
-  if (upstreamJob && upstreamJob !== 'feishu_prepare_product') {
+  if (upstreamJob && upstreamJob !== formCatalog.value.prepare) {
     try {
       const raw = form.upstream_payload_text.trim()
       const payload = raw ? JSON.parse(raw) : null
@@ -1431,7 +1434,7 @@ async function onCreate() {
     // 将当前应用作为上游提交，复用已有的单一依赖创建接口。
     upstream = {
       job: form.job.trim(), payload, device_ids: form.assign_device ? form.device_ids : [],
-      result_key: form.upstream_result_key.trim() || (form.job === 'feishu_prepare_product' ? 'task_param' : ''),
+      result_key: form.upstream_result_key.trim() || (form.job === formCatalog.value.prepare ? 'task_param' : ''),
       target_key: form.upstream_target_key.trim() || 'task_param',
     }
   }
@@ -1445,7 +1448,7 @@ async function onCreate() {
   creating.value = true
   try {
     const created = await createDispatch({
-      workflow_name: form.workflow_name.trim(),
+      workflow_name: jobForm(form.job).hide_workflow_name ? '' : form.workflow_name.trim(),
       job: downstreamJob || form.job.trim(),
       payload: downstreamPayload,
       env_packages: downstreamJob ? [] : form.env_packages_text
@@ -1460,7 +1463,7 @@ async function onCreate() {
       schedule_type: form.schedule_type,
       schedule_expr,
       ...expireFields,
-      prepare_feishu: upstreamJob === 'feishu_prepare_product',
+      prepare_feishu: upstreamJob === formCatalog.value.prepare,
       upstream,
     })
     form.workflow_name = ''
@@ -1511,7 +1514,7 @@ async function onCancel(row) {
 
 // 重启无法撤回平台已经收到的商品，人工重试前提醒核对，批量操作也使用同一判断。
 function publishWarning(tasks) {
-  if (tasks.some(row => ['doudian_publish', 'tmall_publish', 'pdd_publish'].includes(row.job)
+  if (tasks.some(row => jobForm(row.job).publish
     && row.status === '执行中')) return '正在上架的任务中断后需核验结果，不会自动重新上架。'
   if (tasks.some(row => row.error?.includes('待核验') || row.error?.includes('未获设备确认')))
     return '存在结果不明的任务，请确认平台和飞书中没有重复商品后再执行。'

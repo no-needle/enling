@@ -3,7 +3,7 @@
 # Path：构造假 chrome.exe。
 from pathlib import Path
 
-from common.browser import launch
+from taskhub_browser import launch
 
 
 def test_find_chrome_prefers_tmall_env(monkeypatch, tmp_path):

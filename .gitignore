@@ -2,8 +2,6 @@
 .env
 
 !**/.env.example
-# 放行仓库根目录下各直属文件夹的 .env。
-!/*/.env
 .bianjie_session.json
 *.bianjie_session.json
 .bianjie_devices.json
@@ -35,8 +33,7 @@ root_key_list_out*.json
 root_analysis_out.json
 verify_out.json
 # 本地一键任务入参（含店铺/record 等，勿提交）
-apps/jobs/*.local.json
-apps/jobs/local/
+applications/*/jobs/local/
 .venv/
 venv/
 __pycache__/
@@ -49,6 +46,7 @@ build/
 # 本仓调度网关 SQLite 与前端构建产物
 taskhub_server/data/*.db
 taskhub_server/data/*.db-*
+taskhub_server/data/*.db.bak*
 web/taskhub-admin/node_modules/
 web/taskhub-admin/dist/
 
@@ -72,3 +70,12 @@ market.env
 pdd/crawler/exports/
 
 taskhub_server/data/server.json
+
+# 模块化应用运行时数据与本机任务不得进入发行包。
+/runtime/
+platforms/pdd/crawler/exports/
+applications/*/jobs/*.local.json
+applications/*/jobs/local/
+
+/config/applications/
+/sdks/pdd-publish/src/pdd/crawler/exports/

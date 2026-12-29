@@ -1,0 +1,24 @@
+{
+  "name": "taskhub-bianjie",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-collection": "1.8.0"
+  },
+  "dependencies": [
+    "openpyxl==3.1.5",
+    "et_xmlfile==2.0.0"
+  ],
+  "files": [
+    "bianjie/__init__.py",
+    "bianjie/_api.py",
+    "bianjie/client.py",
+    "bianjie/collect/__init__.py",
+    "bianjie/collect/constants.py",
+    "bianjie/collect/export.py",
+    "bianjie/crypto.py",
+    "bianjie/demand.py",
+    "bianjie/device/__init__.py",
+    "bianjie/device/collect.py",
+    "bianjie/device/store.py"
+  ]
+}

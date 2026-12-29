@@ -1,0 +1,29 @@
+{
+  "name": "taskhub-runtime",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-core": "1.8.0",
+    "taskhub-contracts": "1.6.0"
+  },
+  "dependencies": [],
+  "files": [
+    "taskhub_sdk/__init__.py",
+    "taskhub_sdk/__main__.py",
+    "taskhub_sdk/jobfile.py",
+    "taskhub_sdk/legacy.py",
+    "taskhub_sdk/local.py",
+    "taskhub_sdk/policies.py",
+    "taskhub_sdk/registry.py",
+    "taskhub_sdk/runner.py",
+    "taskhub_sdk/runtime.py",
+    "taskhub_sdk/split_env.py",
+    "taskhub_sdk/task_log.py",
+    "taskhub_sdk/installer.py",
+    "taskhub_sdk/manifest.py",
+    "taskhub_runtime/__init__.py",
+    "taskhub_runtime/adapter.py",
+    "taskhub_runtime/engine.py",
+    "taskhub_runtime/installer.py",
+    "taskhub_runtime/versions.py"
+  ]
+}

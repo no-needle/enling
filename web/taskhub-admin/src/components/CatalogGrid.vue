@@ -15,7 +15,7 @@
   <!-- 只有表体或卡片区参与滚动。展开账号时表格自行计算高度，不挤走搜索和分页。 -->
   <div class="grid-body">
     <div v-if="$slots.cards" ref="cards" class="catalog-cards">
-      <slot name="cards" :rows="pageRows" />
+      <slot name="cards" :rows="filteredRows" />
     </div>
     <el-table v-else ref="table" :data="pageRows" :row-key="rowKey" v-loading="loading" height="100%"
       scrollbar-always-on border stripe :empty-text="'没有符合条件的' + title">
@@ -23,7 +23,7 @@
       <slot />
     </el-table>
   </div>
-  <div class="catalog-pagination">
+  <div v-if="!$slots.cards" class="catalog-pagination">
     <span>共 {{ pageCount }} 页</span>
     <el-pagination v-model:current-page="page" v-model:page-size="pageSize" :total="filteredRows.length"
       :page-sizes="[10, 20, 50, 100]" layout="total, sizes, prev, pager, next, jumper" />
@@ -94,8 +94,8 @@ watch([keyword, selected, pageSize, page], () => {
   table.value?.setScrollTop(0)
   cards.value?.scrollTo({ top: 0 })
 }, { deep: true, flush: 'post' })
-// 设备快照只请求当前页中的节点，其他目录无需订阅。
-watch(pageRows, rows => emit('page-rows', rows), { immediate: true })
+// 卡片按筛选结果整屏滚动，订阅范围与卡片一致。列表仍按页渲染。
+watch(filteredRows, rows => emit('page-rows', rows), { immediate: true })
 </script>
 
 <style scoped>

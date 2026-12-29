@@ -1,5 +1,7 @@
 # waai_automation 项目梳理
 
+> 本文记录迁移前的参考仓库。恩零当前结构见[目录职责与依赖边界](目录职责与依赖边界.md)。
+
 > 梳理日期：2026-12-16  
 > 仓库：`no-needle/waai_automation`（本地目录 `C:\Users\A\work\waai_automation`），分支 `main`，当前 HEAD `419d007`  
 > 依据：仓库 README、AGENTS、docs 与各业务包文档/源码目录核对；pytest 可收集 286 项测试（本次只做梳理，未跑全量测试）
@@ -159,7 +161,7 @@ python -m apps apps/jobs/tmall_publish.example.json
 | `common.browser` | Chrome 启动与统一 CDP 附着、Cookie 同步/导入、页面 RPA 动作、网络监听、单一自动化 profile |
 | `common.db` | MySQL 公共连接与配置、词根 SQL |
 | `common.jfbym` | 云码 HTTP 验证码识别客户端 |
-| `common.captcha` | 本地双缺口滑块匹配（numpy + OpenCV）与腾讯滑块云码双图/单图方案 |
+| 历史图像验证模块 | 已移除。当前由操作员在原浏览器完成人工验证 |
 | `common.sms` | 短信验证码轮询与抽码（MySQL 业务库） |
 | `common.fnyunhao` | 蜂鸟云号 HTTP 接码（只取最新一条）、Token 换票（同自动化 Chrome 过滑块） |
 | `common.taskhub` | 恩零网关客户端、租约保持、影刀兼容队列入口、本机部署辅助 |

@@ -1,0 +1,11 @@
+{
+  "app_id": "pdd_profit",
+  "version": "1.11.0",
+  "protocol_version": 1,
+  "apps": {
+    "pdd_daily_plan": "1.11.0",
+    "pdd_daily_unit": "1.11.0",
+    "pdd_crawler": "1.11.0",
+    "pdd_daily_feishu_sync": "1.11.0"
+  }
+}

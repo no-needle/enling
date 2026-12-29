@@ -13,9 +13,9 @@
           <el-menu-item v-if="can('device:read')" index="/devices">设备管理</el-menu-item>
           <el-menu-item v-if="can('shop:read')" index="/shops">账号管理</el-menu-item>
           <el-menu-item v-if="can('dispatch:read')" index="/dispatch">任务管理</el-menu-item>
-          <el-menu-item v-if="can('product:read')" index="/product">渠道队列（兼容）</el-menu-item>
           <el-menu-item v-if="can('log:read')" index="/logs">运行日志</el-menu-item>
           <el-menu-item v-if="can('user:admin') && can('role:admin')" index="/server-settings">服务器配置</el-menu-item>
+          <el-menu-item v-if="can('user:admin') && can('role:admin')" index="/sms">短信服务</el-menu-item>
           <el-menu-item v-if="can('user:admin')" index="/users">用户管理</el-menu-item>
           <el-menu-item v-if="can('role:admin')" index="/roles">角色权限</el-menu-item>
         </el-menu>
@@ -37,7 +37,6 @@
               'DevicesView',
               'ShopsView',
               'DispatchView',
-              'ProductView',
               'LogsView',
               'UsersView',
               'RolesView',
@@ -98,8 +97,8 @@ const pageTitle = computed(() => {
   if (route.path.startsWith('/devices')) return '设备管理'
   if (route.path.startsWith('/shops')) return '账号管理'
   if (route.path.startsWith('/dispatch')) return '任务管理'
-  if (route.path.startsWith('/product')) return '渠道队列（兼容）'
   if (route.path.startsWith('/logs')) return '运行日志'
+  if (route.path === '/sms') return '短信服务'
   if (route.path === '/server-settings') return '服务器配置'
   if (route.path.startsWith('/users')) return '用户管理'
   if (route.path.startsWith('/roles')) return '角色权限'
@@ -198,11 +197,10 @@ body,
 .user { max-width: 10em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; color: #536882; }
 .layout .el-main { padding: 0 0 20px; }
 .layout > .el-container { padding-top: 22px; }
-.page-title, .layout .overview .heading {
+.page-title {
   margin: 0 0 18px; font-size: 24px; line-height: 1.45;
   color: #101828; letter-spacing: -.03em;
 }
-.layout .overview .heading h1 { font-size: 26px; }
 .management-page, .workspace, body .el-dialog {
   background: white; border: 1px solid #e4eaf3; border-radius: 15px;
   box-shadow: 0 4px 14px #1c407006;
@@ -223,7 +221,7 @@ body,
   .user { display: none; }
   .navigation .el-menu { --el-menu-horizontal-height: 56px; --el-menu-base-level-padding: 8px; }
   .layout > .el-container { padding-top: 12px; }
-  .page-title, .layout .overview .heading { margin-bottom: 12px; font-size: 20px; }
+  .page-title { margin-bottom: 12px; font-size: 20px; }
   .management-page, .workspace { padding: 12px; }
   .workspace .toolbar, .log-toolbar { flex-wrap: wrap; gap: 8px; }
   .workspace .el-form-item { max-width: 100%; margin-right: 0; }

@@ -1,0 +1,13 @@
+{
+  "name": "taskhub-sms",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-db": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "taskhub_sms/__init__.py",
+    "taskhub_sms/client.py",
+    "taskhub_sms/code.py"
+  ]
+}

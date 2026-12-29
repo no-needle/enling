@@ -20,7 +20,7 @@ from ..auth import require_token
 from .plugins import identity
 from ..events import get_event_hub, publish_task_event
 from ..models import AckBody
-from .. import managed_update, store, task_logs
+from .. import catalog, managed_update, store, task_logs
 
 router = APIRouter(tags=["dispatch"], dependencies=[Depends(require_token)])
 
@@ -62,14 +62,31 @@ async def _next(request, device_id, timeout, plugins_only):
             task = store.take_dispatch_task(db.conn, device_id=device_id, plugins_only=plugins_only)
             # 只有支持接收回执、能创建审核任务的网关才通知 Worker 拆分。
             # 管理员关闭审核应用或另配了下游时，保留原任务内核验，避免覆盖已有任务关联。
-            if task and task["job"] == "doudian_publish" and not task["payload"].get("_downstream_config"):
-                review_app = store.get_app_by_job(db.conn, store.DOUDIAN_REVIEW_JOB)
-                return task, bool(review_app and review_app["enabled"])
+            if task and task["job"] in store.REVIEW_PARENTS and not task["payload"].get("_downstream_config"):
+                target = store.PUBLISH_FLOWS[task["job"]]["review"]
+                review_app = store.get_app_by_job(db.conn, target)
+                # 审核必须回到提交设备读取原会话与防重回执。只装上架包时沿用任务内核验，
+                # 防止把审核交给本机永远领不到的节点。老设备未声明清单时保持原协议。
+                device = catalog.get_device(db.conn, device_id) or {}
+                installed = device.get("rpa_meta", {}).get("installed_jobs")
+                can_review = installed is None or target in installed
+                return task, bool(review_app and review_app["enabled"] and can_review)
             return task, False
 
     while True:
         generation = hub.queue_generation()
-        task, defer_review = await asyncio.to_thread(claim) if db.backend == "mysql" else claim()
+        if db.backend == "mysql":
+            # MySQL 共用一条写连接。领单在事件循环内排队，避免几十个线程同时争抢
+            # db.lock，拖慢心跳、续租和健康检查。每个应用实例独立持有一把异步锁。
+            gate = getattr(request.app.state, "claim_gate", None)
+            if gate is None:
+                gate = request.app.state.claim_gate = asyncio.Lock()
+            async with gate:
+                if await request.is_disconnected() or (timeout and time.monotonic() >= deadline):
+                    return Response(status_code=204)
+                task, defer_review = await asyncio.to_thread(claim)
+        else:
+            task, defer_review = claim()
         if task:
             publish_task_event(kind="task_updated", task=task)
             # 信封 device_id：指定设备用路由键；任意设备填领取方便于 Worker 侧日志
@@ -78,11 +95,19 @@ async def _next(request, device_id, timeout, plugins_only):
             has_downstream = bool(payload.pop("_downstream_config", None))
             # 只有网关解释编排配置。旧 Worker 仍可返回完整批次，不能通过回报指定下游应用。
             split = payload.pop("fanout", None)
+            payload.pop("_publish_plan", None)
             payload.pop("_workflow_name", None)
             payload.pop("_split", None)
             payload.pop("_waiting", None)
             if task["job"] in store.COLLECTORS:
-                payload["_paginate"] = bool(store.COLLECTORS[task["job"]].get("page_job") and not has_downstream)
+                # 分页要回到首页设备复用会话。只安装采集入口时，沿用单任务采完的兼容模式。
+                page_job = store.COLLECTORS[task["job"]].get("page_job")
+                with db.lock:
+                    device = catalog.get_device(db.conn, device_id) or {}
+                    jobs = device.get("rpa_meta", {}).get("installed_jobs")
+                    page_app = store.get_app_by_job(db.conn, page_job) if page_job else None
+                payload["_paginate"] = bool(page_app and page_app["enabled"] and not has_downstream
+                                            and (jobs is None or page_job in jobs))
             if task["job"] in store.COLLECTION_JOBS:
                 payload["shop_key"] = task["shop_key"]
                 payload.pop("shop_info", None)
@@ -99,9 +124,11 @@ async def _next(request, device_id, timeout, plugins_only):
                     info["accounts"] = [a for a in info["accounts"]
                                         if a["enabled"] and a["account_name"] == task["account_name"]
                                         and (not a["login_device_ids"] or device_id in a["login_device_ids"])]
-            report_result = bool(split) or task["job"] == "feishu_query_records" or has_downstream or defer_review or task["job"] in store.COLLECTION_JOBS or task["job"] in {
-                "feishu_prepare_product", "doudian_publish", store.DOUDIAN_REVIEW_JOB,
-            }
+            # 使用与确认和派生逻辑相同的节点集合，新增下游无需修改领单协议。
+            report_result = bool(split or has_downstream or defer_review or
+                                 task["job"] in store.SUCCESS_RULES or task["job"] in store.COLLECTION_JOBS or
+                                 task["job"] in {store.QUERY_JOB, store.PREPARE_PRODUCT_JOB,
+                                                 *store.REVIEW_PARENTS, *store.REVIEW_FLOWS})
             if payload.get("prepared_upstream_task_id") and payload.get("task_param"):
                 # 已准备任务只交付完整业务参数，渠道引用由管理端保留。
                 payload.pop("channel_task", None)
@@ -126,7 +153,7 @@ async def _next(request, device_id, timeout, plugins_only):
         if remaining <= 0:
             return Response(status_code=204)
         # Redis 通知可能丢失，保留定期回查用于断线和外部导入。
-        await hub.wait_for_queue_change(generation, min(remaining, 0.4))
+        await hub.wait_for_queue_change(generation, min(remaining, 3.0 if db.backend == "mysql" else 0.4))
 
 
 class LogEntry(BaseModel):
@@ -166,7 +193,7 @@ def dispatch_ack(request: Request, body: AckBody):
         child = store.get_dispatch_by_id(db.conn, child_id) if child_id and child_id != previous_child else None
         # 多下游独立唤醒，重复确认不重复广播。
         new_children = []
-        if row and (row["job"] in store.COLLECTORS or row["payload"].get("fanout")):
+        if row and (row["job"] in store.COLLECTORS or row["job"] in store.SUCCESS_RULES or row["payload"].get("fanout")):
             old = before["payload"].get("downstream_task_ids") or {}
             for job, tid in (row["payload"].get("downstream_task_ids") or {}).items():
                 if tid != old.get(job):

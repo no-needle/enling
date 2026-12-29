@@ -1,0 +1,51 @@
+{
+  "app_id": "feishu_prepare_product",
+  "version": "1.11.0",
+  "protocol_version": 1,
+  "capabilities": {
+    "browser": false
+  },
+  "entrypoint": "applications.feishu_prepare_product.main:run",
+  "env_packages": [],
+  "dependencies": [
+    "requests==2.34.2",
+    "python-dotenv==1.2.5",
+    "certifi==2026.11.20",
+    "charset-normalizer==3.5.3",
+    "idna==3.22",
+    "urllib3==2.8.1",
+    "cryptography==51.0.1",
+    "PyMySQL==1.2.4",
+    "cffi==2.1.1",
+    "pycparser==3.12"
+  ],
+  "checks": [
+    "taskhub_feishu.bitable"
+  ],
+  "project_sources": [
+    "__init__.py",
+    "main.py"
+  ],
+  "development_files": [
+    "tests/test_feishu_prepare_product_entry.py",
+    "jobs/tmall_prepare_then_publish.example.json",
+    "form.json"
+  ],
+  "sdk_lock": {
+    "taskhub-job-names": "1.7.0",
+    "taskhub-gateway": "1.5.0",
+    "taskhub-core": "1.8.0",
+    "taskhub-db": "1.8.0",
+    "taskhub-feishu": "1.8.0",
+    "taskhub-product-settings": "1.8.0",
+    "taskhub-product": "1.8.0",
+    "taskhub-contracts": "1.6.0",
+    "taskhub-runtime": "1.8.0"
+  },
+  "sdk": {
+    "taskhub-product": "1.8.0",
+    "taskhub-job-names": "1.7.0"
+  },
+  "adk_version": "1.8.1",
+  "environment_scope": "application"
+}

@@ -3,7 +3,7 @@
 # pytest 用于验证失败动作不会被报告为成功。
 import pytest
 
-from common.browser import rpa
+from taskhub_browser import rpa
 
 
 def test_type_clears_and_types_once_then_pauses(monkeypatch):

@@ -31,8 +31,7 @@
 **/*.pem
 **/*.key
 **/secrets
-apps/jobs/*.local.json
-apps/jobs/local
+applications/*/jobs/local
 taskhub_server/data
 
 !_meshcentral-1.3.2.tgz
@@ -41,3 +40,9 @@ taskhub_server/data
 pdd/crawler/exports/
 
 taskhub_server/data/server.json
+
+# 模块化应用运行时数据与本机任务不得进入发行包。
+/runtime/
+platforms/pdd/crawler/exports/
+applications/*/jobs/*.local.json
+applications/*/jobs/local/

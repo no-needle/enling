@@ -1,0 +1,11 @@
+{
+  "app_id": "kwai_video",
+  "version": "1.11.0",
+  "protocol_version": 1,
+  "apps": {
+    "kwaixiaodian_video_collect": "1.11.0",
+    "kwaixiaodian_video_page": "1.11.0",
+    "feishu_kwai_video_sync": "1.11.0",
+    "feishu_kwai_delivery_check": "1.11.0"
+  }
+}

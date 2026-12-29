@@ -17,6 +17,6 @@ npm run dev
 
 打开 `http://127.0.0.1:5173`。Vite 默认将 API 和 WebSocket 代理到 `http://127.0.0.1:8088`。已有原生 Windows 后端使用其他端口时，对齐 `vite.config.js` 中的代理目标即可联调。
 
-总览使用 `@element-plus/icons-vue` 显示状态和操作图标。任务概况统计当前任务，执行趋势按北京时间统计有结果的执行批次，重跑单独计次。旧网关的渠道队列需要进入列表勾选后复制，本地队列可按渠道和店铺直接取任务。
+总览使用 `@element-plus/icons-vue` 显示状态和操作图标。任务概况统计当前任务，执行趋势按北京时间统计有结果的执行批次，重跑单独计次。上架任务由符合条件的设备领取。
 
 「服务器内存」每 30 秒读取一次 `/api/admin/server-memory`。默认展示整机占用率，点击「Server 容器」查看该容器的用量和峰值。Windows Docker Desktop 需要[接入整机采集](../../docs/TaskHub环境安装与部署.md#host-memory)，采集器断开时页面保留历史，不用虚拟机数据补位。

@@ -10,7 +10,8 @@ import pytest
 
 from pdd.client import PddClient, PddApiError
 from pdd.galerie import GalerieError
-from pdd.publish import file_id_registry, pipeline
+from pdd.publish import file_id_registry
+from applications.pdd_publish.src import pipeline
 
 
 def _base_client() -> PddClient:
@@ -380,7 +381,7 @@ def test_pipeline_raises_when_file_id_job_aborts(monkeypatch):
 
 def test_file_id_abort_writes_feishu_data_error():
     """file_id 连续失败后的失败报告回写飞书时，状态应为「数据异常」并带原因。"""
-    from pdd.publish.feishu import write_publish_result
+    from applications.pdd_publish.src.feishu import write_publish_result
 
     writes = []
     loader = SimpleNamespace(

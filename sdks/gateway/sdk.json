@@ -1,0 +1,11 @@
+{
+  "name": "taskhub-gateway",
+  "version": "1.5.0",
+  "requires": {},
+  "dependencies": [],
+  "files": [
+    "taskhub_gateway/__init__.py",
+    "taskhub_gateway/client.py",
+    "taskhub_gateway/lease.py"
+  ]
+}

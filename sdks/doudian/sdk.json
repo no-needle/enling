@@ -1,0 +1,32 @@
+{
+  "name": "taskhub-doudian",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-phone": "1.8.0",
+    "taskhub-feishu": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "doudian/__init__.py",
+    "doudian/_api.py",
+    "doudian/browser/__init__.py",
+    "doudian/browser/auth.py",
+    "doudian/browser/login.py",
+    "doudian/browser/phone_login.py",
+    "doudian/browser/runtime.py",
+    "doudian/browser/shop_switch.py",
+    "doudian/browser/sms_code.py",
+    "doudian/client.py",
+    "doudian/publish/__init__.py",
+    "doudian/publish/anti_risk.py",
+    "doudian/publish/category.py",
+    "doudian/publish/human_gate.py",
+    "doudian/publish/measure_attr.py",
+    "doudian/publish/product.py",
+    "doudian/publish/risk.py",
+    "doudian/publish/sign.py",
+    "doudian/publish/size_ai.py",
+    "doudian/session/__init__.py",
+    "doudian/session/import_cookies.py"
+  ]
+}

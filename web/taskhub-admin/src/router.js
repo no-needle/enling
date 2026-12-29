@@ -6,7 +6,6 @@ import AppsView from './views/AppsView.vue'
 import DevicesView from './views/DevicesView.vue'
 import ShopsView from './views/ShopsView.vue'
 import DispatchView from './views/DispatchView.vue'
-import ProductView from './views/ProductView.vue'
 import LogsView from './views/LogsView.vue'
 import LoginView from './views/LoginView.vue'
 import UsersView from './views/UsersView.vue'
@@ -21,8 +20,8 @@ const router = createRouter({
     { path: '/devices', name: 'devices', component: DevicesView, meta: { perm: 'device:read' } },
     { path: '/shops', name: 'shops', component: ShopsView, meta: { perm: 'shop:read' } },
     { path: '/dispatch', name: 'dispatch', component: DispatchView, meta: { perm: 'dispatch:read' } },
-    { path: '/product', name: 'product', component: ProductView, meta: { perm: 'product:read' } },
     { path: '/logs', name: 'logs', component: LogsView, meta: { perm: 'log:read' } },
+    { path: '/sms', component: () => import('./views/SmsSettings.vue'), meta: { perm: 'user:admin' } },
     { path: '/server-settings', component: () => import('./views/ServerSettings.vue'), meta: { perm: 'user:admin' } },
     { path: '/users', name: 'users', component: UsersView, meta: { perm: 'user:admin' } },
     { path: '/roles', name: 'roles', component: RolesView, meta: { perm: 'role:admin' } },

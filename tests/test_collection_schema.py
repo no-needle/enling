@@ -5,7 +5,7 @@ from pathlib import Path  # 从仓库定位实际部署的 SQL。
 
 
 def test_latest_snapshot_is_scoped_and_includes_empty_batches():
-    sql = (Path(__file__).resolve().parents[1] / "common/collection/sql/schema.sql").read_text(encoding="utf-8-sig")
+    sql = (Path(__file__).resolve().parents[1] / "sdks/collection/src/taskhub_collection/sql/schema.sql").read_text(encoding="utf-8-sig")
     db = sqlite3.connect(":memory:")
     db.executescript("""
         CREATE TABLE collect_batches(id INTEGER PRIMARY KEY, batch_id, platform, data_type,
@@ -35,7 +35,7 @@ def test_video_schema_matches_collector():
     from datetime import date  # 固定报表日期，避免依赖系统时间。
     from kwaixiaodian.collect.video import _fields
 
-    seed = (Path(__file__).resolve().parents[1] / "common/collection/sql/kwai_video_v1.sql").read_text(encoding="utf-8-sig")
+    seed = (Path(__file__).resolve().parents[1] / "sdks/collection/src/taskhub_collection/sql/kwai_video_v1.sql").read_text(encoding="utf-8-sig")
     schema, _ = json.JSONDecoder().raw_decode(seed[seed.index("{"):])
     row = _fields(dict(photoId=1, itemId=2, promoterId=3, timeMillis=1000,
                        data=[{"value": i} for i in range(10)]), date(2026, 1, 1))

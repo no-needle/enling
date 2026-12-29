@@ -24,8 +24,8 @@ from __future__ import annotations
 
 import pytest
 
-from pdd.publish import pipeline
-from pdd.publish.pipeline import PublishError
+from applications.pdd_publish.src import pipeline
+from applications.pdd_publish.src.pipeline import PublishError
 from pdd.spec import SpecName
 
 # 用来表示「这一行没有『价格』这个键」（区别于显式填 null / 空串）。

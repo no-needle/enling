@@ -15,7 +15,7 @@ _GROUPS = {
     "Redis 通知": "REDIS_URL:连接地址（含密码） REDIS_CHANNEL:通知频道",
     "应用中心": "ENLING_MARKET_URL:应用中心地址 ENLING_MARKET_KEY:企业密钥 ENLING_PLUGIN_PUBLIC_KEY:插件验签公钥",
     "设备与升级": "UPDATE_WORKER_KEYS:设备密钥映射（JSON） UPDATE_DOCKER_KEY:容器更新密钥",
-    "外部服务": "LEGACY_BASE_URL:旧网关地址 LEGACY_TOKEN:旧网关令牌 MESH_URL:远程管理地址",
+    "外部服务": "MESH_URL:远程管理地址",
 }
 _DEFAULT = dict(HOST="127.0.0.1", PORT="8088", MYSQL_PORT="3306", JWT_EXPIRE_SEC="604800",
                 LEASE_SECONDS="600", MAX_RUN_SECONDS="7200", HEARTBEAT_TIMEOUT_SEC="90")
@@ -91,4 +91,3 @@ def _save(changes):
         with NamedTemporaryFile("w",encoding="utf8",dir=_FILE.parent,delete=False) as f:
             json.dump(data,f)
         Path(f.name).replace(_FILE)
-

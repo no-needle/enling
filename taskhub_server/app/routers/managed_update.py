@@ -76,7 +76,7 @@ class DockerPoll(BaseModel):
 class StoppedTask(BaseModel):
     task_id: str
     consumer: str
-    queue: Literal["dispatch", "product"]
+    queue: Literal["dispatch"]
 
 
 def _keys():

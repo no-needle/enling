@@ -15,7 +15,7 @@
 本文件只测“包结构”，不碰真实接口。
 """
 
-from doudian.publish.pipeline import (
+from applications.doudian_publish.src.pipeline import (
     YINGDAO_MODEL_KEYS,
     _check_model_vs_yingdao,
     _resolve_detail_prettify_uri,
@@ -190,7 +190,7 @@ def test_prefilled_properties_both_shapes():
 
 
 def test_after_sale_respects_category_defaults():
-    from doudian.publish import pipeline
+    from applications.doudian_publish.src import pipeline
 
     # 锁定的已选保障要保留，当前类目不可用的保修期限不能沿用旧值。
     field = {"items": [{"id": "three_guarantees", "disabled": True, "required": True},
@@ -204,7 +204,7 @@ def test_after_sale_respects_category_defaults():
 
 
 def test_restricted_stock_mode_keeps_default():
-    from doudian.publish import pipeline
+    from applications.doudian_publish.src import pipeline
 
     for field in ({"disabled": True, "options": [{"value": "2"}]},
                   {"options": [{"value": "2", "disabled": True}]},

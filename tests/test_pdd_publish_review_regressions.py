@@ -5,13 +5,19 @@ from types import SimpleNamespace
 
 import pytest  # 使用参数化覆盖平台每一种核验状态。
 
-from apps.pdd_publish import _submit_flag
-from apps import pdd_publish
-from pdd import goods_admin, queue
-from pdd.publish import commit, pipeline
-from pdd.publish._lease import _LeaseLost, _guard_lease
-from pdd.publish.feishu import write_publish_result
-from taskhub_server.app.routers.admin import _merge_publish_payload
+from applications.pdd_publish.main import _submit_flag
+from applications.pdd_publish import main as pdd_publish
+from pdd import goods_admin
+from pdd.publish import commit
+from applications.pdd_publish.src import pipeline
+from taskhub_gateway.lease import LeaseLost, activate_lease, reset_lease
+from applications.pdd_publish.src.feishu import write_publish_result
+
+
+def test_reject_loop_before_submit():
+    """即使历史任务带有商品引用，也应在登录前停止。"""
+    with pytest.raises(pdd_publish.PublishError, match="已下线"):
+        pdd_publish.run({"mode": "loop", "record_id": "test"})
 
 
 def test_channel_pdd_account_routes_to_worker_session(monkeypatch):
@@ -21,14 +27,7 @@ def test_channel_pdd_account_routes_to_worker_session(monkeypatch):
         "name": "测试店", "shop_key": "pdd-test",
         "accounts": [{"account_name": "本店别名", "enabled": True, "login_device_ids": ["box-a"]}],
     }
-    payload = _merge_publish_payload(
-        {"default_payload": {"account": "其他店", "session_path": "other.json"}},
-        shop="测试店", record_id="record", channel="拼多多", source={"task_id": "source"},
-        shop_info=shop_info, account_name="本店别名", legacy_source_id="source",
-    )
-    assert payload["shop_info"] == shop_info
-    assert payload["account"] == payload["account_name"] == "本店别名"
-    assert "session_path" not in payload
+    payload = {"shop_info": shop_info, "account_name": "本店别名", "account": "本店别名"}
     assert pdd_publish._task_session_account({**payload, "_worker_device_id": "box-a"}, shop_info) == "pdd_本店别名"
     with pytest.raises(pdd_publish.PublishError, match="未绑定本机"):
         pdd_publish._task_session_account({**payload, "_worker_device_id": "box-b"}, shop_info)
@@ -47,7 +46,7 @@ def test_normalize_alias_strips_taskhub_role():
 
 def test_taskhub_subaccount_falls_back_to_shop_session(monkeypatch):
     """恩零「店铺:角色」应对到店铺级 Session，而不是 pdd_店铺_角色.json。"""
-    from pdd.publish import auto_run
+    from applications.pdd_publish.src import workflow as auto_run
 
     class Meta:
         def __init__(self, alias, shop_name, display_alias=None):
@@ -113,7 +112,7 @@ def test_taskhub_subaccount_falls_back_to_shop_session(monkeypatch):
 
 def test_missing_session_still_resolves_shop_alias(monkeypatch):
     """本机还没有 Session 文件时，别名仍应是店铺干名，方便 auto_login 落盘。"""
-    from pdd.publish import auto_run
+    from applications.pdd_publish.src import workflow as auto_run
 
     class Store:
         def exists(self, alias):
@@ -193,36 +192,19 @@ def test_submit_requires_boolean_and_lost_owner_cannot_write():
     with pytest.raises(pipeline.PublishError):
         _submit_flag("no")
 
-    def lost():
-        raise RuntimeError("已失主")
+    # 使用 Worker 真实的租约上下文，保证任务失主后不会请求平台。
+    token = activate_lease({"lost": True})
+    try:
+        with pytest.raises(LeaseLost):
+            pipeline._leased_write(lambda: pytest.fail("失主后不应发出请求"))
+    finally:
+        reset_lease(token)
 
-    with _guard_lease(lost), pytest.raises(_LeaseLost):
-        pipeline._leased_write(lambda: pytest.fail("失主后不应发出请求"))
-
-
-def test_account_list_validates_before_any_worker_starts():
-    with pytest.raises(queue.PddQueueError, match="alias"):
-        queue.run_multi_account_loop(
-            [{"alias": "first", "shop": "测试店"}, {"shop": "测试店"}],
-            publish_fn_factory=lambda _: pytest.fail("不应启动首个账号"),
-        )
-
-
-def test_missing_session_stops_before_any_account_starts(monkeypatch):
-    class Store:
-        def exists(self, alias):
-            return alias == "first"
-
-    monkeypatch.setattr("pdd.session.store.AccountStore", lambda: Store())
-    with pytest.raises(queue.PddQueueError, match="Session"):
-        queue.run_multi_account_loop(
-            [{"alias": "first", "shop": "测试店"}, {"alias": "second", "shop": "测试店"}],
-        )
 
 
 def test_renew_keeps_open_lease_on_network_error_and_stops_on_reject():
-    from common.taskhub import TaskHubError
-    from common.taskhub.lease import decide_renew
+    from taskhub_gateway import TaskHubError
+    from taskhub_gateway.lease import decide_renew
 
     until = "2099-01-01T00:00:00.000000Z"
     assert decide_renew(None, TaskHubError("连不上网关"), until=until) == "keep"

@@ -2,7 +2,7 @@
   <div v-loading="loading">
     <el-alert v-if="!loading && !current" :title="error || '暂无设备回报可运行的版本，请检查安装和同步状态。'" :closable="false" type="warning" />
     <template v-if="current">
-      <el-form-item label="插件版本">
+      <el-form-item label="应用版本">
         <el-select v-model="version" :disabled="!!lockedVersion">
           <el-option v-for="v in versions" :key="v.version" :value="v.version" :label="v.version" />
         </el-select>
@@ -51,7 +51,7 @@ async function load(){
     else if(!current.value) version.value=versions.value[0]?.version || ''
   } catch {
     versions.value=[]
-    error.value='读取插件配置失败，请刷新重试'
+    error.value='读取应用配置失败，请刷新重试'
   } finally { loading.value=false }
 }
 function payload(devices){

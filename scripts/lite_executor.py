@@ -23,7 +23,7 @@ from lease import LeaseKeeper
 from plugin_agent import PluginAgent
 import enling_plugins as pkg
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 ROOT = Path(__file__).resolve().parent
 
 

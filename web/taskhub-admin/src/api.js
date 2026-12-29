@@ -1,3 +1,4 @@
+import { refreshCatalog } from './formCatalog'
 // 浏览器只访问当前网站的 /api，由开发代理或生产 Nginx 转发到同一台恩零 Server。
 import axios from 'axios' // 每次请求读取当前账号的登录凭据，统一处理超时和登录失效。
 import { clearSession, getJwt, setSession } from './auth'
@@ -113,16 +114,6 @@ export async function fetchStats() {
   return data
 }
 
-export async function importProductTasks(body) {
-  const { data } = await client().post('/api/admin/product-tasks/import', body)
-  return data
-}
-
-export async function copyLegacyProductTasks(body) {
-  const { data } = await client().post('/api/admin/product-tasks/copy-legacy', body)
-  return data
-}
-
 export async function listJobs() {
   const { data } = await client().get('/api/admin/jobs')
   return data.items || []
@@ -138,6 +129,7 @@ export async function publishModes(job, change = null) {
 
 export async function listApps(params = {}) {
   const { data } = await client().get('/api/admin/apps', { params })
+  refreshCatalog(data.form_catalog)
   return data.items || []
 }
 
@@ -353,22 +345,10 @@ export async function deleteAccount(accountId) {
   return data
 }
 
-export async function listProduct(params = {}) {
-  const { data } = await client().get('/api/admin/product-tasks', { params })
-  return data
+// 沿用管理员登录态。配置只发送本机别名，SDK 下载使用二进制响应避免损坏 wheel。
+export async function bindRelease(target) {
+  return (await client().put('/api/admin/plugins/artifacts/target', target)).data
 }
-
-export async function createProduct(body) {
-  const { data } = await client().post('/api/admin/product-tasks', body)
-  return data
-}
-
-export async function cancelProduct(taskId) {
-  const { data } = await client().post(`/api/admin/product-tasks/${taskId}/cancel`)
-  return data
-}
-
-export async function requeueProduct(taskId) {
-  const { data } = await client().post(`/api/admin/product-tasks/${taskId}/requeue`)
-  return data
+export async function downloadRelease(sha) {
+  return (await client().get('/api/admin/plugins/artifacts/download', {params:{sha}, responseType:'blob'})).data
 }

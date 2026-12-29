@@ -6,7 +6,7 @@ FROM python:3.12-slim AS server-deps
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /opt/taskhub
-COPY requirements.txt ./
+COPY taskhub_server/requirements.txt ./requirements.txt
 RUN --mount=type=cache,target=/root/.cache/pip if [ -n "$PIP_INDEX_URL" ]; then pip install -i "$PIP_INDEX_URL" -r requirements.txt; else pip install -r requirements.txt; fi
 # 两个 Server 共用依赖层，源码和提交号变化不会使 pip、apt 或 MeshCtrl 重新安装。
 RUN mkdir -p /var/lib/taskhub /var/log/taskhub && chown 10001:10001 /var/lib/taskhub /var/log/taskhub
@@ -14,13 +14,12 @@ EXPOSE 8088
 CMD ["python", "-m", "taskhub_server", "--host", "0.0.0.0", "--port", "8088"]
 
 FROM server-deps AS server
-COPY enling_plugins.py enling_runtime.py ./
-COPY apps ./apps
-COPY kwaixiaodian ./kwaixiaodian
-COPY common ./common
-COPY doudian ./doudian
-COPY pdd ./pdd
-COPY tmall ./tmall
+COPY sdks/signed/src/enling_plugins.py sdks/signed/src/enling_runtime.py ./
+# 调度中心只需要配置、日志和设备管理，镜像不带业务 SDK 或工作区入口。
+COPY sdks/core/src/taskhub_core/ ./taskhub_core/
+COPY sdks/gateway/src/taskhub_gateway/ ./taskhub_gateway/
+COPY sdks/contracts/src/taskhub_contracts/ ./taskhub_contracts/
+COPY sdks/job-names/src/taskhub_contracts/__init__.py ./taskhub_contracts/
 COPY taskhub_server ./taskhub_server
 ARG TASKHUB_BUILD_REVISION=
 LABEL org.opencontainers.image.revision=$TASKHUB_BUILD_REVISION

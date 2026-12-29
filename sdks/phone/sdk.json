@@ -1,0 +1,16 @@
+{
+  "name": "taskhub-phone",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-browser": "1.8.0",
+    "taskhub-sms": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "taskhub_phone/__init__.py",
+    "taskhub_phone/auth.py",
+    "taskhub_phone/client.py",
+    "taskhub_phone/config.py",
+    "taskhub_phone/token_store.py"
+  ]
+}

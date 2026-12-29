@@ -1,0 +1,9 @@
+{
+  "app_id": "publish_upstream",
+  "version": "1.11.0",
+  "protocol_version": 1,
+  "apps": {
+    "feishu_query_records": "1.11.0",
+    "feishu_prepare_product": "1.11.0"
+  }
+}

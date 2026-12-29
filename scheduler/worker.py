@@ -32,14 +32,15 @@ from typing import Any
 # SimpleNamespace：子进程只需要日志暂存路径，不继承父进程的 SQLite 连接。
 from types import SimpleNamespace
 
-from common.envload import load_envs
-from common.runlog import ensure_run_log, get_logger
-from common.taskhub import (
+from taskhub_contracts.execution import REQUIRE_RUN_ID, _ack_fields, _execution_payload
+from taskhub_core.envload import load_envs
+from taskhub_core.runlog import ensure_run_log, get_logger
+from taskhub_gateway import (
     TaskHubClient,
     TaskHubError,
     normalize_dispatch_envelope,
 )
-from common.taskhub.lease import (
+from taskhub_gateway.lease import (
     LeaseKeeper,
     LeaseLost,
     activate_lease,
@@ -49,13 +50,14 @@ from common.taskhub.lease import (
     reset_lease,
 )
 
-from apps.registry import (
+from taskhub_sdk.legacy import _signed
+from taskhub_sdk.registry import (
     JobRegistryError,
     ensure_builtin_jobs_loaded,
     run_job,
 )
 
-from .heartbeat import HeartbeatReporter
+from .heartbeat import HeartbeatReporter, _uses_browser, _job_state
 from .preview import _start_preview
 from .managed_update import UpdateAgent
 from .task_logs import TaskLogHandler, TaskLogSpool
@@ -78,9 +80,8 @@ def resolve_device_id(explicit: str | None = None) -> str:
 
 
 def _job_ok(result: Any) -> bool:
-    if not isinstance(result, dict):
-        return True
-    return bool(result.get("ok", True))
+    # 未知状态和字符串不能当作成功，防止错误触发下游。
+    return isinstance(result, dict) and result.get("ok") is True
 
 
 class _WorkerGateway(TaskHubClient):
@@ -162,10 +163,15 @@ def _execute_job_child(pipe, job, payload, gateway, task_id, run_id, log_path, p
             except sqlite3.Error:
                 get_logger("scheduler").warning("步骤:子进程任务日志暂存不可用")
         # 环境变量是进程级状态，放到子进程加载，避免其他并发应用继承本任务配置。
-        if packages:
-            load_envs(*packages)
+        from taskhub_sdk.policies import _manifest
+        from taskhub_core.envload import _application_scope, _app_dir, repo_root
         ensure_builtin_jobs_loaded()
-        pipe.send((True, run_job(job, payload)))
+        if _signed(job):
+            pipe.send((True, run_job(job, payload)))
+        else:
+            root = repo_root()
+            with _application_scope(_app_dir(root, job, installed=False), _manifest(job, None), root):
+                pipe.send((True, run_job(job, payload)))
     except Exception as exc:
         pipe.send((False, f"{type(exc).__name__}: {exc}"))
     finally:
@@ -183,11 +189,12 @@ _local_resources: set[str] = set()
 
 
 @contextmanager
-def _local_slot(job, task_id, renew):
-    from apps.collection_jobs import BROWSER_COLLECTORS
+def _local_slot(job, task_id, renew, *, browser=None):
     keys = {"task:" + task_id}
     # 与网关的浏览器互斥范围一致。抖店审核走 HTTP，只需防止同一任务重复执行。
-    if job in {"doudian_publish", "tmall_publish", "pdd_publish", *BROWSER_COLLECTORS}:
+    if browser is None:
+        browser = _uses_browser(job)
+    if browser:
         keys.add("automation_chrome")
     while True:
         with _local_condition:
@@ -205,8 +212,36 @@ def _local_slot(job, task_id, renew):
             _local_condition.notify_all()
 
 
-def _run_isolated_job(hub, job, payload, task_id, run_id, log_path, renew, packages=()):
+# None 明确表示选中了源码，不能与尚未选择版本混用。
+_UNSELECTED = object()
+
+
+def _run_isolated_job(hub, job, payload, task_id, run_id, log_path, renew, packages=(), *, release=_UNSELECTED):
     """主进程独立检查租约，失权后结束子进程再继续领单，避免设备被挂死任务占住。"""
+    # 独立包优先使用安装时创建的解释器。旧源码应用继续沿用原来的进程和日志协议。
+    from taskhub_sdk.runtime import active_release, execute_release
+
+    from taskhub_sdk.policies import _manifest, _ready
+
+    if release is _UNSELECTED:
+        release = active_release(job)
+    # 心跳后设备配置仍可能发生变化。启动真实业务前复核，禁止在日志中带出具体值。
+    if not _ready(_manifest(job, release), packages):
+        raise RuntimeError("应用运行配置未就绪，请检查设备配置")
+    from taskhub_sdk.local import _execute_selected
+
+    def _installed():
+        # 只向已选中的安装进程传递续租参数，避免版本切换后重新选择入口。
+        return execute_release(release, payload, renew=renew, packages=packages, log_path=log_path, lease={
+            "base_url": hub.base_url, "token": hub.token, "task_id": task_id, "run_id": run_id,
+        })
+
+    return _execute_selected(job, release, _installed, lambda: _spawn_source(
+        hub, job, payload, task_id, run_id, log_path, renew, packages))
+
+
+def _spawn_source(hub, job, payload, task_id, run_id, log_path, renew, packages):
+    """源码和签名任务沿用设备子进程，租约失效时由父进程停止任务。"""
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(
@@ -270,12 +305,6 @@ def process_one_dispatch(
     consumer = raw.get("consumer") or env.get("device_id")
     if consumer:
         payload = {**payload, "_worker_device_id": consumer}
-    if job == "doudian_publish":
-        # 只接受网关领取信封中的能力标记，防止普通业务参数让旧网关丢失审核结果。
-        payload = dict(payload)
-        payload.pop("_defer_doudian_review", None)
-        if raw.get("defer_doudian_review") and raw.get("report_result"):
-            payload["_defer_doudian_review"] = True
     pkgs = list(env["env_packages"] or [])
     logger.info(
         "步骤:执行调度任务 task_id=%s job=%s device=%s pkgs=%s",
@@ -287,9 +316,7 @@ def process_one_dispatch(
     task_log = None
     lease_state = {"until": raw.get("leased_until"), "lost": False, "renew": None}
     run_id = str(raw.get("run_id") or "").strip()
-    if job == "feishu_link_split":
-        # 只信任领单信封，覆盖外部请求可能夹带的父任务身份。
-        payload = {**payload, "_split_lease": {"task_id": task_id, "run_id": run_id}}
+    payload = _execution_payload(job, payload, raw, task_id, run_id)
     lease_token = activate_lease(lease_state)
 
     def _renew_lease(*, required=False) -> None:
@@ -327,8 +354,22 @@ def process_one_dispatch(
     lease_state["renew"] = lambda: _renew_lease(required=True)
 
     try:
-        if pkgs and not isolate:
-            load_envs(*pkgs)
+        # 单次调用也遵守设备的安装策略。已安装的应用使用独立解释器和租约，
+        # 避免向父进程注入业务配置或绕过安装版本执行仓库源码。
+        from taskhub_sdk.runtime import active_release
+
+        # 同一任务只读取一次激活指针，等待资源期间的升级只影响下一次调度。
+        release = active_release(job)
+        isolate = isolate or os.getenv("TASKHUB_INSTALLED_ONLY") == "1" or release is not None
+        if not isolate:
+            # 一次性源码调用也要在加载业务配置前检查，避免绕过常驻 Worker 的保护。
+            from taskhub_sdk.policies import _manifest, _ready
+
+            config = _manifest(job, None)
+            if not _ready(config, pkgs):
+                raise RuntimeError("应用运行配置未就绪，请检查设备配置")
+            if "entrypoint" in config:
+                isolate = True
         if log_spool and run_id:
             try:
                 task_log = TaskLogHandler(log_spool, run_id)
@@ -341,13 +382,14 @@ def process_one_dispatch(
         logger.info("步骤:开始本次执行 task_id=%s", task_id)
         ensure_builtin_jobs_loaded()
         # 上架经常超过默认 600 秒租约；执行期间续租，避免被回收后双发。
-        if (isolate or job == "pdd_publish") and not run_id:
+        if (isolate or job in REQUIRE_RUN_ID) and not run_id:
             raise LeaseLost("调度任务缺少 run_id")
         if isolate:
-            with _local_slot(job, task_id, lease_state["renew"]):
+            browser, _ = _job_state(job, lambda _: release)
+            with _local_slot(job, task_id, lease_state["renew"], browser=browser):
                 result = _run_isolated_job(
                     hub, job, payload, task_id, run_id,
-                    log_spool.path if log_spool else None, lease_state["renew"], pkgs,
+                    log_spool.path if log_spool else None, lease_state["renew"], pkgs, release=release,
                 )
         else:
             with LeaseKeeper(_renew_lease, interval_sec=renew_interval_seconds()):
@@ -377,71 +419,13 @@ def process_one_dispatch(
 
     if task_id:
         try:
-            result_dict = result if isinstance(result, dict) else {}
-            report = result_dict.get("report")
-            detail = report if isinstance(report, dict) else {}
-            reports = result_dict.get("reports")
-            # 常驻队列把每条结果放在 reports，单次任务放在 report。
-            if (
-                not detail
-                and isinstance(reports, list)
-                and reports
-                and all(isinstance(item, dict) and item.get("skipped") for item in reports)
-            ):
-                detail = {"skipped": True, "skip_reason": "本轮任务均已跳过"}
-            published_skip = ok and detail.get("skipped") is True
-            dry_run = ok and not published_skip and detail.get("dry_run") is True
-            verification = detail.get("verify") or {}
-            # ``pdd_pending``：提交结果「不确定、需要人工去查原商品」才算待核验。
-            #
-            # **只看 ``verify.ok``，不再比对 ``state != "online"``**（2026-12-08 修）。
-            #
-            # 原来那句 ``state != "online"`` 会把 ``state="submitted"`` 也判成待核验。
-            # 而 ``submitted`` 在 ``pdd.goods.verify_published`` 里的含义是：
-            # 「商品页是前端壳抓不到内容，但**后台已有素材**（latest_material 非空）」
-            # ——这恰恰是「平台已受理、发布流程走完」的正常终态，不是异常。
-            #
-            # 拿它当待核验的后果：整单明明 ``submitted=True``、``job ok=True``，
-            # 恩零里却被标成「已跳过 / 提交结果待核验，请查询原商品，勿重发」。
-            #
-            # 现在交给 ``verify.ok`` 统一判断：``verify_published`` 内部已经区分了
-            # online / pending(allow_pending) / submitted(allow_pending) / offline / unknown，
-            # 只有真正判不出来或明确不在线时 ``ok`` 才是 False。
-            pdd_pending = job == "pdd_publish" and ok and (
-                detail.get("submission_uncertain")
-                or (detail.get("submitted") and verification.get("ok") is not True)
-            )
-            saved_draft = job == "pdd_publish" and ok and detail.get("draft_only") is True
-            skipped = published_skip or dry_run or pdd_pending or saved_draft
-            if pdd_pending:
-                ack_error = "提交结果待核验，请查询原商品，勿重发"
-            elif published_skip:
-                ack_error = detail.get("skip_reason") or "商品已上架，本次跳过提交"
-            elif saved_draft:
-                ack_error = "已保存草稿，未正式提交"
-            elif dry_run:
-                ack_error = "试跑未提交"
-            else:
-                ack_error = err
-            send_result = bool(
-                raw.get("report_result") or raw.get("has_downstream") or skipped
-            )
-            if raw.get("defer_doudian_review") and job == "doudian_publish" and not skipped:
-                # 网关只需要审核交接信息，不上传整份素材、表单和运行日志。
-                ack_result = {"pending_review": result_dict["pending_review"]} if result_dict.get("pending_review") else {}
-                # 直接上架没有下游回执，仍要保留买家可见的链接。只发送业务结果字段。
-                if isinstance(report, dict):
-                    ack_result["report"] = {key: report[key] for key in (
-                        "商品核验", "商品ID", "商品链接", "审核原因"
-                    ) if key in report}
-            else:
-                ack_result = result
+            skipped, ack_error, ack_result = _ack_fields(job, result, raw, ok, err)
             ack = hub.ack_dispatch_task(
                 task_id,
                 ok=ok,
                 skipped=skipped,
                 error=ack_error,
-                result=ack_result if send_result else None,
+                result=ack_result,
                 leased_until=lease_state.get("until"),
                 run_id=run_id or None,
             )
@@ -489,8 +473,11 @@ def run_worker(
     ensure_run_log("scheduler")
     log = get_logger("scheduler")
     client = hub or _worker_gateway()
-    from .plugin_agent import PluginAgent
-    plugin_agent = PluginAgent(client, did)
+    # 纯 SDK 设备不安装签名插件客户端。仅启用同步的设备需要加载分发依赖。
+    plugin_agent = None
+    if os.getenv("ENLING_PLUGIN_SYNC") == "1" or os.getenv("ENLING_APPLICATION_SYNC") == "1":
+        from .plugin_agent import PluginAgent
+        plugin_agent = PluginAgent(client, did)
     update_agent = UpdateAgent(client, did)
     if update_agent.key:
         # 维护期间需要及时回报预检和重启结果。
@@ -542,7 +529,12 @@ def run_worker(
                     break
                 if not pending:
                     try:
-                        plugin_agent.poll()
+                        if plugin_agent:
+                            plugin_agent.poll()
+                            # 轻量执行器不具备独立 Python 环境，完整 Worker 才订阅应用版本。
+                            if os.getenv("ENLING_APPLICATION_SYNC") == "1":
+                                from .application_agent import _poll_applications
+                                _poll_applications(plugin_agent)
                         if update_agent.poll() is True:
                             # 此时所有任务都已回报，退出循环后依次关闭线程池、心跳和日志。
                             restart_requested = True
@@ -559,6 +551,9 @@ def run_worker(
                 if pending and (not parallel or len(pending) >= capacity
                                 or (max_tasks and processed + len(pending) >= max_tasks)):
                     wait_futures(pending, return_when=FIRST_COMPLETED)
+                    continue
+                # 首次心跳写入应用清单之后，网关才能准确筛选当前设备可执行的节点。
+                if not hb.ready.wait(1):
                     continue
                 try:
                     raw = client.take_dispatch_task(did, wait_seconds=0 if pending else wait)

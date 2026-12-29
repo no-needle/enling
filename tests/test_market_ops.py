@@ -11,7 +11,7 @@ def test_access(tmp_path, monkeypatch):
     c = TestClient(ops.app)
     assert c.get("/inventory").status_code==403
     c.headers["X-Service-Token"]="x"*48
-    package=pkg.build(Path(__file__).resolve().parents[1]/"plugins/order_summary",tmp_path)
+    package=pkg.build(Path(__file__).resolve().parents[1]/"applications/order_summary",tmp_path)
     data=package.read_bytes()
     sha=publish(data)["sha"]
     assert c.post("/publish",content=data).status_code==503

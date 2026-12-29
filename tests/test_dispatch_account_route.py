@@ -77,21 +77,13 @@ def _bind(conn, devices):
     conn.commit()
 
 
-@pytest.mark.parametrize("source", ["api", "channel"])
-def test_rebind_before_prepare_and_after_publish_queued(source):
+def test_rebind_before_prepare_and_after_publish_queued():
     conn = _setup(["box-a"])
     app = store.create_app(conn, job_name="doudian_publish")
     payload = {"record_id": "recExample"}
-    if source == "channel":
-        from taskhub_server.app.routers.admin import _create_prepare_then_publish
-
-        parent = _create_prepare_then_publish(
-            conn, app=app, platform="doudian", payload=payload, shop_key="shop", account_name="测试账号",
-        )
-    else:
-        parent = store.create_feishu_preparation(
-            conn, job="doudian_publish", payload=payload, shop_key="shop", assign_device=False,
-        )
+    parent = store.create_feishu_preparation(
+        conn, job="doudian_publish", payload=payload, shop_key="shop", assign_device=False,
+    )
     assert parent["device_ids"] == ["box-a"]
     _bind(conn, ["box-b", "box-c"])
     assert store.list_dispatch_tasks(conn, device_id="box-a")[1] == 0
@@ -125,3 +117,69 @@ def test_unbinding_only_releases_automatic_routes():
     claim = store.take_dispatch_task(conn, device_id="box-c")
     assert claim["task_id"] == auto["task_id"]
     assert claim["payload"]["shop_info"]["accounts"][0]["login_device_ids"] == []
+
+
+def test_bianjie_goods_uses_unique_account_device_when_not_explicitly_selected():
+    """只选边界账号组时也绑定唯一启用账号，并用其登录设备约束领取。"""
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    db.init_schema(conn)
+    for device in ("waai052", "box-b"):
+        conn.execute(
+            "INSERT INTO devices(device_id, display_name, enabled, created_at, updated_at) "
+            "VALUES (?, 'test', 1, 'now', 'now')",
+            (device,),
+        )
+    catalog.create_shop(conn, shop_key="bianjie-bi", name="边界BI业务数据采集", channel="边界BI", platform="BI")
+    catalog.create_account(
+        conn, "bianjie-bi", account_name="边界采集账号", password="secret", login_device_ids=["waai052"],
+    )
+    catalog.create_account(
+        conn, "bianjie-bi", account_name="已停用账号", login_device_ids=["box-b"], enabled=False,
+    )
+    task = store.create_dispatch_task(
+        conn, job="bianjie_goods_overview", shop_key="bianjie-bi", assign_device=False,
+        payload={"business_date": "2026-12-27"},
+    )
+    conn.commit()
+    assert task["account_name"] == "边界采集账号"
+    assert task["device_ids"] == ["waai052"]
+    assert store.take_dispatch_task(conn, device_id="box-b") is None
+    claim = store.take_dispatch_task(conn, device_id="waai052")
+    assert claim["task_id"] == task["task_id"]
+    assert claim["payload"]["account_name"] == "边界采集账号"
+    assert claim["payload"]["shop_info"]["accounts"][0]["password"] == "secret"
+    assert claim["payload"]["shop_info"]["accounts"][0]["login_device_ids"] == ["waai052"]
+
+
+def test_legacy_unbound_bianjie_task_is_routed_on_next_claim():
+    """升级前 account_name 为空的排队任务，首次领取前也补绑并限制到登录设备。"""
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    db.init_schema(conn)
+    for device in ("waai052", "box-b"):
+        conn.execute(
+            "INSERT INTO devices(device_id, display_name, enabled, created_at, updated_at) "
+            "VALUES (?, 'test', 1, 'now', 'now')",
+            (device,),
+        )
+    catalog.create_shop(conn, shop_key="bianjie-bi", name="边界BI业务数据采集", channel="边界BI", platform="BI")
+    catalog.create_account(
+        conn, "bianjie-bi", account_name="边界采集账号", password="secret", login_device_ids=["waai052"],
+    )
+    task = store.create_dispatch_task(
+        conn, job="bianjie_goods_overview", shop_key="bianjie-bi", assign_device=False,
+        payload={"business_date": "2026-12-27"},
+    )
+    # 模拟旧版本：任务行和 payload 都没有自动选中唯一账号。
+    conn.execute(
+        "UPDATE dispatch_tasks SET account_name = '', payload_json = ? WHERE task_id = ?",
+        ('{"business_date": "2026-12-27"}', task["task_id"]),
+    )
+    conn.commit()
+    assert store.take_dispatch_task(conn, device_id="box-b") is None
+    assert store.get_dispatch_by_id(conn, task["task_id"])["account_name"] == "边界采集账号"
+    claim = store.take_dispatch_task(conn, device_id="waai052")
+    assert claim["task_id"] == task["task_id"]
+    assert claim["payload"]["account_name"] == "边界采集账号"
+    assert claim["payload"]["shop_info"]["accounts"][0]["login_device_ids"] == ["waai052"]

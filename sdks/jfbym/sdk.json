@@ -1,0 +1,14 @@
+{
+  "name": "taskhub-jfbym",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-core": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "taskhub_jfbym/__init__.py",
+    "taskhub_jfbym/client.py",
+    "taskhub_jfbym/config.py",
+    "taskhub_jfbym/types.py"
+  ]
+}

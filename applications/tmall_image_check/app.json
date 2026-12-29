@@ -1,0 +1,27 @@
+{
+  "app_id": "plugin_tmall_image_check",
+  "delivery": "signed",
+  "entrypoint": "main:run",
+  "protocol_version": 1,
+  "name": "天猫商品图片比例检查",
+  "version": "1.1.1",
+  "dependencies": [
+    "Pillow==12.2.0"
+  ],
+  "fields": [
+    {
+      "key": "images",
+      "label": "待检查图片",
+      "kind": "files",
+      "options": [
+        "电脑主图",
+        "手机主图",
+        "规格图"
+      ],
+      "hint": "输入素材目录下的相对路径，例如 商品A/主图.jpg"
+    }
+  ],
+  "resources": [
+    "media"
+  ]
+}

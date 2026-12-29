@@ -1,16 +1,15 @@
-# 恩零双队列调度网关
+# 恩零设备调度网关
 
 Docker Compose 运行 FastAPI Server 和 Nginx 管理前端。Server 将任务、租约、权限和更新批次保存到 MySQL 调度库，Redis 负责广播和唤醒领单。Redis 断开后仍可通过数据库领单，恢复时管理端补查当前页。 [恩零生产部署与运维](../docs/TaskHub环境安装与部署.md#server)
 
 Server 在中枢同一个 Docker 引擎里时可复用已有 `redis-net`。也可以使用远程 MySQL，在恩零的 Compose 项目中启动自己的 Redis。容器内运行 `python -m taskhub_server.check_redis` 可核对实际连接和订阅。
 
-本地测试用独立 SQLite，开发网关可复用根 `.env` 中的 MySQL 和旧队列 Redis。 [开发与生产环境边界](../docs/TaskHub环境安装与部署.md#开发环境)
+本地测试用独立 SQLite，开发网关读取 `taskhub_server/.env` 中的 MySQL 和 Redis 配置。 [开发与生产环境边界](../docs/TaskHub环境安装与部署.md#开发环境)
 
 队列和管理接口如下。
 
 | 队列 | 路径 | 谁用 |
 |------|------|------|
-| 渠道队列（兼容） | `/tasks/*`、`/task-statuses`、`/task-status` | 旧 channel+shop 商品单；`take_task` / `mode=loop` |
 | 任务队列（多脚本） | `/dispatch/next`、`/dispatch/renew`、`/dispatch/ack` | `python -m scheduler` |
 
 | 功能 | 路径 | 谁用 |
@@ -24,9 +23,8 @@ Server 在中枢同一个 Docker 引擎里时可复用已有 `redis-net`。也�
 先在管理页 **应用** 登记可调度脚本（`job_name` / 默认参数 / env_packages），创建任务时**必须选择已启用应用**。  
 还可指定：定时计划（立即 / 定点一次 / cron）、优先级、是否指定设备、payload 任务参数。
 
-生产入口为 `https://taskhub.waai.space/`。公网 Nginx 经内网穿透连到 Docker Web，由 Web 同源提供管理页并转发 API。`common.taskhub` 客户端通过 `TASKHUB_BASE_URL` 选择目标网关，生产 Worker 填 `https://taskhub.waai.space`，同机联调填 `http://127.0.0.1:8088`。飞书工作流向 `https://taskhub.waai.space/api/admin/dispatch-tasks` 提交任务。 [公网 Nginx 配置](../deploy/nginx/taskhub.waai.space.conf.example) · [飞书工作流配置](../docs/飞书工作流创建TaskHub任务.md)
+生产入口为 `https://taskhub.waai.space/`。公网 Nginx 经内网穿透连到 Docker Web，由 Web 同源提供管理页并转发 API。`taskhub_gateway` 客户端通过 `TASKHUB_BASE_URL` 选择目标网关，生产 Worker 填 `https://taskhub.waai.space`，同机联调填 `http://127.0.0.1:8088`。飞书工作流向 `https://taskhub.waai.space/api/admin/dispatch-tasks` 提交任务。 [公网 Nginx 配置](../deploy/nginx/taskhub.waai.space.conf.example) · [飞书工作流配置](../docs/飞书工作流创建TaskHub任务.md)
 
-从独立旧网关 `https://hub.waai.space` 查询和复制渠道商品时，在 Server 部署配置中填写 `TASKHUB_LEGACY_BASE_URL` 和 `TASKHUB_LEGACY_TOKEN`。旧网关身份与当前 Worker 的网关身份分别配置。 [Docker 生产部署](../docs/TaskHub环境安装与部署.md#server)
 
 ## 本地运行后端
 
@@ -46,7 +44,6 @@ Server 在中枢同一个 Docker 引擎里时可复用已有 `redis-net`。也�
 | `TASKHUB_REDIS_URL` / `REDIS_URL` | 已有 Redis 的连接地址；都为空时也可用 `REDIS_HOST` 与端口、认证等拆分配置 |
 | `TASKHUB_REDIS_CHANNEL` | Pub/Sub 通道名，默认 `taskhub:events:v1`，共用 Redis 时为各部署设置不同值 |
 | `TASKHUB_SEED` | 空 SQLite 库默认生成示例任务，空 MySQL 库默认关闭；`0` 显式关闭 |
-| `TASKHUB_LEGACY_BASE_URL` / `TASKHUB_LEGACY_TOKEN` | Server 查询和复制独立旧网关任务时使用 |
 | `TASKHUB_HOST` / `TASKHUB_PORT` | 监听地址 |
 | `TASKHUB_LEASE_SECONDS` | 领取租约秒数（默认 600）；超时未 ack 回收为「排队中」 |
 | `TASKHUB_MAX_RUN_SECONDS` | 单次执行最长占用（默认至少 7200，且 ≥ 6×租约）；超时拒绝续租并强制回收，避免挂死占设备 |
@@ -72,9 +69,8 @@ SQLite 写事务使用 `BEGIN IMMEDIATE`，MySQL 写事务锁定调度库中的�
 
 [启动与代理](../docs/TaskHub环境安装与部署.md#窗口二启动管理页面)
 
-页面：登录 → 总览 / 应用 / 设备 / 店铺 / **任务**（WebSocket 实时状态）/ 渠道队列 / 运行日志 / **用户管理** / **角色权限**。菜单按 JWT 权限过滤；顶部仍可填网关 Token 作旁路。
+页面：登录 → 总览 / 应用 / 设备 / 店铺 / **任务**（WebSocket 实时状态）/ 运行日志 / **用户管理** / **角色权限**。菜单按 JWT 权限过滤；顶部仍可填网关 Token 作旁路。
 
-总览页填写渠道和店铺，点击「取任务」即可批量导入该店铺的排队商品。导入接口 `POST /api/admin/product-tasks/import` 需要渠道队列和任务队列的写权限。缺少飞书记录 ID 的商品留在原队列。导入后由 Worker 从 `/dispatch/next` 领取，执行状态在「任务管理」查看。
 
 ## 可选的 MeshCentral 远程桌面
 
@@ -87,7 +83,7 @@ SQLite 写事务使用 `BEGIN IMMEDIATE`，MySQL 写事务锁定调度库中的�
 在 Worker 仓库根目录运行以下命令。单任务模式会实际领取任务，请连接隔离测试网关。生产环境使用 `https://taskhub.waai.space` 和当前 Server 的网关令牌，常驻运行 `python -m scheduler`。
 
 ```bash
-# 根 .env
+# taskhub_server/.env
 # TASKHUB_BASE_URL=http://127.0.0.1:8088
 # TASKHUB_TOKEN=（与隔离网关一致）
 # DEVICE_ID=<唯一测试编号>
@@ -95,7 +91,7 @@ SQLite 写事务使用 `BEGIN IMMEDIATE`，MySQL 写事务锁定调度库中的�
 python -m scheduler --max-tasks 1 --once-empty-exit
 ```
 
-`GET /dispatch/next` 的 `timeout` 控制空队列等待，支持 0 到 120 秒，默认 20 秒。Worker 通过 `--wait` 或 `SCHEDULER_WAIT_SECONDS` 配置该值。配置了设备更新密钥的 Worker 将等待上限缩短到 5 秒，以便及时处理维护指令。客户端 HTTP 超时为实际等待参数加 15 秒。生产两层 Nginx 的读取超时示例均为 180 秒，穿透也需要允许长轮询通过。HTTP 204 表示等待期间无可领任务。健康检查访问 `https://taskhub.waai.space/health`。 [恩零客户端](../common/taskhub/README.md)
+`GET /dispatch/next` 的 `timeout` 控制空队列等待，支持 0 到 120 秒，默认 20 秒。Worker 通过 `--wait` 或 `SCHEDULER_WAIT_SECONDS` 配置该值。配置了设备更新密钥的 Worker 将等待上限缩短到 5 秒，以便及时处理维护指令。客户端 HTTP 超时为实际等待参数加 15 秒。生产两层 Nginx 的读取超时示例均为 180 秒，穿透也需要允许长轮询通过。HTTP 204 表示等待期间无可领任务。健康检查访问 `https://taskhub.waai.space/health`。 [恩零客户端](../sdks/gateway/src/taskhub_gateway/README.md)
 
 ## 单测
 

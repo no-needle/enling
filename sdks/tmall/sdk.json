@@ -1,0 +1,36 @@
+{
+  "name": "taskhub-tmall",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-phone": "1.8.0",
+    "taskhub-feishu": "1.8.0"
+  },
+  "dependencies": [
+    "pillow==13.0.0",
+    "numpy==2.5.5",
+    "opencv-python-headless==5.1.0.95"
+  ],
+  "files": [
+    "tmall/__init__.py",
+    "tmall/_api.py",
+    "tmall/anti_risk.py",
+    "tmall/browser/__init__.py",
+    "tmall/browser/auth.py",
+    "tmall/browser/password_login.py",
+    "tmall/browser/phone_login.py",
+    "tmall/browser/runtime.py",
+    "tmall/browser/slider_captcha.py",
+    "tmall/client.py",
+    "tmall/publish/__init__.py",
+    "tmall/publish/ai_submit.py",
+    "tmall/publish/category.py",
+    "tmall/publish/category_page.py",
+    "tmall/publish/draft.py",
+    "tmall/publish/form_build.py",
+    "tmall/publish/schema.py",
+    "tmall/publish/session_sync.py",
+    "tmall/publish/upload.py",
+    "tmall/session/__init__.py",
+    "tmall/session/import_cookies.py"
+  ]
+}

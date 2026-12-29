@@ -1,0 +1,22 @@
+{
+  "name": "taskhub-pdd-session",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-browser": "1.8.0",
+    "taskhub-sms": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "pdd/anti_content.py",
+    "pdd/client.py",
+    "pdd/errors.py",
+    "pdd/login.py",
+    "pdd/material.py",
+    "pdd/session/__init__.py",
+    "pdd/session/import_cookies.py",
+    "pdd/session/prepare.py",
+    "pdd/session/store.py",
+    "pdd/session/task_account.py",
+    "pdd/session/watcher.py"
+  ]
+}

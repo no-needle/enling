@@ -6,7 +6,7 @@ from unittest.mock import Mock
 # pytest 参数化覆盖不可信的历史记录。
 import pytest
 
-from apps.feishu import prepare_product as app
+from applications.feishu_prepare_product import main as app
 
 
 @pytest.fixture

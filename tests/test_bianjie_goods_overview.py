@@ -12,7 +12,7 @@ import sqlite3
 # contextmanager：封装与 MysqlClient.connection 相同的上下文接口。
 from contextlib import contextmanager
 # datetime：固定“北京时间昨日”的边界。
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 # pathlib：读取生产统一采集库建表脚本。
 from pathlib import Path
 
@@ -21,8 +21,8 @@ from openpyxl import Workbook
 # pytest：参数化、异常断言与依赖注入。
 import pytest
 
-import apps.bianjie_goods_overview as overview_app
-from apps.bianjie_goods_overview import _business_date
+import applications.bianjie_goods_overview.main as overview_app
+from applications.bianjie_goods_overview.main import _business_date
 from bianjie.collect.constants import DATA_TYPE, PLATFORM, SCOPE_KEY, SHOP_LIST, report_scope
 from bianjie.collect.export import (
     BianjieExportError,
@@ -37,13 +37,13 @@ from bianjie.collect.export import (
     list_export_tasks,
     wait_for_export_ready,
 )
-from bianjie.collect.parser import (
+from applications.bianjie_goods_overview.src.parser import (
     EXPECTED_FIELD_KEYS,
     EXPECTED_HEADERS,
     parse_goods_overview,
 )
-from bianjie.collect.repository import CollectionStore
-from common.collection.repository import read_latest
+from applications.bianjie_goods_overview.src.repository import CollectionStore
+from taskhub_collection.repository import read_latest
 
 
 class _Cursor(sqlite3.Cursor):
@@ -79,13 +79,15 @@ def memory_db():
     conn.row_factory = sqlite3.Row
     # NOW() 是 MySQL 函数；测试只需返回固定文本以核实完成时间被写入。
     conn.create_function("NOW", 0, lambda: "2026-12-27 18:00:00")
+    conn.create_function("GET_LOCK", 2, lambda name, timeout: 1)
+    conn.create_function("RELEASE_LOCK", 1, lambda name: 1)
     conn.executescript(
         "CREATE TABLE collect_schemas("
         "id INTEGER PRIMARY KEY, platform TEXT NOT NULL, data_type TEXT NOT NULL, "
         "schema_version INTEGER NOT NULL, description TEXT NOT NULL, schema_json TEXT NOT NULL, "
         "UNIQUE(platform,data_type,schema_version));"
     )
-    sql_path = Path(__file__).resolve().parents[1] / "common/collection/sql/schema.sql"
+    sql_path = Path(__file__).resolve().parents[1] / "sdks/collection/src/taskhub_collection/sql/schema.sql"
     sql = sql_path.read_text(encoding="utf-8-sig")
     sql = sql[sql.index("CREATE TABLE IF NOT EXISTS collect_batches") :]
     sql = re.sub(r" ENGINE=.*?;", ";", sql)
@@ -433,9 +435,8 @@ def test_registered_job_runs_export_parse_store_and_reuses_complete_batch(memory
     """走完整编排：合成官方 XLSX 经真实解析和真实公共仓储 SQL 落 SQLite。"""
 
     monkeypatch.setenv("BIANJIE_GOODS_CHUNK_SIZE", "2")
-    monkeypatch.setattr(overview_app, "load_envs", lambda package: {})
     real_store = CollectionStore(memory_db)
-    monkeypatch.setattr("bianjie.collect.repository.CollectionStore", lambda: real_store)
+    monkeypatch.setattr("applications.bianjie_goods_overview.src.repository.CollectionStore", lambda: real_store)
     calls = []
 
     class Client:
@@ -474,9 +475,8 @@ def test_registered_job_runs_export_parse_store_and_reuses_complete_batch(memory
 
 
 def test_registered_job_zero_total_writes_explicit_empty_snapshot(memory_db, monkeypatch):
-    monkeypatch.setattr(overview_app, "load_envs", lambda package: {})
     real_store = CollectionStore(memory_db)
-    monkeypatch.setattr("bianjie.collect.repository.CollectionStore", lambda: real_store)
+    monkeypatch.setattr("applications.bianjie_goods_overview.src.repository.CollectionStore", lambda: real_store)
     monkeypatch.setattr("bianjie.client.BianjieClient", lambda: type("Client", (), {"load_session": lambda self, path=None: None})())
     monkeypatch.setattr("bianjie.collect.export.fetch_goods_overview_total", lambda client, day: 0)
 
@@ -490,3 +490,507 @@ def test_registered_job_zero_total_writes_explicit_empty_snapshot(memory_db, mon
     assert result["total_parts"] == 1 and result["export_task_id"] is None
     assert real_store.get_batch(result["batch_id"])["status"] == "complete"
     assert read_latest(memory_db.cur, platform=PLATFORM, data_type=DATA_TYPE, scope_key=SCOPE_KEY) == []
+
+
+def test_completed_batch_rejects_changed_rows(memory_db):
+    """已完成快照只有业务键和内容均一致时才允许复用。"""
+    store = CollectionStore(memory_db)
+    options = dict(business_date="2026-12-26", batch_id="c" * 32)
+    original = [_record("001", "old"), _record("002", "old")]
+    store.save_snapshot(original, **options)
+    for changed in (_record("001", "new"), _record("003", "old")):
+        with pytest.raises(ValueError, match="不一致"):
+            store.save_snapshot([changed, original[1]], **options)
+    assert store.save_snapshot(original, **options)["reused_complete"]
+
+
+def _taskhub_bi_payload(**overrides):
+    """构造 恩零 领取信封中与边界账号登录有关的字段，不连接真实网关。"""
+
+    payload = {
+        "business_date": "2026-12-27",
+        "_worker_device_id": "waai052",
+        "shop_info": {
+            "shop_key": "BI-test",
+            "platform": "BI",
+            "accounts": [
+                {
+                    "account_name": "bi-login-account",
+                    "login_id": "intranet-account-alias",
+                    "phone": "13000000000",
+                    "password": "p@ss word",
+                    "enabled": True,
+                    "login_device_ids": ["waai052"],
+                }
+            ],
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_taskhub_credentials_select_enabled_device_account_without_trimming_password(monkeypatch):
+    payload = _taskhub_bi_payload()
+    payload["shop_info"]["accounts"].insert(
+        0,
+        {
+            "account_name": "disabled-account",
+            "password": "disabled-secret",
+            "enabled": False,
+            "login_device_ids": ["waai052"],
+        },
+    )
+    monkeypatch.setenv("BIANJIE_USERNAME", "env-user-must-not-win")
+    monkeypatch.setenv("BIANJIE_PASSWORD", "env-password-must-not-win")
+    assert overview_app._taskhub_login_credentials(payload) == ("bi-login-account", "p@ss word")
+
+    # 没有 恩零 信封时，本机 CLI 才回退 .env 的凭据。
+    monkeypatch.setenv("BIANJIE_USERNAME", "env-user")
+    monkeypatch.setenv("BIANJIE_PASSWORD", "env-password")
+    assert overview_app._taskhub_login_credentials({}) == ("env-user", "env-password")
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"platform": "pdd"}, "不是边界BI"),
+        ({"login_device_ids": ["another-worker"]}, "没有可在当前设备使用"),
+        ({"enabled": False}, "没有可在当前设备使用"),
+        ({"password": ""}, "缺少登录账号或密码"),
+        ({"account_name": "", "login_id": "", "phone": ""}, "缺少登录账号或密码"),
+    ],
+)
+def test_taskhub_credentials_reject_wrong_platform_device_or_incomplete_account(monkeypatch, changes, message):
+    payload = _taskhub_bi_payload()
+    platform = changes.pop("platform", None)
+    if platform is not None:
+        payload["shop_info"]["platform"] = platform
+    payload["shop_info"]["accounts"][0].update(changes)
+    monkeypatch.delenv("BIANJIE_USERNAME", raising=False)
+    monkeypatch.delenv("BIANJIE_PASSWORD", raising=False)
+    with pytest.raises(RuntimeError, match=message):
+        overview_app._taskhub_login_credentials(payload)
+
+
+def test_taskhub_credentials_require_explicit_account_when_multiple_are_eligible():
+    payload = _taskhub_bi_payload()
+    payload["shop_info"]["accounts"].append(
+        {
+            "account_name": "bi-second-account",
+            "password": "second-secret",
+            "enabled": True,
+            "login_device_ids": ["waai052"],
+        }
+    )
+    with pytest.raises(RuntimeError, match="多个可用边界BI账号"):
+        overview_app._taskhub_login_credentials(payload)
+    payload["account_name"] = "bi-second-account"
+    assert overview_app._taskhub_login_credentials(payload) == ("bi-second-account", "second-secret")
+
+
+def test_missing_session_without_payload_or_env_credentials_keeps_original_error(monkeypatch):
+    monkeypatch.delenv("BIANJIE_USERNAME", raising=False)
+    monkeypatch.delenv("BIANJIE_PASSWORD", raising=False)
+
+    class Client:
+        def load_session(self, path=None):
+            raise FileNotFoundError("session missing")
+
+    with pytest.raises(FileNotFoundError, match="session missing"):
+        overview_app._load_or_login(Client(), {}, None, overview_app.get_logger("test"))
+
+
+def test_registered_job_auto_logs_in_with_taskhub_account_when_session_missing(memory_db, monkeypatch, tmp_path):
+    """D 盘副本无 Session 时，应从领取信封直接登录，保存会话且回执不泄漏密码。"""
+
+    session_file = str(tmp_path / "bianjie-session.json")
+    monkeypatch.setenv("BIANJIE_SESSION_FILE", session_file)
+    real_store = CollectionStore(memory_db)
+    monkeypatch.setattr("applications.bianjie_goods_overview.src.repository.CollectionStore", lambda: real_store)
+    calls = []
+
+    class Client:
+        def load_session(self, path=None):
+            calls.append(("load", path))
+            raise FileNotFoundError(path or "default session")
+
+        def login(self, username, password, device_id):
+            calls.append(("login", username, password, device_id))
+            return {"code": 0}
+
+        def save_session(self, path=None):
+            calls.append(("save", path))
+
+    monkeypatch.setattr("bianjie.client.BianjieClient", Client)
+    monkeypatch.setattr(overview_app, "_bianjie_login_device_id", lambda: "browser-fingerprint-from-device-store")
+    monkeypatch.setattr("bianjie.collect.export.fetch_goods_overview_total", lambda client, day: 0)
+
+    result = overview_app.run(_taskhub_bi_payload())
+    assert result["ok"] is True and result["count"] == 0 and result["business_date"] == "2026-12-27"
+    assert calls == [
+        ("load", session_file),
+        ("login", "bi-login-account", "p@ss word", "browser-fingerprint-from-device-store"),
+        ("save", session_file),
+    ]
+    assert real_store.get_batch(result["batch_id"])["platform"] == PLATFORM
+    serialized = json.dumps(result, ensure_ascii=False)
+    assert "p@ss word" not in serialized and "bi-login-account" not in serialized
+
+
+def test_registered_job_reuses_existing_session_even_when_taskhub_credentials_present(memory_db, monkeypatch, tmp_path):
+    session_file = str(tmp_path / "existing-session.json")
+    monkeypatch.setenv("BIANJIE_SESSION_FILE", session_file)
+    real_store = CollectionStore(memory_db)
+    monkeypatch.setattr("applications.bianjie_goods_overview.src.repository.CollectionStore", lambda: real_store)
+    calls = []
+
+    class Client:
+        def load_session(self, path=None):
+            calls.append(("load", path))
+
+        def login(self, *args, **kwargs):
+            raise AssertionError("已有 Session 时不应重复登录")
+
+        def save_session(self, path=None):
+            raise AssertionError("已有 Session 时不应覆盖会话文件")
+
+    monkeypatch.setattr("bianjie.client.BianjieClient", Client)
+    monkeypatch.setattr(overview_app, "_bianjie_login_device_id", lambda: pytest.fail("不应解析登录设备"))
+    monkeypatch.setattr("bianjie.collect.export.fetch_goods_overview_total", lambda client, day: 0)
+
+    result = overview_app.run(_taskhub_bi_payload())
+    assert result["ok"] is True and calls == [("load", session_file)]
+
+
+def test_registered_job_relogs_in_once_when_api_reports_session_expired(memory_db, monkeypatch, tmp_path):
+    session_file = str(tmp_path / "expired-session.json")
+    monkeypatch.setenv("BIANJIE_SESSION_FILE", session_file)
+    real_store = CollectionStore(memory_db)
+    monkeypatch.setattr("applications.bianjie_goods_overview.src.repository.CollectionStore", lambda: real_store)
+    calls = []
+
+    class Client:
+        def load_session(self, path=None):
+            calls.append(("load", path))
+
+        def login(self, username, password, device_id):
+            calls.append(("login", username, device_id))
+
+        def save_session(self, path=None):
+            calls.append(("save", path))
+
+    total_calls = 0
+
+    def fetch_total(client, day):
+        nonlocal total_calls
+        total_calls += 1
+        if total_calls == 1:
+            raise BianjieExportError("查询商品总览 失败: code=-1 登录已过期")
+        return 0
+
+    monkeypatch.setattr("bianjie.client.BianjieClient", Client)
+    monkeypatch.setattr(overview_app, "_bianjie_login_device_id", lambda: "browser-fingerprint")
+    monkeypatch.setattr("bianjie.collect.export.fetch_goods_overview_total", fetch_total)
+
+    result = overview_app.run(_taskhub_bi_payload())
+    assert result["ok"] is True and total_calls == 2
+    assert calls == [("load", session_file), ("login", "bi-login-account", "browser-fingerprint"), ("save", session_file)]
+
+
+@pytest.mark.parametrize("code", [100013, 500])
+def test_registered_job_does_not_blindly_relogin_on_risk_or_other_error(memory_db, monkeypatch, tmp_path, code):
+    monkeypatch.setenv("BIANJIE_SESSION_FILE", str(tmp_path / "session.json"))
+    real_store = CollectionStore(memory_db)
+    monkeypatch.setattr("applications.bianjie_goods_overview.src.repository.CollectionStore", lambda: real_store)
+
+    class Client:
+        def load_session(self, path=None):
+            return None
+
+        def login(self, *args, **kwargs):
+            raise AssertionError("风控或其他错误不能触发自动重登")
+
+    def reject(client, day):
+        raise BianjieExportError(f"查询商品总览 失败: code={code} 平台拒绝")
+
+    monkeypatch.setattr("bianjie.client.BianjieClient", Client)
+    monkeypatch.setattr("bianjie.collect.export.fetch_goods_overview_total", reject)
+    with pytest.raises(BianjieExportError, match=f"code={code}"):
+        overview_app.run(_taskhub_bi_payload())
+    assert memory_db.conn.execute("SELECT COUNT(*) FROM collect_batches").fetchone()[0] == 0
+
+
+# 隔离的利润同步测试使用虚拟表，禁止访问企业真实数据。
+import copy  # 模拟远端响应的独立副本。
+import hashlib  # 构造唯一测试批次。
+from applications.bianjie_goods_overview.src.bi_profit_sync import BiProfitSync
+APP_TOKEN, CONFIG_TABLE_ID, TARGET_TABLE_ID = "test_app", "test_config", "test_target"
+
+def _seed_pdd_stable(memory_db, *, day: str, shop_id: str, rows: list[tuple[str, str]], suffix: str) -> str:
+    """通过公共表约束造一份已完成的拼多多稳定成本快照，供利润同步单测读取。"""
+
+    conn = memory_db.conn
+    batch_id = hashlib.md5(f"{day}:{shop_id}:{suffix}".encode()).hexdigest()
+    conn.execute(
+        "INSERT INTO collect_batches(batch_id,job_name,platform,data_type,scope_key,start_date,end_date,"
+        "collect_mode,expected_count,actual_count,total_parts,success_parts,status,finished_at) "
+        "VALUES(?,?,?,?,?,?,?,'snapshot',?,?,1,1,'complete','2026-12-27 18:10:00.000')",
+        (batch_id, "pdd_stable_cost_detail", "pdd", "stable_cost_detail", shop_id, day, day, len(rows), len(rows)),
+    )
+    cur = conn.execute(
+        "INSERT INTO collect_parts(batch_id,part_key,part_type,record_count,status,finished_at) "
+        "VALUES(?,?,'object',?,'complete','2026-12-27 18:10:00.000')",
+        (batch_id, "all", len(rows)),
+    )
+    for index, (goods_id, spend) in enumerate(rows):
+        raw = json.dumps({"goods_id": goods_id, "spend": spend, "shop_id": shop_id}, ensure_ascii=False)
+        key = json.dumps([goods_id, str(index)], ensure_ascii=False)
+        conn.execute(
+            "INSERT INTO collect_data(platform,data_type,scope_key,business_date,business_key,business_key_hash,"
+            "batch_id,part_id,data,data_hash,schema_version) VALUES('pdd','stable_cost_detail',?,?,?,?,?,?,?,?,1)",
+            (shop_id, day, key, hashlib.sha256(f"{batch_id}:{index}".encode()).digest(), batch_id, cur.lastrowid,
+             raw, hashlib.sha256(raw.encode()).digest()),
+        )
+    conn.commit()
+    return batch_id
+
+
+def _bi_row(channel: str, shop: str, product_id: str, profit: str, spend: str, name: str | None = None) -> tuple[list[str], dict]:
+    """构造解析后的边界明细，金额故意是字符串以检验 Decimal 解析。"""
+
+    return ([channel, shop, product_id], {
+        "product_id": product_id,
+        "product_name": name or f"商品{product_id}",
+        "channel": channel,
+        "shop": shop,
+        "fields": {"T_利润(支付预估)": profit, "R_推广花费(支付预估)": spend},
+    })
+
+
+class _FakeFeishu:
+    """飞书多维表格内存替身：公式字段由服务端计算，不能在 fields 中写回。"""
+
+    def __init__(self, *, config: list[dict], target: list[dict] | None = None):
+        self.tables = {CONFIG_TABLE_ID: copy.deepcopy(config), TARGET_TABLE_ID: copy.deepcopy(target or [])}
+        self.counter = 0
+        self.calls: list[str] = []
+        self.fail_create_after_write = False
+        self.fail_update_before_write = False
+
+    def _rows(self, table_id):
+        return self.tables[table_id]
+
+    @staticmethod
+    def _materialize_formula(fields: dict) -> dict:
+        """真实飞书会自动生成唯一键公式；替身按同一公式补上只读展示值。"""
+
+        result = copy.deepcopy(fields)
+        if "唯一键" not in result and result.get("数据日期"):
+            day = datetime.fromtimestamp(result["数据日期"] / 1000, timezone(timedelta(hours=8))).date().isoformat()
+            result["唯一键"] = f'{day}_{result.get("店铺名称", "")}_{result.get("商品ID", "")}'
+        return result
+
+    def list_records(self, app_token, table_id, **kwargs):
+        assert app_token == APP_TOKEN and kwargs.get("max_pages") is None
+        self.calls.append(f"list:{table_id}")
+        return copy.deepcopy(self._rows(table_id))
+
+    def batch_update_records(self, app_token, table_id, records):
+        assert app_token == APP_TOKEN and table_id == TARGET_TABLE_ID
+        if self.fail_update_before_write:
+            raise TimeoutError("模拟更新请求在发送前超时")
+        self.calls.append("update")
+        by_id = {row["record_id"]: row for row in self._rows(table_id)}
+        for item in records:
+            by_id[item["record_id"]]["fields"].update(copy.deepcopy(item["fields"]))
+        return {"records": []}
+
+    def batch_create_records(self, app_token, table_id, records):
+        assert app_token == APP_TOKEN and table_id == TARGET_TABLE_ID
+        self.calls.append("create")
+        result = []
+        for item in records:
+            self.counter += 1
+            rid = f"rec_new_{self.counter}"
+            self._rows(table_id).append({"record_id": rid, "fields": self._materialize_formula(item["fields"])})
+            result.append({"record_id": rid, "fields": copy.deepcopy(item["fields"])})
+        if self.fail_create_after_write:
+            raise TimeoutError("模拟飞书已写入但响应丢失")
+        return {"records": result}
+
+    def batch_delete_records(self, app_token, table_id, record_ids):
+        assert app_token == APP_TOKEN and table_id == TARGET_TABLE_ID
+        self.calls.append("delete")
+        ids = set(record_ids)
+        self.tables[table_id] = [row for row in self._rows(table_id) if row["record_id"] not in ids]
+        return {"records": []}
+
+
+def _config_row(shop_id: str, name: str, *, enabled=True, scope="稳定成本推广") -> dict:
+    return {"record_id": f"cfg_{shop_id}", "fields": {"店铺ID": shop_id, "店铺名称": name, "是否启用": enabled, "采集范围": [scope]}}
+
+
+def _target_seed(day: str, shop: str, goods_id: str, rid: str, shop_id: str = "old:保留日期") -> dict:
+    fields = {
+        "唯一键": f"{day}_{shop}_{goods_id}",
+        "数据日期": int(datetime.fromisoformat(day).replace(tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000),
+        "店铺ID": shop_id,
+        "店铺名称": shop,
+        "商品ID": goods_id,
+        "商品名称": "旧日期数据",
+    }
+    return {"record_id": rid, "fields": fields}
+
+
+def _sync(memory_db, client: _FakeFeishu) -> BiProfitSync:
+    return BiProfitSync(db=memory_db, client=client, app_token=APP_TOKEN, config_table_id=CONFIG_TABLE_ID, target_table_id=TARGET_TABLE_ID, allow_delete=True)
+
+
+def test_bi_profit_sync_replaces_day_preserves_history_and_reuses_idempotently(memory_db):
+    """真实仓储SQL造数：按商品汇总PDD成本，保留其他日期、清占位、同日幂等重跑。"""
+
+    store = CollectionStore(memory_db)
+    day = "2026-12-27"
+    _seed_pdd_stable(memory_db, day=day, shop_id="S1", rows=[("P1", "10.10"), ("P1", "4.90"), ("P9", "99.00")], suffix="a")
+    first = store.save_snapshot([
+        _bi_row("PDD", "拼多多旗舰店", "P1", "1,100.50", "20.25"),
+        _bi_row("DY", "抖音旗舰店", "D1", "-3.25", "0"),
+        _bi_row("JD", "京东店", "P1", "50", "10"),
+    ], business_date=day, task_id="task-boundary-1")
+    history = [
+        _target_seed("2026-12-26", "拼多多旗舰店", "P1", "rec_history"),
+        {"record_id": "rec_placeholder", "fields": {"唯一键": "__"}},
+    ]
+    client = _FakeFeishu(config=[_config_row("S1", "拼多多旗舰店")], target=history)
+    engine = _sync(memory_db, client)
+
+    # 未授权清理时必须在首次写入前停止，不能先改表再报错。
+    engine.allow_delete = False
+    blocked = engine.run({"business_date": day, "task_id": "task-blocked"})
+    assert blocked["error_code"] == "delete_disabled"
+    assert all(call.startswith("list:") for call in client.calls)
+    engine.allow_delete = True
+    result = engine.run({"business_date": day, "task_id": "task-sync-1"})
+    assert result["ok"] is True, result
+    assert (result["rows"], result["created"], result["updated"], result["unchanged"], result["deleted"]) == (3, 3, 0, 0, 1)
+    assert result["source_batch_id"] == first["batch_id"] and result["empty"] is False
+    rows = client.tables[TARGET_TABLE_ID]
+    by_key = {row["fields"]["唯一键"]: row for row in rows}
+    assert set(by_key) == {"2026-12-26_拼多多旗舰店_P1", "2026-12-27_拼多多旗舰店_P1", "2026-12-27_抖音旗舰店_D1", "2026-12-27_京东店_P1"}
+    assert "rec_history" in {row["record_id"] for row in rows}
+    p1 = by_key[f"{day}_拼多多旗舰店_P1"]["fields"]
+    d1 = by_key[f"{day}_抖音旗舰店_D1"]["fields"]
+    jd = by_key[f"{day}_京东店_P1"]["fields"]
+    assert p1["店铺ID"] == "S1" and p1["BI利润"] == 1100.5 and p1["BI推广花费"] == 20.25
+    # 商品 P1 的两条推广明细合并为 15；同店的 P9 花费不得摊进来，非PDD商品仍为 0。
+    assert p1["稳定成本推广花费"] == 15.0
+    assert jd["稳定成本推广花费"] == 0.0 and jd["店铺ID"] == "JD:京东店"
+    assert d1["店铺ID"] == "DY:抖音旗舰店" and d1["BI利润"] == -3.25
+    assert p1["数据来源"] == "边界BI" and p1["任务ID"] == "task-boundary-1"
+    assert p1["采集时间"] == int(datetime(2026, 12, 27, 18, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+    assert p1["数据日期"] == int(datetime(2026, 12, 27, tzinfo=timezone(timedelta(hours=8))).timestamp() * 1000)
+
+    before = copy.deepcopy(client.tables[TARGET_TABLE_ID])
+    second = engine.run({"business_date": day, "task_id": "task-sync-2"})
+    assert second["ok"] is True, second
+    assert (second["created"], second["updated"], second["unchanged"], second["deleted"]) == (0, 0, 3, 0)
+    assert client.tables[TARGET_TABLE_ID] == before and len(client.tables[TARGET_TABLE_ID]) == 4
+    ledger = memory_db.conn.execute("SELECT status,retry_count FROM collect_sync_records WHERE target_type='bianjie_goods_overview_bi_profit'").fetchall()
+    assert len(ledger) == 3 and {row["status"] for row in ledger} == {"synced"}
+
+    # 同一业务日的新完整批次替换旧行；另一个日期不参与清理。
+    store.save_snapshot([_bi_row("PDD", "拼多多旗舰店", "P1", "1,200.00", "30")], business_date=day, task_id="task-boundary-2")
+    third = engine.run({"business_date": day, "task_id": "task-sync-3"})
+    assert third["ok"] is True, third
+    assert (third["created"], third["updated"], third["unchanged"], third["deleted"]) == (0, 1, 0, 2)
+    by_key = {row["fields"]["唯一键"]: row for row in client.tables[TARGET_TABLE_ID]}
+    assert set(by_key) == {"2026-12-26_拼多多旗舰店_P1", f"{day}_拼多多旗舰店_P1"}
+    assert by_key[f"{day}_拼多多旗舰店_P1"]["fields"]["BI利润"] == 1200.0
+
+    # 空完整快照必须清掉该日全部受管旧行，历史日期继续保留。
+    empty = store.save_snapshot([], business_date=day)
+    fourth = engine.run({"business_date": day})
+    assert fourth["ok"] is True and fourth["empty"] is True and fourth["rows"] == 0
+    assert fourth["source_batch_id"] == empty["batch_id"] and fourth["deleted"] == 1
+    rows = client.tables[TARGET_TABLE_ID]
+    assert [row["record_id"] for row in rows] == ["rec_history"]
+    statuses = memory_db.conn.execute("SELECT status,COUNT(*) AS n FROM collect_sync_records GROUP BY status").fetchall()
+    assert {row["status"]: row["n"] for row in statuses} == {"deleted": 3}
+
+
+def test_bi_profit_sync_requires_all_enabled_pdd_snapshots_before_any_write(memory_db):
+    store = CollectionStore(memory_db)
+    day = "2026-12-27"
+    _seed_pdd_stable(memory_db, day=day, shop_id="S1", rows=[("P1", "10")], suffix="a")
+    store.save_snapshot([_bi_row("PDD", "店A", "P1", "100", "1"), _bi_row("PDD", "店B", "P2", "200", "2")], business_date=day)
+    client = _FakeFeishu(config=[_config_row("S1", "店A"), _config_row("S2", "店B")])
+
+    failed = _sync(memory_db, client).run({"business_date": day})
+    assert failed["ok"] is False and failed["error_code"] == "missing_pdd_snapshot"
+    assert client.tables[TARGET_TABLE_ID] == [] and set(client.calls) == {"list:" + CONFIG_TABLE_ID}
+    assert memory_db.conn.execute("SELECT COUNT(*) FROM collect_sync_records").fetchone()[0] == 0
+
+    _seed_pdd_stable(memory_db, day=day, shop_id="S2", rows=[("P2", "25.5")], suffix="b")
+    ok = _sync(memory_db, client).run({"business_date": day})
+    assert ok["ok"] is True and ok["created"] == 2
+
+
+def test_bi_profit_sync_recovers_after_response_loss_without_duplicate_rows(memory_db):
+    """飞书实际已新增但响应丢失：先记 unknown，重试列表回查后更新，不重复创建。"""
+
+    store = CollectionStore(memory_db)
+    day = "2026-12-27"
+    store.save_snapshot([_bi_row("DY", "抖音店", "D1", "10", "2")], business_date=day)
+    client = _FakeFeishu(config=[])
+    client.fail_create_after_write = True
+    engine = _sync(memory_db, client)
+    failed = engine.run({"business_date": day})
+    assert failed["ok"] is False and failed["error_code"] == "feishu_write_unknown"
+    assert len(client.tables[TARGET_TABLE_ID]) == 1
+    state = memory_db.conn.execute("SELECT status,error_message FROM collect_sync_records").fetchone()
+    assert state["status"] == "unknown" and state["error_message"] == "TimeoutError"
+
+    client.fail_create_after_write = False
+    ok = engine.run({"business_date": day})
+    assert ok["ok"] is True, ok
+    assert (ok["created"], ok["updated"], ok["unchanged"], ok["deleted"]) == (0, 1, 0, 0)
+    assert len(client.tables[TARGET_TABLE_ID]) == 1
+    state = memory_db.conn.execute("SELECT status,synced_at FROM collect_sync_records").fetchone()
+    assert state["status"] == "synced" and state["synced_at"] is not None
+
+    # 更新请求明确未发送时同样先记 unknown；服务端仍是旧值，重试会更新到目标值。
+    store.save_snapshot([_bi_row("DY", "抖音店", "D1", "11", "2")], business_date=day)
+    client.fail_update_before_write = True
+    failed_update = engine.run({"business_date": day})
+    assert failed_update["ok"] is False and failed_update["error_code"] == "feishu_write_unknown"
+    assert client.tables[TARGET_TABLE_ID][0]["fields"]["BI利润"] == 10
+    client.fail_update_before_write = False
+    recovered = engine.run({"business_date": day})
+    assert recovered["ok"] is True and recovered["updated"] == 1
+    assert client.tables[TARGET_TABLE_ID][0]["fields"]["BI利润"] == 11
+
+
+def test_bi_profit_sync_rejects_unmanaged_same_day_and_logical_key_collision_before_write(memory_db):
+    store = CollectionStore(memory_db)
+    day = "2026-12-27"
+    store.save_snapshot([_bi_row("DY", "抖音店", "D1", "10", "0")], business_date=day)
+    rogue = _target_seed(day, "其他店", "X1", "rec_rogue", shop_id="DY:其他店")
+    client = _FakeFeishu(config=[], target=[rogue])
+    blocked = _sync(memory_db, client).run({"business_date": day})
+    assert blocked["ok"] is False and blocked["error_code"] == "unmanaged_target_row"
+    assert client.tables[TARGET_TABLE_ID] == [rogue] and "create" not in client.calls and "update" not in client.calls
+
+    # 同名同商品来自两个渠道时目标公式唯一键相同，必须先阻断，不能相互覆盖。
+    memory_db.conn.execute("DELETE FROM collect_batches")
+    memory_db.conn.execute("DELETE FROM collect_parts")
+    memory_db.conn.execute("DELETE FROM collect_data")
+    memory_db.conn.commit()
+    store.save_snapshot([
+        _bi_row("PDD", "同名店", "G1", "10", "1"),
+        _bi_row("DY", "同名店", "G1", "20", "0"),
+    ], business_date=day)
+    _seed_pdd_stable(memory_db, day=day, shop_id="S9", rows=[("G1", "1")], suffix="dup")
+    clean = _FakeFeishu(config=[_config_row("S9", "同名店")])
+    blocked = _sync(memory_db, clean).run({"business_date": day})
+    assert blocked["ok"] is False and blocked["error_code"] == "duplicate_logical_key"
+    assert clean.tables[TARGET_TABLE_ID] == [] and "create" not in clean.calls

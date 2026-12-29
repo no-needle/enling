@@ -4,26 +4,28 @@ import shutil  # 白名单复制文件，禁止复制业务目录中的会话与
 import subprocess  # 用独立解释器离线安装依赖。
 from pathlib import Path  # 根据项目目录定位静态资源。
 from tempfile import TemporaryDirectory  # 隔离编译用的安装向导源码。
+from scripts.release_sources import _host_source
 from scripts.build_setup import ROOT, _runtime, _icon, _setup
 
 def _payload(base, wheels, stage):
     pip, flags = _runtime(base,wheels,stage)
     subprocess.run([*pip,"install",*flags,"--no-compile","fastapi","uvicorn","websockets",
                     "PyJWT","redis","pymysql","httpx","python-multipart","requests","Pillow","cryptography","python-dotenv"],check=True)
-    for name in ("taskhub_server","common/taskhub"):
-        for file in (ROOT/name).rglob("*.py"):
+    for name in ("taskhub_server","taskhub_gateway","taskhub_contracts"):
+        # 发行目录只保留安装路径，避免服务启动时依赖开发工作区。
+        source = _host_source(ROOT, name).parent
+        for file in (source/name).rglob("*"):
+            # 服务端只加载稳定协议和工作流声明，不将业务入口、凭据和数据库放入安装包。
+            if file.suffix != ".py" and not (name == "taskhub_contracts" and file.suffix == ".json"):
+                continue
             if "data" in file.parts or "meshcentral" in file.parts:
                 continue
-            dest = stage/file.relative_to(ROOT)
+            dest = stage/file.relative_to(source)
             dest.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(file,dest)
-    for name in ("common/__init__.py","common/defaults.py","common/envload.py","common/runlog.py","apps/collection_jobs.py","enling_plugins.py","enling_runtime.py"):
+    for name in ("taskhub_contracts/__init__.py","taskhub_core/__init__.py","taskhub_core/defaults.py","taskhub_core/envload.py","taskhub_core/runlog.py","enling_plugins.py","enling_runtime.py"):
         (stage/name).parent.mkdir(exist_ok=True)
-        shutil.copyfile(ROOT/name,stage/name)
-    # 服务只需要任务名称常量，不分发依赖浏览器和店铺凭据的业务实现。
-    (stage/"apps/feishu").mkdir()
-    job = next(line for line in (ROOT/"apps/feishu/prepare_product.py").read_text("utf8").splitlines() if line.startswith("JOB_NAME ="))
-    (stage/"apps/feishu/prepare_product.py").write_text(job+"\n",encoding="utf8")
+        shutil.copyfile(_host_source(ROOT, name),stage/name)
     shutil.copytree(ROOT/"web/taskhub-admin/dist",stage/"public")
     shutil.copyfile(ROOT/"scripts/server_launch.py",stage/"launch.py")
     shutil.copyfile(ROOT/"scripts/verify_server.py",stage/"verify_install.py")

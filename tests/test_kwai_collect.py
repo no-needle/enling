@@ -5,8 +5,10 @@ from types import SimpleNamespace  # 构造离线客户端。
 
 import pytest  # 注入网络替身并校验异常。
 
-from apps.feishu_kwai.fields import _changes, _deliveries
-from kwaixiaodian.collect.video import _collect_day, _days, _fields
+from applications.feishu_kwai_video_sync.src.rules import _changes
+from applications.feishu_kwai_delivery_check.src.rules import _deliveries
+from domains.kwai_video.dates import _days
+from kwaixiaodian.collect.video import _collect_day, _fields
 
 DAY = date(2025, 1, 2)
 
@@ -58,7 +60,7 @@ def test_idempotent_sync_and_delivery_window():
 
 def test_snapshots_ignore_partial_and_cross_shop():
     import sqlite3  # 用内存库执行实际快照筛选语句，不接生产数据库。
-    from kwaixiaodian.collect.repository import read_snapshots
+    from domains.kwai_video.repository import read_snapshots
 
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
@@ -128,24 +130,23 @@ def test_employee_login_and_sms(monkeypatch):
 def test_feishu_sync_without_login(monkeypatch, dry):
     from contextlib import nullcontext  # 连接替身无需访问真实 MySQL。
     from unittest.mock import MagicMock  # 观察飞书调用，不对外写入。
-    from apps.feishu_kwai import sync
-    from common import db
-    from common.feishu import bitable
-    from kwaixiaodian.collect import repository
+    from domains.kwai_sync import sync
+    import taskhub_db as db
+    from taskhub_feishu import bitable
 
     cur = MagicMock()
     cur.fetchone.side_effect = [{"acquired": 1}, None]
     api = MagicMock()
     api.list_records.return_value = []
     api.batch_create_records.return_value = {"records": [{}]}
-    monkeypatch.setattr(sync, "load_envs", lambda *_: None)
     monkeypatch.setattr(db, "MysqlClient", lambda: SimpleNamespace(connection=lambda: nullcontext((MagicMock(), cur))))
     monkeypatch.setattr(bitable, "BitableClient", lambda **kw: api)
-    monkeypatch.setattr(repository, "read_snapshots", lambda *args: [_fields(_item(1), DAY)])
+    monkeypatch.setattr("domains.kwai_video.snapshots.read_snapshots", lambda *args: [_fields(_item(1), DAY)])
     for key in ("FEISHU_APP_ID", "FEISHU_APP_SECRET", "KWAI_VIDEO_APP_TOKEN", "KWAI_VIDEO_TABLE_ID"):
         monkeypatch.setenv(key, "example")
     monkeypatch.setenv("KWAI_SHOP_FIELD", "店铺编号")
-    result = sync._sync({"shop_key": "shop", "dry_run": dry}, False)
+    from applications.feishu_kwai_video_sync.main import run
+    result = run({"shop_key": "shop", "dry_run": dry})
     assert result["created"] == 1 and api.batch_create_records.call_count == int(not dry)
     if not dry:
         assert api.batch_create_records.call_args.args[2][0]["fields"]["店铺编号"] == "shop"
@@ -153,7 +154,7 @@ def test_feishu_sync_without_login(monkeypatch, dry):
 
 def test_page_and_create_guard():
     from unittest.mock import MagicMock  # 模拟首次占位和回报丢失后的再次提交。
-    from apps.feishu_kwai.sync import _reserve_creates
+    from domains.kwai_sync.sync import _reserve_creates
     from kwaixiaodian.collect.video import _read_page
     client = SimpleNamespace(photo_list=lambda **kw: {"data":{"total":3,"data":[_item(3)]}})
     total, rows = _read_page(client, DAY, 2, 2, 3)
@@ -170,11 +171,10 @@ def test_page_and_create_guard():
 
 
 def test_query_field_allowlist(monkeypatch):
-    from apps.feishu import query_records
-    monkeypatch.setattr(query_records, "load_envs", lambda *_: None)
+    from applications.feishu_query_records import main as query_records
     for name in ("FEISHU_APP_ID","FEISHU_APP_SECRET","FEISHU_QUERY_APP_TOKEN","FEISHU_QUERY_TABLE_ID"):
         monkeypatch.setenv(name, "example")
     monkeypatch.setenv("FEISHU_QUERY_FIELDS", "单号")
     rows = [{"record_id":"one","fields":{"单号":"x","其它":"仅留在飞书"}}]
     monkeypatch.setattr(query_records, "BitableClient", lambda **kw: SimpleNamespace(list_records=lambda *a, **k:rows))
-    assert query_records._query({})["items"] == [{"record_id":"one","fields":{"单号":"x"}}]
+    assert query_records.run({})["items"] == [{"record_id":"one","fields":{"单号":"x"}}]

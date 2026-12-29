@@ -1,0 +1,36 @@
+{
+  "app_id": "plugin_tmall_main_review",
+  "delivery": "signed",
+  "entrypoint": "main:run",
+  "protocol_version": 1,
+  "name": "天猫电脑主图预检",
+  "version": "1.0.1",
+  "dependencies": [
+    "Pillow==12.2.0"
+  ],
+  "steps": [
+    {
+      "id": "plugin_tmall_image_order",
+      "version": "1.0.0"
+    },
+    {
+      "id": "plugin_tmall_image_check",
+      "version": "1.1.1"
+    }
+  ],
+  "fields": [
+    {
+      "key": "paths",
+      "label": "电脑主图",
+      "kind": "text",
+      "hint": "填写素材相对路径，用逗号分隔。按文件名排序后检查前五张。"
+    }
+  ],
+  "resources": [
+    "media"
+  ],
+  "component_modules": [
+    "review_order",
+    "review_check"
+  ]
+}

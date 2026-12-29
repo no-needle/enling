@@ -5,7 +5,7 @@ import pytest
 
 from pdd.client import PddApiError
 from pdd.galerie import PddGalerie
-from pdd.publish import pipeline
+from applications.pdd_publish.src import pipeline
 from pdd.publish.upload_trace import UploadAttempt, UploadBatch, UploadStopped
 
 

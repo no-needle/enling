@@ -1,0 +1,24 @@
+{
+  "name": "taskhub-devtools",
+  "version": "1.8.1",
+  "requires": {
+    "taskhub-runtime": "1.8.0",
+    "taskhub-signed": "1.0.0"
+  },
+  "dependencies": [],
+  "files": [
+    "taskhub_sdk/sdks.py",
+    "enling_adk/__init__.py",
+    "enling_adk/__main__.py",
+    "enling_adk/builder.py",
+    "enling_adk/debugger.py",
+    "enling_adk/scaffold.py",
+    "enling_adk/wheel.py",
+    "enling_adk/bundle.py",
+    "enling_adk/exporter.py",
+    "enling_adk/validator.py",
+    "enling_adk/dependencies.py",
+    "enling_adk/repository.py",
+    "enling_adk/signed.py"
+  ]
+}

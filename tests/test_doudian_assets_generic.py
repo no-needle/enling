@@ -20,13 +20,13 @@ from pathlib import Path
 
 import pytest
 
-from doudian.publish.feishu.assets import (
+from domains.product.assets import (
     AssetError,
     asset_name_hints,
     clear_dir,
     find_asset_root,
 )
-from doudian.publish.feishu.product import (
+from applications.doudian_publish.src.feishu_product import (
     DEFAULT_FOLDERS,
     build_skus_from_product,
     list_images,

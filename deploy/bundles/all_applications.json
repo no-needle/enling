@@ -1,0 +1,23 @@
+{
+  "app_id": "all_applications",
+  "version": "1.11.0",
+  "protocol_version": 1,
+  "apps": {
+    "bianjie_goods_overview": "1.11.0",
+    "doudian_publish": "1.11.0",
+    "doudian_publish_check": "1.11.0",
+    "feishu_kwai_delivery_check": "1.11.0",
+    "feishu_kwai_video_sync": "1.11.0",
+    "feishu_link_split": "1.11.0",
+    "feishu_prepare_product": "1.11.0",
+    "feishu_query_records": "1.11.0",
+    "kwaixiaodian_video_collect": "1.11.0",
+    "kwaixiaodian_video_page": "1.11.0",
+    "pdd_crawler": "1.11.0",
+    "pdd_daily_feishu_sync": "1.11.0",
+    "pdd_daily_plan": "1.11.0",
+    "pdd_daily_unit": "1.11.0",
+    "pdd_publish": "1.11.0",
+    "tmall_publish": "1.11.0"
+  }
+}

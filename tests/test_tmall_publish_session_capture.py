@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest  # 用于检查登录失效时的异常。
 
-from apps.tmall_publish import _capture_publish_session
+from applications.tmall_publish.src.session import _capture_publish_session
 from tmall import client, publish
 from tmall.publish import category, category_page
 

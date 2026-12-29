@@ -1,0 +1,12 @@
+{
+  "name": "taskhub-pdd-status",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-feishu": "1.8.0",
+    "taskhub-pdd-models": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "domains/pdd_profit/daily_status.py"
+  ]
+}

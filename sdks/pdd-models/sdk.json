@@ -1,0 +1,14 @@
+{
+  "name": "taskhub-pdd-models",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-core": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "pdd/crawler/__init__.py",
+    "pdd/crawler/profit_crawler/__init__.py",
+    "pdd/crawler/profit_crawler/_report_date.py",
+    "pdd/crawler/profit_crawler/models.py"
+  ]
+}

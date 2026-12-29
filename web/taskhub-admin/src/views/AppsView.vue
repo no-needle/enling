@@ -43,7 +43,7 @@
       </el-table-column>
     </CatalogGrid>
 
-    <PublishModes v-if="modeJob" :job="modeJob" :channel="channels[modeJob]" @close="modeJob = ''" />
+    <PublishModes v-if="modeJob" :job="modeJob" :channel="channels[modeJob]" :live="formCatalog.live_downgrade.includes(modeJob)" @close="modeJob = ''" />
     <el-dialog
       v-model="showDialog"
       :title="editing ? '编辑应用' : '添加应用'"
@@ -70,6 +70,7 @@
             placeholder="逗号分隔，如 doudian"
           />
         </el-form-item>
+        <TaskFields v-model="form.payload_text" :job="form.job_name.trim()" />
         <el-form-item label="默认参数 JSON">
           <el-input v-model="form.payload_text" type="textarea" :rows="8" />
         </el-form-item>
@@ -84,7 +85,7 @@
           <el-switch v-model="form.downgrade_enabled" active-text="开启" inactive-text="关闭" />
           <div class="limit-help">开启并保存后，可在应用列表的“店铺降级”中选择{{ channels[form.job_name.trim()] }}店铺。
             关闭后保留已选店铺，重新开启会恢复原配置。
-            <strong v-if="form.job_name.trim() !== 'doudian_publish'">目前仅保存配置，暂不改变实际提交方式。</strong>
+            <strong v-if="!formCatalog.live_downgrade.includes(form.job_name.trim())">目前仅保存配置，暂不改变实际提交方式。</strong>
           </div>
         </el-form-item>
         <el-form-item label="启用">
@@ -101,6 +102,9 @@
 
 <script setup>
 import PluginMarket from './PluginMarket.vue'
+import TaskFields from '../components/TaskFields.vue'
+import { formCatalog } from '../formCatalog'
+
 defineOptions({ name: 'AppsView' })
 
 import { computed, onMounted, reactive, ref } from 'vue'
@@ -112,7 +116,7 @@ import { hasPerm } from '../auth'
 import PublishModes from './PublishModes.vue'
 
 // 只有已接入上架流程的三个脚本允许按店铺切换，审核、采集和准备任务不显示开关。
-const channels = { __proto__: null, doudian_publish: '抖音', pdd_publish: '拼多多', tmall_publish: '天猫' }
+const channels = computed(() => Object.assign(Object.create(null), formCatalog.value.downgrade_channels))
 const modeJob = ref('')
 const loading = ref(false)
 const saving = ref(false)
@@ -131,7 +135,7 @@ const form = reactive({
 })
 
 const browserJob = computed(() =>
-  Object.hasOwn(channels, form.job_name.trim()))
+  Object.hasOwn(channels.value, form.job_name.trim()))
 
 
 function resetForm() {

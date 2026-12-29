@@ -3,7 +3,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from common.browser import launch
+from taskhub_browser import launch
 
 pytestmark = pytest.mark.skipif(sys.platform != 'win32', reason='Windows 文件共享模式')
 URL = 'http://127.0.0.1:9222'

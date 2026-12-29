@@ -1,6 +1,6 @@
 """验证抖店按当前类目定义提交商品属性，冲突时阻止提交。"""
 
-from doudian.publish.pipeline import _resolve_publish_properties
+from applications.doudian_publish.src.pipeline import _resolve_publish_properties
 
 
 def _schema():

@@ -23,6 +23,12 @@ def database():
     try:
         with db:
             db.executescript("""
+              CREATE TABLE IF NOT EXISTS artifacts(
+                kind TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL, sha TEXT UNIQUE NOT NULL,
+                data BLOB NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(kind,name,version));
+              CREATE TABLE IF NOT EXISTS application_targets(
+                device TEXT NOT NULL, name TEXT NOT NULL, sha TEXT NOT NULL, profile TEXT NOT NULL,
+                state TEXT NOT NULL, PRIMARY KEY(device,name));
               CREATE TABLE IF NOT EXISTS releases(
                 id TEXT, version TEXT, name TEXT, sha TEXT UNIQUE, data BLOB, PRIMARY KEY(id,version));
               CREATE TABLE IF NOT EXISTS suites(

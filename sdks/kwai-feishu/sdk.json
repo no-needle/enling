@@ -1,0 +1,14 @@
+{
+  "name": "taskhub-kwai-feishu",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-feishu": "1.8.0",
+    "taskhub-kwai-snapshots": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "domains/kwai_sync/__init__.py",
+    "domains/kwai_sync/fields.py",
+    "domains/kwai_sync/sync.py"
+  ]
+}

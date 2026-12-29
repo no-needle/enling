@@ -11,6 +11,7 @@
       <el-input v-model="query" clearable placeholder="搜索店铺名称" style="width: 210px" />
       <el-select v-model="filter" style="width: 135px">
         <el-option label="全部模式" value="" />
+        <el-option v-if="live && job === 'doudian_publish'" label="暂停发布" value="hold" />
         <el-option :label="normalLabel" value="api" />
         <el-option :label="modeLabel" value="browser" />
       </el-select>
@@ -26,17 +27,17 @@
       <el-table-column v-if="writable" type="selection" width="44" />
       <el-table-column prop="name" label="店铺名称" min-width="180" />
       <el-table-column :label="live ? '上架模式' : '降级配置'" width="110">
-        <template #default="{ row }"><el-tag :type="row.browser ? 'warning' : 'success'">{{ row.browser ? modeLabel : normalLabel }}</el-tag></template>
+        <template #default="{ row }"><el-tag v-if="held(row)" type="danger">暂停发布</el-tag><el-tag v-else :type="row.browser ? 'warning' : 'success'">{{ row.browser ? modeLabel : normalLabel }}</el-tag></template>
       </el-table-column>
       <el-table-column label="降级原因" width="160">
-        <template #default="{ row }">{{ !row.browser ? '—' : row.source === 'automatic' ? '自动 · 接口拒绝发品' : '手动降级' }}</template>
+        <template #default="{ row }">{{ held(row) ? '平台禁止模拟发品' : !row.browser ? '—' : row.source === 'automatic' ? (job === 'tmall_publish' ? '自动 · 接口触发风控' : '自动 · 接口拒绝发品') : '手动降级' }}</template>
       </el-table-column>
       <el-table-column label="降级时间（本地）" width="188">
-        <template #default="{ row }">{{ row.browser && row.changed_at ? new Date(row.changed_at).toLocaleString('zh-CN', { hour12: false }) : '—' }}</template>
+        <template #default="{ row }">{{ (held(row) || row.browser) && row.changed_at ? new Date(row.changed_at).toLocaleString('zh-CN', { hour12: false }) : '—' }}</template>
       </el-table-column>
       <el-table-column v-if="writable" label="操作" width="100" fixed="right">
         <template #default="{ row }">
-          <el-button link type="primary" :disabled="busy" @click="change([row], !row.browser)">{{ row.browser ? '解除降级' : '手动降级' }}</el-button>
+          <el-button link type="primary" :disabled="busy" @click="change([row], !held(row) && !row.browser)">{{ held(row) ? '解除暂停' : row.browser ? '解除降级' : '手动降级' }}</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -50,8 +51,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { hasPerm } from '../auth'
 import { publishModes } from '../api'
 
-const props = defineProps({ job: { type: String, required: true }, channel: { type: String, required: true } })
-const live = props.job === 'doudian_publish'
+const props = defineProps({ live: Boolean, job: { type: String, required: true }, channel: { type: String, required: true } })
+const live = props.live
 const modeLabel = live ? '网页提交' : '已配置'
 const normalLabel = live ? 'API 优先' : '未配置'
 const emit = defineEmits(['close'])
@@ -64,12 +65,14 @@ const error = ref('')
 const loading = ref(false)
 const saving = ref(false)
 const busy = computed(() => loading.value || saving.value || !!error.value)
+// 暂停需要单店核实，避免批量切换时意外恢复发布。
+const held = row => row.source === 'platform_hold'
 const count = computed(() => rows.value.filter(row => row.browser).length)
 const visible = computed(() => rows.value.filter(row =>
-  row.name.includes(query.value.trim()) && (!filter.value || row.browser === (filter.value === 'browser'))))
+  row.name.includes(query.value.trim()) && (!filter.value || (held(row) ? 'hold' : row.browser ? 'browser' : 'api') === filter.value)))
 // 筛选后不操作隐藏的店铺，混选时也只更新模式需要变化的记录。
 const checked = computed(() => visible.value.filter(row => selected.value.some(item => item.id === row.id)))
-const toBrowser = computed(() => checked.value.filter(row => !row.browser))
+const toBrowser = computed(() => checked.value.filter(row => !held(row) && !row.browser))
 const toApi = computed(() => checked.value.filter(row => row.browser))
 
 function closeDialog() {
@@ -96,7 +99,7 @@ async function change(items, browser) {
   const target = items.length > 3 ? names + ' 等 ' + items.length + ' 家店铺' : names
   saving.value = true
   try {
-    const action = browser ? '设置降级' : '解除降级'
+    const action = held(items[0]) ? '解除暂停（请确认平台限制已解除）' : browser ? '设置降级' : '解除降级'
     const impact = live ? '所有设备的后续任务都会生效。' : '仅保存配置，暂不改变实际提交方式。'
     await ElMessageBox.confirm('确认给「' + target + '」' + action + '？' + impact, '确认修改降级配置')
     await publishModes(props.job, { shop_ids: items.map(row => row.id), browser })

@@ -1,0 +1,10 @@
+{
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.4.0-rc.1",
+    "node-win-x64": "24.22.3",
+    "@modelcontextprotocol/client": "2.2.0",
+    "@modelcontextprotocol/server": "2.2.0",
+    "zod": "4.6.6",
+    "yaml": "2.9.1"
+  }
+}

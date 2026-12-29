@@ -9,7 +9,8 @@ from dotenv import dotenv_values
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    config = root / ".env"
+    # 轻量执行器的安装目录本身即为组件目录。
+    config = root / "scheduler" / ".env" if (root / "scheduler/__main__.py").is_file() else root / ".env"
     current = dotenv_values(config)
     additions = {}
     for key, title, secret in (

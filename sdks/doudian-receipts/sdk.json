@@ -1,0 +1,13 @@
+{
+  "name": "taskhub-doudian-receipts",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-doudian": "1.8.0",
+    "taskhub-product": "1.8.0"
+  },
+  "dependencies": [],
+  "files": [
+    "domains/doudian_publishing/auto.py",
+    "domains/doudian_publishing/identity.py"
+  ]
+}

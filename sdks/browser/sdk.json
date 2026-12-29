@@ -1,0 +1,22 @@
+{
+  "name": "taskhub-browser",
+  "version": "1.8.0",
+  "requires": {
+    "taskhub-core": "1.8.0"
+  },
+  "dependencies": [
+    "playwright==1.65.2",
+    "greenlet==3.5.6"
+  ],
+  "files": [
+    "taskhub_browser/__init__.py",
+    "taskhub_browser/__main__.py",
+    "taskhub_browser/cdp.py",
+    "taskhub_browser/cookies.py",
+    "taskhub_browser/launch.py",
+    "taskhub_browser/listen.py",
+    "taskhub_browser/profile_sync.py",
+    "taskhub_browser/rpa.py",
+    "taskhub_browser/session.py"
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "app_id": "pdd_publish",
+  "version": "1.11.0",
+  "protocol_version": 1,
+  "capabilities": {
+    "browser": true
+  },
+  "timeout_seconds": null,
+  "entrypoint": "applications.pdd_publish.main:run",
+  "env_packages": [],
+  "dependencies": [
+    "requests==2.34.2",
+    "python-dotenv==1.2.5",
+    "certifi==2026.11.20",
+    "charset-normalizer==3.5.3",
+    "idna==3.22",
+    "urllib3==2.8.1",
+    "playwright==1.65.2",
+    "greenlet==3.5.6",
+    "cryptography==51.0.1",
+    "PyMySQL==1.2.4",
+    "cffi==2.1.1",
+    "pycparser==3.12",
+    "pillow==13.0.0",
+    "numpy==2.5.5",
+    "opencv-python-headless==5.1.0.95"
+  ],
+  "checks": [
+    "applications.pdd_publish.src.workflow",
+    "pdd.session.task_account",
+    "PIL.Image"
+  ],
+  "resources": [
+    "pdd/data/category_map.json",
+    "pdd/data/property_map.json",
+    "pdd/data/pdd_cat_name_ids.json"
+  ],
+  "default_paths": {
+    "PDD_SESSION_DIR": "pdd/.pdd_sessions"
+  },
+  "project_sources": [
+    "__init__.py",
+    "main.py",
+    "src/__init__.py",
+    "src/feishu.py",
+    "src/pipeline.py",
+    "src/taskparam.py",
+    "src/workflow.py"
+  ],
+  "development_files": [
+    "tests/test_pdd_publish_entry.py",
+    "form.json"
+  ],
+  "sdk_lock": {
+    "taskhub-gateway": "1.5.0",
+    "taskhub-core": "1.8.0",
+    "taskhub-feishu": "1.8.0",
+    "taskhub-browser": "1.8.0",
+    "taskhub-db": "1.8.0",
+    "taskhub-sms": "1.8.0",
+    "taskhub-pdd-session": "1.8.0",
+    "taskhub-phone": "1.8.0",
+    "taskhub-pdd-publish": "1.8.0",
+    "taskhub-product-settings": "1.8.0",
+    "taskhub-product": "1.8.0",
+    "taskhub-contracts": "1.6.0",
+    "taskhub-runtime": "1.8.0"
+  },
+  "trial": {
+    "do_submit": false,
+    "dry_run": true
+  },
+  "sdk": {
+    "taskhub-product": "1.8.0",
+    "taskhub-pdd-publish": "1.8.0"
+  },
+  "adk_version": "1.8.1",
+  "environment_scope": "application"
+}

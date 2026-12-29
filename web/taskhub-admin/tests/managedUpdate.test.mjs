@@ -60,7 +60,7 @@ test('Server 排空期间可全选其余设备，跳过重启中和未启用的�
   assert.deepEqual(vm.selected.value, [])
   assert.deepEqual(vm.selectableIds.value, ['b', 'c'])
   vm.selected.value = [...vm.selectableIds.value]
-  await vm.start()
+  await vm.start(vm.scope.value)
   assert.deepEqual(Object.keys(requests[0].body.workers), ['b', 'c'])
   assert.equal(requests[0].body.server, null)
   assert.deepEqual(vm.selected.value, [])
@@ -84,7 +84,7 @@ test('Worker 失败只影响本行，可按批次重试、结束或另行更新 
   await vm.workerAction('a', vm.state.value.workers.a, 'cancel')
   assert.deepEqual(requests[1], { action: 'worker-action', body: { device: 'a', batch: 'a2', action: 'cancel' } })
   vm.scope.value = 'server'
-  await vm.start()
+  await vm.start(vm.scope.value)
   assert.equal(requests[2].body.scope, 'server')
   assert.deepEqual(requests[2].body.workers, {})
 })
@@ -103,7 +103,7 @@ test('确认期间批次或可选设备改变时，旧确认不会发出任何�
     snapshot.workers.c = { status: '等待', batch: 'c1' }
     await vm.refresh()
   }
-  await vm.start()
+  await vm.start(vm.scope.value)
   assert.deepEqual(vm.selected.value, ['b'])
   assert.deepEqual(requests, [])
 })

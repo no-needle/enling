@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "app_id": "feishu_prepare_product",
+  "skill_version": "1.0.2",
+  "name": "飞书商品上架前的数据准备",
+  "intents": ["上架前要准备哪些数据", "核对飞书商品记录", "排查商品属性或规格缺失"],
+  "required_fields": ["record_id"],
+  "output": "成功返回 task_param，历史表确认已上架时返回 report.skipped，失败返回 error。"
+}

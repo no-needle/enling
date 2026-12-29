@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""组装 FastAPI 双队列和后台维护。数据库保存任务，Redis 通知等待者回查。"""
+"""组装 FastAPI 设备调度和后台维护。数据库保存任务，Redis 通知等待者回查。"""
 
 from __future__ import annotations
 
@@ -24,6 +24,10 @@ from typing import AsyncIterator
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
+from dotenv import load_dotenv  # 服务独立配置仅在进程启动时加载，禁用宿主变量插值。
+
+# 系统注入优先于文件，最后由管理页面保存的本机配置覆盖。
+load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False, interpolate=False)
 from . import server_options  # 在路由及数据库导入前加载控制台保存的配置。
 server_options._apply()
 
@@ -34,7 +38,7 @@ from . import managed_update as update_state
 from .managed_update import Coordinator, deployment_mode, docker_revision
 from .seed import maybe_seed
 from .server_log import capture_server_log
-from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, preview, settings_api, tasks, ws
+from .routers import admin, auth_api, dispatch, heartbeat, iam_admin, preview, settings_api, sms, ws
 from .routers import managed_update, plugins
 
 _log = logging.getLogger("taskhub_server")
@@ -92,6 +96,7 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
                     if cleanup_due:
                         task_logs.cleanup(db.conn)
                         task_logs.cleanup_local()
+                        sms._cleanup(db)
                     # 排空期间不把可能仍在运行的过期租约当成已结束。
                     return {} if update_state._server_active(state) else store.maintenance_dispatch(db.conn)
 
@@ -105,13 +110,11 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
                     if any(stats.get(key) for key in ("expired", "reclaimed", "promoted")):
                         # 维护批次改变若干任务状态，浏览器只需要按当前页补一次。
                         hub.publish({"type": "task_resync"})
-                    elif stats.get("product_reclaimed"):
-                        hub.publish({"type": "queue_changed"})
                     if any(stats.values()):
                         _log.info(
-                            "队列维护 过期=%s 任务回收=%s 渠道回收=%s 晋级=%s",
+                            "队列维护 过期=%s 任务回收=%s 晋级=%s",
                             stats.get("expired"), stats.get("reclaimed"),
-                            stats.get("product_reclaimed"), stats.get("promoted"),
+                            stats.get("promoted"),
                         )
                 except Exception:  # noqa: BLE001
                     _log.exception("dispatch 维护 tick 失败")
@@ -161,10 +164,9 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
                     db = app.state.db
                     with db.lock:
                         dispatch_count = db.conn.execute("SELECT COUNT(*) FROM dispatch_tasks").fetchone()[0]
-                        product_count = db.conn.execute("SELECT COUNT(*) FROM product_tasks").fetchone()[0]
                     _log.info(
-                        "恩零 Server 已启动 db=%s 任务队列=%s 渠道队列=%s",
-                        db.backend, dispatch_count, product_count,
+                        "恩零 Server 已启动 db=%s 任务队列=%s",
+                        db.backend, dispatch_count,
                     )
                     yield
                     _log.info("恩零 Server 正在停止")
@@ -174,7 +176,7 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
 
     app = FastAPI(
         title="恩零 Server",
-        description="双队列调度网关：商品 /tasks + 设备 /dispatch",
+        description="恩零设备调度网关",
         version="0.1.0",
         lifespan=lifespan,
     )
@@ -214,7 +216,6 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
         )
         return response
 
-    app.include_router(tasks.router)
     app.include_router(dispatch.router)
     app.include_router(heartbeat.router)
     app.include_router(preview.router)
@@ -224,8 +225,9 @@ def create_app(*, db_path: str | Path | None = None) -> FastAPI:
     app.include_router(managed_update.worker)
     app.include_router(auth_api.router)
     app.include_router(admin.router)
+    app.include_router(admin.agent_tools)
     app.include_router(iam_admin.router)
-    # TEMP: queue_mode — remove when /tasks retired
+    app.include_router(sms.router)
     app.include_router(settings_api.admin_router)
     app.include_router(settings_api.worker_router)
     app.include_router(ws.router)

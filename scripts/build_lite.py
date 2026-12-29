@@ -15,12 +15,14 @@ FILES = {
     "scripts/lite_boot.py": "launch.py",
     "scripts/lite_desktop.py": "desktop.py",
     "scripts/lite_executor.py": "executor.py",
-    "common/taskhub/client.py": "gateway.py",
-    "common/taskhub/lease.py": "lease.py",
+    "sdks/gateway/src/taskhub_gateway/client.py": "gateway.py",
+    "sdks/gateway/src/taskhub_gateway/lease.py": "lease.py",
     "scheduler/plugin_agent.py": "plugin_agent.py",
-    "enling_runtime.py": "enling_runtime.py",
-    "enling_plugins.py": "enling_plugins.py",
+    # 签名运行库迁入 SDK 源目录，独立执行器仍按原文件名导入。
+    "sdks/signed/src/enling_runtime.py": "enling_runtime.py",
+    "sdks/signed/src/enling_plugins.py": "enling_plugins.py",
     "scripts/configure_worker.py": "scripts/configure_worker.py",
+    "deploy/plugin-access.json": "deploy/plugin-access.json",
     "deploy/publisher.pem": "deploy/publisher.pem",
     "docs/轻量执行器.md": "使用说明.md",
 }
@@ -38,7 +40,9 @@ def _build(out):
             version = re.search(r'^VERSION = "([0-9.]+)"', (ROOT / "scripts/lite_executor.py").read_text(encoding="utf8"), re.M)
             archive.writestr("executor.version", version.group(1))
             # 复用完整版的 Python 引导逻辑，轻量版在桌面窗口中绑定，命令行不接触凭据。
-            installer = (ROOT / "Install-Enling.cmd").read_text(encoding="utf8")
+            installer = (ROOT / "deploy/windows/Install-Enling.cmd").read_text(encoding="utf8")
+            # 轻量发行包不使用源码工作区，不能误装上级目录中的工程。
+            installer = "\n".join(line for line in installer.splitlines() if "pyproject.toml" not in line) + "\n"
             command = r'".venv\Scripts\python.exe" -m scripts.configure_worker'
             if command not in installer:
                 raise ValueError("安装器入口已变更，请核对轻量版安装流程")

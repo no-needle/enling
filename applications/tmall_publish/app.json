@@ -1,0 +1,76 @@
+{
+  "app_id": "tmall_publish",
+  "version": "1.11.0",
+  "protocol_version": 1,
+  "capabilities": {
+    "browser": true
+  },
+  "entrypoint": "applications.tmall_publish.main:run",
+  "env_packages": [],
+  "dependencies": [
+    "requests==2.34.2",
+    "python-dotenv==1.2.5",
+    "certifi==2026.11.20",
+    "charset-normalizer==3.5.3",
+    "idna==3.22",
+    "urllib3==2.8.1",
+    "cryptography==51.0.1",
+    "PyMySQL==1.2.4",
+    "cffi==2.1.1",
+    "pycparser==3.12",
+    "playwright==1.65.2",
+    "greenlet==3.5.6",
+    "pillow==13.0.0",
+    "numpy==2.5.5",
+    "opencv-python-headless==5.1.0.95"
+  ],
+  "checks": [
+    "tmall.publish.draft",
+    "applications.tmall_publish.src.feishu_writeback",
+    "tmall.publish.upload",
+    "PIL.Image"
+  ],
+  "project_sources": [
+    "__init__.py",
+    "main.py",
+    "src/__init__.py",
+    "src/base.py",
+    "src/feishu_map.py",
+    "src/feishu_writeback.py",
+    "src/freight.py",
+    "src/images.py",
+    "src/inputs.py",
+    "src/session.py",
+    "src/spec_db.py",
+    "src/validation.py",
+    "src/workflow.py"
+  ],
+  "development_files": [
+    "tests/test_tmall_publish_entry.py",
+    "jobs/tmall_publish.example.json",
+    "form.json"
+  ],
+  "sdk_lock": {
+    "taskhub-gateway": "1.5.0",
+    "taskhub-core": "1.8.0",
+    "taskhub-db": "1.8.0",
+    "taskhub-feishu": "1.8.0",
+    "taskhub-product-settings": "1.8.0",
+    "taskhub-product": "1.8.0",
+    "taskhub-contracts": "1.6.0",
+    "taskhub-runtime": "1.8.0",
+    "taskhub-browser": "1.8.0",
+    "taskhub-sms": "1.8.0",
+    "taskhub-phone": "1.8.0",
+    "taskhub-tmall": "1.8.0"
+  },
+  "trial": {
+    "submit_mode": "warehouse_draft"
+  },
+  "sdk": {
+    "taskhub-product": "1.8.0",
+    "taskhub-tmall": "1.8.0"
+  },
+  "adk_version": "1.8.1",
+  "environment_scope": "application"
+}

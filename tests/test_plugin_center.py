@@ -14,7 +14,7 @@ def test_market_boundary(monkeypatch):
 
 def test_image_order(tmp_path,monkeypatch):
     monkeypatch.setenv("ENLING_PLUGIN_HOME",str(tmp_path/"worker"))
-    pack=pkg.build(Path(__file__).resolve().parents[1]/"plugins/tmall_image_order",tmp_path)
+    pack=pkg.build(Path(__file__).resolve().parents[1]/"applications/tmall_image_order",tmp_path)
     meta=pkg.install(str(pack),pkg.digest(pack.read_bytes()))
     result=pkg.execute(meta["id"], {"paths":"10.jpg,5.jpg,3.jpg,01.jpg,4.jpg,2.jpg"})
     assert result["selected"]==["01.jpg","2.jpg","3.jpg","4.jpg","5.jpg"]

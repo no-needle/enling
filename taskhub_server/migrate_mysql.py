@@ -70,7 +70,10 @@ def _prepare_snapshot(snapshot: sqlite3.Connection) -> None:
     if updating:
         raise MigrationError("SQLite 源库有未结束的维护批次，请完成或终止批次后迁移")
     snapshot.row_factory = sqlite3.Row
-    if managed_update.running(snapshot):
+    # 旧版本可能仍在写入历史表，离线迁移须先确认旧服务已排空。
+    if managed_update.running(snapshot) or snapshot.execute(
+        "SELECT 1 FROM product_tasks WHERE status='执行中' LIMIT 1"
+    ).fetchone():
         raise MigrationError("SQLite 源库仍有执行中任务，请先排空两个队列")
 
 

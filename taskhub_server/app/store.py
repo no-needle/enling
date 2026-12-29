@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
-"""双队列业务逻辑，复用 SQLite 和 MySQL 的事务连接。
+"""设备调度业务逻辑，复用 SQLite 和 MySQL 的事务连接。
 
-商品队列按 channel+shop 排队；设备调度按 device_id 排队。
 取任务用「最早一条排队中 → 执行中」；空队列由路由层长轮询。
 """
 
@@ -16,17 +15,23 @@ import sqlite3
 # uuid：生成 task_id。
 import uuid
 
-# datetime：ISO 时间戳与租约。
+# datetime：ISO 时间戳、日期校验与租约。
 from datetime import datetime, timedelta, timezone
 
 # typing：
 from typing import Any
 
 from . import task_logs
-from apps.collection_jobs import BROWSER_COLLECTORS, COLLECTION_JOBS, COLLECTORS, CONSUMERS, JOB_CHANNELS, PAGE_JOBS
+from taskhub_contracts import PREPARE_PRODUCT_JOB, _SPLIT_JOB
+from taskhub_contracts.collection_jobs import SUCCESS_RULES, NO_CREDENTIAL_JOBS as _NO_CREDENTIAL_JOBS
+from taskhub_contracts.snapshot import _snapshot_payload
+from taskhub_contracts.results import _business_output
+from taskhub_contracts.product_steps import _map_product_result, _query_parameters, _review_progress, _review_task
+from taskhub_contracts.publishing import PUBLISH_FLOWS, QUERY_JOB, REVIEW_FLOWS, REVIEW_PARENTS
+from taskhub_contracts.execution import BROWSER_JOBS as _BROWSER_JOBS
+from taskhub_contracts.collection_jobs import COLLECTION_JOBS, COLLECTORS, CONSUMERS, JOB_CHANNELS, PAGE_JOBS, PLAN_JOBS
 from .db import (
     STATUS_FAIL,
-    STATUS_IMPORTED,
     STATUS_OK,
     STATUS_PAUSED,
     STATUS_PREP_RETRY,
@@ -61,300 +66,6 @@ def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row)
 
 
-# ----- 商品队列 -----
-
-
-def create_product_task(
-    conn: sqlite3.Connection,
-    *,
-    channel: str,
-    shop: str,
-    link_no: str = "",
-    record_id: str = "",
-    extra: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    tid = _new_task_id("prod")
-    now = _now()
-    conn.execute(
-        """
-        INSERT INTO product_tasks(
-            task_id, channel, shop, link_no, record_id, consumer,
-            status, error, note, extra_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, '', ?, '', '', ?, ?, ?)
-        """,
-        (
-            tid,
-            channel.strip(),
-            shop.strip(),
-            (link_no or "").strip(),
-            (record_id or "").strip(),
-            STATUS_QUEUED,
-            json.dumps(extra or {}, ensure_ascii=False),
-            now,
-            now,
-        ),
-    )
-    return get_product_by_id(conn, tid) or {"task_id": tid}
-
-
-def get_product_by_id(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
-    row = conn.execute(
-        "SELECT * FROM product_tasks WHERE task_id = ?", (task_id,)
-    ).fetchone()
-    return _product_public(_row_to_dict(row))
-
-
-def _product_public(d: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not d:
-        return None
-    extra = {}
-    try:
-        extra = json.loads(d.get("extra_json") or "{}")
-    except json.JSONDecodeError:
-        extra = {}
-    out = {
-        "task_id": d["task_id"],
-        "channel": d["channel"],
-        "shop": d["shop"],
-        "link_no": d.get("link_no") or "",
-        "record_id": d.get("record_id") or "",
-        "consumer": d.get("consumer") or "",
-        "status": d["status"],
-        "error": d.get("error") or "",
-        "leased_until": d.get("leased_until"),
-        "run_id": d.get("run_id") or "",
-        "note": d.get("note") or "",
-        "created_at": d.get("created_at"),
-        "updated_at": d.get("updated_at"),
-    }
-    if isinstance(extra, dict):
-        for k, v in extra.items():
-            out.setdefault(k, v)
-    return out
-
-
-def reclaim_expired_product_leases(conn: sqlite3.Connection) -> int:
-    """超时或无租约的「执行中」商品任务打回「排队中」。
-
-    无 ``leased_until`` 的旧行用 ``updated_at`` 超过一个租约时长判断，
-    这样升级前卡死的任务也能被下一轮领取捞回来。
-    """
-    now = _now()
-    cutoff = format_iso(utc_now() - timedelta(seconds=lease_seconds()))
-    cur = conn.execute(
-        """
-        UPDATE product_tasks
-        SET status = ?, consumer = '', leased_until = NULL, run_id = '',
-            error = '', updated_at = ?
-        WHERE status = ?
-          AND (
-            (leased_until IS NOT NULL AND leased_until < ?)
-            OR ((leased_until IS NULL OR leased_until = '') AND updated_at < ?)
-          )
-        """,
-        (STATUS_QUEUED, now, STATUS_RUNNING, now, cutoff),
-    )
-    return int(cur.rowcount or 0)
-
-
-def take_product_task(
-    conn: sqlite3.Connection,
-    *,
-    channel: str,
-    shop: str,
-    consumer: str,
-) -> dict[str, Any] | None:
-    """原子取一条排队中商品任务，并写上租约和本次 run_id。"""
-    reclaim_expired_product_leases(conn)
-    ch, sh = channel.strip(), shop.strip()
-    row = conn.execute(
-        """
-        SELECT * FROM product_tasks
-        WHERE channel = ? AND shop = ? AND status = ?
-        ORDER BY id ASC LIMIT 1
-        """,
-        (ch, sh, STATUS_QUEUED),
-    ).fetchone()
-    if row is None:
-        return None
-    tid = row["task_id"]
-    now = _now()
-    run_id = uuid.uuid4().hex
-    leased_until = format_iso(utc_now() + timedelta(seconds=lease_seconds()))
-    updated = conn.execute(
-        """
-        UPDATE product_tasks
-        SET status = ?, consumer = ?, leased_until = ?, run_id = ?, updated_at = ?
-        WHERE task_id = ? AND status = ?
-        """,
-        (
-            STATUS_RUNNING,
-            (consumer or "").strip(),
-            leased_until,
-            run_id,
-            now,
-            tid,
-            STATUS_QUEUED,
-        ),
-    )
-    # rowcount 只统计本次 UPDATE，避免把已被其他连接导入的任务再次领走。
-    if updated.rowcount != 1:
-        return None
-    return get_product_by_id(conn, tid)
-
-
-def ack_product_task(
-    conn: sqlite3.Connection,
-    task_id: str,
-    *,
-    ok: bool,
-    error: str = "",
-    run_id: str | None = None,
-) -> dict[str, Any] | None:
-    """只把「执行中」推进到终态。
-
-    带 ``run_id`` 时必须与当前领取批次一致，避免租约回收后旧 Worker 覆盖新一轮。
-    未带 ``run_id`` 仍允许结束当前执行中（管理端取消等旧调用）。
-    """
-    current = get_product_by_id(conn, task_id)
-    if current is None or current.get("status") != STATUS_RUNNING:
-        return current
-    token = (run_id or "").strip()
-    held = str(current.get("run_id") or "")
-    if token and (token != held or not current.get("leased_until") or current["leased_until"] <= _now()):
-        return current
-    now = _now()
-    status = STATUS_OK if ok else STATUS_FAIL
-    conn.execute(
-        """
-        UPDATE product_tasks
-        SET status = ?, error = ?, leased_until = NULL, updated_at = ?
-        WHERE task_id = ? AND status = ?
-        """,
-        (status, error or "", now, task_id, STATUS_RUNNING),
-    )
-    return get_product_by_id(conn, task_id)
-
-
-def list_product_tasks(
-    conn: sqlite3.Connection,
-    *,
-    channel: str | None = None,
-    shop: str | None = None,
-    status: str | None = None,
-    limit: int = 200,
-) -> list[dict[str, Any]]:
-    clauses: list[str] = []
-    args: list[Any] = []
-    if channel:
-        clauses.append("channel = ?")
-        args.append(channel.strip())
-    if shop:
-        clauses.append("shop = ?")
-        args.append(shop.strip())
-    if status:
-        clauses.append("status = ?")
-        args.append(status.strip())
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-    rows = conn.execute(
-        f"SELECT * FROM product_tasks{where} ORDER BY id DESC LIMIT ?",
-        (*args, int(limit)),
-    ).fetchall()
-    return [x for x in (_product_public(_row_to_dict(r)) for r in rows) if x]
-
-
-def set_product_status(
-    conn: sqlite3.Connection,
-    *,
-    channel: str,
-    shop: str,
-    link_no: str,
-    status: str,
-    note: str = "",
-) -> dict[str, Any] | None:
-    now = _now()
-    conn.execute(
-        """
-        UPDATE product_tasks
-        SET status = ?, note = ?, updated_at = ?
-        WHERE channel = ? AND shop = ? AND link_no = ? AND status != ?
-        """,
-        (
-            status.strip(),
-            note or "",
-            now,
-            channel.strip(),
-            shop.strip(),
-            link_no.strip(),
-            STATUS_IMPORTED,
-        ),
-    )
-    row = conn.execute(
-        """
-        SELECT * FROM product_tasks
-        WHERE channel = ? AND shop = ? AND link_no = ?
-        ORDER BY id DESC LIMIT 1
-        """,
-        (channel.strip(), shop.strip(), link_no.strip()),
-    ).fetchone()
-    return _product_public(_row_to_dict(row))
-
-
-def requeue_product(
-    conn: sqlite3.Connection,
-    *,
-    channel: str,
-    shop: str,
-    link_no: str,
-) -> dict[str, Any] | None:
-    now = _now()
-    conn.execute(
-        """
-        UPDATE product_tasks
-        SET status = ?, consumer = '', leased_until = NULL, run_id = '',
-            error = '', updated_at = ?
-        WHERE channel = ? AND shop = ? AND link_no = ? AND status = ?
-        """,
-        (
-            STATUS_QUEUED,
-            now,
-            channel.strip(),
-            shop.strip(),
-            link_no.strip(),
-            STATUS_RUNNING,
-        ),
-    )
-    row = conn.execute(
-        """
-        SELECT * FROM product_tasks
-        WHERE channel = ? AND shop = ? AND link_no = ?
-        ORDER BY id DESC LIMIT 1
-        """,
-        (channel.strip(), shop.strip(), link_no.strip()),
-    ).fetchone()
-    return _product_public(_row_to_dict(row))
-
-
-def cancel_product(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] | None:
-    return ack_product_task(conn, task_id, ok=False, error="cancelled")
-
-
-def requeue_product_by_id(
-    conn: sqlite3.Connection, task_id: str
-) -> dict[str, Any] | None:
-    now = _now()
-    conn.execute(
-        """
-        UPDATE product_tasks
-        SET status = ?, consumer = '', leased_until = NULL, run_id = '',
-            error = '', updated_at = ?
-        WHERE task_id = ? AND status IN (?, ?)
-        """,
-        (STATUS_QUEUED, now, task_id, STATUS_RUNNING, STATUS_FAIL),
-    )
-    return get_product_by_id(conn, task_id)
-
-
 # ----- 设备调度 -----
 
 
@@ -369,6 +80,7 @@ def _account_credential_slice(account: dict[str, Any]) -> dict[str, Any]:
             "password",
             "enabled",
             "login_device_ids",
+            "use_fnyunhao",
         )
         if key in account
     }
@@ -465,7 +177,7 @@ def _enrich_payload_shop_credentials(
         src = by_name.get(name)
         if not src:
             continue
-        for key in ("password", "login_id", "phone", "enabled", "login_device_ids"):
+        for key in ("password", "login_id", "phone", "enabled", "login_device_ids", "use_fnyunhao"):
             if key not in src:
                 continue
             new_val = src[key]
@@ -475,9 +187,11 @@ def _enrich_payload_shop_credentials(
                 if str(new_val or "").strip() and not str(acc.get("password") or "").strip():
                     acc["password"] = new_val
                     changed = True
-            elif key == "login_device_ids" and acc.get(key) != new_val:
-                acc[key] = new_val
-                changed = True
+            elif key in ("login_device_ids", "use_fnyunhao"):
+                # 显式关闭和恢复默认都要覆盖排队时的快照，相同值不重复改写。
+                if acc.get(key) != new_val:
+                    acc[key] = new_val
+                    changed = True
             elif key not in acc or acc.get(key) in (None, ""):
                 acc[key] = new_val
                 changed = True
@@ -489,6 +203,46 @@ def _publish_account_name(payload, shop):
     name = str(payload.get("account_name") or payload.get("子账号") or "").strip()
     enabled = [a["account_name"] for a in (shop or {}).get("accounts") or [] if a.get("enabled")]
     return name or (enabled[0] if len(enabled) == 1 else "")
+
+
+def _bind_pending_bianjie_accounts(conn: sqlite3.Connection) -> None:
+    """把升级前未写账号的边界任务补绑到唯一启用账号，供领取查询实时限设备。
+
+    旧版本创建通用任务时允许 account_name 留空。账号当时已注入 payload，但领取
+    SQL 只能按任务行的 account_name 关联 login_device_ids；这里仅迁移仍在生命周期
+    内的边界任务，且沿用与新建任务相同的「唯一启用账号」规则，不猜多账号任务。
+    """
+    from . import catalog
+
+    rows = conn.execute(
+        """SELECT task_id, shop_key, payload_json FROM dispatch_tasks
+           WHERE job = ? AND account_name = '' AND shop_key != ''
+             AND status IN (?, ?, ?, ?)""",
+        (
+            "bianjie_goods_overview", STATUS_QUEUED, STATUS_SCHEDULED,
+            STATUS_PAUSED, STATUS_RUNNING,
+        ),
+    ).fetchall()
+    for row in rows:
+        shop = catalog.get_shop_by_key(conn, str(row["shop_key"]), include_account_password=True)
+        account_name = _publish_account_name({}, shop)
+        if not account_name:
+            continue
+        try:
+            body = json.loads(row["payload_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(body, dict):
+            continue
+        body["account_name"] = body["子账号"] = account_name
+        _enrich_payload_shop_credentials(
+            conn, body, shop_key=str(row["shop_key"]), account_name=account_name,
+        )
+        conn.execute(
+            """UPDATE dispatch_tasks SET account_name = ?, payload_json = ?, updated_at = ?
+               WHERE task_id = ? AND account_name = ''""",
+            (account_name, json.dumps(body, ensure_ascii=False), _now(), row["task_id"]),
+        )
 
 
 # 关系只由服务端在创建和回报事务中登记。用户编辑参数或复制任务时不能借此加入其他组。
@@ -504,14 +258,12 @@ def _start_workflow(conn, tid, job, body, run_key=""):
             return
     elif job in COLLECTORS:
         name = COLLECTORS[job]["name"]
-    elif job == "feishu_link_split":
-        name = "飞书链接裂变与商品上架"
-    elif job == "feishu_prepare_product":
+    elif job == PREPARE_PRODUCT_JOB:
         name = f"飞书准备与商品上架 · {body.get('platform', '')}"
     elif body.get("_downstream_config") or body.get("fanout"):
         name = f"{job} 联动任务"
-    elif job == "doudian_publish":
-        name = "抖店上架与审核"
+    elif job in REVIEW_PARENTS:
+        name = PUBLISH_FLOWS[job]["name"] + "与审核"
     else:
         return
     wid = f"wf-{utc_now():%Y%m%d}-{uuid.uuid4().hex[:16]}"
@@ -566,11 +318,19 @@ def _restore_workflows(conn):
 
 
 # 仅拆分流程的子任务含 item_count。上一轮未收尾时不重复派发下一轮。
-_ACTIVE_STEPS = """
+_ACTIVE_STEPS = f"""
     SELECT 1 FROM workflow_members w JOIN dispatch_tasks child ON child.task_id=w.task_id
     WHERE w.upstream_task_id=dispatch_tasks.task_id
     AND json_extract(child.payload_json, '$.item_count') IS NOT NULL
     AND child.status IN ('等待上游','计划中','排队中','执行中','已暂停','等待重试')
+    UNION ALL
+    SELECT 1 FROM workflow_members parent_step
+    JOIN workflow_members sibling ON sibling.workflow_id=parent_step.workflow_id
+    JOIN dispatch_tasks member_task ON member_task.task_id=sibling.task_id
+    WHERE parent_step.task_id=dispatch_tasks.task_id AND sibling.task_id<>parent_step.task_id
+    AND dispatch_tasks.job='{QUERY_JOB}'
+    AND json_extract(dispatch_tasks.payload_json, '$._publish_plan') IS NOT NULL
+    AND member_task.status IN ('等待上游','计划中','排队中','执行中','已暂停','等待重试')
 """
 
 
@@ -592,6 +352,10 @@ def _existing_entry(conn, job, shop, account, kind, expr, body):
     return None
 
 
+# 只在同一进程调用栈传递审批归属，JSON 请求不能伪造这个对象键，也不会把它写入任务。
+_APPROVED_PARENT = object()
+
+
 def create_dispatch_task(
     conn: sqlite3.Connection,
     *,
@@ -610,6 +374,7 @@ def create_dispatch_task(
     expire_in_sec: int | None = None,
     expire_preset: str | None = None,
     _derived: bool = False,
+    _publish_plan: dict | None = None,
 ) -> dict[str, Any]:
     """创建调度任务。
 
@@ -638,6 +403,11 @@ def create_dispatch_task(
         expire_preset=expire_preset,
     )
     body = dict(payload or {})
+    approved_parent = body.pop(_APPROVED_PARENT, None)
+    # 禁止用户直接在业务参数里伪造跨节点的派发计划。
+    body.pop("_publish_plan", None)
+    if _publish_plan is not None:
+        body["_publish_plan"] = _publish_plan
     if not _derived:
         if job in PAGE_JOBS:
             raise ValueError("分页应用只允许由采集任务自动创建")
@@ -657,14 +427,14 @@ def create_dispatch_task(
             an = ""
             body.pop("account_name", None)
             body.pop("子账号", None)
-    if not sk and job == "tmall_publish":
+    if not sk and PUBLISH_FLOWS.get(job, {}).get("resolve_shop_by_name"):
         # 历史渠道任务可能只有店名。创建下游时补上正式路由键。
         info = body.get("shop_info")
         info = info if isinstance(info, dict) else {}
         sk = str(body.get("shop_key") or info.get("shop_key") or "").strip()
         if not sk:
             name = info.get("name") or body.get("shop")
-            registered = _match_channel_shop(catalog.list_shops(conn), name, "天猫")
+            registered = _match_channel_shop(catalog.list_shops(conn), name, PUBLISH_FLOWS[job]["channel"])
             if registered and registered["enabled"]:
                 sk = registered["shop_key"]
     if sk:
@@ -687,7 +457,8 @@ def create_dispatch_task(
             for flag in COLLECTORS[job]["children"]:
                 if not isinstance(body.setdefault(flag, True), bool):
                     raise ValueError(f"{flag} 必须是布尔值")
-        if not an and job in {"doudian_publish", "tmall_publish", "pdd_publish"}:
+        # 边界任务同样需要确定唯一账号，领单时才能按账号限制设备。
+        if not an and (job in PUBLISH_FLOWS or job == "bianjie_goods_overview"):
             an = _publish_account_name(body, shop)
         if an:
             names = {a["account_name"] for a in shop.get("accounts") or []}
@@ -708,10 +479,20 @@ def create_dispatch_task(
             body.setdefault("account_name", an)
         # 无论 payload 是否已带 shop_info（飞书准备/渠道复制快照），都按库刷新密码。
         # 否则账号后补密码时旧任务仍空密码，会误走短信登录。
-        if job not in COLLECTION_JOBS:
+        if job not in COLLECTION_JOBS and job not in _NO_CREDENTIAL_JOBS:
             _enrich_payload_shop_credentials(conn, body, shop_key=sk, account_name=an)
     elif an:
         raise ValueError("指定账号时必须同时选择店铺")
+
+    # 手工建单与工作流派发也要尊重已确认的商品占位。只允许审批所属准备节点首次派生。
+    if sk and _formal_publish(job, body):
+        params = body.get("task_param") or body.get("task_params") or {}
+        record = body.get("record_id") or (params.get("记录id") if isinstance(params, dict) else None)
+        if record:
+            op = conn.execute("SELECT prepare_id,publish_id FROM agent_operations "
+                              "WHERE job=? AND shop_key=? AND record_id=?", (job, sk, str(record))).fetchone()
+            if op and (op["publish_id"] or approved_parent != op["prepare_id"]):
+                raise ValueError("该商品已绑定审批流程，请核对原任务，不能另行发布")
 
     # 这里仅保存手动约束。账号设备由列表和领取查询实时读取，避免改绑时新旧名单互相排斥。
     did = candidates[0] if len(candidates) == 1 else ""
@@ -766,15 +547,15 @@ def create_feishu_preparation(
     conn: sqlite3.Connection,
     *,
     platform: str = "doudian",
+    prepare_device_ids: list[str] | None = None,
+    query_parent: str = "",
     **downstream: Any,
 ) -> dict[str, Any]:
     """创建 Worker 侧飞书准备任务（``feishu_prepare_product``），并把下游上架配置挂进
-    ``_downstream_config``；真正取数由 ``apps.feishu.prepare_product`` 执行。
+    ``_downstream_config``；真正取数由 ``applications.feishu_prepare_product.main`` 执行。
 
-    ``platform``：``doudian`` / ``pdd`` / ``tmall``。天猫准备会额外加载 ``doudian``
-    包 env（规格表常落在 ``DOUDIAN_FEISHU_SPEC_TABLE``）。
+    ``platform``：``doudian`` / ``pdd`` / ``tmall``。数据准备与平台设备分别读取各自所需配置。
     """
-    from apps.feishu.prepare_product import JOB_NAME as PREPARE_PRODUCT_JOB
 
     payload = downstream["payload"]
     previous = payload.get("channel_task")
@@ -812,26 +593,28 @@ def create_feishu_preparation(
         for key in ("device_id", "device_ids", "assign_device", "shop_key", "account_name")
         if key in downstream
     }
-    env_packages = list(downstream.get("env_packages") or [])
+    if query_parent:
+        # 老的单条加载器会用队列店名补空值。批量任务必须依赖飞书当前字段，禁止回填掩盖变更。
+        reference.pop("shop", None)
+    if prepare_device_ids is not None:
+        # 指定独立准备节点时不给数据设备下发店铺登录凭据，上架时按最新绑定校验。
+        routing = {"device_ids": prepare_device_ids}
     plat = (platform or "doudian").strip() or "doudian"
-    if not env_packages:
-        env_packages = [plat]
-    if plat not in env_packages:
-        env_packages = [plat] + env_packages
-    if plat == "tmall" and "doudian" not in env_packages:
-        env_packages.append("doudian")
+    # 数据端只加载自身配置；平台账号与原环境清单保存在下游任务中。
     return create_dispatch_task(
         conn,
         job=PREPARE_PRODUCT_JOB,
-        env_packages=list(env_packages),
+        env_packages=["config/feishu"],
         **schedule,
         **routing,
         priority=downstream.get("priority", 0),
         payload={
             "platform": plat,
+            **({"upstream_task_id": query_parent} if query_parent else {}),
             "source": reference,
             "_downstream_config": {
                 "task": downstream,
+                **({"query_record": reference["record_id"]} if query_parent else {}),
                 "inherit_expires_at": True,
                 "result_key": "task_param",
                 "target_key": "task_param",
@@ -989,10 +772,30 @@ def expire_due_dispatch(conn: sqlite3.Connection) -> int:
     return int(cur.rowcount or 0)
 
 
+def _formal_publish(job, payload):
+    """只有明确符合平台试跑契约才按普通可重试任务处理，历史正式任务常省略提交开关。"""
+    if job not in PUBLISH_FLOWS:
+        return False
+    return not all(type(payload.get(k)) is type(v) and payload[k] == v
+                   for k, v in PUBLISH_FLOWS[job]["trial"].items())
+
+
+def _restart_block(conn, task):
+    """单条、批量、立即执行与工作流恢复共用。已交付平台的操作不能凭调度状态推断可重试。"""
+    if not task or task["status"] in (STATUS_QUEUED, STATUS_PAUSED, STATUS_SCHEDULED):
+        return ""
+    if _formal_publish(task["job"], task["payload"]):
+        return "正式上架任务不可直接重启，请先核对平台回执和审批记录"
+    if task["job"] == PREPARE_PRODUCT_JOB and conn.execute(
+            "SELECT 1 FROM agent_drafts WHERE task_id=?", (task["task_id"],)).fetchone():
+        return "旧审批不可重启，请重新生成草稿并预检"
+    return ""
+
+
 def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
     """回收卡死的「执行中」为「排队中」（或取消未确认 → 失败）。
 
-    与商品队列对齐：无 ``leased_until`` 时用 ``updated_at`` 超过一个租约窗口兜底。
+    无 ``leased_until`` 时用 ``updated_at`` 超过一个租约窗口兜底。
     另：最新执行批次已超过 ``max_run_seconds`` 时强制回收，避免无限续租占死设备。
 
     顺序必须是：先按任务行选出并改状态，再关执行日志。
@@ -1021,13 +824,9 @@ def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
           )
     """
     stale_params = (STATUS_RUNNING, now, stale_updated_before, started_before)
-    task_ids = [
-        str(row["task_id"])
-        for row in conn.execute(
-            f"SELECT task_id FROM dispatch_tasks WHERE {stale_where}",
-            stale_params,
-        ).fetchall()
-    ]
+    stale = conn.execute(f"SELECT task_id,job,payload_json FROM dispatch_tasks WHERE {stale_where}",
+                         stale_params).fetchall()
+    task_ids = [str(row["task_id"]) for row in stale]
     if not task_ids:
         return 0
 
@@ -1045,6 +844,11 @@ def reclaim_expired_leases(conn: sqlite3.Connection) -> int:
         """,
         (STATUS_QUEUED, now, *task_ids, STATUS_RUNNING),
     )
+    # 写事务结束前将正式发布转为待核对的失败状态，绝不把失联当作未提交。
+    for row in stale:
+        if row["job"] in PUBLISH_FLOWS and _formal_publish(row["job"], json.loads(row["payload_json"])):
+            conn.execute("UPDATE dispatch_tasks SET status=?,error=? WHERE task_id=?",
+                         (STATUS_FAIL, "正式上架租约超时，结果未知，请人工核对平台回执", row["task_id"]))
     # 任务已改完再关日志，避免筛选条件与日志收尾互相踩踏。
     task_logs.mark_timeouts_for_tasks(conn, task_ids)
     return int(cur.rowcount or 0)
@@ -1112,40 +916,6 @@ def renew_dispatch_lease(
         raise
 
 
-def renew_product_lease(
-    conn: sqlite3.Connection,
-    task_id: str,
-    run_id: str,
-) -> dict[str, Any] | None:
-    """延长商品任务当前 run_id 的租约。批次不符则不改。"""
-    tid = (task_id or "").strip()
-    rid = (run_id or "").strip()
-    if not tid or not rid:
-        return None
-    row = get_product_by_id(conn, tid)
-    if (
-        row is None
-        or row.get("status") != STATUS_RUNNING
-        or str(row.get("run_id") or "") != rid
-        or not row.get("leased_until")
-        or row["leased_until"] <= _now()
-    ):
-        return None
-    until = format_iso(utc_now() + timedelta(seconds=lease_seconds()))
-    conn.execute(
-        """
-        UPDATE product_tasks
-        SET leased_until = ?, updated_at = ?
-        WHERE task_id = ? AND status = ? AND run_id = ?
-        """,
-        (until, _now(), tid, STATUS_RUNNING, rid),
-    )
-    updated = get_product_by_id(conn, tid)
-    if updated is not None:
-        updated["renewed"] = True
-    return updated
-
-
 def promote_due_dispatch(conn: sqlite3.Connection) -> int:
     """把到期的「计划中」任务晋级为「排队中」。返回晋级数。"""
     now = _now()
@@ -1169,13 +939,11 @@ def maintenance_dispatch(conn: sqlite3.Connection) -> dict[str, int]:
         # 先过期（含执行中），再租约回收，避免过期执行中被误回收排队。
         n_expired = expire_due_dispatch(conn)
         n_reclaim = reclaim_expired_leases(conn)
-        n_product = reclaim_expired_product_leases(conn)
         n_promote = promote_due_dispatch(conn)
         conn.commit()
         return {
             "expired": n_expired,
             "reclaimed": n_reclaim,
-            "product_reclaimed": n_product,
             "promoted": n_promote,
         }
     except Exception:
@@ -1195,13 +963,24 @@ def _json_has_device(conn, column: str, device_sql: str = "?") -> str:
 
 # 独立审核只读取原设备保存的会话并请求发布记录，不占用 Chrome。
 # 按普通应用计入设备和全局并发，仍由原设备查询和核对回执。
-DOUDIAN_REVIEW_JOB = "doudian_publish_check"
-_REVIEW_INTERVAL = timedelta(seconds=30)
-_PUBLISH_JOBS = ("doudian_publish", "tmall_publish", "pdd_publish")
-_BROWSER_JOBS = _PUBLISH_JOBS + BROWSER_COLLECTORS
+_PUBLISH_JOBS = tuple(PUBLISH_FLOWS)
 
 
-def _saturated_jobs(conn, device_id: str) -> tuple[list[str], bool, bool]:
+def _device_browser_jobs(meta):
+    """设备只能为自己的已安装清单追加互斥项，不能取消旧版系统保护。"""
+    jobs = set(_BROWSER_JOBS)
+    if isinstance(meta, dict):
+        installed, declared = meta.get("installed_jobs"), meta.get("browser_jobs")
+        if isinstance(installed, list) and isinstance(declared, list):
+            allowed = {name for name in installed if isinstance(name, str)}
+            # 运行中配置失效时，该任务仍占用本机浏览器，直到进程结束。
+            if isinstance(meta.get("unready_jobs"), list):
+                allowed.update(name for name in meta["unready_jobs"] if isinstance(name, str))
+            jobs.update(name for name in declared if isinstance(name, str) and name in allowed)
+    return sorted(jobs)
+
+
+def _saturated_jobs(conn, device_id: str) -> tuple[list[str], bool, bool, list[str] | None, list[str]]:
     """在同一个领单事务内分别统计全局应用占用和当前设备占用，取消未完成仍计数。"""
     rows = conn.execute(
         """SELECT t.job, COUNT(*) AS active_count, COALESCE(MAX(a.max_concurrency), 1) AS capacity,
@@ -1210,17 +989,6 @@ def _saturated_jobs(conn, device_id: str) -> tuple[list[str], bool, bool]:
            WHERE t.status = ? GROUP BY t.job""",
         (device_id, STATUS_RUNNING),
     ).fetchall()
-    blocked = set()
-    ordinary = 0
-    for item in rows:
-        # 同一应用的名额由所有设备共享，浏览器互斥只影响正在使用它的机器。
-        if item["active_count"] >= item["capacity"]:
-            blocked.add(item["job"])
-        if item["job"] in _BROWSER_JOBS:
-            if item["local_count"]:
-                blocked.update(_BROWSER_JOBS)
-        else:
-            ordinary += item["local_count"]
     # 多种普通应用合计也只能用八个位置，最后一个位置保留给浏览器。
     # 在领单事务内统计所有应用，调低上限只暂停新领取，不影响正在续租的任务。
     from . import catalog
@@ -1228,16 +996,39 @@ def _saturated_jobs(conn, device_id: str) -> tuple[list[str], bool, bool]:
     device = conn.execute(
         "SELECT max_concurrency, rpa_meta_json, rpa_heartbeat_at FROM devices WHERE device_id=?", (device_id,)
     ).fetchone()
-    # 未上报能力的旧 Worker 也先跳过裂变。过滤发生在选取任务之前，避免队首阻塞其他应用。
     try:
         meta = json.loads(device["rpa_meta_json"] or "{}") if device else {}
     except (TypeError, ValueError):
         meta = {}
+    # 同一快照用于判断已占用资源和筛选候选任务，避免两次心跳之间规则不一致。
+    browser_jobs = _device_browser_jobs(meta)
+    blocked = set()
+    ordinary = 0
+    for item in rows:
+        # 同一应用的名额由所有设备共享，浏览器互斥只影响正在使用它的机器。
+        if item["active_count"] >= item["capacity"]:
+            blocked.add(item["job"])
+        if item["job"] in browser_jobs:
+            if item["local_count"]:
+                blocked.update(browser_jobs)
+        else:
+            ordinary += item["local_count"]
+    # 未上报能力的旧 Worker 也先跳过裂变，避免队首阻塞其他应用。
     if (not isinstance(meta, dict) or meta.get("feishu_link_split_ready") is not True
             or not catalog._is_fresh(device["rpa_heartbeat_at"])):
-        blocked.add("feishu_link_split")
+        blocked.add(_SPLIT_JOB)
+    # 兼容上报完整安装清单的客户端。就绪状态只能收紧本机范围，不能授予额外任务。
+    if isinstance(meta, dict) and isinstance(meta.get("unready_jobs"), list):
+        blocked.update(name for name in meta["unready_jobs"] if isinstance(name, str))
     capacity = device["max_concurrency"] if device else 3
-    return sorted(blocked), ordinary >= 8, sum(row["local_count"] for row in rows) >= capacity
+    # 旧版心跳没有清单，继续按原规则调度。新版明确上报空清单时禁止领取。
+    installed = None
+    if isinstance(meta, dict) and "installed_jobs" in meta:
+        names = meta["installed_jobs"]
+        installed = [name for name in names if isinstance(name, str)] if (
+            isinstance(names, list) and catalog._is_fresh(device["rpa_heartbeat_at"])
+        ) else []
+    return sorted(blocked), ordinary >= 8, sum(row["local_count"] for row in rows) >= capacity, installed, browser_jobs
 
 
 def take_dispatch_task(
@@ -1261,31 +1052,46 @@ def take_dispatch_task(
         expire_due_dispatch(conn)
         reclaim_expired_leases(conn)
         promote_due_dispatch(conn)
+        _bind_pending_bianjie_accounts(conn)
         now = _now()
         leased_until = format_iso(utc_now() + timedelta(seconds=secs))
         # 领取时读取子账号的设备列表，修改绑定后对尚未领取的任务即时生效。
         # 写事务只保护单条任务的领取，任务实际执行在 Worker 上，不占用数据库锁。
         # 争用时换下一条，最多试若干次
         # 在排序和 LIMIT 之前跳过满额应用，让排在准备任务后面的上架任务也能被领取。
-        blocked, browser_only, full = _saturated_jobs(conn, did)
-        if full:
+        blocked, browser_only, full, installed, browser_jobs = _saturated_jobs(conn, did)
+        if full or installed == []:
             conn.commit()
             return None
         available = "AND job NOT IN (" + ",".join("?" for _ in blocked) + ")" if blocked else ""
+        # 在 LIMIT 之前筛选每个节点，缺少前置应用的设备仍能执行其他组合的下游。
+        if installed:
+            available += " AND job IN (" + ",".join("?" for _ in installed) + ")"
+            blocked.extend(installed)
         if browser_only:
-            available += " AND job IN (" + ",".join("?" for _ in _BROWSER_JOBS) + ")"
-            blocked.extend(_BROWSER_JOBS)
+            available += " AND job IN (" + ",".join("?" for _ in browser_jobs) + ")"
+            blocked.extend(browser_jobs)
         # 按设备实际安装的版本过滤插件，条件必须早于 LIMIT，防止不兼容任务堵住普通队列。
         from .routers.plugins import ready
         version_expr = "json_extract(payload_json, '$._plugin_version')"
         if getattr(conn, "dialect", "") == "mysql":
             version_expr = f"JSON_UNQUOTE({version_expr})"
         # 轻量版没有内置业务脚本，必须在 LIMIT 前排除普通任务。没有可用插件时恒不匹配。
-        choices = ["1=0" if plugins_only else "substr(job,1,7) <> 'plugin_'"]
+        # 内置脚本只兜底未指定插件版本的任务。显式锁版后必须有该设备对应版本的安装回执。
+        choices = ["1=0" if plugins_only else f"(substr(job,1,7) <> 'plugin_' AND {version_expr} IS NULL)"]
         for item in ready(did):
             choices.append(f"(job=? AND COALESCE({version_expr},?)=?)")
             blocked.extend([item["id"],item["version"],item["version"]])
         available += " AND (" + " OR ".join(choices) + ")"
+        # 在 LIMIT 之前过滤失效路由，避免禁用店铺阻塞其他任务。未绑定店铺的历史任务沿用原规则。
+        publish_jobs = tuple(PUBLISH_FLOWS)
+        marks = ",".join("?" for _ in publish_jobs)
+        available += f""" AND (job NOT IN ({marks}) OR shop_key='' OR EXISTS (
+            SELECT 1 FROM shops s WHERE s.shop_key=dispatch_tasks.shop_key AND s.enabled=1
+            AND (dispatch_tasks.account_name='' OR EXISTS (
+                SELECT 1 FROM shop_accounts a WHERE a.shop_id=s.id AND a.enabled=1
+                AND a.account_name=dispatch_tasks.account_name))))"""
+        blocked.extend(publish_jobs)
         route_allowed = _json_has_device(conn, "device_ids_json")
         # 同一平台账号跨设备互斥，放在 LIMIT 前，避免首条被占用阻塞其他账号。
         for collector in COLLECTORS:
@@ -1357,7 +1163,10 @@ def take_dispatch_task(
                     body = {}
                 if row["schedule_type"] == "cron":
                     _start_workflow(conn, tid, row["job"], body, run_id)
-                changed = row["job"] not in COLLECTION_JOBS and isinstance(body, dict) and _enrich_payload_shop_credentials(
+                if row["job"] in PUBLISH_FLOWS and row["shop_key"]:
+                    # 重建店铺登录信息，避免继续使用排队时的密码、账号启用状态和设备绑定。
+                    body.pop("shop_info", None)
+                changed = row["job"] not in COLLECTION_JOBS and row["job"] not in _NO_CREDENTIAL_JOBS and isinstance(body, dict) and _enrich_payload_shop_credentials(
                     conn,
                     body,
                     shop_key=str(row["shop_key"] or ""),
@@ -1365,7 +1174,7 @@ def take_dispatch_task(
                 )
                 # 周期上架的每轮商品独立。清除上一轮审核链接，避免直接成功时仍显示上轮的下游。
                 # 已创建的审核任务保留自己的 upstream_task_id 和商品回执，继续按原计划执行。
-                if (row["job"] == "doudian_publish" and row["schedule_type"] == "cron"
+                if (row["job"] in REVIEW_PARENTS and row["schedule_type"] == "cron"
                         and isinstance(body, dict) and not body.get("_downstream_config")
                         and "downstream_task_id" in body):
                     del body["downstream_task_id"]
@@ -1388,32 +1197,44 @@ def take_dispatch_task(
 
 
 def _review_downstream_config(row, body, receipt, finished):
-    """将实际提交回执映射到原 Worker 的定时审核任务，复用通用下游创建与幂等逻辑。"""
-    # 商品 ID 可能超过 JavaScript 安全整数范围，在服务端始终用十进制字符串核对。
-    product_id = str(receipt.get("product_id") or "").strip() if isinstance(receipt, dict) else ""
-    if not product_id.isascii() or not product_id.isdigit() or not product_id.strip("0"):
-        raise ValueError("抖店提交回执缺少有效商品 ID，无法生成审核任务，请核对原商品")
-    payload = dict(body)
-    # 保留店铺、登录和回写设置。回执已含实际商品时不再复制整份飞书参数，避免使用过期快照。
-    for key in ("task_id", "upstream_task_id", "downstream_task_id", "prepared_upstream_task_id",
-                "channel_task", "do_submit", "force_republish", "review_retry", "_downstream_config"):
-        payload.pop(key, None)
-    if receipt.get("product"):
-        payload.pop("task_param", None)
-        payload.pop("task_params", None)
-    # 上架阶段已查过一次，后续重试从同一进度继续，保留首次确认审核中、首次查询异常等信息。
-    if isinstance(receipt.get("progress"), dict):
-        payload["review_retry"] = receipt["progress"]
-    return {
-        "result_key": "pending_review", "target_key": "pending_review",
-        "task": {
-            "job": DOUDIAN_REVIEW_JOB, "payload": payload, "env_packages": ["doudian"],
-            "assign_device": True, "device_id": row["consumer"], "priority": row["priority"],
-            "shop_key": row["shop_key"], "account_name": row["account_name"],
-            # 平台已经收单，后续审核独立计时，不能沿用上架任务可能即将到期的截止时间。
-            "schedule_type": "once_at", "schedule_expr": format_iso(finished + _REVIEW_INTERVAL),
-        },
-    }
+    """将协议产生的审核计划转换为网关使用的时间格式。"""
+    rule = PUBLISH_FLOWS[row["job"]]
+    scheduled = format_iso(finished + timedelta(seconds=rule["delay_seconds"]))
+    return _review_task(rule, row, body, receipt, scheduled)
+
+
+def _spawn_success_step(conn, row, body, latest, result):
+    """在确认事务内派生单个终端任务，任务名及映射规则仅来自部署清单。"""
+    rule = SUCCESS_RULES[row["job"]]
+    target = rule["job"]
+    tid = row["task_id"]
+    payload = _snapshot_payload(rule, row, body, result)
+    app = get_app_by_job(conn, target)
+    if not app or not app.get("enabled"):
+        raise ValueError(f"下游应用 {target} 未启用或不存在")
+    task = create_dispatch_task(
+        conn, job=target, payload=payload, priority=int(row["priority"] or 0),
+        _derived=True, shop_key=payload["shop_id"], env_packages=app["env_packages"], expires_at=row["expires_at"],
+    )
+    child_id = task["task_id"]
+    # 同步器的幂等账本以任务 ID 标识来源，重试同一任务时保持稳定。把服务端生成的
+    # ID 写回持久化 payload，避免 Worker 每次重试另取随机标识；业务 run_id 仍保留。
+    stored_row = conn.execute("SELECT payload_json FROM dispatch_tasks WHERE task_id=?", (child_id,)).fetchone()
+    stored = json.loads(stored_row["payload_json"])
+    stored["task_id"] = child_id
+    conn.execute(
+        "UPDATE dispatch_tasks SET payload_json=? WHERE task_id=?",
+        (json.dumps(stored, ensure_ascii=False), child_id),
+    )
+    _link_workflow(conn, row, child_id, latest)
+    children = body.get("downstream_task_ids")
+    children = dict(children) if isinstance(children, dict) else {}
+    children[f"{target}#1"] = child_id
+    body["downstream_task_ids"] = children
+    conn.execute(
+        "UPDATE dispatch_tasks SET payload_json=? WHERE task_id=?",
+        (json.dumps(body, ensure_ascii=False), tid),
+    )
 
 
 def _reschedule_dispatch(conn, tid, body, latest, finished, retry_at, error="", message=None):
@@ -1429,83 +1250,6 @@ def _reschedule_dispatch(conn, tid, body, latest, finished, retry_at, error="", 
         out = get_dispatch_by_id(conn, tid)
     conn.commit()
     return out
-
-
-def _output_fields(value):
-    """飞书关联属性可能再次包含附件或账号对象，逐层过滤授权字段。"""
-    if isinstance(value, list):
-        return [_output_fields(item) for item in value]
-    if isinstance(value, dict):
-        hidden = ("token", "password", "secret", "cookie", "authorization", "密码", "令牌")
-        return {key: _output_fields(item) for key, item in value.items()
-                if key.lower() not in ("extra", "shop_info", "accounts", "login_id", "phone")
-                and not any(word in key.lower() for word in hidden)}
-    return value
-
-
-def _business_output(job, body, result, ok):
-    """流程执行成功与商品审核通过是两个独立结论。禁止把完整账号或浏览器报告当成输出。"""
-    if job == "feishu_query_records":
-        return {"执行结果": "飞书查询完成" if ok else "飞书查询失败", "查询条数": result.get("total"),
-                "已生成任务数": len(body.get("downstream_task_ids", {})) if ok else 0}
-    if body.get("fanout") and ok:
-        return {"执行结果": "已生成子任务", "任务数": len(body.get("downstream_task_ids", {}))}
-    if job in COLLECTION_JOBS:
-        return {"执行结果": COLLECTION_JOBS[job]["name"] + ("成功" if ok else "失败"),
-                **{k: result[k] for k in ("batch_id", "total", "counts", "day", "page", "created", "updated", "dry_run") if k in result}}
-    if job == "feishu_prepare_product":
-        product = result.get("task_param")
-        if not ok:
-            return {"执行结果": "飞书查询失败"}
-        if not isinstance(product, dict):
-            return None
-        # 飞书附件的 extra 内嵌授权信息，仅展示文件名和大小。
-        fields = {key: product[key] for key in (
-            "记录id", "链接编号", "销售产品", "销售渠道", "销售店铺", "完整类目", "渠道类目", "品牌",
-            "链接长标题", "产品短标题", "运费模版", "属性模版名称", "规格模版名称", "上架属性",
-            "规格参数名", "规格模板_list", "上架状态", "商品ID",
-        ) if key in product}
-        for key in ("素材附件", "其他图片"):
-            if isinstance(product.get(key), list):
-                fields[key] = [{k: item.get(k) for k in ("name", "size")}
-                               for item in product[key] if isinstance(item, dict)]
-        return {"执行结果": "飞书查询成功", "查询结果": _output_fields(fields)}
-    if job not in ("doudian_publish", DOUDIAN_REVIEW_JOB):
-        return None
-    report = result.get("report")
-    report = report if isinstance(report, dict) else {}
-    receipt = result.get("pending_review") or body.get("pending_review")
-    receipt = receipt if isinstance(receipt, dict) else {}
-    progress = result.get("review_retry") or receipt.get("progress")
-    pid = report.get("商品ID") or receipt.get("product_id")
-    state = report.get("商品核验")
-    output = {}
-    if isinstance(progress, dict) and (result.get("review_retry") or result.get("pending_review")):
-        # 已提交但未得到最终结论时统一显示审核中，保留异常和空列表次数供排查。
-        state = "审核中"
-        output["查询进度"] = {k: progress[k] for k in ("attempt", "errors", "missing", "seen_pending") if k in progress}
-    if state in ("详情可见", "审核通过"):
-        label = "上架成功"
-        if report.get("商品链接"):
-            output["商品链接"] = report["商品链接"]
-    elif state == "审核驳回":
-        label = state
-        output["审核原因"] = report.get("审核原因") or "请到抖店后台查看"
-    elif state in ("审核中", "待核验"):
-        label = "审核中"
-    elif state == "核验失败":
-        label = state
-    else:
-        return None
-    if pid:
-        output["商品ID"] = str(pid)
-    if receipt:
-        output["查询参数"] = {k: receipt[k] for k in ("product_id", "record_id", "shop") if k in receipt}
-        product = receipt.get("product")
-        output["查询参数"]["link_no"] = body.get("link_no") or (
-            product.get("链接编号") if isinstance(product, dict) else None
-        )
-    return {"执行结果": label, **output}
 
 
 def _validate_fanout(conn, job, body):
@@ -1553,6 +1297,25 @@ def _unique_items(items, key):
     return list(unique.values())
 
 
+def _prepare_query_item(conn, row, body, result, item):
+    """按可信计划为每条飞书记录派发准备任务，无效回报由外层保存点整批回滚。"""
+    from . import catalog
+
+    plan = body["_publish_plan"]
+    scope = body["product_scope"]
+    key = plan["shop_key"]
+    shop = catalog.get_shop_by_key(conn, key)
+    job = plan["job"]
+    app = get_app_by_job(conn, job)
+    params = _query_parameters(plan, scope, shop, app, result, item)
+    return create_feishu_preparation(
+        conn, platform=PUBLISH_FLOWS[job]["platform"], job=job, payload=params,
+        prepare_device_ids=plan["prepare_devices"], query_parent=row["task_id"],
+        env_packages=app["env_packages"], shop_key=key, account_name=plan["account_name"],
+        device_ids=plan["device_ids"], device_id=plan["device_id"], assign_device=plan["assign_device"],
+        priority=row["priority"], expires_at=row["expires_at"])
+
+
 def _spawn_steps(conn, row, body, latest, result, collector):
     # 首页与下游共用一个事务。cron 的 task_id 不变，关联时按本轮 run_id 找独立任务组。
     if collector:
@@ -1568,6 +1331,11 @@ def _spawn_steps(conn, row, body, latest, result, collector):
             items = items.get(key) if isinstance(items, dict) else None
         target, after = cfg["job"], cfg.get("after", [])
         batch = uuid.uuid4().hex
+    if row["job"] == QUERY_JOB and body.get("_publish_plan"):
+        # 即使查询为空也校验版本和计数，防止旧节点丢失范围确认或部分返回被视为完成。
+        if (result.get("product_scope") != body["product_scope"] or not isinstance(items, list)
+                or result.get("total") != len(items)):
+            raise ValueError("商品查询未确认范围或返回条数不匹配")
     # 总页数由入口查询返回。页码天然唯一，range 按需产生页号，避免预先复制整份列表。
     by_page = not collector and cfg.get("mode") == "pages"
     if by_page:
@@ -1603,6 +1371,12 @@ def _spawn_steps(conn, row, body, latest, result, collector):
         if not app or not app["enabled"]:
             raise ValueError("子任务应用未启用")
         for index, item in enumerate(items):
+            if row["job"] == QUERY_JOB and body.get("_publish_plan"):
+                # 复用查询扇出的事务、业务键防重和分组，不让列表字段覆盖发布计划。
+                task = _prepare_query_item(conn, row, body, result, item)
+                _link_workflow(conn, row, task["task_id"], latest)
+                children[f"{target}#{index+1}"] = task["task_id"]
+                continue
             # 统一通过 item 交付，索引从零开始，实际页码独立于索引。
             if by_page:
                 item = {"page": item, "total_pages": total_pages}
@@ -1616,16 +1390,16 @@ def _spawn_steps(conn, row, body, latest, result, collector):
             child_shop = row["shop_key"]
             child_account = row["account_name"]
             child_devices = [row["consumer"]] if collector else body.get("run_device_id", [])
-            if target == "pdd_daily_unit":
+            if PLAN_JOBS.get(target, {}).get("routing") == "item_shop":
                 from . import catalog
 
                 raw_shop = item.get("shop_key")
                 if not isinstance(raw_shop, str) or not raw_shop.strip():
-                    raise ValueError("pdd_daily_unit 的 item 缺少 shop_key")
+                    raise ValueError(f"{target} 的 item 缺少 shop_key")
                 child_shop = raw_shop.strip()
                 raw_account = item.get("account_name")
                 if raw_account is not None and not isinstance(raw_account, str):
-                    raise ValueError("pdd_daily_unit 的 account_name 必须是字符串")
+                    raise ValueError(f"{target} 的 account_name 必须是字符串")
                 explicit_account = (raw_account or "").strip()
                 shop = catalog.get_shop_by_key(conn, child_shop)
                 # 显式账号优先；否则只在店铺恰有一个启用账号时自动选择，多账号
@@ -1642,7 +1416,7 @@ def _spawn_steps(conn, row, body, latest, result, collector):
                     elif isinstance(raw_device, list) and all(isinstance(part, str) for part in raw_device):
                         device_list = [part.strip() for part in raw_device if part.strip()]
                     else:
-                        raise ValueError("pdd_daily_unit 的 device_id 必须是字符串或字符串数组")
+                        raise ValueError(f"{target} 的 device_id 必须是字符串或字符串数组")
                     if device_list:
                         child_devices = device_list
             task = create_dispatch_task(
@@ -1806,11 +1580,12 @@ def ack_dispatch_task(
             return out
         body = json.loads(row["payload_json"] or "{}")
         config = body.get("_downstream_config") if isinstance(body, dict) else None
-        is_preparation = row["job"] == "feishu_prepare_product"
+        is_preparation = row["job"] == PREPARE_PRODUCT_JOB
         collector = COLLECTORS.get(row["job"])
         if body.get("_dag") and skipped:
             ok, skipped, error = False, False, "步骤被跳过，未满足工作流依赖"
-        if body.get("_dag") or config or is_preparation or collector or body.get("fanout") or body.get("_split"):
+        if (body.get("_dag") or config or is_preparation or collector or row["job"] in SUCCESS_RULES
+                or body.get("fanout") or body.get("_split")):
             # 同一 run_id 在续租后仍可创建下游；没有 run_id 的旧调用继续核对租约快照。
             same_run = bool(run_id) and latest and latest["id"] == run_id
             if not same_run and (
@@ -1877,26 +1652,19 @@ def ack_dispatch_task(
                 conn.execute("UPDATE dispatch_tasks SET payload_json = ? WHERE task_id = ?", (json.dumps(body, ensure_ascii=False), tid))
         if ok and not skipped and isinstance(result, dict):
             # 旧 Worker 在上架任务内已完成核验，直接成功也无需派生任何审核任务。
-            if row["job"] == "doudian_publish" and not config and result.get("pending_review") is not None:
+            if row["job"] in REVIEW_PARENTS and not config and result.get("pending_review") is not None:
                 try:
                     config = _review_downstream_config(row, body, result["pending_review"], finished)
                 except ValueError as exc:
                     ok, error = False, str(exc)
-            if row["job"] == DOUDIAN_REVIEW_JOB and result.get("review_retry") is not None:
-                # 只接收审核进度，禁止回报改写设备、店铺或商品回执。轮次必须递增，避免异常 Worker 无限排队。
-                retry = result["review_retry"]
-                previous = body.get("review_retry") or {}
-                attempt = retry.get("attempt") if isinstance(retry, dict) else None
-                prior = previous.get("attempt", 0) if isinstance(previous, dict) else None
-                # 即使平台一直没有返回在审记录，也只校验轮次连续性，不设审核时长上限。
-                if type(attempt) is int and type(prior) is int and attempt == prior + 1 and attempt >= 1:
-                    body["review_retry"] = {
-                        key: retry[key] for key in ("attempt", "seen_pending", "missing", "errors", "pending_written")
-                        if key in retry and isinstance(retry[key], int)
-                    }
+            if row["job"] in REVIEW_FLOWS and result.get("review_retry") is not None:
+                delay = REVIEW_FLOWS[row["job"]]["delay_seconds"]
+                progress = _review_progress(body, result["review_retry"])
+                if progress is not None:
+                    body["review_retry"] = progress
                     return _reschedule_dispatch(
-                        conn, tid, body, latest, finished, finished + _REVIEW_INTERVAL,
-                        message="网关：商品审核中，30 秒后再次查询",
+                        conn, tid, body, latest, finished, finished + timedelta(seconds=delay),
+                        message=f"网关：商品审核中，{delay} 秒后再次查询",
                     )
                 ok, error = False, "抖店审核查询轮次异常，请核对原商品"
         recurring = row["schedule_type"] == "cron" and bool((row["schedule_expr"] or "").strip())
@@ -1923,29 +1691,35 @@ def ack_dispatch_task(
                     target_payload = dict(target["payload"])
                     target_payload[config["target_key"]] = value
                     target_payload["upstream_task_id"] = tid
-                    # 飞书准备 → 各平台上架：同步 record_id / 链接编号，去掉陈旧 task_params。
-                    if (
-                        is_preparation
-                        and target["job"] in _PUBLISH_JOBS
-                        and config["target_key"] == "task_param"
-                    ):
-                        target_payload["prepared_upstream_task_id"] = tid
-                        target_payload.pop("task_params", None)
-                        for key, field in (("record_id", "记录id"), ("link_no", "链接编号")):
-                            if isinstance(value, dict) and value.get(field):
-                                target_payload[key] = value[field]
-                                source = target_payload.get("channel_task")
-                                if isinstance(source, dict):
-                                    target_payload["channel_task"] = {
-                                        **source,
-                                        key: value[field],
-                                    }
-                    # 正式链路不继承试跑/重上架开关；历史模板常误带 do_submit:false。
-                    if target.get("job") == "doudian_publish":
-                        target_payload.pop("do_submit", None)
-                        target_payload.pop("force_republish", None)
-                    downstream = create_dispatch_task(conn, **{**target, "payload": target_payload})
-                    _link_workflow(conn, row, downstream["task_id"], latest)
+                    checked = False
+                    try:
+                        if is_preparation:
+                            # 必须先检查不可变审批记录，避免通用字段映射覆盖审批时的商品编号。
+                            from ._agent_approval import _check_delivery
+                            checked = _check_delivery(conn, tid, target, value)
+                        _map_product_result(is_preparation, target["job"], config, target_payload, value, tid)
+                    except ValueError as exc:
+                        mapping_error = str(exc)
+                        raise
+                    # 关联失败时仍需保存准备失败回执，所以只回滚派生区间，避免留下孤立发布任务。
+                    conn.execute("SAVEPOINT dispatch_child")
+                    try:
+                        if checked:
+                            target_payload[_APPROVED_PARENT] = tid
+                        downstream = create_dispatch_task(conn, **{**target, "payload": target_payload})
+                        if checked:
+                            # 子任务和审计记录随同一个保存点回滚，避免出现虚假的派发回执。
+                            conn.execute("INSERT INTO agent_events(draft_id,owner_id,event_type,task_id,created_ms) "
+                                         "SELECT draft_id,owner_id,'PUBLISH_CREATED',?,? FROM agent_drafts WHERE task_id=?",
+                                         (downstream["task_id"], int(finished.timestamp()*1000), tid))
+                            conn.execute("UPDATE agent_operations SET publish_id=? WHERE prepare_id=?",
+                                         (downstream["task_id"], tid))
+                        _link_workflow(conn, row, downstream["task_id"], latest)
+                    except (ValueError, KeyError, TypeError):
+                        conn.execute("ROLLBACK TO SAVEPOINT dispatch_child")
+                        raise
+                    finally:
+                        conn.execute("RELEASE SAVEPOINT dispatch_child")
                     body["downstream_task_id"] = downstream["task_id"]
                     conn.execute(
                         "UPDATE dispatch_tasks SET payload_json = ? WHERE task_id = ?",
@@ -1953,6 +1727,16 @@ def ack_dispatch_task(
                     )
                 except (ValueError, KeyError, TypeError):
                     ok, error = False, f"下游生成失败：{mapping_error}"
+        # 任务状态和回执在同一事务提交。即使关联工作流失败，也不能留下未关联的下游。
+        if row["job"] in SUCCESS_RULES and ok and not skipped:
+            conn.execute("SAVEPOINT success_step")
+            try:
+                _spawn_success_step(conn, row, body, latest, result)
+            except ValueError as exc:
+                conn.execute("ROLLBACK TO SAVEPOINT success_step")
+                ok, error = False, f"下游生成失败：{exc}"
+            finally:
+                conn.execute("RELEASE SAVEPOINT success_step")
         # cron：仅从执行中推进一次
         if recurring:
             try:
@@ -2143,6 +1927,8 @@ def requeue_dispatch_by_id(
 ) -> dict[str, Any] | None:
     """重启任务。已成功的上游只有在下游不存在时才能再次排队。"""
     previous = get_dispatch_by_id(conn, task_id)
+    if _restart_block(conn, previous):
+        return previous
     # 终态成功的节点可能已经触发多个下游，单步重跑会破坏同一轮的一致性。
     if previous and previous["payload"].get("_dag") and (
         previous["status"] == STATUS_OK or previous["error"] == "cancelled"
@@ -2214,6 +2000,8 @@ def run_now_dispatch(conn: sqlite3.Connection, task_id: str) -> dict[str, Any] |
     会把 next_run_at 置为当前时刻，清空 error/租约，供 scheduler 尽快 take。
     """
     current = get_dispatch_by_id(conn, task_id)
+    if _restart_block(conn, current):
+        return current
     if current and current["payload"].get("_dag") and current["error"] == "cancelled":
         return current
     # 手动执行仅让本次领取提前，仍须遵守账号、设备、并发和上下游约束。
@@ -2388,16 +2176,6 @@ def stats(conn: sqlite3.Connection) -> dict[str, Any]:
         return out
 
     return {
-        "product": _count(
-            "product_tasks",
-            (
-                STATUS_QUEUED,
-                STATUS_RUNNING,
-                STATUS_OK,
-                STATUS_FAIL,
-                STATUS_IMPORTED,
-            ),
-        ),
         "dispatch": _count(
             "dispatch_tasks",
             (
@@ -2586,23 +2364,10 @@ def ensure_default_apps(conn: sqlite3.Connection) -> None:
     n = int(conn.execute("SELECT COUNT(*) AS n FROM apps").fetchone()["n"])
     if n > 0:
         return
-    create_app(
-        conn,
-        job_name="doudian_publish",
-        display_name="抖店上架",
-        description="抖店无影刀上架（apps.doudian_publish，mode=once）",
-        env_packages=["doudian"],
-        default_payload={
-            "mode": "once",
-            "task_params": {
-                "链接编号": "DEMO",
-                "销售渠道": "抖音",
-                "销售店铺": "示例店铺",
-                "shop": "示例店铺",
-            },
-        },
-        enabled=True,
-    )
+    for job, rule in PUBLISH_FLOWS.items():
+        if rule.get("initial_only"):
+            create_app(conn, job_name=job, display_name=rule["name"], description=rule["description"],
+                       env_packages=[rule["platform"]], default_payload=rule["defaults"], enabled=True)
 
 
 def scrub_doudian_publish_run_flags(conn: sqlite3.Connection) -> None:
